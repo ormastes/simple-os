@@ -1,0 +1,537 @@
+"""
+# SimpleOS Green Carrier Bridge Specification
+
+Tests the scheduler-facing carrier bridge from logical green tasks to SimpleOS
+run-queue enqueue and remote wake/IPI intent.
+
+## Overview
+
+The carrier bridge is the contract between pure logical green-task state and the
+lower SimpleOS scheduler work that will eventually insert runnable green tasks
+into per-CPU queues. It does not execute closures and it does not send APIC
+interrupts directly. Instead, it records the target carrier CPU, whether a
+green task should be enqueued, and whether a remote reschedule IPI is required.
+
+This keeps the SimpleOS side testable while the green carrier path moves from
+decision-only contracts toward concrete queue mutation and wakeup hooks. The
+contract also prevents parked or completed green tasks from being re-enqueued
+by mistake.
+
+## Examples
+
+Spawning a logical green task chooses a CPU through the existing green-worker
+placement rules and turns the runnable task into either a local or remote
+carrier enqueue decision. Waking a parked green task reuses the green-task
+unpark decision, then records whether the chosen CPU is remote to the current
+carrier CPU. Applying a decision updates bounded carrier queues and uses the
+existing SimpleOS SMP reschedule IPI surface for remote online CPUs. Dispatch
+selects queued work for a carrier CPU without stealing tasks from other CPUs.
+The scheduler intent step converts successful dispatch into a typed `TaskId`
+and a context-switch request, while failed dispatches remain no-op scheduler
+intents. Applying the intent records the current green task and switch count for
+the target carrier CPU without performing the hardware context switch itself;
+that keeps the contract executable before QEMU SMP context-switch evidence.
+
+## Requirements
+
+**Requirements:** N/A
+
+## Plan
+
+**Plan:** doc/03_plan/sys_test/multicore_green.md
+
+## Design
+
+**Design:** N/A
+
+## Research
+
+**Research:** doc/01_research/local/multicore_green.md
+"""
+
+# @tag:in-development
+use std.spec.*
+use os.kernel.scheduler.green_task.{
+    green_task_new,
+    green_task_park,
+    green_task_complete
+}
+use os.kernel.scheduler.green_carrier.{
+    green_carrier_should_send_ipi,
+    green_carrier_enqueue_task,
+    green_carrier_spawn_task,
+    green_carrier_unpark_task,
+    green_carrier_run_queues_new,
+    green_carrier_queue_depth,
+    green_carrier_apply_enqueue,
+    green_carrier_dispatch_next,
+    green_carrier_dispatch_next_with_limit,
+    green_carrier_rebalance_one,
+    green_carrier_apply_rebalance_decision,
+    green_carrier_scheduler_intent,
+    green_carrier_execution_state_new,
+    green_carrier_extend_execution_state,
+    green_carrier_current_task_on_cpu,
+    green_carrier_context_switches_on_cpu,
+    green_carrier_apply_scheduler_intent,
+    green_carrier_parallelism_new,
+    green_carrier_set_parallelism,
+    green_carrier_parallelism_for_topology,
+    green_carrier_parallelism_limit,
+    green_carrier_fixed_spawn_cpu,
+    green_carrier_fixed_run_task,
+    green_carrier_fixed_preempt_running_task
+}
+use os.kernel.scheduler.green_worker.{green_worker_rebalance_decision}
+use os.kernel.smp.smp.{smp_init, smp_bringup_ap, smp_take_ipi}
+
+describe "SimpleOS green carrier bridge contract":
+    describe "spawn enqueue":
+        it "enqueues a new runnable task onto the selected carrier CPU":
+            val decision = green_carrier_spawn_task(21, 4, 0, 3, 1, 2, 4, 1)
+
+            expect(decision.task.task_id).to_equal(21)
+            expect(decision.target_cpu).to_equal(1)
+            expect(decision.should_enqueue).to_equal(true)
+            expect(decision.should_send_ipi).to_equal(false)
+            expect(decision.reason).to_equal("local_run_queue")
+
+        it "requests a reschedule IPI for remote run-queue enqueue":
+            val decision = green_carrier_spawn_task(22, 4, 0, 3, 1, 2, 4, 0)
+
+            expect(decision.target_cpu).to_equal(1)
+            expect(decision.should_enqueue).to_equal(true)
+            expect(decision.should_send_ipi).to_equal(true)
+            expect(decision.ipi_reason).to_equal("remote_reschedule")
+            expect(decision.reason).to_equal("remote_run_queue")
+
+    describe "wake enqueue":
+        it "wakes a parked task onto the waker CPU when load is close":
+            val task = green_task_new(23, 4, 0, 0, 1, 2, 3)
+            val parked = green_task_park(task, "channel_recv")
+            val decision = green_carrier_unpark_task(parked, 2, 2, 3, 1, 0)
+
+            expect(decision.task.state).to_equal("runnable")
+            expect(decision.target_cpu).to_equal(2)
+            expect(decision.should_enqueue).to_equal(true)
+            expect(decision.should_send_ipi).to_equal(true)
+            expect(decision.reason).to_equal("wake_affine_waker_cpu")
+
+        it "does not enqueue when unpark is misused on a runnable task":
+            val task = green_task_new(24, 4, 0, 0, 1, 2, 3)
+            val decision = green_carrier_unpark_task(task, 2, 0, 0, 1, 0)
+
+            expect(decision.task.state).to_equal("runnable")
+            expect(decision.should_enqueue).to_equal(false)
+            expect(decision.should_send_ipi).to_equal(false)
+            expect(decision.reason).to_equal("not_parked")
+
+    describe "blocked states":
+        it "does not enqueue parked tasks directly":
+            val task = green_task_new(25, 4, 0, 0, 1, 2, 3)
+            val parked = green_task_park(task, "timer")
+            val decision = green_carrier_enqueue_task(parked, 0)
+
+            expect(decision.should_enqueue).to_equal(false)
+            expect(decision.should_send_ipi).to_equal(false)
+            expect(decision.reason).to_equal("task_parked")
+
+        it "does not enqueue completed tasks":
+            val task = green_task_new(26, 4, 0, 0, 1, 2, 3)
+            val done = green_task_complete(task, 77)
+            val decision = green_carrier_enqueue_task(done, 0)
+
+            expect(decision.task.result).to_equal(77)
+            expect(decision.should_enqueue).to_equal(false)
+            expect(decision.should_send_ipi).to_equal(false)
+            expect(decision.reason).to_equal("task_done")
+
+    describe "IPI guard":
+        it "sends IPI only for remote runnable enqueue":
+            expect(green_carrier_should_send_ipi(0, 1, true)).to_equal(true)
+            expect(green_carrier_should_send_ipi(1, 1, true)).to_equal(false)
+            expect(green_carrier_should_send_ipi(0, 1, false)).to_equal(false)
+
+    describe "parallelism limit":
+        it "defaults to the detected scheduler topology":
+            val state = green_carrier_parallelism_new(4)
+
+            expect(state.requested_limit).to_equal(4)
+            expect(state.active_limit).to_equal(4)
+            expect(state.topology_cpu_count).to_equal(4)
+            expect(state.reason).to_equal("default_topology_limit")
+            expect(green_carrier_parallelism_limit(state)).to_equal(4)
+
+        it "clamps requested carriers to scheduler topology":
+            val initial = green_carrier_parallelism_new(4)
+            val state = green_carrier_set_parallelism(initial, 99)
+
+            expect(state.requested_limit).to_equal(99)
+            expect(state.active_limit).to_equal(4)
+            expect(state.topology_cpu_count).to_equal(4)
+            expect(state.reason).to_equal("clamped_topology")
+            expect(green_carrier_parallelism_limit(state)).to_equal(4)
+
+        it "keeps requested carriers across topology growth":
+            val initial = green_carrier_parallelism_new(2)
+            val requested = green_carrier_set_parallelism(initial, 4)
+            val grown = green_carrier_parallelism_for_topology(requested, 4)
+
+            expect(requested.requested_limit).to_equal(4)
+            expect(requested.active_limit).to_equal(2)
+            expect(requested.reason).to_equal("clamped_topology")
+            expect(grown.requested_limit).to_equal(4)
+            expect(grown.active_limit).to_equal(4)
+            expect(grown.topology_cpu_count).to_equal(4)
+            expect(grown.reason).to_equal("requested_limit")
+
+        it "keeps default carrier limits aligned to topology growth":
+            val initial = green_carrier_parallelism_new(1)
+            val grown = green_carrier_parallelism_for_topology(initial, 4)
+
+            expect(grown.requested_limit).to_equal(4)
+            expect(grown.active_limit).to_equal(4)
+            expect(grown.topology_cpu_count).to_equal(4)
+            expect(grown.reason).to_equal("default_topology_limit")
+
+        it "clamps zero requested carriers to one scheduler carrier":
+            val initial = green_carrier_parallelism_new(4)
+            val state = green_carrier_set_parallelism(initial, 0)
+
+            expect(state.requested_limit).to_equal(0)
+            expect(state.active_limit).to_equal(1)
+            expect(state.reason).to_equal("clamped_min")
+
+        it "clamps negative requested carriers to one scheduler carrier":
+            val initial = green_carrier_parallelism_new(4)
+            val state = green_carrier_set_parallelism(initial, -3)
+
+            expect(state.requested_limit).to_equal(-3)
+            expect(state.active_limit).to_equal(1)
+            expect(state.reason).to_equal("clamped_min")
+
+        it "normalizes invalid topology to one scheduler carrier":
+            val state = green_carrier_parallelism_new(0)
+            val requested = green_carrier_set_parallelism(state, 4)
+
+            expect(state.requested_limit).to_equal(1)
+            expect(state.active_limit).to_equal(1)
+            expect(state.topology_cpu_count).to_equal(1)
+            expect(requested.requested_limit).to_equal(4)
+            expect(requested.active_limit).to_equal(1)
+            expect(requested.reason).to_equal("clamped_topology")
+
+        it "clamps active carriers when topology shrinks below one":
+            val initial = green_carrier_set_parallelism(green_carrier_parallelism_new(4), 4)
+            val shrunk = green_carrier_parallelism_for_topology(initial, 0)
+
+            expect(shrunk.requested_limit).to_equal(4)
+            expect(shrunk.active_limit).to_equal(1)
+            expect(shrunk.topology_cpu_count).to_equal(1)
+            expect(shrunk.reason).to_equal("clamped_topology")
+
+        it "keeps default carrier limits aligned to topology shrink":
+            val initial = green_carrier_parallelism_new(4)
+            val shrunk = green_carrier_parallelism_for_topology(initial, 0)
+
+            expect(shrunk.requested_limit).to_equal(1)
+            expect(shrunk.active_limit).to_equal(1)
+            expect(shrunk.topology_cpu_count).to_equal(1)
+            expect(shrunk.reason).to_equal("default_topology_limit")
+
+    describe "queue apply":
+        it "applies local enqueue into the carrier run queue without IPI":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(27, 4, 0, 3, 1, 2, 4, 1)
+            val applied = green_carrier_apply_enqueue(queues, decision)
+
+            expect(applied.enqueued).to_equal(true)
+            expect(applied.ipi_sent).to_equal(false)
+            expect(applied.reason).to_equal("queued_local")
+            expect(green_carrier_queue_depth(applied.queues, 1)).to_equal(1)
+            expect(applied.queues.queued_task_ids.len()).to_equal(1)
+            expect(applied.queues.queued_task_ids[0]).to_equal(27)
+
+        it "applies remote enqueue and records a SimpleOS reschedule IPI":
+            smp_init()
+            smp_bringup_ap(1u32)
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(28, 4, 0, 3, 1, 2, 4, 0)
+            val applied = green_carrier_apply_enqueue(queues, decision)
+            val pending = smp_take_ipi(1u32)
+
+            expect(applied.enqueued).to_equal(true)
+            expect(applied.ipi_sent).to_equal(true)
+            expect(applied.ipi_reason_mask).to_equal(0x1u32)
+            expect(pending).to_equal(0x1u32)
+            expect(green_carrier_queue_depth(applied.queues, 1)).to_equal(1)
+
+        it "does not mutate queues for non-enqueue decisions":
+            smp_init()
+            val task = green_task_new(29, 4, 0, 0, 1, 2, 3)
+            val parked = green_task_park(task, "timer")
+            val decision = green_carrier_enqueue_task(parked, 0)
+            val queues = green_carrier_run_queues_new(4, 8)
+            val applied = green_carrier_apply_enqueue(queues, decision)
+
+            expect(applied.enqueued).to_equal(false)
+            expect(applied.queues.queued_task_ids.len()).to_equal(0)
+            expect(applied.reason).to_equal("task_parked")
+
+        it "rejects enqueue when the green carrier queue is full":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 1)
+            val first = green_carrier_spawn_task(30, 4, 0, 3, 1, 2, 4, 1)
+            val after_first = green_carrier_apply_enqueue(queues, first)
+            val second = green_carrier_spawn_task(31, 4, 0, 3, 1, 2, 4, 1)
+            val after_second = green_carrier_apply_enqueue(after_first.queues, second)
+
+            expect(after_first.enqueued).to_equal(true)
+            expect(after_second.enqueued).to_equal(false)
+            expect(after_second.reason).to_equal("queue_rejected")
+            expect(after_second.queues.dropped_count).to_equal(1)
+            expect(after_second.queues.queued_task_ids.len()).to_equal(1)
+
+    describe "dispatch":
+        it "dispatches queued green work for the requested carrier CPU":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val first = green_carrier_spawn_task(32, 4, 0, 3, 1, 2, 4, 1)
+            val queued = green_carrier_apply_enqueue(queues, first)
+            val dispatched = green_carrier_dispatch_next(queued.queues, 1)
+
+            expect(dispatched.dispatched).to_equal(true)
+            expect(dispatched.task_id).to_equal(32)
+            expect(dispatched.cpu).to_equal(1)
+            expect(dispatched.reason).to_equal("dispatched")
+            expect(green_carrier_queue_depth(dispatched.queues, 1)).to_equal(0)
+            expect(dispatched.queues.queued_task_ids.len()).to_equal(0)
+
+        it "preserves queued work for other carrier CPUs":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val cpu1_task = green_carrier_spawn_task(33, 4, 0, 3, 1, 2, 4, 1)
+            val after_cpu1 = green_carrier_apply_enqueue(queues, cpu1_task)
+            val cpu2_task = green_carrier_spawn_task(34, 4, 0, 3, 4, 1, 2, 2)
+            val after_cpu2 = green_carrier_apply_enqueue(after_cpu1.queues, cpu2_task)
+            val dispatched = green_carrier_dispatch_next(after_cpu2.queues, 1)
+
+            expect(dispatched.dispatched).to_equal(true)
+            expect(dispatched.task_id).to_equal(33)
+            expect(green_carrier_queue_depth(dispatched.queues, 1)).to_equal(0)
+            expect(green_carrier_queue_depth(dispatched.queues, 2)).to_equal(1)
+            expect(dispatched.queues.queued_task_ids.len()).to_equal(1)
+            expect(dispatched.queues.queued_task_ids[0]).to_equal(34)
+
+        it "reports empty queue without mutating state":
+            val queues = green_carrier_run_queues_new(4, 8)
+            val dispatched = green_carrier_dispatch_next(queues, 1)
+
+            expect(dispatched.dispatched).to_equal(false)
+            expect(dispatched.task_id).to_equal(-1)
+            expect(dispatched.reason).to_equal("queue_empty")
+            expect(dispatched.queues.queued_task_ids.len()).to_equal(0)
+
+        it "rejects dispatch for invalid carrier CPU":
+            val queues = green_carrier_run_queues_new(4, 8)
+            val dispatched = green_carrier_dispatch_next(queues, 9)
+
+            expect(dispatched.dispatched).to_equal(false)
+            expect(dispatched.task_id).to_equal(-1)
+            expect(dispatched.reason).to_equal("invalid_cpu")
+
+        it "preserves queued work when carrier is inactive":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(36, 4, 0, 3, 1, 2, 4, 0)
+            val queued = green_carrier_apply_enqueue(queues, decision)
+            val dispatched = green_carrier_dispatch_next_with_limit(queued.queues, 1, 1)
+
+            expect(dispatched.dispatched).to_equal(false)
+            expect(dispatched.task_id).to_equal(-1)
+            expect(dispatched.cpu).to_equal(1)
+            expect(dispatched.reason).to_equal("inactive_green_carrier")
+            expect(green_carrier_queue_depth(dispatched.queues, 1)).to_equal(1)
+            expect(dispatched.queues.queued_task_ids.len()).to_equal(1)
+            expect(dispatched.queues.queued_task_ids[0]).to_equal(36)
+
+    describe "rebalance":
+        it "moves queued work from inactive carrier to active carrier":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(37, 4, 0, 3, 1, 2, 4, 0)
+            val queued = green_carrier_apply_enqueue(queues, decision)
+            val moved = green_carrier_rebalance_one(queued.queues, 1, 0, 1)
+            val dispatched = green_carrier_dispatch_next_with_limit(moved.queues, 0, 1)
+
+            expect(moved.moved).to_equal(true)
+            expect(moved.task_id).to_equal(37)
+            expect(moved.reason).to_equal("moved_to_active_carrier")
+            expect(green_carrier_queue_depth(moved.queues, 1)).to_equal(0)
+            expect(green_carrier_queue_depth(moved.queues, 0)).to_equal(1)
+            expect(dispatched.dispatched).to_equal(true)
+            expect(dispatched.task_id).to_equal(37)
+
+        it "applies green-worker rebalance decisions to carrier queues":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(38, 4, 0, 3, 1, 2, 4, 0)
+            val queued = green_carrier_apply_enqueue(queues, decision)
+            val rebalance = green_worker_rebalance_decision(4, 0, 4, 1, 2, 2)
+            val moved = green_carrier_apply_rebalance_decision(queued.queues, rebalance, 1)
+
+            expect(rebalance.should_move).to_equal(true)
+            expect(moved.moved).to_equal(true)
+            expect(moved.from_cpu).to_equal(1)
+            expect(moved.to_cpu).to_equal(0)
+            expect(moved.task_id).to_equal(38)
+            expect(green_carrier_queue_depth(moved.queues, 0)).to_equal(1)
+
+        it "does not move queued work to inactive target carrier":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(39, 4, 0, 3, 1, 2, 4, 0)
+            val queued = green_carrier_apply_enqueue(queues, decision)
+            val moved = green_carrier_rebalance_one(queued.queues, 1, 2, 1)
+
+            expect(moved.moved).to_equal(false)
+            expect(moved.reason).to_equal("target_inactive")
+            expect(green_carrier_queue_depth(moved.queues, 1)).to_equal(1)
+            expect(green_carrier_queue_depth(moved.queues, 2)).to_equal(0)
+
+    describe "scheduler intent":
+        it "converts successful dispatch into a typed scheduler run intent":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(35, 4, 0, 3, 1, 2, 4, 1)
+            val queued = green_carrier_apply_enqueue(queues, decision)
+            val dispatched = green_carrier_dispatch_next(queued.queues, 1)
+            val intent = green_carrier_scheduler_intent(dispatched)
+
+            expect(intent.should_run).to_equal(true)
+            expect(intent.should_context_switch).to_equal(true)
+            expect(intent.task.id).to_equal(35)
+            expect(intent.cpu).to_equal(1u32)
+            expect(intent.reason).to_equal("green_task_ready")
+
+        it "keeps empty dispatch as a no-op scheduler intent":
+            val queues = green_carrier_run_queues_new(4, 8)
+            val dispatched = green_carrier_dispatch_next(queues, 1)
+            val intent = green_carrier_scheduler_intent(dispatched)
+
+            expect(intent.should_run).to_equal(false)
+            expect(intent.should_context_switch).to_equal(false)
+            expect(intent.task.id).to_equal(0)
+            expect(intent.cpu).to_equal(1u32)
+            expect(intent.reason).to_equal("queue_empty")
+
+    describe "execution apply":
+        it "extends execution state for additional carrier CPUs":
+            val state = green_carrier_execution_state_new(1)
+            val extended = green_carrier_extend_execution_state(state, 4)
+            val intent = green_carrier_scheduler_intent(
+                green_carrier_dispatch_next(
+                    green_carrier_apply_enqueue(
+                        green_carrier_run_queues_new(4, 8),
+                        green_carrier_spawn_task(39, 4, 8, 3, 1, 2, 4, 0)
+                    ).queues,
+                    3
+                )
+            )
+            val applied = green_carrier_apply_scheduler_intent(extended, intent)
+
+            expect(applied.applied).to_equal(true)
+            expect(green_carrier_current_task_on_cpu(applied.state, 3)).to_equal(39)
+            expect(green_carrier_context_switches_on_cpu(applied.state, 3)).to_equal(1)
+
+        it "records current green task and switch count for scheduler intent":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val decision = green_carrier_spawn_task(36, 4, 0, 3, 1, 2, 4, 1)
+            val queued = green_carrier_apply_enqueue(queues, decision)
+            val dispatched = green_carrier_dispatch_next(queued.queues, 1)
+            val intent = green_carrier_scheduler_intent(dispatched)
+            val state = green_carrier_execution_state_new(4)
+            val applied = green_carrier_apply_scheduler_intent(state, intent)
+
+            expect(applied.applied).to_equal(true)
+            expect(applied.reason).to_equal("context_switch_recorded")
+            expect(green_carrier_current_task_on_cpu(applied.state, 1)).to_equal(36)
+            expect(green_carrier_context_switches_on_cpu(applied.state, 1)).to_equal(1)
+            expect(applied.state.total_context_switches).to_equal(1)
+            expect(applied.state.rejected_intents).to_equal(0)
+
+        it "rejects no-op intent without changing current task":
+            val queues = green_carrier_run_queues_new(4, 8)
+            val dispatched = green_carrier_dispatch_next(queues, 2)
+            val intent = green_carrier_scheduler_intent(dispatched)
+            val state = green_carrier_execution_state_new(4)
+            val applied = green_carrier_apply_scheduler_intent(state, intent)
+
+            expect(applied.applied).to_equal(false)
+            expect(applied.reason).to_equal("queue_empty")
+            expect(green_carrier_current_task_on_cpu(applied.state, 2)).to_equal(0)
+            expect(green_carrier_context_switches_on_cpu(applied.state, 2)).to_equal(0)
+            expect(applied.state.rejected_intents).to_equal(1)
+
+        it "keeps execution state isolated per carrier CPU":
+            smp_init()
+            val queues = green_carrier_run_queues_new(4, 8)
+            val cpu1_task = green_carrier_spawn_task(37, 4, 0, 3, 1, 2, 4, 1)
+            val after_cpu1 = green_carrier_apply_enqueue(queues, cpu1_task)
+            val cpu2_task = green_carrier_spawn_task(38, 4, 0, 3, 4, 1, 2, 2)
+            val after_cpu2 = green_carrier_apply_enqueue(after_cpu1.queues, cpu2_task)
+            val state = green_carrier_execution_state_new(4)
+            val dispatch1 = green_carrier_dispatch_next(after_cpu2.queues, 1)
+            val apply1 = green_carrier_apply_scheduler_intent(state, green_carrier_scheduler_intent(dispatch1))
+            val dispatch2 = green_carrier_dispatch_next(dispatch1.queues, 2)
+            val apply2 = green_carrier_apply_scheduler_intent(apply1.state, green_carrier_scheduler_intent(dispatch2))
+
+            expect(green_carrier_current_task_on_cpu(apply2.state, 1)).to_equal(37)
+            expect(green_carrier_current_task_on_cpu(apply2.state, 2)).to_equal(38)
+            expect(green_carrier_context_switches_on_cpu(apply2.state, 1)).to_equal(1)
+            expect(green_carrier_context_switches_on_cpu(apply2.state, 2)).to_equal(1)
+            expect(apply2.state.total_context_switches).to_equal(2)
+
+    describe "fixed-slot freestanding carrier":
+        it "matches the hosted spawn CPU placement without heap or text state":
+            val hosted = green_carrier_spawn_task(40, 4, 0, 3, 1, 2, 4, 0)
+            val fixed_cpu = green_carrier_fixed_spawn_cpu(4, 0, 3, 1, 2, 4)
+
+            expect(fixed_cpu).to_equal(hosted.target_cpu)
+
+        it "records remote AP dispatch through the SimpleOS IPI surface":
+            smp_init()
+            smp_bringup_ap(1u32)
+            val result = green_carrier_fixed_run_task(41, 2, 0, 5, 0, 0, 0, 0)
+            val pending = smp_take_ipi(1u32)
+
+            expect(result.target_cpu).to_equal(1)
+            expect(result.enqueued).to_equal(true)
+            expect(result.ipi_sent).to_equal(true)
+            expect(result.ipi_reason_mask).to_equal(0x1u32)
+            expect(pending).to_equal(0x1u32)
+            expect(result.dispatched).to_equal(true)
+            expect(result.current_task).to_equal(41)
+            expect(result.context_switches).to_equal(1)
+
+        it "preempts a fixed-slot running task when timer slice expires":
+            val result = green_carrier_fixed_preempt_running_task(42, 1, 2, 1, "timer_interrupt")
+
+            expect(result.accepted).to_equal(true)
+            expect(result.ticked).to_equal(true)
+            expect(result.yielded).to_equal(true)
+            expect(result.current_task).to_equal(0)
+            expect(result.queued_task).to_equal(42)
+            expect(result.reason).to_equal("green_time_slice_expired")
+
+        it "rejects bad fixed-slot preemption source without ticking":
+            val result = green_carrier_fixed_preempt_running_task(43, 1, 2, 1, "bad_source")
+
+            expect(result.accepted).to_equal(false)
+            expect(result.ticked).to_equal(false)
+            expect(result.yielded).to_equal(false)
+            expect(result.current_task).to_equal(43)
+            expect(result.queued_task).to_equal(0)
+            expect(result.reason).to_equal("invalid_preemption_source")
