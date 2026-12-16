@@ -1,0 +1,582 @@
+# Virtual Memory Manager — Memory Layer (Layer 1)
+#
+# 4-level x86_64 page table management (PML4 -> PDPT -> PD -> PT).
+# Handles virtual-to-physical mapping, address space creation,
+# and kernel identity mapping.
+#
+# Page table entry format (x86_64):
+#   Bit 0:  Present
+#   Bit 1:  Read/Write
+#   Bit 2:  User/Supervisor
+#   Bit 3:  Write-Through
+#   Bit 4:  Cache Disable
+#   Bit 5:  Accessed
+#   Bit 6:  Dirty (PT only)
+#   Bit 7:  Page Size (1 = 2MB page in PD, 1GB in PDPT)
+#   Bit 63: No Execute (NX/XD)
+#
+# Address decomposition (48-bit virtual):
+#   [47:39] PML4 index   (9 bits, 512 entries)
+#   [38:30] PDPT index   (9 bits, 512 entries)
+#   [29:21] PD index     (9 bits, 512 entries)
+#   [20:12] PT index     (9 bits, 512 entries)
+#   [11:0]  Page offset  (12 bits, 4KB)
+#
+# This file owns the page-table core. The public facade is vmm.spl; extended
+# functionality is in:
+#   vmm_copy.spl           — user pointer verification and copy-in functions
+#   vmm_address_space.spl  — address space creation, COW helpers, phase-2 APIs
+#   vmm_vma.spl            — VMA operations, mmap/munmap, demand paging
+
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, PageFrame, VmFlags, VM_NO_EXECUTE, phys_addr_value, virt_addr_value}
+use os.kernel.types.task_types.{AddressSpace}
+use os.kernel.types.vmspace_types.{
+    VmArea, ProcessVmSpace,
+}
+use os.kernel.boot.mmio.{mmio_read8, mmio_write8, mmio_read64, mmio_write64, mmio_test_mode_enabled}
+use os.kernel.memory.pmm.{PhysMemManager, pmm_alloc_page, pmm_free_page, pmm_alloc_page_raw, pmm_free_page_raw, pmm_ref_page, pmm_unref_page}
+@cfg(riscv64)
+use os.kernel.hal.paging.{rv64_sfence_vma_addr}
+@cfg(riscv32)
+use os.kernel.hal.paging.{rv32_sfence_vma}
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+pub val PAGE_SIZE: u64 = 4096
+pub val ENTRIES_PER_TABLE: u64 = 512
+val TABLE_SIZE: u64 = 4096          # 512 entries * 8 bytes
+
+# Page table entry flag bits
+pub val PTE_PRESENT: u64 = 1 << 0
+pub val PTE_WRITABLE: u64 = 1 << 1
+pub val PTE_USER: u64 = 1 << 2
+pub val PTE_WRITE_THROUGH: u64 = 1 << 3
+pub val PTE_CACHE_DISABLE: u64 = 1 << 4
+val PTE_ACCESSED: u64 = 1 << 5
+val PTE_DIRTY: u64 = 1 << 6
+pub val PTE_HUGE_PAGE: u64 = 1 << 7
+pub val PTE_NO_EXECUTE: u64 = 1 << 63
+
+# Address mask to extract physical address from PTE (bits 12..51)
+pub val PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
+
+# Identity map range: first 4GB
+val IDENTITY_MAP_END: u64 = 0x100000000    # 4GB
+pub val VMM_U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+pub val VMM_MAX_VMAS: u64 = 256
+pub val VMM_VMA_ANON: u32 = 0
+pub val VMM_VMA_FILE: u32 = 1
+pub val VMM_VMA_SHARED: u32 = 2
+pub val VMM_VMA_EXEC: u32 = 4
+pub val VMM_VMA_COW: u32 = 8
+
+@cfg(x86_64)
+pub val VMM_KERNEL_SPACE_START: u64 = 0xFFFF800000000000
+@cfg(x86)
+pub val VMM_KERNEL_SPACE_START: u64 = 0xC0000000
+@cfg(arm64)
+pub val VMM_KERNEL_SPACE_START: u64 = 0xFFFF000000000000
+@cfg(arm32)
+pub val VMM_KERNEL_SPACE_START: u64 = 0xC0000000
+@cfg(riscv64)
+pub val VMM_KERNEL_SPACE_START: u64 = 0xFFFFFFC000000000
+@cfg(riscv32)
+pub val VMM_KERNEL_SPACE_START: u64 = 0xC0000000
+
+# ============================================================================
+# Virtual Memory Manager
+# ============================================================================
+
+struct VmmCoreVirtMemManager:
+    """4-level x86_64 page table manager."""
+    pml4_phys: u64          # Physical address of kernel PML4
+    hhdm_offset: u64        # HHDM offset for phys-to-virt conversion
+
+impl VmmCoreVirtMemManager:
+    fn pml4_address() -> u64:
+        """Get physical address of PML4 (for CR3)."""
+        self.pml4_phys
+
+# ============================================================================
+# Address Decomposition
+# ============================================================================
+
+fn _pml4_index(virt: u64) -> u64:
+    """Extract PML4 index from virtual address (bits 47:39)."""
+    (virt >> 39) & 0x1FF
+
+fn _pdpt_index(virt: u64) -> u64:
+    """Extract PDPT index from virtual address (bits 38:30)."""
+    (virt >> 30) & 0x1FF
+
+fn _pd_index(virt: u64) -> u64:
+    """Extract Page Directory index from virtual address (bits 29:21)."""
+    (virt >> 21) & 0x1FF
+
+fn _pt_index(virt: u64) -> u64:
+    """Extract Page Table index from virtual address (bits 20:12)."""
+    (virt >> 12) & 0x1FF
+
+# ============================================================================
+# Page Table Entry Helpers
+# ============================================================================
+
+fn _flags_to_pte_bits(flags: VmFlags) -> u64:
+    """Convert VmFlags to x86_64 page table entry bits.
+
+    NOTE: the accessors are called with explicit `()`. Property-style access
+    (`flags.present`) is miscompiled under native cranelift freestanding
+    codegen — `flags.present` returned false while `flags.user` returned true
+    for the same VmFlags(bits=5), producing a leaf PTE with USER but no PRESENT
+    bit and a #PF(P=0) on the first user fetch. Explicit calls are correct."""
+    var bits: u64 = 0
+
+    if flags.present():
+        bits = bits | PTE_PRESENT
+    if flags.writable():
+        bits = bits | PTE_WRITABLE
+    if flags.user():
+        bits = bits | PTE_USER
+    if flags.write_through():
+        bits = bits | PTE_WRITE_THROUGH
+    if flags.cache_disable():
+        bits = bits | PTE_CACHE_DISABLE
+    if flags.no_execute():
+        bits = bits | PTE_NO_EXECUTE
+
+    bits
+
+fn _read_pte(table_virt: u64, index: u64) -> u64:
+    """Read a page table entry."""
+    mmio_read64(table_virt + (index * 8))
+
+fn _write_pte(table_virt: u64, index: u64, value: u64):
+    """Write a page table entry."""
+    mmio_write64(table_virt + (index * 8), value)
+
+fn _pte_is_present(entry: u64) -> bool:
+    """Check if a PTE has the present bit set."""
+    (entry & PTE_PRESENT) != 0
+
+fn _pte_phys_addr(entry: u64) -> u64:
+    """Extract physical address from a PTE."""
+    entry & PTE_ADDR_MASK
+
+# ============================================================================
+# HHDM Address Conversion
+# ============================================================================
+
+# Global VMM instance
+var g_vmm: VmmCoreVirtMemManager = VmmCoreVirtMemManager(
+    pml4_phys: 0,
+    hhdm_offset: 0
+)
+var _vmm_pml4_phys: u64 = 0
+var _vmm_hhdm_offset: u64 = 0
+# Initialized-flag workaround: use a u64 sentinel (0 = not initialized, 1 = initialized)
+var g_vmm_initialized: u64 = 0
+var _vmm_test_fail_map_after: i64 = -1
+var _vmm_test_map_attempts: i64 = 0
+
+# Monotonic address-space id counter. 0 is reserved for the kernel AS.
+pub var g_next_as_id: u64 = 1
+
+fn _phys_to_virt(phys: u64) -> u64:
+    """Convert physical to virtual address via HHDM."""
+    phys + _vmm_hhdm_offset
+
+fn vmm_kernel_pml4_phys() -> u64:
+    _vmm_pml4_phys
+
+fn vmm_bootstrap_pml4_entry0() -> u64:
+    if _vmm_pml4_phys == 0:
+        return 0
+    _read_pte(_phys_to_virt(_vmm_pml4_phys), 0)
+
+fn vmm_bootstrap_pdpt_entry0() -> u64:
+    val pml4_entry = vmm_bootstrap_pml4_entry0()
+    if not _pte_is_present(pml4_entry):
+        return 0
+    _read_pte(_phys_to_virt(_pte_phys_addr(pml4_entry)), 0)
+
+fn vmm_bootstrap_pd_entry0() -> u64:
+    val pdpt_entry = vmm_bootstrap_pdpt_entry0()
+    if not _pte_is_present(pdpt_entry):
+        return 0
+    _read_pte(_phys_to_virt(_pte_phys_addr(pdpt_entry)), 0)
+
+fn vmm_manager_snapshot() -> VmmCoreVirtMemManager:
+    VmmCoreVirtMemManager(pml4_phys: _vmm_pml4_phys, hhdm_offset: _vmm_hhdm_offset)
+
+fn vmm_phys_to_virt(phys: u64) -> u64:
+    _phys_to_virt(phys)
+
+fn _alloc_table_page() -> u64:
+    """Allocate a zeroed page for a new page table.
+
+    Returns physical address of the new table, or 0 on failure.
+    """
+    val phys = pmm_alloc_page_raw()
+    if phys == 0:
+        return 0
+    val virt = _phys_to_virt(phys)
+
+    # Zero the page table
+    var i: u64 = 0
+    while i < ENTRIES_PER_TABLE:
+        _write_pte(virt, i, 0)
+        i = i + 1
+
+    phys
+
+# ============================================================================
+# Page Table Walk & Mapping
+# ============================================================================
+
+fn _ensure_table_entry(table_virt: u64, index: u64) -> u64:
+    """Ensure a page table entry points to a valid next-level table.
+
+    If the entry is not present, allocates a new table page.
+    Returns the virtual address of the next-level table, or 0 on failure.
+    """
+    val entry = _read_pte(table_virt, index)
+
+    if _pte_is_present(entry):
+        # Table exists, return its virtual address
+        val next_phys = _pte_phys_addr(entry)
+        return _phys_to_virt(next_phys)
+
+    # Allocate new table
+    val new_table_phys = _alloc_table_page()
+    if new_table_phys == 0:
+        return 0  # Allocation failed
+
+    # Write entry: present + writable + user (permissive for intermediate tables)
+    val new_entry = new_table_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER
+    _write_pte(table_virt, index, new_entry)
+
+    _phys_to_virt(new_table_phys)
+
+# ============================================================================
+# Forward declaration for serial debug
+# ============================================================================
+
+use os.kernel.log.klog_api.{log_raw_println}
+
+# ============================================================================
+# VMM Initialization
+# ============================================================================
+
+fn vmm_publish_kernel_pml4(pml4_phys: u64, hhdm_offset: u64):
+    """Publish the kernel PML4 physical address + HHDM offset established by the
+    ARCH paging layer into this module's portable scalars.
+
+    Two VMM implementations exist and print byte-identical serial banners:
+    `os.kernel.arch.x86_64.paging.vmm_init` (the one the boot path actually
+    calls, via X86Paging.init <- arch_adapt.x86_64.paging.paging_init) and this
+    module's `vmm_init_from_global_pmm` (which has no callers). The arch one
+    owns the real page tables and stores the root in ITS OWN `g_vmm.pml4_phys`,
+    so `_vmm_pml4_phys` here stayed 0 even after a fully successful VMM init.
+
+    Everything downstream of address-space creation — `create_user_address_space`,
+    `vmm_clone_kernel_low_private`, `vmm_copy` — reads the kernel root through
+    `vmm_kernel_pml4_phys()` here. With it 0, every FS-exec ring-3 spawn hit the
+    `[VMM] create_user_address_space: VMM not initialized` guard and fell back to
+    the legacy AS=1 sentinel, failing the spawn with rc=-1.
+
+    Scalars only: `g_vmm` is a struct global with a constructor initializer,
+    which is the unreliable category under freestanding codegen; scalar module
+    vars land in zeroed .bss and are the dependable channel. No consumer reads
+    `g_vmm`'s fields, so publishing the scalars is sufficient."""
+    _vmm_pml4_phys = pml4_phys
+    _vmm_hhdm_offset = hhdm_offset
+    g_vmm_initialized = 1
+    log_raw_println("[VMM] portable VMM published kernel PML4 0x{pml4_phys}")
+
+fn vmm_init(pmm_manager: PhysMemManager, hhdm_offset: u64):
+    """Initialize virtual memory manager.
+
+    Creates kernel PML4, identity-maps first 4GB, maps framebuffer.
+    Does NOT switch CR3 yet — caller should do that after all mappings.
+    """
+    val _manager = pmm_manager
+    vmm_init_from_global_pmm(hhdm_offset)
+
+fn vmm_init_from_global_pmm(hhdm_offset: u64):
+    """Initialize VMM without passing PMM aggregate state across the ABI."""
+    log_raw_println("[VMM] Initializing virtual memory manager...")
+
+    _vmm_hhdm_offset = hhdm_offset
+
+    # Allocate PML4
+    val pml4_phys = _alloc_table_page()
+    if pml4_phys == 0:
+        log_raw_println("[VMM] FATAL: Could not allocate PML4")
+        return
+
+    _vmm_pml4_phys = pml4_phys
+    g_vmm_initialized = 1
+
+    log_raw_println("[VMM] PML4 at physical 0x{pml4_phys}")
+
+    # Identity-map first 4GB using 2MB huge pages for performance
+    log_raw_println("[VMM] Identity-mapping first 4GB...")
+    _identity_map_4gb()
+
+    log_raw_println("[VMM] VMM initialization complete")
+
+fn vmm_activate() -> bool:
+    """Activate the initialized kernel page table on the current CPU."""
+    if g_vmm_initialized == 0 or _vmm_pml4_phys == 0:
+        return false
+    _load_cr3(_vmm_pml4_phys)
+    _read_cr3() == _vmm_pml4_phys
+
+fn vmm_init_sparse_for_test(pmm_manager: PhysMemManager, hhdm_offset: u64) -> bool:
+    """Initialize only the root page table for deterministic host tests."""
+    val _manager = pmm_manager
+    if not mmio_test_mode_enabled():
+        return false
+    _vmm_hhdm_offset = hhdm_offset
+    val pml4_phys = _alloc_table_page()
+    if pml4_phys == 0:
+        return false
+    _vmm_pml4_phys = pml4_phys
+    g_vmm_initialized = 1
+    true
+
+fn _identity_map_4gb():
+    """Identity-map first 4GB using 2MB huge pages."""
+    val pml4_virt = _phys_to_virt(_vmm_pml4_phys)
+
+    val pdpt_virt = _ensure_table_entry(pml4_virt, 0)
+    if pdpt_virt == 0:
+        log_raw_println("[VMM] FATAL: Could not allocate PDPT for identity map")
+        return
+
+    var gb: u64 = 0
+    while gb < 4:
+        val pd_virt = _ensure_table_entry(pdpt_virt, gb)
+        if pd_virt == 0:
+            log_raw_println("[VMM] FATAL: Could not allocate PD for identity map")
+            return
+
+        var pd_idx: u64 = 0
+        while pd_idx < ENTRIES_PER_TABLE:
+            val phys_addr = (gb * 0x40000000) + (pd_idx * 0x200000)
+            val entry = phys_addr | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE_PAGE
+            _write_pte(pd_virt, pd_idx, entry)
+            pd_idx = pd_idx + 1
+
+        gb = gb + 1
+
+    log_raw_println("[VMM] Identity-mapped 4GB with 2MB pages (2048 entries)")
+
+# ============================================================================
+# Page Mapping (4KB pages)
+# ============================================================================
+
+fn vmm_map_page(virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool:
+    """Map a single 4KB virtual page to a physical frame."""
+    if not vmm_map_attempt_allowed():
+        return false
+    val vaddr = virt_addr_value(virt)
+    val paddr = phys_addr_value(phys)
+
+    # W^X enforcement: never map a page as both writable and executable
+    var safe_flags = flags
+    if flags.writable() and not flags.no_execute():
+        safe_flags = VmFlags(bits: flags.bits | VM_NO_EXECUTE)
+
+    val pml4_virt = _phys_to_virt(_vmm_pml4_phys)
+
+    val pdpt_virt = _ensure_table_entry(pml4_virt, _pml4_index(vaddr))
+    if pdpt_virt == 0:
+        return false
+
+    val pd_virt = _ensure_table_entry(pdpt_virt, _pdpt_index(vaddr))
+    if pd_virt == 0:
+        return false
+
+    val pt_virt = _ensure_table_entry(pd_virt, _pd_index(vaddr))
+    if pt_virt == 0:
+        return false
+
+    val pte_flags = _flags_to_pte_bits(safe_flags)
+    val entry = (paddr & PTE_ADDR_MASK) | pte_flags
+    _write_pte(pt_virt, _pt_index(vaddr), entry)
+
+    _vmm_invalidate_tlb(vaddr)
+
+    true
+
+fn vmm_set_map_failure_after_for_test(successful_maps: i64):
+    if not mmio_test_mode_enabled():
+        return
+    _vmm_test_fail_map_after = successful_maps
+    _vmm_test_map_attempts = 0
+
+fn vmm_clear_map_failure_for_test():
+    _vmm_test_fail_map_after = -1
+    _vmm_test_map_attempts = 0
+
+fn vmm_map_attempt_allowed() -> bool:
+    """Apply the configured deterministic mapping-failure test budget."""
+    if not mmio_test_mode_enabled() or _vmm_test_fail_map_after < 0:
+        return true
+    if _vmm_test_map_attempts >= _vmm_test_fail_map_after:
+        return false
+    _vmm_test_map_attempts = _vmm_test_map_attempts + 1
+    true
+
+fn vmm_unmap_page(virt: VirtAddr) -> bool:
+    """Unmap a single 4KB virtual page."""
+    val vaddr = virt_addr_value(virt)
+    val pml4_virt = _phys_to_virt(_vmm_pml4_phys)
+
+    val pml4_entry = _read_pte(pml4_virt, _pml4_index(vaddr))
+    if not _pte_is_present(pml4_entry):
+        return false
+
+    val pdpt_virt = _phys_to_virt(_pte_phys_addr(pml4_entry))
+    val pdpt_entry = _read_pte(pdpt_virt, _pdpt_index(vaddr))
+    if not _pte_is_present(pdpt_entry):
+        return false
+
+    val pd_virt = _phys_to_virt(_pte_phys_addr(pdpt_entry))
+    val pd_entry = _read_pte(pd_virt, _pd_index(vaddr))
+    if not _pte_is_present(pd_entry):
+        return false
+
+    val pt_virt = _phys_to_virt(_pte_phys_addr(pd_entry))
+    val pt_entry = _read_pte(pt_virt, _pt_index(vaddr))
+    if not _pte_is_present(pt_entry):
+        return false
+
+    _write_pte(pt_virt, _pt_index(vaddr), 0)
+    _vmm_invalidate_tlb(vaddr)
+
+    true
+
+fn vmm_read_pte(virt: VirtAddr) -> u64:
+    """Read the page table entry for a virtual address."""
+    val vaddr = virt_addr_value(virt)
+    val pml4_virt = _phys_to_virt(_vmm_pml4_phys)
+
+    val pml4_entry = _read_pte(pml4_virt, _pml4_index(vaddr))
+    if not _pte_is_present(pml4_entry):
+        return 0
+
+    val pdpt_virt = _phys_to_virt(_pte_phys_addr(pml4_entry))
+    val pdpt_entry = _read_pte(pdpt_virt, _pdpt_index(vaddr))
+    if not _pte_is_present(pdpt_entry):
+        return 0
+
+    val pd_virt = _phys_to_virt(_pte_phys_addr(pdpt_entry))
+    val pd_entry = _read_pte(pd_virt, _pd_index(vaddr))
+    if not _pte_is_present(pd_entry):
+        return 0
+
+    if (pd_entry & PTE_HUGE_PAGE) != 0:
+        return pd_entry
+
+    val pt_virt = _phys_to_virt(_pte_phys_addr(pd_entry))
+    val pt_entry = _read_pte(pt_virt, _pt_index(vaddr))
+    pt_entry
+
+fn vmm_translate(virt: VirtAddr) -> PhysAddr?:
+    """Translate virtual address to physical by walking page tables."""
+    val vaddr = virt_addr_value(virt)
+    val pml4_virt = _phys_to_virt(_vmm_pml4_phys)
+
+    val pml4_entry = _read_pte(pml4_virt, _pml4_index(vaddr))
+    if not _pte_is_present(pml4_entry):
+        return nil
+
+    val pdpt_virt = _phys_to_virt(_pte_phys_addr(pml4_entry))
+    val pdpt_entry = _read_pte(pdpt_virt, _pdpt_index(vaddr))
+    if not _pte_is_present(pdpt_entry):
+        return nil
+
+    # Check for 1GB huge page
+    if (pdpt_entry & PTE_HUGE_PAGE) != 0:
+        val base = _pte_phys_addr(pdpt_entry)
+        val offset = vaddr & 0x3FFFFFFF
+        return Some(PhysAddr(addr: base + offset))
+
+    val pd_virt = _phys_to_virt(_pte_phys_addr(pdpt_entry))
+    val pd_entry = _read_pte(pd_virt, _pd_index(vaddr))
+    if not _pte_is_present(pd_entry):
+        return nil
+
+    # Check for 2MB huge page
+    if (pd_entry & PTE_HUGE_PAGE) != 0:
+        val base = _pte_phys_addr(pd_entry)
+        val offset = vaddr & 0x1FFFFF
+        return Some(PhysAddr(addr: base + offset))
+
+    val pt_virt = _phys_to_virt(_pte_phys_addr(pd_entry))
+    val pt_entry = _read_pte(pt_virt, _pt_index(vaddr))
+    if not _pte_is_present(pt_entry):
+        return nil
+
+    val base = _pte_phys_addr(pt_entry)
+    val offset = vaddr & 0xFFF
+    Some(PhysAddr(addr: base + offset))
+
+# ============================================================================
+# CPU Primitives (inline assembly)
+# ============================================================================
+
+use os.kernel.hal.runtime_hal.{hal_x86_64_read_cr3_raw, hal_x86_64_write_cr3_raw, hal_x86_64_invalidate_page}
+
+var _vmm_fallback_cr3: u64 = 0
+fn rt_read_cr3_raw__fallback() -> u64: _vmm_fallback_cr3
+fn rt_write_cr3_raw__fallback(value: u64):
+    _vmm_fallback_cr3 = value
+
+@cfg(x86_64)
+fn _vmm_invalidate_tlb_arch(vaddr: u64):
+    hal_x86_64_invalidate_page(vaddr)
+
+@cfg(x86)
+fn _vmm_invalidate_tlb_arch(vaddr: u64):
+    hal_x86_64_invalidate_page(vaddr)
+
+@cfg(riscv64)
+fn _vmm_invalidate_tlb_arch(vaddr: u64):
+    rv64_sfence_vma_addr(vaddr)
+
+@cfg(riscv32)
+fn _vmm_invalidate_tlb_arch(vaddr: u64):
+    rv32_sfence_vma(vaddr.to_u32(), 0u32)
+
+@cfg(arm64)
+fn _vmm_invalidate_tlb_arch(vaddr: u64):
+    hal_x86_64_invalidate_page(vaddr)
+
+@cfg(arm32)
+fn _vmm_invalidate_tlb_arch(vaddr: u64):
+    hal_x86_64_invalidate_page(vaddr)
+
+fn _vmm_invalidate_tlb(vaddr: u64):
+    """Invalidate TLB entry for a virtual address."""
+    if mmio_test_mode_enabled():
+        return
+    _vmm_invalidate_tlb_arch(vaddr)
+
+@allow(primitive_api)  # PML4 physical address matches the 64-bit CR3 runtime ABI.
+pub(package) fn _load_cr3(pml4_phys: u64):
+    """Load CR3 register with a new PML4 physical address."""
+    if mmio_test_mode_enabled():
+        _vmm_fallback_cr3 = pml4_phys
+        return
+    hal_x86_64_write_cr3_raw(pml4_phys)
+
+fn _read_cr3() -> u64:
+    """Read current CR3 register value."""
+    if mmio_test_mode_enabled():
+        return _vmm_fallback_cr3
+    hal_x86_64_read_cr3_raw()

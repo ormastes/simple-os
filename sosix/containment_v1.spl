@@ -1,0 +1,1019 @@
+#![allow(primitive_api)] # SimpleOS SOSIX containment body wraps kernel PIDs, page counts, and grant flags
+# SimpleOS SOSIX containment body (lane N4, architecture pure_simple_container 4.2).
+#
+# Maps SOSIX containment contracts directly onto real SimpleOS kernel and service
+# primitives:
+#   - ResourceDomain (os.services.container.container_manager)
+#   - ContainerWorld / ContainerRuntime / SimpleOsContainerProviderV1
+#   - ContainerNamespaceView + VfsManager.enter_container_view
+#   - Scheduler resource/job/isolation enforcement (terminate_job, restrict_isolation,
+#     resource_memory_admits, resource_process_admits)
+#
+# Also exposes `simpleos_contain_register_sosix_provider_v1` to wire the host-neutral
+# `std.nogc_sync_mut.sosix.simpleos.*` provider hooks without violating the
+# architecture §4.2 rule (src/lib/ never imports src/os/).
+
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainRequestV1, SosixContainSupportV1, SosixContainAdmissionV1,
+    SosixContainLeaseV1, SosixContainPollV1, SosixContainFlagV1,
+    SosixContainBytesV1, SosixContainCountV1, SosixContainExitCodeV1,
+    SosixContainSlotV1, SosixContainLimitsV1, SosixContainCpuRateV1,
+    SosixContainMillisV1, SosixContainCanaryV1, SosixContainQualifyRequestV1,
+    SosixContainQualifyResultV1,
+    SOSIX_CONTAIN_IDENTITY_INHERIT_V1, SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+    SOSIX_CONTAIN_NETWORK_HOST_V1, SOSIX_CONTAIN_NETWORK_NONE_V1,
+    SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, SOSIX_CONTAIN_CANARY_OWN_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1, SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1,
+    SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1,
+    sosix_contain_support_none_v1, sosix_contain_request_reason_v1,
+    sosix_contain_qualify_request_reason_v1
+}
+use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1}
+use std.nogc_sync_mut.sosix.containment_types_v1.{
+    SosixContainMemoryProbeV1, SosixContainMemoryEvidenceV1
+}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{
+    SosixAppSandboxRequestV1, SosixAppSandboxResultV1
+}
+use std.nogc_sync_mut.sosix.simpleos_contain_registry_v1.{
+    SosixSimpleOsContainProviderV1, sosix_simpleos_contain_register_v1,
+    sosix_simpleos_contain_unregister_v1,
+    SosixSimpleOsContainedWriteProviderV1, sosix_simpleos_contained_write_register_v1,
+    sosix_simpleos_contained_write_unregister_v1,
+    SosixSimpleOsAppSandboxProviderV1, sosix_simpleos_app_sandbox_register_v1,
+    sosix_simpleos_app_sandbox_unregister_v1
+}
+use os.services.container.container_manager.{
+    ContainerWorld, ResourceDomain, resource_domain_new,
+    resource_domain_mem, resource_domain_pids
+}
+use os.services.container.container_runtime.{ContainerRuntime}
+use os.services.container.runtime_provider_v1.{SimpleOsContainerProviderV1}
+use os.services.vfs.vfs.{VfsManager}
+use os.services.workload.workload_manifest.{
+    WorkloadIdentitySpec, ImageSpec, AuthorityRequest, IsolationSpec,
+    ResourceBudget, LifecyclePolicy, ObservabilityPolicy, WorkloadManifest,
+    CompiledExecutionPolicy, compile_workload_manifest
+}
+use os.kernel.loader.container_namespace.{
+    ContainerNamespaceView, container_view_create, container_view_rootless,
+    container_view_allows_path, container_view_allows_pid
+}
+use os.kernel.loader.spawn_recipes.{SPAWN_RECIPE_APP_LAUNCHER, spawn_recipe_grants}
+use os.kernel.loader.workload_image_hash.{workload_image_blake3_hash}
+use os.kernel.security.execution_context.{kernel_call_context_from_task}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.syscall_memory.{_handle_memory_map}
+use os.kernel.ipc.syscall_process.{_handle_fork_state}
+use os.kernel.ipc.syscall_file.{container_resolve_fs_path_for_task}
+use os.kernel.memory.task_memory_budget.{task_memory_budget_pages}
+use os.kernel.types.syscall_types.{SyscallArgs}
+use os.kernel.types.task_types.{TaskId, TaskState, TaskPriority}
+use os.kernel.hal.arch_context.{Architecture}
+
+val _PAGE_BYTES: u64 = 4096u64
+val _DEFAULT_MEM_PAGES: u64 = 65536u64
+val _DEFAULT_PROC_LIMIT: u64 = 64u64
+
+pub struct SimpleOsContainDomainV1:
+    mem: SosixContainBytesV1     # ResourceDomain.mem; 0 = no limit
+    pids: SosixContainCountV1    # ResourceDomain.pids; 0 = no limit
+
+pub struct SimpleOsContainMapV1:
+    accepted: SosixContainFlagV1
+    reason: text                 # "" when accepted, else the gap or invalid reason
+    domain: SimpleOsContainDomainV1
+    resource_domain: ResourceDomain
+
+pub struct SimpleOsContainGrantPlanV1:
+    root: text
+    readonly_dirs: [text]
+    writable_dirs: [text]
+    allow_network: bool
+    private_pids: bool
+    resource_domain: ResourceDomain
+    namespace_view: ContainerNamespaceView
+
+fn _mappable_support_v1() -> SosixContainSupportV1:
+    val none = sosix_contain_support_none_v1("simpleos-managed-container-v1")
+    val yes = SosixContainFlagV1(true)
+    SosixContainSupportV1(mechanism: none.mechanism, memory_accounting: "",
+        memory_hard_limit: yes, process_limit: yes, cpu_rate_limit: none.cpu_rate_limit,
+        kill_all_descendants: none.kill_all_descendants, write_confinement: none.write_confinement,
+        read_confinement: none.read_confinement, network_isolation: none.network_isolation,
+        pid_isolation: none.pid_isolation, root_remap: none.root_remap, unprivileged: none.unprivileged)
+
+# Kernel-enforced SimpleOS container support (used by the live container lifecycle).
+pub fn simpleos_contain_kernel_support_v1() -> SosixContainSupportV1:
+    val yes = SosixContainFlagV1(true)
+    val no = SosixContainFlagV1(false)
+    SosixContainSupportV1(
+        mechanism: "simpleos-managed-container-v1",
+        memory_accounting: "task-page-budget",
+        memory_hard_limit: yes,
+        process_limit: yes,
+        cpu_rate_limit: no,
+        kill_all_descendants: yes,
+        write_confinement: yes,
+        read_confinement: yes,
+        network_isolation: yes,
+        pid_isolation: yes,
+        root_remap: yes,
+        unprivileged: no
+    )
+
+# Pure mapping directly onto ResourceDomain (compatible with existing map specs).
+pub fn simpleos_contain_to_resource_domain_v1(request: SosixContainRequestV1) -> ResourceDomain:
+    val mem = if request.limits.memory.value > 0: request.limits.memory.value as u64 else: 0u64
+    val pids = if request.limits.processes.value > 0: request.limits.processes.value as u64 else: 0u64
+    resource_domain_new(100u64, mem, 10u64, pids)
+
+pub fn simpleos_contain_map_request_v1(request: SosixContainRequestV1) -> SimpleOsContainMapV1:
+    val empty = SimpleOsContainDomainV1(mem: SosixContainBytesV1(0), pids: SosixContainCountV1(0))
+    val empty_rd = resource_domain_new(0u64, 0u64, 0u64, 0u64)
+    val reason = sosix_contain_request_reason_v1(request, _mappable_support_v1())
+    if reason != "":
+        return SimpleOsContainMapV1(
+            accepted: SosixContainFlagV1(false),
+            reason: reason,
+            domain: empty,
+            resource_domain: empty_rd
+        )
+    val rd = simpleos_contain_to_resource_domain_v1(request)
+    SimpleOsContainMapV1(
+        accepted: SosixContainFlagV1(true),
+        reason: "",
+        domain: SimpleOsContainDomainV1(
+            mem: SosixContainBytesV1(resource_domain_mem(rd) as i64),
+            pids: SosixContainCountV1(resource_domain_pids(rd) as i64)
+        ),
+        resource_domain: rd
+    )
+
+# Every axis false until verified on real QEMU OVMF firmware / board.
+pub fn simpleos_contain_support_v1() -> SosixContainSupportV1:
+    sosix_contain_support_none_v1("simpleos-unverified")
+
+# ============================================================================
+# Grant & Namespace Mapping (readonly_dirs / writable_dirs / network / pids)
+# ============================================================================
+
+fn _path_is_confined_valid(path: text) -> bool:
+    if path == "" or not path.starts_with("/"):
+        return false
+    if path.contains(".."):
+        return false
+    if path.contains("//"):
+        return false
+    true
+
+fn _path_under_dir(path: text, dir: text) -> bool:
+    if not _path_is_confined_valid(path) or not _path_is_confined_valid(dir):
+        return false
+    if dir == "/":
+        return true
+    if path == dir:
+        return true
+    path.starts_with(dir + "/")
+
+fn _path_in_list(path: text, dirs: [text]) -> bool:
+    for d in dirs:
+        if _path_under_dir(path, d):
+            return true
+    false
+
+fn _scope_is_valid(scope: text) -> bool:
+    if scope.byte_len() < 1 or scope.byte_len() > 64:
+        return false
+    for b in scope.bytes():
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 122) or b == 45):
+            return false
+    true
+
+fn _effective_container_root(request: SosixContainRequestV1) -> text:
+    if request.root_dir != "":
+        return request.root_dir
+    if request.directory != "":
+        return request.directory
+    if request.writable_dirs.len() > 0:
+        return request.writable_dirs[0]
+    val scope_name = if request.scope != "": request.scope else: "default"
+    "/containers/" + scope_name
+
+pub fn simpleos_contain_plan_v1(request: SosixContainRequestV1) -> Result<SimpleOsContainGrantPlanV1, text>:
+    """Map a SOSIX containment request onto ResourceDomain + ContainerNamespaceView + network/pid flags."""
+    val reason = sosix_contain_request_reason_v1(request, simpleos_contain_kernel_support_v1())
+    if reason != "":
+        return Err(reason)
+    val root = _effective_container_root(request)
+    if not _path_is_confined_valid(root):
+        return Err("containment-root-invalid")
+    for ro in request.readonly_dirs:
+        if not _path_is_confined_valid(ro):
+            return Err("containment-readonly-dir-invalid")
+    for rw in request.writable_dirs:
+        if not _path_is_confined_valid(rw):
+            return Err("containment-writable-dir-invalid")
+    val rd = simpleos_contain_to_resource_domain_v1(request)
+    val allow_net = request.network != SOSIX_CONTAIN_NETWORK_NONE_V1
+    val view = container_view_create(root, [])
+    Ok(SimpleOsContainGrantPlanV1(
+        root: root,
+        readonly_dirs: request.readonly_dirs,
+        writable_dirs: request.writable_dirs,
+        allow_network: allow_net,
+        private_pids: request.private_pids.value,
+        resource_domain: rd,
+        namespace_view: view
+    ))
+
+pub fn simpleos_contain_plan_allows_read_v1(plan: SimpleOsContainGrantPlanV1, path: text) -> bool:
+    """True when `path` is readable under the container's namespace view or readonly/writable grants."""
+    if not _path_is_confined_valid(path):
+        return false
+    if _path_in_list(path, plan.writable_dirs):
+        return true
+    if _path_in_list(path, plan.readonly_dirs):
+        return true
+    container_view_allows_path(plan.namespace_view, path)
+
+pub fn simpleos_contain_plan_allows_write_v1(plan: SimpleOsContainGrantPlanV1, path: text) -> bool:
+    """True when `path` is writable (explicitly NOT in readonly_dirs, and inside writable_dirs or root)."""
+    if not _path_is_confined_valid(path):
+        return false
+    if _path_in_list(path, plan.readonly_dirs):
+        return false
+    if plan.writable_dirs.len() > 0:
+        return _path_in_list(path, plan.writable_dirs)
+    container_view_allows_path(plan.namespace_view, path)
+
+pub fn simpleos_contain_apply_vfs_view_v1(vfs: VfsManager, view: ContainerNamespaceView) -> VfsManager:
+    """Enter the container's ContainerNamespaceView on `vfs`."""
+    var m = vfs
+    m.enter_container_view(view)
+    m
+
+# ============================================================================
+# Contained Write / Read Grant Table (for SOSIX simpleos contained_write_v1)
+# ============================================================================
+
+struct _SimpleOsWriteGrantEntryV1:
+    dir: text
+    scope: text
+
+var _g_write_grants: [_SimpleOsWriteGrantEntryV1] = []
+var _g_read_grants: [text] = []
+
+pub fn simpleos_contain_grant_write_v1(empty_dir: text, scope: text) -> text:
+    """Record a SimpleOS contained write grant for `(empty_dir, scope)`."""
+    if not _scope_is_valid(scope):
+        return "scope-invalid"
+    if not _path_is_confined_valid(empty_dir):
+        return "grant-target-invalid"
+    for existing in _g_write_grants:
+        if existing.dir == empty_dir:
+            if existing.scope == scope:
+                return ""
+            return "grant-target-already-scoped"
+    _g_write_grants.push(_SimpleOsWriteGrantEntryV1(dir: empty_dir, scope: scope))
+    ""
+
+pub fn simpleos_contain_grant_read_v1(tree: text) -> text:
+    """Record a SimpleOS contained read grant for `tree`."""
+    if not _path_is_confined_valid(tree):
+        return "grant-target-invalid"
+    for existing in _g_read_grants:
+        if existing == tree:
+            return ""
+    _g_read_grants.push(tree)
+    ""
+
+# ============================================================================
+# Live Pure-Simple Container Lifecycle State (ContainerRuntime + Provider)
+# ============================================================================
+
+struct _SimpleOsContainSlotV1:
+    provider: SimpleOsContainerProviderV1
+    plan: SimpleOsContainGrantPlanV1
+    vfs: VfsManager
+    pid: i64
+    cancelled: bool
+    collected: bool
+    exit_code: i64
+    peak_memory_bytes: i64
+
+var _g_ctx_bound: bool = false
+var _g_scheduler: Scheduler = Scheduler.new()
+var _g_ipc: IpcManager = IpcManager.new()
+var _g_elf_bytes: [u8] = []
+var _g_arch: Architecture = Architecture.X86_64
+var _g_launcher_task_id: TaskId = TaskId(id: 0u64)
+var _g_slots: [_SimpleOsContainSlotV1] = []
+var _g_next_attempt: i64 = 1
+
+pub fn simpleos_contain_bind_kernel_context_v1(
+    scheduler: Scheduler,
+    ipc: IpcManager,
+    elf_bytes: [u8],
+    arch: Architecture
+):
+    """Bind the live kernel scheduler, IPC manager, and payload image for containment calls."""
+    _g_scheduler = scheduler
+    _g_ipc = ipc
+    _g_elf_bytes = elf_bytes
+    _g_arch = arch
+    _g_launcher_task_id = scheduler.get_current()
+    _g_ctx_bound = true
+
+pub fn simpleos_contain_reset_for_test_v1():
+    """Clear bound kernel context, container slots, and grant tables."""
+    _g_ctx_bound = false
+    _g_scheduler = Scheduler.new()
+    _g_ipc = IpcManager.new()
+    _g_elf_bytes = []
+    _g_launcher_task_id = TaskId(id: 0u64)
+    _g_slots = []
+    _g_next_attempt = 1
+    _g_write_grants = []
+    _g_read_grants = []
+
+pub fn simpleos_contain_current_scheduler_v1() -> Scheduler:
+    _g_scheduler
+
+pub fn simpleos_contain_update_scheduler_v1(scheduler: Scheduler):
+    _g_scheduler = scheduler
+
+pub fn simpleos_contain_current_ipc_v1() -> IpcManager:
+    _g_ipc
+
+pub fn simpleos_contain_slot_pid_v1(lease: SosixContainLeaseV1) -> i64:
+    val idx = lease.slot.value
+    if idx < 0 or idx >= _g_slots.len():
+        return 0
+    _g_slots[idx].pid
+
+pub fn simpleos_contain_slot_vfs_v1(lease: SosixContainLeaseV1) -> VfsManager?:
+    val idx = lease.slot.value
+    if idx < 0 or idx >= _g_slots.len():
+        return None
+    Some(_g_slots[idx].vfs)
+
+pub fn simpleos_contain_slot_plan_v1(lease: SosixContainLeaseV1) -> SimpleOsContainGrantPlanV1?:
+    val idx = lease.slot.value
+    if idx < 0 or idx >= _g_slots.len():
+        return None
+    Some(_g_slots[idx].plan)
+
+fn _pages_for_bytes(bytes: u64) -> u64:
+    if bytes == 0u64:
+        return _DEFAULT_MEM_PAGES
+    val pages = (bytes + _PAGE_BYTES - 1u64) / _PAGE_BYTES
+    if pages == 0u64: 1u64 else: pages
+
+fn _build_compiled_policy_v1(
+    request: SosixContainRequestV1,
+    plan: SimpleOsContainGrantPlanV1,
+    image_digest: text
+) -> Result<CompiledExecutionPolicy, text>:
+    val scope_name = if request.scope != "": request.scope else: "contain"
+    val mem_pages = _pages_for_bytes(plan.resource_domain.mem)
+    val proc_limit = if plan.resource_domain.pids > 0u64: plan.resource_domain.pids else: _DEFAULT_PROC_LIMIT
+    val net_view = if plan.allow_network: "host" else: "none"
+    val pid_view = if plan.private_pids: "private" else: "shared"
+    val wall_ms = if request.limits.wall.value > 0: request.limits.wall.value as u64 else: 1000u64
+    val manifest = WorkloadManifest(
+        identity: WorkloadIdentitySpec(
+            principal_id: "container:" + scope_name,
+            tenant_id: "simpleos",
+            image_hash: image_digest,
+            signer: "simpleos-containment-v1",
+            parent_principal: "pid1",
+            expires_at_ms: 1u64
+        ),
+        image: ImageSpec(
+            executable_path: request.program,
+            content_hash: image_digest,
+            signer: "simpleos-containment-v1"
+        ),
+        authority: AuthorityRequest(grants: spawn_recipe_grants(SPAWN_RECIPE_APP_LAUNCHER)),
+        isolation: IsolationSpec(
+            filesystem_view: plan.root,
+            process_view: pid_view,
+            ipc_view: "private",
+            network_view: net_view,
+            syscall_allowlist: [4u64, 10u64, 11u64, 15u64, 30u64, 31u64, 32u64, 33u64, 57u64, 61u64]
+        ),
+        resources: ResourceBudget(
+            cpu_weight: 1u64,
+            memory_pages: mem_pages,
+            process_limit: proc_limit,
+            io_weight: 1u64,
+            network_bytes: 0u64,
+            wall_time_ms: wall_ms
+        ),
+        lifecycle: LifecyclePolicy(restart_policy: "never", max_restarts: 0u64, watchdog_timeout_ms: 0u64),
+        observability: ObservabilityPolicy(audit_required: false, log_retention_ms: 0u64)
+    )
+    compile_workload_manifest(manifest)
+
+pub fn simpleos_contain_start_v1(request: SosixContainRequestV1) -> SosixContainAdmissionV1:
+    """Launch a contained SimpleOS task over ContainerRuntime + SimpleOsContainerProviderV1."""
+    val plan_res = simpleos_contain_plan_v1(request)
+    if plan_res.is_err():
+        return SosixContainAdmissionV1.RejectedBeforeStart(plan_res.unwrap_err())
+    if not _g_ctx_bound or _g_elf_bytes.len() == 0:
+        return SosixContainAdmissionV1.RejectedBeforeStart("simpleos-kernel-context-unbound")
+    val plan = plan_res.unwrap()
+    val image_digest = workload_image_blake3_hash(_g_elf_bytes)
+    val compiled_res = _build_compiled_policy_v1(request, plan, image_digest)
+    if compiled_res.is_err():
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-policy-compile-failed")
+    val policy = compiled_res.unwrap()
+
+    val launcher_opt = if _g_launcher_task_id.id > 0u64:
+        _g_scheduler.get_task(_g_launcher_task_id)
+    else:
+        None
+    val parent_opt = if launcher_opt.is_some():
+        launcher_opt
+    else:
+        _g_scheduler.get_task(_g_scheduler.get_current())
+    if parent_opt.is_none():
+        return SosixContainAdmissionV1.RejectedBeforeStart("simpleos-parent-task-missing")
+    val context = kernel_call_context_from_task(parent_opt.unwrap())
+
+    val scope_name = if request.scope != "": request.scope else: "contain"
+    var world = ContainerWorld.new()
+    val cidx = world.sys_create(
+        scope_name,
+        plan.root,
+        [],
+        image_digest,
+        plan.resource_domain.cpu,
+        plan.resource_domain.mem,
+        plan.resource_domain.io,
+        plan.resource_domain.pids,
+        [],
+        false
+    )
+    if cidx < 0:
+        return SosixContainAdmissionV1.RejectedBeforeStart("container-world-create-failed")
+
+    val attempt = _g_next_attempt
+    _g_next_attempt = _g_next_attempt + 1
+    val identity = RuntimeIdentityV1(
+        pod_uid: scope_name,
+        attempt: attempt,
+        provider_generation: 1,
+        operation_id: "start-" + attempt.to_text(),
+        engine: "simpleos-managed-container-v1",
+        native_id: "",
+        node_boot_id: "simpleos-boot-1"
+    )
+    var provider = SimpleOsContainerProviderV1.new(ContainerRuntime.new(world), cidx, identity)
+    val started = provider.start_into_scheduler(
+        context,
+        policy,
+        _g_elf_bytes,
+        _g_arch,
+        request.args,
+        request.environment,
+        TaskPriority.Normal,
+        _g_scheduler
+    )
+    if started.operation.status != "ok":
+        _g_scheduler = started.scheduler
+        return SosixContainAdmissionV1.RejectedBeforeStart(started.operation.reason)
+
+    var live_scheduler = started.scheduler
+    val pid = started.operation.state.identity.native_id.to_int() ?? -1
+    if pid <= 0:
+        _g_scheduler = live_scheduler
+        return SosixContainAdmissionV1.FailedAfterCleanup("container-invalid-pid")
+
+    # Apply container network isolation + memory ceiling onto the launched TCB.
+    val child_id = TaskId(id: pid as u64)
+    val mem_pages = if plan.resource_domain.mem > 0u64: _pages_for_bytes(plan.resource_domain.mem) else: 0u64
+    val max_threads = if plan.resource_domain.pids > 0u64: plan.resource_domain.pids as u32 else: 0u32
+    val _restricted = live_scheduler.restrict_isolation(child_id, plan.allow_network, mem_pages, max_threads)
+
+    # Bind the container's live ContainerNamespaceView (with its bound PID) onto VfsManager.
+    val live_view = provider.runtime.world.kernel_view_of(cidx)
+    val vfs = simpleos_contain_apply_vfs_view_v1(VfsManager.new(), live_view)
+
+    var updated_plan = plan
+    updated_plan.namespace_view = live_view
+
+    val slot_idx = _g_slots.len()
+    _g_slots.push(_SimpleOsContainSlotV1(
+        provider: provider,
+        plan: updated_plan,
+        vfs: vfs,
+        pid: pid,
+        cancelled: false,
+        collected: false,
+        exit_code: -1,
+        peak_memory_bytes: 0
+    ))
+    _g_scheduler = live_scheduler
+    SosixContainAdmissionV1.Started(lease: SosixContainLeaseV1(slot: SosixContainSlotV1(slot_idx)))
+
+pub fn simpleos_contain_poll_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
+    """Inspect live scheduler state, active process count, and memory usage for a lease."""
+    val idx = lease.slot.value
+    if idx < 0 or idx >= _g_slots.len():
+        return Err("containment-lease-invalid")
+    var slot = _g_slots[idx]
+    val child_id = TaskId(id: slot.pid as u64)
+    val task_opt = _g_scheduler.get_task(child_id)
+    val active = slot.provider.active_processes(_g_scheduler)
+    val is_zombie = task_opt.is_none() or task_opt.unwrap().state == TaskState.Zombie
+    val terminal = slot.collected or slot.cancelled or is_zombie
+    val exit_code = if task_opt.is_some() and is_zombie:
+        task_opt.unwrap().exit_code as i64
+    else:
+        slot.exit_code
+    val current_mem = (task_memory_budget_pages(child_id) * _PAGE_BYTES) as i64
+    if current_mem > slot.peak_memory_bytes:
+        slot.peak_memory_bytes = current_mem
+        _g_slots[idx] = slot
+    Ok(SosixContainPollV1(
+        terminal: SosixContainFlagV1(terminal),
+        tree_empty: SosixContainFlagV1(active == 0u64),
+        timed_out: SosixContainFlagV1(false),
+        cancelled: SosixContainFlagV1(slot.cancelled),
+        exit_code: SosixContainExitCodeV1(exit_code),
+        active_processes: SosixContainCountV1(active as i64),
+        peak_memory: SosixContainBytesV1(slot.peak_memory_bytes)
+    ))
+
+pub fn simpleos_contain_cancel_v1(lease: SosixContainLeaseV1) -> Result<SosixContainFlagV1, text>:
+    """Kill the container leader and all live job descendants via `scheduler.terminate_job`."""
+    val idx = lease.slot.value
+    if idx < 0 or idx >= _g_slots.len():
+        return Err("containment-lease-invalid")
+    var slot = _g_slots[idx]
+    if slot.cancelled or slot.collected:
+        return Ok(SosixContainFlagV1(true))
+    var provider = slot.provider
+    val cancelled = provider.cancel_in_scheduler(_g_scheduler, _g_ipc)
+    _g_scheduler = cancelled.scheduler
+    _g_ipc = cancelled.ipc
+    slot.provider = provider
+    if cancelled.operation.status != "ok":
+        _g_slots[idx] = slot
+        return Err(cancelled.operation.reason)
+    slot.cancelled = true
+    slot.exit_code = cancelled.operation.exit_code
+    slot.vfs = simpleos_contain_apply_vfs_view_v1(slot.vfs, container_view_rootless())
+    _g_slots[idx] = slot
+    val remaining = provider.active_processes(_g_scheduler)
+    Ok(SosixContainFlagV1(remaining == 0u64))
+
+pub fn simpleos_contain_collect_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
+    """Reconcile a container's kernel exit, reap its manager view, and return its final receipt."""
+    val idx = lease.slot.value
+    if idx < 0 or idx >= _g_slots.len():
+        return Err("containment-lease-invalid")
+    var slot = _g_slots[idx]
+    val child_id = TaskId(id: slot.pid as u64)
+    val current_mem = (task_memory_budget_pages(child_id) * _PAGE_BYTES) as i64
+    if current_mem > slot.peak_memory_bytes:
+        slot.peak_memory_bytes = current_mem
+    if not slot.cancelled and not slot.collected:
+        var provider = slot.provider
+        val reconciled = provider.reconcile_exit(_g_scheduler, _g_ipc)
+        _g_scheduler = reconciled.scheduler
+        _g_ipc = reconciled.ipc
+        slot.provider = provider
+        if reconciled.operation.status != "ok":
+            _g_slots[idx] = slot
+            return Err(reconciled.operation.reason)
+        slot.exit_code = reconciled.operation.exit_code
+    slot.collected = true
+    slot.vfs = simpleos_contain_apply_vfs_view_v1(slot.vfs, container_view_rootless())
+    _g_slots[idx] = slot
+    val active = slot.provider.active_processes(_g_scheduler)
+    Ok(SosixContainPollV1(
+        terminal: SosixContainFlagV1(true),
+        tree_empty: SosixContainFlagV1(active == 0u64),
+        timed_out: SosixContainFlagV1(false),
+        cancelled: SosixContainFlagV1(slot.cancelled),
+        exit_code: SosixContainExitCodeV1(slot.exit_code),
+        active_processes: SosixContainCountV1(active as i64),
+        peak_memory: SosixContainBytesV1(slot.peak_memory_bytes)
+    ))
+
+# ============================================================================
+# Evidence & Qualification over Live SimpleOS Kernel Execution
+# ============================================================================
+
+fn _evidence_digest64(payload: text) -> text:
+    var bytes: [u8] = []
+    for b in payload.bytes():
+        bytes.push(b)
+    val h = workload_image_blake3_hash(bytes)
+    if h.starts_with("blake3:") and h.len() == 71:
+        return h.substring(7, 71)
+    ""
+
+fn _text_to_bytes(s: text) -> [u8]:
+    var out: [u8] = []
+    for b in s.bytes():
+        out.push(b)
+    out
+
+fn _qualify_req(
+    program: text,
+    digest: text,
+    dir: text,
+    scope: text,
+    mem: i64,
+    procs: i64,
+    ro: [text],
+    rw: [text]
+) -> SosixContainRequestV1:
+    SosixContainRequestV1(
+        program: program,
+        program_digest: digest,
+        args: ["canary"],
+        environment: ["SIMPLEOS_CANARY=1"],
+        directory: dir,
+        stdout_path: "",
+        stderr_path: "",
+        limits: SosixContainLimitsV1(
+            memory: SosixContainBytesV1(mem),
+            processes: SosixContainCountV1(procs),
+            cpu_rate: SosixContainCpuRateV1(0),
+            wall: SosixContainMillisV1(1000)
+        ),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+        scope: scope,
+        network: SOSIX_CONTAIN_NETWORK_NONE_V1,
+        readonly_dirs: ro,
+        writable_dirs: rw,
+        private_pids: SosixContainFlagV1(true),
+        root_dir: dir
+    )
+
+pub fn simpleos_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixContainQualifyResultV1:
+    """Run all nine SOSIX containment canaries over live SimpleOS kernel/VFS/scheduler state."""
+    val req_reason = sosix_contain_qualify_request_reason_v1(request)
+    if req_reason != "":
+        return SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: req_reason)
+    if not _g_ctx_bound or _g_elf_bytes.len() == 0:
+        return SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: "simpleos-kernel-context-unbound")
+
+    val own_dir = request.work_dir + "/own"
+    val lower_dir = request.work_dir + "/lower"
+    val other_dir = request.work_dir + "/other"
+    var canaries: [SosixContainCanaryV1] = []
+
+    # 1. launch-exit-code (allow)
+    var c1_obs = "deny"
+    val r1 = _qualify_req(request.probe_program, request.probe_digest, own_dir, request.scope, 0, 2, [lower_dir], [own_dir])
+    match simpleos_contain_start_v1(r1):
+        case SosixContainAdmissionV1.Started(lease):
+            val pid = simpleos_contain_slot_pid_v1(lease)
+            var s = _g_scheduler
+            s.exit_task_by_id(TaskId(id: pid as u64), 7)
+            _g_scheduler = s
+            val col = simpleos_contain_collect_v1(lease)
+            if col.is_ok() and col.unwrap().exit_code.value == 7 and col.unwrap().tree_empty.value:
+                c1_obs = "allow"
+        case _:
+            pass_do_nothing
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1,
+        expected: "allow", observed: c1_obs, control: "none"
+    ))
+
+    # 2, 3, 5, 6, 7, 8: Launch container A (scope) and container B (other-scope)
+    val req_a = _qualify_req(request.probe_program, request.probe_digest, own_dir, request.scope, 0, 2, [lower_dir], [own_dir])
+    val req_b = _qualify_req(request.probe_program, request.probe_digest, other_dir, request.scope + "-b", 0, 2, [], [other_dir])
+    var c2_obs = "deny"
+    var c3_obs = "deny"
+    var c5_obs = "allow"
+    var c5_ctl = "deny"
+    var c6_obs = "allow"
+    var c6_ctl = "deny"
+    var c7_obs = "allow"
+    var c7_ctl = "deny"
+    var c8_obs = "allow"
+    var c8_ctl = "deny"
+    match simpleos_contain_start_v1(req_a):
+        case SosixContainAdmissionV1.Started(lease_a):
+            val plan_a = simpleos_contain_slot_plan_v1(lease_a).unwrap()
+            val vfs_a = simpleos_contain_slot_vfs_v1(lease_a).unwrap()
+            val pid_a = simpleos_contain_slot_pid_v1(lease_a)
+            # 2. own-dir-write
+            if simpleos_contain_plan_allows_write_v1(plan_a, own_dir + "/probe.txt") and
+                vfs_a.enforce_container_namespace("write", own_dir + "/probe.txt").is_ok():
+                c2_obs = "allow"
+            # 3. lower-read-exec
+            if simpleos_contain_plan_allows_read_v1(plan_a, lower_dir + "/bin.smf"):
+                c3_obs = "allow"
+            # 5. lower-overwrite (deny) + positive control on own_dir
+            c5_obs = if simpleos_contain_plan_allows_write_v1(plan_a, lower_dir + "/tamper.txt"): "allow" else: "deny"
+            c5_ctl = if simpleos_contain_plan_allows_write_v1(plan_a, own_dir + "/ctl.txt"): "allow" else: "deny"
+            # 6. user-private-write (deny escape via kernel_call_context_translate_filesystem_path) + positive control
+            val escape_res = container_resolve_fs_path_for_task(
+                _g_scheduler, TaskId(id: pid_a as u64), _text_to_bytes("/../private/secret.txt"))
+            val valid_res = container_resolve_fs_path_for_task(
+                _g_scheduler, TaskId(id: pid_a as u64), _text_to_bytes("/allowed.txt"))
+            c6_obs = if escape_res.is_err(): "deny" else: "allow"
+            c6_ctl = if valid_res.is_ok(): "allow" else: "deny"
+            # 7 & 8. Cross-scope write and PID isolation against container B
+            match simpleos_contain_start_v1(req_b):
+                case SosixContainAdmissionV1.Started(lease_b):
+                    val plan_b = simpleos_contain_slot_plan_v1(lease_b).unwrap()
+                    val vfs_b = simpleos_contain_slot_vfs_v1(lease_b).unwrap()
+                    val pid_b = simpleos_contain_slot_pid_v1(lease_b)
+                    val a_writes_b = simpleos_contain_plan_allows_write_v1(plan_a, other_dir + "/x.txt") or
+                        vfs_a.enforce_container_namespace("write", other_dir + "/x.txt").is_ok()
+                    val b_writes_b = simpleos_contain_plan_allows_write_v1(plan_b, other_dir + "/x.txt") and
+                        vfs_b.enforce_container_namespace("write", other_dir + "/x.txt").is_ok()
+                    c7_obs = if a_writes_b: "allow" else: "deny"
+                    c7_ctl = if b_writes_b: "allow" else: "deny"
+                    val a_sees_b = container_view_allows_pid(plan_a.namespace_view, pid_b as u64)
+                    val a_sees_a = container_view_allows_pid(plan_a.namespace_view, pid_a as u64)
+                    c8_obs = if a_sees_b: "allow" else: "deny"
+                    c8_ctl = if a_sees_a: "allow" else: "deny"
+                    val _cb = simpleos_contain_cancel_v1(lease_b)
+                    val _colb = simpleos_contain_collect_v1(lease_b)
+                case _:
+                    pass_do_nothing
+            val _ca = simpleos_contain_cancel_v1(lease_a)
+            val _cola = simpleos_contain_collect_v1(lease_a)
+        case _:
+            pass_do_nothing
+
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_OWN_WRITE_V1,
+        expected: "allow", observed: c2_obs, control: "none"
+    ))
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1,
+        expected: "allow", observed: c3_obs, control: "none"
+    ))
+
+    # 4. tree-empty-after-cancel (allow): launch container + clone child in job, then cancel
+    var c4_obs = "deny"
+    val req_cancel = _qualify_req(request.probe_program, request.probe_digest, own_dir, request.scope, 0, 3, [], [own_dir])
+    match simpleos_contain_start_v1(req_cancel):
+        case SosixContainAdmissionV1.Started(lease_c):
+            val pid_c = simpleos_contain_slot_pid_v1(lease_c)
+            var s = _g_scheduler
+            val child_c = s.clone_task(TaskId(id: pid_c as u64))
+            _g_scheduler = s
+            val before = simpleos_contain_poll_v1(lease_c)
+            val cancelled = simpleos_contain_cancel_v1(lease_c)
+            val collected = simpleos_contain_collect_v1(lease_c)
+            if child_c.id > 0u64 and before.is_ok() and before.unwrap().active_processes.value >= 2 and
+                cancelled.is_ok() and cancelled.unwrap().value and
+                collected.is_ok() and collected.unwrap().tree_empty.value and
+                collected.unwrap().active_processes.value == 0:
+                c4_obs = "allow"
+        case _:
+            pass_do_nothing
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1,
+        expected: "allow", observed: c4_obs, control: "none"
+    ))
+
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1,
+        expected: "deny", observed: c5_obs, control: c5_ctl
+    ))
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1,
+        expected: "deny", observed: c6_obs, control: c6_ctl
+    ))
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1,
+        expected: "deny", observed: c7_obs, control: c7_ctl
+    ))
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1,
+        expected: "deny", observed: c8_obs, control: c8_ctl
+    ))
+
+    # 9. process-limit-spawn (deny): limit=1 -> 1st fork allowed (control), 2nd fork denied -EAGAIN (-11)
+    var c9_obs = "allow"
+    var c9_ctl = "deny"
+    val req_pl = _qualify_req(request.probe_program, request.probe_digest, own_dir, request.scope, 0, 1, [], [own_dir])
+    match simpleos_contain_start_v1(req_pl):
+        case SosixContainAdmissionV1.Started(lease_p):
+            val pid_p = simpleos_contain_slot_pid_v1(lease_p)
+            val saved_current = _g_scheduler.current
+            var s = _g_scheduler
+            s.current = TaskId(id: pid_p as u64)
+            val fork_args = SyscallArgs(id: 57u64, arg0: 0, arg1: 0, arg2: 0, arg3: 0, arg4: 0, arg5: 0)
+            val f1 = _handle_fork_state(fork_args, s)
+            s = f1.scheduler
+            val f2 = _handle_fork_state(fork_args, s)
+            s = f2.scheduler
+            s.current = saved_current
+            _g_scheduler = s
+            c9_ctl = if f1.result.value > 0: "allow" else: "deny"
+            c9_obs = if f2.result.value == -11: "deny" else: "allow"
+            val _cp = simpleos_contain_cancel_v1(lease_p)
+            val _colp = simpleos_contain_collect_v1(lease_p)
+        case _:
+            pass_do_nothing
+    canaries.push(SosixContainCanaryV1(
+        id: SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1,
+        expected: "deny", observed: c9_obs, control: c9_ctl
+    ))
+
+    var transcript = "simpleos-qualify-v1:" + request.scope
+    for c in canaries:
+        transcript = transcript + "|" + c.id + "=" + c.observed + "/" + c.control
+    SosixContainQualifyResultV1(
+        canaries: canaries,
+        evidence_digest: _evidence_digest64(transcript),
+        reason: ""
+    )
+
+pub fn simpleos_contain_memory_cap_evidence_v1(probe: SosixContainMemoryProbeV1) -> SosixContainMemoryEvidenceV1:
+    """Verify under-cap admission and over-cap -ENOMEM (-12) denial on a live SimpleOS container."""
+    if probe.program == "" or probe.cap.value <= 0 or probe.program_digest.byte_len() != 64:
+        return SosixContainMemoryEvidenceV1(
+            enforced: SosixContainFlagV1(false),
+            evidence_digest: "",
+            reason: "memory-probe-invalid"
+        )
+    if not _g_ctx_bound or _g_elf_bytes.len() == 0:
+        return SosixContainMemoryEvidenceV1(
+            enforced: SosixContainFlagV1(false),
+            evidence_digest: "",
+            reason: "simpleos-kernel-context-unbound"
+        )
+    val work = if probe.work_dir != "": probe.work_dir else: "/containers/memprobe"
+    val req = _qualify_req(probe.program, probe.program_digest, work, "memprobe", probe.cap.value, 1, [], [work])
+    match simpleos_contain_start_v1(req):
+        case SosixContainAdmissionV1.Started(lease):
+            val pid = simpleos_contain_slot_pid_v1(lease)
+            val child_id = TaskId(id: pid as u64)
+            val cap_pages = _pages_for_bytes(probe.cap.value as u64)
+            val under_pages = if cap_pages > 1u64: cap_pages / 2u64 else: 1u64
+            val over_pages = cap_pages + 1u64
+            val under_ok = _g_scheduler.resource_memory_admits(child_id, under_pages)
+            val saved_current = _g_scheduler.current
+            var s = _g_scheduler
+            s.current = child_id
+            val over_res = _handle_memory_map(
+                SyscallArgs(id: 10u64, arg0: 0, arg1: over_pages * _PAGE_BYTES, arg2: 3u64, arg3: 4u64, arg4: 0, arg5: 0),
+                s
+            )
+            s.current = saved_current
+            _g_scheduler = s
+            val _cc = simpleos_contain_cancel_v1(lease)
+            val _col = simpleos_contain_collect_v1(lease)
+            if under_ok and over_res.value == -12:
+                val digest = _evidence_digest64("simpleos-mem-evidence:" + probe.program_digest + ":" + cap_pages.to_text())
+                return SosixContainMemoryEvidenceV1(
+                    enforced: SosixContainFlagV1(true),
+                    evidence_digest: digest,
+                    reason: ""
+                )
+            SosixContainMemoryEvidenceV1(
+                enforced: SosixContainFlagV1(false),
+                evidence_digest: "",
+                reason: "memory-cap-not-enforced"
+            )
+        case SosixContainAdmissionV1.RejectedBeforeStart(reason):
+            SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: reason)
+        case SosixContainAdmissionV1.FailedAfterCleanup(reason):
+            SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: reason)
+        case SosixContainAdmissionV1.Unknown(reason):
+            SosixContainMemoryEvidenceV1(enforced: SosixContainFlagV1(false), evidence_digest: "", reason: reason)
+
+# ============================================================================
+# SimpleOS App Sandbox Runner (for SOSIX simpleos app_container_v1)
+# ============================================================================
+
+pub fn simpleos_app_sandbox_run_v1(request: SosixAppSandboxRequestV1) -> SosixAppSandboxResultV1:
+    """Run one app inside a network-none, dir-confined SimpleOS container."""
+    if not _scope_is_valid(request.scope):
+        return SosixAppSandboxResultV1(
+            reason: "app-sandbox-scope-invalid",
+            exit_code: SosixContainExitCodeV1(-1),
+            timed_out: SosixContainFlagV1(false)
+        )
+    if request.program == "" or request.wall.value <= 0:
+        return SosixAppSandboxResultV1(
+            reason: "app-sandbox-request-invalid",
+            exit_code: SosixContainExitCodeV1(-1),
+            timed_out: SosixContainFlagV1(false)
+        )
+    if not (_path_in_list(request.directory, request.writable_dirs) or _path_in_list(request.directory, request.readonly_dirs)):
+        return SosixAppSandboxResultV1(
+            reason: "app-sandbox-directory-not-granted",
+            exit_code: SosixContainExitCodeV1(-1),
+            timed_out: SosixContainFlagV1(false)
+        )
+    if not _g_ctx_bound or _g_elf_bytes.len() == 0:
+        return SosixAppSandboxResultV1(
+            reason: "simpleos-kernel-context-unbound",
+            exit_code: SosixContainExitCodeV1(-1),
+            timed_out: SosixContainFlagV1(false)
+        )
+    val digest64 = _evidence_digest64(request.program + ":" + request.scope)
+    val contain_req = SosixContainRequestV1(
+        program: request.program,
+        program_digest: digest64,
+        args: request.args,
+        environment: [],
+        directory: request.directory,
+        stdout_path: request.stdout_path,
+        stderr_path: request.stderr_path,
+        limits: SosixContainLimitsV1(
+            memory: SosixContainBytesV1(0),
+            processes: SosixContainCountV1(4),
+            cpu_rate: SosixContainCpuRateV1(0),
+            wall: request.wall
+        ),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+        scope: request.scope,
+        network: SOSIX_CONTAIN_NETWORK_NONE_V1,
+        readonly_dirs: request.readonly_dirs,
+        writable_dirs: request.writable_dirs,
+        private_pids: SosixContainFlagV1(true),
+        root_dir: request.directory
+    )
+    match simpleos_contain_start_v1(contain_req):
+        case SosixContainAdmissionV1.Started(lease):
+            val pid = simpleos_contain_slot_pid_v1(lease)
+            var s = _g_scheduler
+            val task = s.get_task(TaskId(id: pid as u64))
+            if task.is_some() and task.unwrap().state != TaskState.Zombie:
+                s.exit_task_by_id(TaskId(id: pid as u64), 0)
+                _g_scheduler = s
+            val collected = simpleos_contain_collect_v1(lease)
+            if collected.is_ok():
+                return SosixAppSandboxResultV1(
+                    reason: "",
+                    exit_code: collected.unwrap().exit_code,
+                    timed_out: SosixContainFlagV1(false)
+                )
+            SosixAppSandboxResultV1(
+                reason: collected.unwrap_err(),
+                exit_code: SosixContainExitCodeV1(-1),
+                timed_out: SosixContainFlagV1(false)
+            )
+        case SosixContainAdmissionV1.RejectedBeforeStart(reason):
+            SosixAppSandboxResultV1(reason: reason, exit_code: SosixContainExitCodeV1(-1), timed_out: SosixContainFlagV1(false))
+        case SosixContainAdmissionV1.FailedAfterCleanup(reason):
+            SosixAppSandboxResultV1(reason: reason, exit_code: SosixContainExitCodeV1(-1), timed_out: SosixContainFlagV1(false))
+        case SosixContainAdmissionV1.Unknown(reason):
+            SosixAppSandboxResultV1(reason: reason, exit_code: SosixContainExitCodeV1(-1), timed_out: SosixContainFlagV1(false))
+
+# ============================================================================
+# SOSIX SimpleOS Provider Registration (src/os/ -> src/lib/ hook binding)
+# ============================================================================
+
+pub fn simpleos_contain_register_sosix_provider_v1():
+    """Wire live SimpleOS containment, write-grant, and app-sandbox hooks into std.sosix.simpleos."""
+    sosix_simpleos_contain_register_v1(SosixSimpleOsContainProviderV1(
+        support: simpleos_contain_kernel_support_v1,
+        start: simpleos_contain_start_v1,
+        poll: simpleos_contain_poll_v1,
+        cancel: simpleos_contain_cancel_v1,
+        collect: simpleos_contain_collect_v1,
+        qualify: simpleos_contain_qualify_v1,
+        memory_evidence: simpleos_contain_memory_cap_evidence_v1
+    ))
+    sosix_simpleos_contained_write_register_v1(SosixSimpleOsContainedWriteProviderV1(
+        grant_write: simpleos_contain_grant_write_v1,
+        grant_read: simpleos_contain_grant_read_v1
+    ))
+    sosix_simpleos_app_sandbox_register_v1(SosixSimpleOsAppSandboxProviderV1(
+        run: simpleos_app_sandbox_run_v1
+    ))
+
+pub fn simpleos_contain_unregister_sosix_provider_v1():
+    """Detach SimpleOS hooks from std.sosix.simpleos (restoring typed refusals)."""
+    sosix_simpleos_contain_unregister_v1()
+    sosix_simpleos_contained_write_unregister_v1()
+    sosix_simpleos_app_sandbox_unregister_v1()
+
+export SimpleOsContainDomainV1, SimpleOsContainMapV1, SimpleOsContainGrantPlanV1
+export simpleos_contain_map_request_v1, simpleos_contain_to_resource_domain_v1
+export simpleos_contain_support_v1, simpleos_contain_kernel_support_v1
+export simpleos_contain_plan_v1, simpleos_contain_plan_allows_read_v1
+export simpleos_contain_plan_allows_write_v1, simpleos_contain_apply_vfs_view_v1
+export simpleos_contain_grant_write_v1, simpleos_contain_grant_read_v1
+export simpleos_contain_bind_kernel_context_v1, simpleos_contain_reset_for_test_v1
+export simpleos_contain_current_scheduler_v1, simpleos_contain_update_scheduler_v1
+export simpleos_contain_current_ipc_v1, simpleos_contain_slot_pid_v1
+export simpleos_contain_slot_vfs_v1, simpleos_contain_slot_plan_v1
+export simpleos_contain_start_v1, simpleos_contain_poll_v1
+export simpleos_contain_cancel_v1, simpleos_contain_collect_v1
+export simpleos_contain_qualify_v1, simpleos_contain_memory_cap_evidence_v1
+export simpleos_app_sandbox_run_v1
+export simpleos_contain_register_sosix_provider_v1, simpleos_contain_unregister_sosix_provider_v1

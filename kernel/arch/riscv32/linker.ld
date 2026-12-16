@@ -1,8 +1,7 @@
-/* RISC-V 32 Linker Script — QEMU virt machine
+/* RISC-V 32 Linker Script — QEMU virt machine, direct M-mode boot
  *
- * Kernel loaded at 0x80400000 by OpenSBI (4MB into RAM).
+ * Kernel loaded at 0x80000000 with `-bios none`.
  * RAM: 0x80000000 .. 0x87FFFFFF (128MB total).
- * OpenSBI occupies 0x80000000 .. 0x803FFFFF.
  *
  * Output format: ELF32 little-endian RISC-V.
  */
@@ -12,7 +11,7 @@ OUTPUT_FORMAT("elf32-littleriscv")
 ENTRY(_start)
 
 MEMORY {
-    RAM (rwx) : ORIGIN = 0x80400000, LENGTH = 124M
+    RAM (rwx) : ORIGIN = 0x80000000, LENGTH = 128M
 }
 
 SECTIONS {
@@ -24,6 +23,13 @@ SECTIONS {
 
     .rodata : ALIGN(4K) {
         *(.rodata*)
+    } > RAM
+
+    .simple_sandbox : ALIGN(4K) {
+        __simple_sandbox_start = .;
+        KEEP(*(.simple.sandbox*))
+        KEEP(*(.simple.mpu*))
+        __simple_sandbox_end = .;
     } > RAM
 
     .data : ALIGN(4K) {
@@ -38,6 +44,20 @@ SECTIONS {
         *(.sbss*)
         *(COMMON)
         _ebss = .;
+    } > RAM
+
+    /* Every hart updates this before hart 0 clears BSS.  Keeping the word in
+     * its own NOLOAD section prevents that clear from losing early check-ins. */
+    .smp (NOLOAD) : ALIGN(4) {
+        _smp_online_count = .;
+        . += 4;
+    } > RAM
+
+    /* The NVMe firmware references 64 NAND words. Other kernels use no storage. */
+    .nandram (NOLOAD) : ALIGN(16) {
+        PROVIDE(_nandram_start = .);
+        . += DEFINED(_nandram_start) ? 256 : 0;
+        _nandram_end = .;
     } > RAM
 
     .stack (NOLOAD) : ALIGN(16) {

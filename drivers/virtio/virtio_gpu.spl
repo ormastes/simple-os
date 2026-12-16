@@ -1,0 +1,898 @@
+# VirtIO-GPU 2D Driver — DeviceGrant-based PCI Legacy Transport
+#
+# MDSOC: feature dimension, drivers layer
+# Provides 2D framebuffer rendering via VirtIO-GPU protocol.
+# Uses controlq (queue 0) for all display commands.
+#
+# VirtIO legacy PCI transport (BAR0 I/O register layout):
+#   0x00 host_features, 0x04 guest_features, 0x08 queue_pfn,
+#   0x0C queue_size, 0x0E queue_sel, 0x10 queue_notify,
+#   0x12 status, 0x13 isr
+#
+# Communication: driver writes a command struct into a controlq descriptor,
+# device writes response back. Each command uses a two-descriptor chain:
+#   desc[0] = request (device-readable), desc[1] = response (device-writable).
+#
+# All DMA buffers are allocated via syscall 84 (AllocDma).
+# PCI memory BAR subwindows are mapped via authorized syscalls 88/89.
+
+use os.kernel.types.device_mem_types.{DeviceGrant}
+use os.kernel.boot.mmio.{mmio_read8, mmio_read16, mmio_read32, mmio_write8, mmio_write16, mmio_write32, mmio_write64, mmio_read64}
+use os.kernel.boot.cpu.{port_inb, port_outb, port_inw, port_outw, port_inl, port_outl}
+use os.userlib.syscall_raw.{syscall}
+use os.drivers.pci.pci.{pci_read_config, pci_write_config}
+use std.gpu.engine2d.virtio_gpu_surface.{VirtioGpu2DSurface}
+use os.drivers.virtio.virtio_gpu_types.{
+    VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+    VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+    VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+    VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING, VIRTIO_GPU_CMD_RESOURCE_UNREF,
+    VIRTIO_GPU_RESP_OK_NODATA, VIRTIO_GPU_RESP_OK_DISPLAY_INFO,
+    VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM,
+    CTRL_HDR_SIZE, DISPLAY_INFO_RESP_SIZE, RESOURCE_CREATE_SIZE,
+    SET_SCANOUT_SIZE, TRANSFER_SIZE, ATTACH_BACKING_TOTAL_SIZE,
+    FLUSH_SIZE, MEM_ENTRY_SIZE,
+    DETACH_BACKING_SIZE, RESOURCE_UNREF_SIZE
+}
+use os.drivers.virtio.virtio_common.{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE}
+use os.kernel.types.device_mem_types.{DeviceDmaDescriptor, DMA_CACHE_COHERENT}
+use os.kernel.log.klog_api.{log_init, log_info, log_warn, log_error, log_raw, log_raw_println}
+use os.drivers.virtio.virtio_gpu_init.{virtio_gpu_init_from_grant, virtio_gpu_init_legacy}
+use os.drivers.virtio.virtio_gpu_bar_mapping_plan.{
+    VirtioGpuPciCapabilityWindow, virtio_gpu_plan_bar_windows,
+    virtio_gpu_capability_user_addr}
+use os.drivers.virtio.virtio_gpu_ops.{
+    virtio_gpu_cmd_get_display_info,
+    virtio_gpu_cmd_resource_create_2d_raw, virtio_gpu_cmd_resource_attach_backing_raw, virtio_gpu_cmd_set_scanout_raw,
+    virtio_gpu_cmd_resource_create_2d, virtio_gpu_cmd_resource_attach_backing, virtio_gpu_cmd_set_scanout,
+    virtio_gpu_cmd_resource_detach_backing, virtio_gpu_cmd_resource_unref,
+    virtio_gpu_flush, virtio_gpu_flush_rect,
+    virtio_gpu_put_pixel, virtio_gpu_fill_rect, virtio_gpu_clear,
+    virtio_gpu_blit_rect,
+    virtio_gpu_draw_hline, virtio_gpu_draw_vline, virtio_gpu_draw_rect
+}
+use os.drivers.virtio.virtio_gpu_regs.{
+    VIRTIO_PCI_HOST_FEATURES, VIRTIO_PCI_GUEST_FEATURES, VIRTIO_PCI_QUEUE_PFN,
+    VIRTIO_PCI_QUEUE_SIZE, VIRTIO_PCI_QUEUE_SEL, VIRTIO_PCI_QUEUE_NOTIFY,
+    VIRTIO_PCI_STATUS, VIRTIO_PCI_ISR,
+    PCI_CAP_ID_VENDOR_SPECIFIC, VIRTIO_PCI_CAP_COMMON_CFG,
+    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_ISR_CFG,
+    MODERN_COMMON_DEVICE_FEATURE_SELECT, MODERN_COMMON_DEVICE_FEATURE,
+    MODERN_COMMON_DRIVER_FEATURE_SELECT, MODERN_COMMON_DRIVER_FEATURE,
+    MODERN_COMMON_DEVICE_STATUS, MODERN_COMMON_QUEUE_SELECT,
+    MODERN_COMMON_QUEUE_SIZE, MODERN_COMMON_QUEUE_ENABLE,
+    MODERN_COMMON_QUEUE_NOTIFY_OFF,
+    MODERN_COMMON_QUEUE_DESC_LO, MODERN_COMMON_QUEUE_DESC_HI,
+    MODERN_COMMON_QUEUE_AVAIL_LO, MODERN_COMMON_QUEUE_AVAIL_HI,
+    MODERN_COMMON_QUEUE_USED_LO, MODERN_COMMON_QUEUE_USED_HI,
+    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
+    STATUS_FEATURES_OK, STATUS_FAILED,
+    VIRTIO_GPU_CONTROLQ,
+    virtqueue_desc_size, virtqueue_avail_size, virtqueue_used_size, virtqueue_total_size,
+    ram_read16, ram_read32, ram_read64, ram_read32_raw, ram_read64_raw, ram_read32_boxed,
+    ram_write16, ram_write32, ram_write64,
+    ram_write16_raw, ram_write32_raw, ram_write64_raw
+}
+
+extern fn rt_memory_barrier()
+extern fn rt_mmio_read_u32(addr: u64) -> u32
+extern fn rt_mmio_read_u64(addr: u64) -> u64
+extern fn rt_mmio_write_u32(addr: u64, value: u32)
+extern fn rt_mmio_write_u64(addr: u64, value: u64)
+extern fn rt_wait_u16_change(addr: u64, old_value: u64, spins: u64) -> u64
+extern fn rt_virtq_avail_slot_addr(base: u64, idx: u64, qsize: u64) -> u64
+extern fn rt_virtio_notify_addr(base: u64, off: u64, mult: u64) -> u64
+extern fn rt_virtio_notify_write16(base: u64, off: u64, mult: u64, value: u64) -> u64
+extern fn rt_alloc_page_aligned(size: u64) -> u64
+extern fn rt_virtq_desc_write(base: u64, index: u64, addr_lo: u64, addr_hi: u64, len: u64, flags: u64, next: u64) -> u64
+extern fn rt_virtq_write_req_resp_chain(base: u64, req_addr: u64, req_len: u64, resp_addr: u64, resp_len: u64) -> u64
+extern fn rt_virtio_gpu_write_ctrl_hdr(addr: u64, cmd_type: u64) -> u64
+extern fn rt_mmio_read_u32_real(addr: u64) -> u64
+
+# ============================================================================
+# DMA Allocation Result (baremetal-safe, no heap)
+# ============================================================================
+
+struct GpuDmaAllocResult:
+    """Result of a DMA buffer allocation."""
+    virt: u64
+    phys: u64
+    device: u64
+    size: u64
+    cache_policy: u8
+    allocation_id: u64
+    owner_device: u64
+    ok: bool
+
+impl GpuDmaAllocResult:
+    fn is_err() -> bool:
+        not self.ok
+
+    fn unwrap_virt() -> u64:
+        self.virt
+
+    fn unwrap_phys() -> u64:
+        self.phys
+
+    fn unwrap_device() -> u64:
+        self.device
+
+    fn unwrap_allocation_id() -> u64:
+        self.allocation_id
+
+    fn into_descriptor() -> DeviceDmaDescriptor:
+        DeviceDmaDescriptor(
+            virt_addr: self.virt,
+            phys_addr: self.phys,
+            device_addr: self.device,
+            size_bytes: self.size,
+            cache_policy: self.cache_policy,
+            owner_task: 0,
+            owner_device: self.owner_device,
+            allocation_id: self.allocation_id
+        )
+
+struct VirtioGpuCapabilities:
+    backend_kind: text
+    flush_mode: text
+    cache_policy: text
+    dma_accelerated: bool
+    backing_registered: bool
+    physical_migration: bool
+    migration_reason: text
+
+pub struct VirtioGpuInitResult:
+    """Returned by virtio_gpu_init_from_grant and virtio_gpu_init_legacy.
+    The caller must assign .driver back to the driver variable on success."""
+    driver: VirtioGpuDriver
+    ok: bool
+    err_msg: text
+
+# ============================================================================
+# VirtIO-GPU 2D Driver
+# ============================================================================
+
+struct VirtioGpuDriver:
+    """VirtIO-GPU 2D driver using PCI legacy transport.
+
+    Manages a controlq (queue 0) for sending GPU commands and
+    a DMA framebuffer for pixel rendering. Supports 2D resource
+    creation, scanout binding, and flush operations.
+    """
+    bar0_virt: u64
+    bar0_port: u16       # I/O port base for legacy VirtIO
+    is_io_bar: bool      # True if BAR0 is I/O port, false if MMIO
+    is_modern_pci: bool
+    modern_common_virt: u64
+    modern_notify_virt: u64
+    modern_isr_virt: u64
+    modern_notify_multiplier: u32
+    notif_id: u64
+    device_bdf: u64
+    kernel_dma_available: bool
+    # Control queue
+    ctrl_desc_virt: u64
+    ctrl_desc_phys: u64
+    ctrl_avail_virt: u64
+    ctrl_avail_phys: u64
+    ctrl_used_virt: u64
+    ctrl_used_phys: u64
+    ctrl_queue_size: u16
+    ctrl_desc_idx: u16      # Next free descriptor index
+    ctrl_last_used: u16
+    ctrl_desc_allocation_id: u64
+    ctrl_avail_allocation_id: u64
+    ctrl_used_allocation_id: u64
+    ctrl_ring_allocation_id: u64
+    # Command/response DMA buffers (shared for all commands)
+    cmd_buf_virt: u64
+    cmd_buf_phys: u64
+    cmd_buf_allocation_id: u64
+    resp_buf_virt: u64
+    resp_buf_phys: u64
+    resp_buf_allocation_id: u64
+    # Framebuffer
+    fb_virt: u64
+    fb_phys: u64
+    fb_size: u64
+    fb_allocation_id: u64
+    width_raw: u64
+    height_raw: u64
+    resource_id_raw: u64
+    width: u32
+    height: u32
+    resource_id: u32
+    next_resource_id: u32
+    initialized: bool
+    # Negotiated device features (WS-E1). All false on the legacy transport,
+    # which cannot carry virgl/blob/context-init regardless of what is offered.
+    acked_features: u32
+    has_3d: bool
+    has_blob: bool
+    has_ctx_init: bool
+
+impl VirtioGpuDriver:
+    static fn new() -> VirtioGpuDriver:
+        VirtioGpuDriver(
+            bar0_virt: 0, bar0_port: 0, is_io_bar: false,
+            is_modern_pci: false, modern_common_virt: 0, modern_notify_virt: 0,
+            modern_isr_virt: 0, modern_notify_multiplier: 0, notif_id: 0,
+            device_bdf: 0, kernel_dma_available: false,
+            ctrl_desc_virt: 0, ctrl_desc_phys: 0,
+            ctrl_avail_virt: 0, ctrl_avail_phys: 0,
+            ctrl_used_virt: 0, ctrl_used_phys: 0,
+            ctrl_queue_size: 0, ctrl_desc_idx: 0, ctrl_last_used: 0,
+            ctrl_desc_allocation_id: 0, ctrl_avail_allocation_id: 0,
+            ctrl_used_allocation_id: 0, ctrl_ring_allocation_id: 0,
+            cmd_buf_virt: 0, cmd_buf_phys: 0, cmd_buf_allocation_id: 0,
+            resp_buf_virt: 0, resp_buf_phys: 0, resp_buf_allocation_id: 0,
+            fb_virt: 0, fb_phys: 0, fb_size: 0, fb_allocation_id: 0,
+            width_raw: 0, height_raw: 0, resource_id_raw: 0,
+            width: 0, height: 0,
+            resource_id: 0, next_resource_id: 1,
+            initialized: false,
+            acked_features: 0, has_3d: false, has_blob: false, has_ctx_init: false
+        )
+
+    # ========================================================================
+    # Initialization — delegated to virtio_gpu_init.spl
+    # ========================================================================
+
+    me init_from_grant(grant: DeviceGrant) -> Result<bool, text>:
+        val r = virtio_gpu_init_from_grant(self, grant)
+        if not r.ok:
+            return Err(r.err_msg)
+        self = r.driver
+        Ok(true)
+
+    me init_legacy_from_bar0(device_bdf: u64, bar0_phys: u64,
+            bar0_size: u64, notif_id: u64) -> Result<bool, text>:
+        val r = virtio_gpu_init_legacy(self, device_bdf, bar0_phys,
+            bar0_size, notif_id)
+        if not r.ok:
+            return Err(r.err_msg)
+        self = r.driver
+        Ok(true)
+
+    me set_kernel_dma_available(value: bool):
+        """Opt in to kernel-managed DMA (syscalls 84/86/87); kernel-hosted callers only."""
+        self.kernel_dma_available = value
+
+    me set_notification_id(value: u64):
+        self.notif_id = value
+
+    me set_io_transport(is_io: bool, bar_phys: u64, bar_virt: u64):
+        self.is_io_bar = is_io
+        self.bar0_port = if is_io: (bar_phys & 0xFFFC).to_u16() else: 0
+        self.bar0_virt = bar_virt
+
+    me set_command_dma(cmd_virt: u64, cmd_phys: u64, cmd_allocation_id: u64, resp_virt: u64, resp_phys: u64, resp_allocation_id: u64):
+        self.cmd_buf_virt = cmd_virt
+        self.cmd_buf_phys = cmd_phys
+        self.cmd_buf_allocation_id = cmd_allocation_id
+        self.resp_buf_virt = resp_virt
+        self.resp_buf_phys = resp_phys
+        self.resp_buf_allocation_id = resp_allocation_id
+
+    me set_resource_ids(resource_id: u32, next_resource_id: u32):
+        self.resource_id = resource_id
+        self.next_resource_id = next_resource_id
+
+    me set_framebuffer_dma(virt: u64, phys: u64, size: u64, allocation_id: u64):
+        self.fb_virt = virt
+        self.fb_phys = phys
+        self.fb_size = size
+        self.fb_allocation_id = allocation_id
+
+    me set_initialized(value: bool):
+        self.initialized = value
+
+    me try_map_modern_pci_caps(grant: DeviceGrant) -> bool:
+        """Probe PCI vendor capabilities for the modern common/notify/isr windows."""
+        val cmd_raw = self.pci_cfg_read32(grant, 0x04)
+        val cmd_enabled = cmd_raw | 0x00000006
+        if cmd_enabled != cmd_raw:
+            pci_write_config(grant.pci_bus, grant.pci_dev, grant.pci_func, 0x04, cmd_enabled)
+            log_info("[virtio] " + "[virtio-gpu] enabled PCI memory+bus-master cmd=0x{cmd_enabled}")
+
+        var cap_types: [u8] = []
+        var cap_ptrs: [u8] = []
+        var capabilities: [VirtioGpuPciCapabilityWindow] = []
+        var cap_ptr = self.pci_cfg_read8(grant, 0x34)
+        while cap_ptr >= 0x40 and cap_ptr != 0xFF:
+            val cap_id = self.pci_cfg_read8(grant, cap_ptr)
+            val next_ptr = self.pci_cfg_read8(grant, cap_ptr + 1)
+            if cap_id == PCI_CAP_ID_VENDOR_SPECIFIC:
+                val cfg_type = self.pci_cfg_read8(grant, cap_ptr + 3)
+                val bar = self.pci_cfg_read8(grant, cap_ptr + 4)
+                val offset = self.pci_cfg_read32(grant, cap_ptr + 8).to_u64()
+                val length = self.pci_cfg_read32(grant, cap_ptr + 12).to_u64()
+                if bar < 6u8 and length > 0u64 and offset + length >= offset:
+                    cap_types.push(cfg_type)
+                    cap_ptrs.push(cap_ptr)
+                    capabilities.push(VirtioGpuPciCapabilityWindow(
+                        cfg_type: cfg_type, bar: bar, offset: offset,
+                        len: length, config_ptr: cap_ptr))
+            if next_ptr == 0 or next_ptr == cap_ptr:
+                break
+            cap_ptr = next_ptr
+
+        # Map one combined window per BAR. This prevents two capabilities in
+        # the same page from requesting overlapping VMAs.
+        var mapped_lengths: [u64] = []
+        var mapped_users: [u64] = []
+        val map_plan = virtio_gpu_plan_bar_windows(capabilities)
+        if not map_plan.ok:
+            return false
+        for window in map_plan.windows:
+            val mapped = syscall(88, self.device_bdf, window.bar.to_u64(),
+                window.offset, window.len, 0u64)
+            if mapped <= 0:
+                log_info("[virtio] " +
+                    "[virtio-gpu] authorized BAR{window.bar} map failed: {mapped}")
+                var rollback: i64 = 0
+                while rollback < mapped_users.len():
+                    _ = syscall(89, mapped_users[rollback],
+                        mapped_lengths[rollback], 0u64, 0u64, 0u64)
+                    rollback = rollback + 1
+                return false
+            mapped_lengths.push(window.len)
+            mapped_users.push(mapped.to_u64())
+
+        var cap_index: i64 = 0
+        while cap_index < cap_types.len():
+            val mapped = virtio_gpu_capability_user_addr(
+                capabilities[cap_index], map_plan.windows, mapped_users)
+            if mapped == 0u64:
+                var rollback: i64 = 0
+                while rollback < mapped_users.len():
+                    _ = syscall(89, mapped_users[rollback],
+                        mapped_lengths[rollback], 0u64, 0u64, 0u64)
+                    rollback = rollback + 1
+                return false
+            val cfg_type = cap_types[cap_index]
+            if cfg_type == VIRTIO_PCI_CAP_COMMON_CFG:
+                self.modern_common_virt = mapped
+                val probe_feat = mmio_read32(mapped + 4u64)
+                val probe_qsize = mmio_read16(mapped + MODERN_COMMON_QUEUE_SIZE)
+                log_info("[virtio] " +
+                    "[virtio-gpu] common probe feat=0x{probe_feat} qsize=0x{probe_qsize}")
+            elif cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG:
+                self.modern_notify_virt = mapped
+                self.modern_notify_multiplier = self.pci_cfg_read32(grant,
+                    cap_ptrs[cap_index] + 16u8)
+            elif cfg_type == VIRTIO_PCI_CAP_ISR_CFG:
+                self.modern_isr_virt = mapped
+            cap_index = cap_index + 1
+
+        self.is_modern_pci = self.modern_common_virt != 0 and self.modern_notify_virt != 0
+        if self.is_modern_pci:
+            log_info("[virtio] " + "[virtio-gpu] modern caps common=0x{self.modern_common_virt} notify=0x{self.modern_notify_virt} isr=0x{self.modern_isr_virt} mult={self.modern_notify_multiplier}")
+        self.is_modern_pci
+
+    me setup_controlq_modern() -> Result<bool, text>:
+        self.modern_write16(MODERN_COMMON_QUEUE_SELECT, VIRTIO_GPU_CONTROLQ)
+        val num_queues = self.modern_read16(0x12)
+        val queue_select_echo = self.modern_read16(MODERN_COMMON_QUEUE_SELECT)
+        val max_size = self.modern_read16(MODERN_COMMON_QUEUE_SIZE)
+        log_info("[virtio] " + "[virtio-gpu] modern controlq probe: num_queues={num_queues} queue_select={queue_select_echo} queue_size_reg={max_size} notify_mult={self.modern_notify_multiplier}")
+        if max_size == 0:
+            return Err("Controlq not available")
+
+        var qsize: u16 = max_size
+        if qsize > 128:
+            qsize = 128
+        self.ctrl_queue_size = qsize
+        self.modern_write16(MODERN_COMMON_QUEUE_SIZE, qsize)
+
+        val desc_dma = self.alloc_dma(virtqueue_desc_size(qsize.to_u64()))
+        if desc_dma.is_err():
+            return Err("DMA alloc for controlq desc failed")
+        val avail_dma = self.alloc_dma(virtqueue_avail_size(qsize.to_u64()))
+        if avail_dma.is_err():
+            return Err("DMA alloc for controlq avail failed")
+        val used_dma = self.alloc_dma(virtqueue_used_size(qsize.to_u64()))
+        if used_dma.is_err():
+            return Err("DMA alloc for controlq used failed")
+
+        self.ctrl_desc_virt = desc_dma.unwrap_virt()
+        self.ctrl_desc_phys = desc_dma.unwrap_device()
+        self.ctrl_desc_allocation_id = desc_dma.unwrap_allocation_id()
+        self.ctrl_avail_virt = avail_dma.unwrap_virt()
+        self.ctrl_avail_phys = avail_dma.unwrap_device()
+        self.ctrl_avail_allocation_id = avail_dma.unwrap_allocation_id()
+        self.ctrl_used_virt = used_dma.unwrap_virt()
+        self.ctrl_used_phys = used_dma.unwrap_device()
+        self.ctrl_used_allocation_id = used_dma.unwrap_allocation_id()
+        # Ring left unsynced: kernel maps DMA uncached (VM_CACHE_DISABLE), so no 86/87 needed.
+
+        var i: u16 = 0
+        while i < qsize - 1:
+            val desc_off = self.ctrl_desc_virt + (i * 16).to_u64()
+            ram_write32(desc_off + 12, ((i + 1).to_u32()) << 16)
+            i = i + 1
+        val last_off = self.ctrl_desc_virt + ((qsize - 1) * 16).to_u64()
+        ram_write32(last_off + 12, (qsize.to_u32()) << 16)
+
+        ram_write16(self.ctrl_avail_virt, 0)
+        ram_write16(self.ctrl_avail_virt + 2, 0)
+        ram_write16(self.ctrl_used_virt, 0)
+        ram_write16(self.ctrl_used_virt + 2, 0)
+
+        self.ctrl_desc_idx = 0
+        self.ctrl_last_used = 0
+
+        log_info("[virtio] " + "[virtio-gpu] controlq layout desc=0x{self.ctrl_desc_phys} avail=0x{self.ctrl_avail_phys} used=0x{self.ctrl_used_phys}")
+        self.modern_write32(MODERN_COMMON_QUEUE_DESC_LO, (self.ctrl_desc_phys & 0xFFFFFFFF).to_u32())
+        self.modern_write32(MODERN_COMMON_QUEUE_DESC_HI, (self.ctrl_desc_phys >> 32).to_u32())
+        self.modern_write32(MODERN_COMMON_QUEUE_AVAIL_LO, (self.ctrl_avail_phys & 0xFFFFFFFF).to_u32())
+        self.modern_write32(MODERN_COMMON_QUEUE_AVAIL_HI, (self.ctrl_avail_phys >> 32).to_u32())
+        self.modern_write32(MODERN_COMMON_QUEUE_USED_LO, (self.ctrl_used_phys & 0xFFFFFFFF).to_u32())
+        self.modern_write32(MODERN_COMMON_QUEUE_USED_HI, (self.ctrl_used_phys >> 32).to_u32())
+        log_info("[virtio] " + "[virtio-gpu] controlq regs desc_lo=0x{self.modern_read32(MODERN_COMMON_QUEUE_DESC_LO)} avail_lo=0x{self.modern_read32(MODERN_COMMON_QUEUE_AVAIL_LO)} used_lo=0x{self.modern_read32(MODERN_COMMON_QUEUE_USED_LO)}")
+        self.modern_write16(MODERN_COMMON_QUEUE_ENABLE, 1)
+        Ok(true)
+
+    fn pci_cfg_read8(grant: DeviceGrant, offset: u8) -> u8:
+        val aligned = offset & 0xFC
+        val shift = (offset & 0x03).to_u32() * 8
+        ((pci_read_config(grant.pci_bus, grant.pci_dev, grant.pci_func, aligned) >> shift) & 0xFF).to_u8()
+
+    fn pci_cfg_read32(grant: DeviceGrant, offset: u8) -> u32:
+        pci_read_config(grant.pci_bus, grant.pci_dev, grant.pci_func, offset & 0xFC)
+
+    fn pci_bar_phys(grant: DeviceGrant, bar: u8) -> u64:
+        if bar >= 6:
+            return 0
+        val low_off: u8 = 0x10 + bar * 4
+        val low = self.pci_cfg_read32(grant, low_off)
+        if low == 0 or low == 0xFFFFFFFF:
+            return 0
+        if (low & 1) != 0:
+            return (low & 0xFFFFFFFC).to_u64()
+        if (low & 0x6) == 0x4 and bar < 5:
+            val high = self.pci_cfg_read32(grant, low_off + 4)
+            return ((high.to_u64()) << 32) | (low & 0xFFFFFFF0).to_u64()
+        (low & 0xFFFFFFF0).to_u64()
+
+    fn modern_read8(offset: u64) -> u8:
+        mmio_read8(self.modern_common_virt + offset)
+
+    fn modern_read16(offset: u64) -> u16:
+        mmio_read16(self.modern_common_virt + offset)
+
+    fn modern_read32(offset: u64) -> u32:
+        mmio_read32(self.modern_common_virt + offset)
+
+    fn modern_write8(offset: u64, value: u8):
+        mmio_write8(self.modern_common_virt + offset, value)
+
+    fn modern_write16(offset: u64, value: u16):
+        mmio_write16(self.modern_common_virt + offset, value)
+
+    fn modern_write32(offset: u64, value: u32):
+        mmio_write32(self.modern_common_virt + offset, value)
+
+    fn notify_queue(queue_idx: u16):
+        if self.is_modern_pci:
+            self.modern_write16(MODERN_COMMON_QUEUE_SELECT, queue_idx)
+            val notify_off = self.modern_read16(MODERN_COMMON_QUEUE_NOTIFY_OFF).to_u64()
+            val addr = rt_virtio_notify_addr(self.modern_notify_virt, notify_off, self.modern_notify_multiplier.to_u64())
+            log_info("[virtio] " + "[virtio-gpu] notify addr=0x{addr} off={notify_off} mult={self.modern_notify_multiplier} q={queue_idx}")
+            rt_virtio_notify_write16(self.modern_notify_virt, notify_off, self.modern_notify_multiplier.to_u64(), queue_idx.to_u64())
+        else:
+            self.write_reg16(VIRTIO_PCI_QUEUE_NOTIFY, queue_idx)
+
+    # ========================================================================
+    # Controlq Setup
+    # ========================================================================
+
+    me setup_controlq() -> Result<bool, text>:
+        """Set up controlq (queue 0): select, read size, allocate DMA, set PFN."""
+        # Select queue 0
+        self.write_reg16(VIRTIO_PCI_QUEUE_SEL, VIRTIO_GPU_CONTROLQ)
+
+        # Read max queue size
+        val max_size = self.read_reg16(VIRTIO_PCI_QUEUE_SIZE)
+        log_info("[virtio] " + "[virtio-gpu] controlq probe: io_bar={self.is_io_bar} queue_size_reg={max_size}")
+        if max_size == 0:
+            return Err("Controlq not available")
+
+        # Cap to 128 entries
+        var qsize: u16 = max_size
+        if qsize > 128:
+            qsize = 128
+        self.ctrl_queue_size = qsize
+
+        # Allocate DMA memory for virtqueue rings
+        val total = virtqueue_total_size(qsize.to_u64())
+        val ring_dma = self.alloc_dma(total)
+        if ring_dma.is_err():
+            return Err("DMA alloc for controlq failed")
+        val ring_virt = ring_dma.unwrap_virt()
+        val ring_phys = ring_dma.unwrap_device()
+        self.ctrl_ring_allocation_id = ring_dma.unwrap_allocation_id()
+        # Ring left unsynced: kernel maps DMA uncached (VM_CACHE_DISABLE), so no 86/87 needed.
+
+        # Compute sub-region offsets
+        self.ctrl_desc_virt = ring_virt
+        self.ctrl_desc_phys = ring_phys
+        self.ctrl_avail_virt = ring_virt + virtqueue_desc_size(qsize.to_u64())
+        val desc_avail = virtqueue_desc_size(qsize.to_u64()) + virtqueue_avail_size(qsize.to_u64())
+        self.ctrl_used_virt = ring_virt + ((desc_avail + 4095) & ~4095)
+
+        # Initialize descriptor free list: chain each desc -> next
+        var i: u16 = 0
+        while i < qsize - 1:
+            val desc_off = self.ctrl_desc_virt + (i * 16).to_u64()
+            ram_write32(desc_off + 12, ((i + 1).to_u32()) << 16)
+            i = i + 1
+        # Last descriptor: next = qsize (sentinel)
+        val last_off = self.ctrl_desc_virt + ((qsize - 1) * 16).to_u64()
+        ram_write32(last_off + 12, (qsize.to_u32()) << 16)
+
+        # Zero the avail ring header (flags=0, idx=0)
+        ram_write16(self.ctrl_avail_virt, 0)
+        ram_write16(self.ctrl_avail_virt + 2, 0)
+
+        # Zero the used ring header (flags=0, idx=0)
+        ram_write16(self.ctrl_used_virt, 0)
+        ram_write16(self.ctrl_used_virt + 2, 0)
+
+        self.ctrl_desc_idx = 0
+        self.ctrl_last_used = 0
+
+        # Tell device the queue PFN (phys >> 12)
+        val pfn = (ring_phys >> 12).to_u32()
+        self.write_reg32(VIRTIO_PCI_QUEUE_PFN, pfn)
+
+        Ok(true)
+
+    # ========================================================================
+    # DMA Allocation
+    # ========================================================================
+
+    fn alloc_dma(size: u64) -> GpuDmaAllocResult:
+        """Allocate managed DMA in SimpleOS or raw aligned wrapper memory.
+
+        With a kernel DeviceGrant, syscall 84 returns virt plus
+        [phys, allocation_id]; the id drives DmaSyncForDevice/ForCpu (86/87).
+        In the SYS-GUI-008 wrapper lane, syscall 84 resolves to the direct
+        baremetal stub path and does not provide the kernel alloc_dma contract,
+        so the raw aligned allocator is used (identity map, allocation id 0).
+        """
+        if self.kernel_dma_available:
+            var result_pair: [u64; 2] = [0, 0]
+            val result = syscall(84, size, &result_pair as u64, self.device_bdf, DMA_CACHE_COHERENT as u64, 0)
+            if result <= 0 or result_pair[0] == 0 or result_pair[1] == 0:
+                return GpuDmaAllocResult(virt: 0, phys: 0, device: 0, size: 0, cache_policy: DMA_CACHE_COHERENT, allocation_id: 0, owner_device: self.device_bdf, ok: false)
+            return GpuDmaAllocResult(virt: result as u64, phys: result_pair[0], device: result_pair[0], size: size, cache_policy: DMA_CACHE_COHERENT, allocation_id: result_pair[1], owner_device: self.device_bdf, ok: true)
+        val aligned = rt_alloc_page_aligned(size)
+        if aligned == 0:
+            return GpuDmaAllocResult(virt: 0, phys: 0, device: 0, size: 0, cache_policy: DMA_CACHE_COHERENT, allocation_id: 0, owner_device: 0, ok: false)
+        GpuDmaAllocResult(virt: aligned, phys: aligned, device: aligned, size: size, cache_policy: DMA_CACHE_COHERENT, allocation_id: 0, owner_device: 0, ok: true)
+
+    # ========================================================================
+    # Register Access Helpers (I/O port for legacy VirtIO, MMIO otherwise)
+    # ========================================================================
+
+    fn read_reg8(offset: u64) -> u8:
+        if self.is_io_bar:
+            port_inb((self.bar0_port + offset.to_u16()))
+        else:
+            mmio_read8(self.bar0_virt + offset)
+
+    fn write_reg8(offset: u64, value: u8):
+        if self.is_io_bar:
+            port_outb((self.bar0_port + offset.to_u16()), value)
+        else:
+            mmio_write8(self.bar0_virt + offset, value)
+
+    fn read_reg16(offset: u64) -> u16:
+        if self.is_io_bar:
+            port_inw((self.bar0_port + offset.to_u16()))
+        else:
+            mmio_read16(self.bar0_virt + offset)
+
+    fn write_reg16(offset: u64, value: u16):
+        if self.is_io_bar:
+            port_outw((self.bar0_port + offset.to_u16()), value)
+        else:
+            mmio_write16(self.bar0_virt + offset, value)
+
+    fn read_reg32(offset: u64) -> u32:
+        if self.is_io_bar:
+            port_inl((self.bar0_port + offset.to_u16()))
+        else:
+            mmio_read32(self.bar0_virt + offset)
+
+    fn write_reg32(offset: u64, value: u32):
+        if self.is_io_bar:
+            port_outl((self.bar0_port + offset.to_u16()), value)
+        else:
+            mmio_write32(self.bar0_virt + offset, value)
+
+    fn write_status(status: u8):
+        """Write to the VirtIO PCI device status register."""
+        self.write_reg8(VIRTIO_PCI_STATUS, status)
+
+    fn read_isr() -> u8:
+        """Read and clear interrupt status register."""
+        if self.is_modern_pci and self.modern_isr_virt != 0:
+            return mmio_read8(self.modern_isr_virt)
+        self.read_reg8(VIRTIO_PCI_ISR)
+
+    # ========================================================================
+    # Command Submission (two-descriptor chain)
+    # ========================================================================
+
+    me _write_ctrl_hdr(cmd_type: u32):
+        """Write a VirtioGpuCtrlHdr (24 bytes) at the start of cmd_buf.
+
+        Layout: type(4) + flags(4) + fence_id(8) + ctx_id(4) + padding(4)
+        """
+        rt_virtio_gpu_write_ctrl_hdr(self.cmd_buf_virt, cmd_type.to_u64())
+
+    me _sync_allocation_for_device(allocation_id: u64) -> bool:
+        if allocation_id == 0:
+            return true
+        syscall(86, allocation_id, self.device_bdf, 0, 0, 0) >= 0
+
+    me _sync_allocation_for_cpu(allocation_id: u64) -> bool:
+        if allocation_id == 0:
+            return true
+        syscall(87, allocation_id, self.device_bdf, 0, 0, 0) >= 0
+
+    me framebuffer_sync_for_device() -> bool:
+        self._sync_allocation_for_device(self.fb_allocation_id)
+
+    me framebuffer_sync_for_cpu() -> bool:
+        self._sync_allocation_for_cpu(self.fb_allocation_id)
+
+    me _send_command(cmd_size: u64, resp_size: u64) -> u32:
+        """Submit a command via controlq and wait for response.
+
+        Sets up a two-descriptor chain:
+          desc[d0]: request buffer (device-readable, NEXT flag)
+          desc[d1]: response buffer (device-writable, WRITE flag)
+        Adds d0 to available ring, notifies device, polls used ring.
+
+        Returns the response type (first 4 bytes of response buffer).
+        """
+        val d0: u16 = 0
+        val d1: u16 = 1
+
+        # desc[d0]: request (device reads from cmd_buf)
+        rt_virtq_write_req_resp_chain(
+            self.ctrl_desc_virt,
+            self.cmd_buf_phys, cmd_size,
+            self.resp_buf_phys, resp_size
+        )
+
+        val d0_off = self.ctrl_desc_virt + (d0 * 16).to_u64()
+        val d1_off = self.ctrl_desc_virt + (d1 * 16).to_u64()
+
+        # Barrier: ensure descriptor writes are visible to device before avail ring update
+        rt_memory_barrier()
+
+        if not self._sync_allocation_for_device(self.cmd_buf_allocation_id):
+            return 0
+        if not self._sync_allocation_for_device(self.resp_buf_allocation_id):
+            val _ = self._sync_allocation_for_cpu(self.cmd_buf_allocation_id)
+            return 0
+
+        # Add d0 to available ring
+        val avail_idx = ram_read16(self.ctrl_avail_virt + 2)
+        val ring_slot = rt_virtq_avail_slot_addr(self.ctrl_avail_virt, avail_idx.to_u64(), self.ctrl_queue_size.to_u64())
+        ram_write16_raw(ring_slot, d0.to_u64())
+        val ring_slot_readback = ram_read16(ring_slot)
+        ram_write16_raw(self.ctrl_avail_virt + 2, (avail_idx + 1).to_u64())
+        val avail_idx_after = ram_read16(self.ctrl_avail_virt + 2)
+        log_info("[virtio] " + "[virtio-gpu] desc d0 addr=0x{self.cmd_buf_phys} len={cmd_size} tail=0x{ram_read32(d0_off + 12)}")
+        log_info("[virtio] " + "[virtio-gpu] desc d1 addr=0x{self.resp_buf_phys} len={resp_size} tail=0x{ram_read32(d1_off + 12)}")
+        log_info("[virtio] " + "[virtio-gpu] avail slot=0x{ring_slot} wrote={d0} readback={ring_slot_readback} idx_before={avail_idx} idx_after={avail_idx_after}")
+        log_info("[virtio] " + "[virtio-gpu] used idx before notify={ram_read16(self.ctrl_used_virt + 2)}")
+
+        # Notify device (controlq = queue 0)
+        val d0_desc_lo = ram_read32(d0_off)
+        val d0_desc_hi = ram_read32(d0_off + 4)
+        val d0_desc_len = ram_read32(d0_off + 8)
+        val d0_desc_flags = ram_read32(d0_off + 12)
+        val d1_desc_lo = ram_read32(d1_off)
+        val d1_desc_hi = ram_read32(d1_off + 4)
+        val d1_desc_len = ram_read32(d1_off + 8)
+        val d1_desc_flags = ram_read32(d1_off + 12)
+        val avail_flags = ram_read16(self.ctrl_avail_virt)
+        val avail_hdr_idx = ram_read16(self.ctrl_avail_virt + 2)
+        val avail_ring0 = ram_read16(self.ctrl_avail_virt + 4)
+        val used_flags = ram_read16(self.ctrl_used_virt)
+        val used_hdr_idx = ram_read16(self.ctrl_used_virt + 2)
+        log_info("[virtio] " + "[virtio-gpu] pre-notify desc[d0] lo=0x{d0_desc_lo} hi=0x{d0_desc_hi} len={d0_desc_len} flags=0x{d0_desc_flags}")
+        log_info("[virtio] " + "[virtio-gpu] pre-notify desc[d1] lo=0x{d1_desc_lo} hi=0x{d1_desc_hi} len={d1_desc_len} flags=0x{d1_desc_flags}")
+        log_info("[virtio] " + "[virtio-gpu] pre-notify avail flags=0x{avail_flags} idx={avail_hdr_idx} ring0={avail_ring0}")
+        log_info("[virtio] " + "[virtio-gpu] pre-notify used flags=0x{used_flags} idx={used_hdr_idx}")
+        log_info("[virtio] " + "[virtio-gpu] send_command notify d0={d0} d1={d1} avail_idx={avail_idx} cmd_phys=0x{self.cmd_buf_phys} resp_phys=0x{self.resp_buf_phys}")
+        # Barrier: ensure avail ring write is visible before doorbell write
+        rt_memory_barrier()
+        self.notify_queue(VIRTIO_GPU_CONTROLQ)
+        log_info("[virtio] " + "[virtio-gpu] send_command notified")
+
+        # Poll used ring for completion
+        val used_idx = rt_wait_u16_change(self.ctrl_used_virt + 2, self.ctrl_last_used.to_u64(), 2000000)
+        if used_idx != self.ctrl_last_used.to_u64():
+            self.ctrl_last_used = used_idx.to_u16()
+            log_info("[virtio] " + "[virtio-gpu] send_command complete used_idx={used_idx}")
+        else:
+            log_info("[virtio] " + "[virtio-gpu] send_command timeout")
+            _ = self._sync_allocation_for_cpu(self.resp_buf_allocation_id)
+            _ = self._sync_allocation_for_cpu(self.cmd_buf_allocation_id)
+            return 0
+
+        val resp_cpu_ok = self._sync_allocation_for_cpu(self.resp_buf_allocation_id)
+        val cmd_cpu_ok = self._sync_allocation_for_cpu(self.cmd_buf_allocation_id)
+        if not resp_cpu_ok or not cmd_cpu_ok:
+            return 0
+
+        # Acknowledge ISR
+        val isr = self.read_isr()
+
+        # Return response type from first 4 bytes of response buffer
+        rt_mmio_read_u32_real(self.resp_buf_virt).to_u32()
+
+    # ========================================================================
+    # GPU Commands — delegated to virtio_gpu_ops.spl
+    # ========================================================================
+
+    me cmd_get_display_info() -> Result<bool, text>:
+        val r = virtio_gpu_cmd_get_display_info(self)
+        if r.is_ok():
+            self.width = 1280
+            self.height = 800
+        r
+
+    me cmd_resource_create_2d_raw(res_id: u64, w: u64, h: u64) -> Result<bool, text>:
+        virtio_gpu_cmd_resource_create_2d_raw(self, res_id, w, h)
+
+    me cmd_resource_attach_backing_raw(res_id: u64, backing_phys: u64, backing_size: u64) -> Result<bool, text>:
+        virtio_gpu_cmd_resource_attach_backing_raw(self, res_id, backing_phys, backing_size)
+
+    me cmd_set_scanout_raw(scanout_id: u64, res_id: u64, w: u64, h: u64) -> Result<bool, text>:
+        virtio_gpu_cmd_set_scanout_raw(self, scanout_id, res_id, w, h)
+
+    me cmd_resource_create_2d(res_id: u32, w: u32, h: u32) -> Result<bool, text>:
+        virtio_gpu_cmd_resource_create_2d(self, res_id, w, h)
+
+    me cmd_resource_attach_backing(res_id: u32, backing_phys: u64, backing_size: u64) -> Result<bool, text>:
+        virtio_gpu_cmd_resource_attach_backing(self, res_id, backing_phys, backing_size)
+
+    me cmd_set_scanout(scanout_id: u32, res_id: u32, w: u32, h: u32) -> Result<bool, text>:
+        virtio_gpu_cmd_set_scanout(self, scanout_id, res_id, w, h)
+
+    me cmd_resource_detach_backing(res_id: u32) -> Result<bool, text>:
+        virtio_gpu_cmd_resource_detach_backing(self, res_id)
+
+    me cmd_resource_unref(res_id: u32) -> Result<bool, text>:
+        virtio_gpu_cmd_resource_unref(self, res_id)
+
+    # ========================================================================
+    # Framebuffer + Pixel Drawing — delegated to virtio_gpu_ops.spl
+    # ========================================================================
+
+    me flush() -> bool:
+        virtio_gpu_flush(self)
+
+    me flush_rect(x: u32, y: u32, w: u32, h: u32):
+        virtio_gpu_flush_rect(self, x, y, w, h)
+
+    me put_pixel(x: u32, y: u32, color: u32):
+        virtio_gpu_put_pixel(self, x, y, color)
+
+    me fill_rect(x: u32, y: u32, w: u32, h: u32, color: u32):
+        virtio_gpu_fill_rect(self, x, y, w, h, color)
+
+    me clear(color: u32):
+        virtio_gpu_clear(self, color)
+
+    me blit_rect(x: u32, y: u32, w: u32, h: u32, pixels: [u32]):
+        virtio_gpu_blit_rect(self, x, y, w, h, pixels)
+
+    me draw_hline(x: u32, y: u32, length: u32, color: u32):
+        virtio_gpu_draw_hline(self, x, y, length, color)
+
+    me draw_vline(x: u32, y: u32, length: u32, color: u32):
+        virtio_gpu_draw_vline(self, x, y, length, color)
+
+    me draw_rect(x: u32, y: u32, w: u32, h: u32, color: u32):
+        virtio_gpu_draw_rect(self, x, y, w, h, color)
+
+    # ========================================================================
+    # Query
+    # ========================================================================
+
+    fn get_width() -> u32:
+        self.width
+
+    fn get_height() -> u32:
+        self.height
+
+    fn get_fb_virt() -> u64:
+        """Return framebuffer virtual address for direct pixel access."""
+        self.fb_virt
+
+    fn get_fb_phys() -> u64:
+        self.fb_phys
+
+    fn get_fb_size() -> u64:
+        self.fb_size
+
+    fn get_cmd_buf_virt() -> u64:
+        self.cmd_buf_virt
+
+    fn get_resp_buf_virt() -> u64:
+        self.resp_buf_virt
+
+    fn get_bar0_virt() -> u64:
+        self.bar0_virt
+
+    fn get_bar0_port() -> u16:
+        self.bar0_port
+
+    fn get_resource_id() -> u32:
+        self.resource_id
+
+    fn is_initialized() -> bool:
+        self.initialized
+
+    fn capabilities() -> VirtioGpuCapabilities:
+        VirtioGpuCapabilities(
+            backend_kind: if self.initialized: "virtio-gpu-dma" else: "virtio-gpu-unavailable",
+            flush_mode: "dirty-rect",
+            cache_policy: "coherent",
+            dma_accelerated: self.initialized,
+            backing_registered: self.fb_allocation_id != 0,
+            physical_migration: false,
+            migration_reason: "migration-unavailable"
+        )
+
+impl VirtioGpu2DSurface for VirtioGpuDriver:
+    fn virtio_gpu_initialized() -> bool:
+        self.initialized
+
+    fn virtio_gpu_width() -> i32:
+        if self.width_raw != 0:
+            self.width_raw.to_i32()
+        else:
+            self.width.to_i32()
+
+    fn virtio_gpu_height() -> i32:
+        if self.height_raw != 0:
+            self.height_raw.to_i32()
+        else:
+            self.height.to_i32()
+
+    fn virtio_gpu_resource_id() -> u32:
+        if self.resource_id_raw != 0:
+            self.resource_id_raw.to_u32()
+        else:
+            self.resource_id
+
+    fn virtio_gpu_fb_virt() -> u64:
+        self.fb_virt
+
+    fn virtio_gpu_fb_size() -> u64:
+        self.fb_size
+
+    fn virtio_gpu_read_fb_argb(pixel_index: u64) -> u32:
+        val offset = pixel_index * 4
+        if self.fb_virt == 0 or offset + 4 > self.fb_size:
+            return 0u32
+        mmio_read32(self.fb_virt + offset)
+
+    me virtio_gpu_write_fb_argb(pixel_index: u64, color: u32):
+        val offset = pixel_index * 4
+        if self.fb_virt == 0 or offset + 4 > self.fb_size:
+            return
+        mmio_write32(self.fb_virt + offset, color)
+
+    me virtio_gpu_flush():
+        self.flush()

@@ -1,0 +1,634 @@
+# dbd protocol core — pure, socket-free, VFS-free logic for the db daemon.
+#
+# Reuses the REAL Simple RESP server engine
+# (std.nogc_sync_mut.redis.server.RedisServer, the same engine
+# src/app/redis_server/main.spl runs hosted): parse_next_request handles the
+# wire framing and RedisServer.dispatch handles command semantics. This
+# module adds ONLY the durability seam RedisServer lacks (it is a pure
+# in-memory store): a write-ahead journal of mutating commands that is
+# replayed through the SAME RedisServer.dispatch() at startup. It never
+# reimplements RESP parsing, SET/GET/DEL semantics, or reply framing.
+#
+# Everything here is pure (no rt_net_* externs, no VFS): the transport
+# (src/os/apps/dbd/dbd.spl) supplies the socket + the VFS byte store, and
+# specs drive these functions directly. That keeps the durable-KV behavior
+# verifiable with `simple run <spec>` without a network or a mounted disk.
+
+use std.nogc_sync_mut.redis.server.{RedisServer, parse_next_request}
+use std.common.crypto.sha256.{
+    Sha256StreamV1, sha256_text, sha256_u8_hex, sha256_u8_hex_zeroizing,
+    sha256_stream_v1_new}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.base_encoding.base64.{base64_encode, base64_decode}
+
+pub val DBD_MAX_JOURNAL_BYTES: i64 = 1024 * 1024
+pub val DBD_MAX_JOURNAL_RECORDS: i64 = 4096
+pub val DBD_MAX_JOURNAL_ARGS: i64 = 16
+pub val DBD_MAX_JOURNAL_LINE_BYTES: i64 = 512
+pub val DBD_MAX_SESSION_BYTES: i64 = 65536
+pub val DBD_MAX_REQUESTS_PER_SESSION: i64 = 64
+pub val DBD_MAX_RESPONSE_BYTES_PER_SESSION: i64 = 65536
+pub val DBD_MAX_PRINCIPAL_BYTES: i64 = 64
+pub val DBD_MIN_CREDENTIAL_BYTES: i64 = 32
+pub val DBD_MAX_CREDENTIAL_BYTES: i64 = 128
+pub val DBD_MAX_AUTH_ATTEMPTS_PER_SESSION: i64 = 4
+val DBD_UNKNOWN_PRINCIPAL_DIGEST: text = sha256_text("dbd-unknown-principal")
+val DBD_UNKNOWN_CREDENTIAL_DIGEST: text = sha256_text("dbd-unknown-credential")
+
+# Owner-admission facts, not user configuration. The mutable TLS-to-AUTH wire
+# owner and canonical boot streaming-digest provisioner are wired. Certificate
+# and private-key authority, typed entropy failure, and durable DBFS commit
+# remain blocked. Keeping these private prevents a socket caller from
+# manufacturing a boolean "verified" claim.
+val DBD_AUTH_FRAMING_OWNER_VERIFIED: bool = true
+val DBD_AUTHENTICATION_OWNER_VERIFIED: bool = true
+val DBD_TLS_OWNER_VERIFIED: bool = false
+val DBD_DBFS_OWNER_VERIFIED: bool = false
+
+# Advertised capabilities are intentionally conservative: features without a
+# verified implementation must remain visibly blocked.
+pub val DBD_CAPABILITY_STATE: text = "protocol=RESP;profile=basic;limits=bounded;journal=ChecksummedBase64V1;filesystem_launch=VerifiedArtifactSecurityGatedV1;close_owner=RetryableQuarantineV1;auth=BootStreamingDigestOwnerV1;auth_provider=ConfiguredTokenV1;auth_framing=DbdMutableAuthRequestOwnerV1;command_framing=DbdAuthenticatedRespIngressV1;tls=Blocked;tls_record_owner=AuthenticatedV1;tls_handshake_authority=BlockedCertificatePrivateKeyEntropyOwner;transactions=Blocked;dbfs_adapter=DiagnosticReadOnly;live_dbfs_durability=Blocked"
+
+pub fn dbd_production_startup_ready() -> bool:
+    """True only after real auth, TLS, and DBFS owners verify admission."""
+    DBD_AUTH_FRAMING_OWNER_VERIFIED and DBD_AUTHENTICATION_OWNER_VERIFIED and
+        DBD_TLS_OWNER_VERIFIED and DBD_DBFS_OWNER_VERIFIED
+
+pub fn dbd_production_startup_blocker() -> text:
+    """Return a non-secret, stable production startup blocker."""
+    if not DBD_TLS_OWNER_VERIFIED:
+        return "tls-owner-unavailable"
+    if not DBD_DBFS_OWNER_VERIFIED:
+        return "dbfs-engine-owner-unavailable"
+    ""
+
+pub fn dbd_dbfs_persistence_ready() -> bool:
+    """True only when dbd can reach a mounted, durable DBFS engine owner."""
+    DBD_DBFS_OWNER_VERIFIED
+
+pub fn dbd_dbfs_persistence_blocker() -> text:
+    if DBD_DBFS_OWNER_VERIFIED:
+        return ""
+    "dbfs-engine-owner-unavailable"
+
+fn _dbd_ascii_fold(code: i64) -> i64:
+    if code >= 97 and code <= 122:
+        return code - 32
+    code
+
+fn _dbd_ascii_match_at(message: text, start: i64, marker: text) -> bool:
+    if start < 0 or start + marker.len() > message.len():
+        return false
+    var i: i64 = 0
+    while i < marker.len():
+        if _dbd_ascii_fold(message.char_code_at(start + i)) != marker.char_code_at(i):
+            return false
+        i = i + 1
+    true
+
+fn _dbd_diagnostic_contains_credential(message: text) -> bool:
+    var i: i64 = 0
+    while i < message.len():
+        if _dbd_ascii_match_at(message, i, "AUTH ") or
+            _dbd_ascii_match_at(message, i, "PASSWORD=") or
+            _dbd_ascii_match_at(message, i, "CREDENTIAL=") or
+            _dbd_ascii_match_at(message, i, "SECRET=") or
+            _dbd_ascii_match_at(message, i, "TOKEN="):
+            return true
+        i = i + 1
+    false
+
+pub fn dbd_redact_diagnostic(message: text) -> text:
+    """Replace a credential-shaped diagnostic without copying its payload."""
+    if _dbd_diagnostic_contains_credential(message):
+        return "[dbd] sensitive diagnostic redacted"
+    message
+
+pub class DbdSessionBudget:
+    """Cumulative, per-connection admission budget for the transport owner."""
+    received_bytes: i64
+    request_count: i64
+    response_bytes: i64
+    closed: bool
+
+    pub static fn new() -> DbdSessionBudget:
+        DbdSessionBudget(received_bytes: 0, request_count: 0,
+                         response_bytes: 0, closed: false)
+
+    pub me admit_receive(byte_count: i64) -> bool:
+        if self.closed or byte_count <= 0 or byte_count > DBD_MAX_SESSION_BYTES:
+            return false
+        if self.received_bytes > DBD_MAX_SESSION_BYTES - byte_count:
+            return false
+        self.received_bytes = self.received_bytes + byte_count
+        true
+
+    pub me admit_request() -> bool:
+        if self.closed or self.request_count >= DBD_MAX_REQUESTS_PER_SESSION:
+            return false
+        self.request_count = self.request_count + 1
+        true
+
+    pub me admit_response(byte_count: i64) -> bool:
+        if self.closed or byte_count < 0 or byte_count > DBD_MAX_RESPONSE_BYTES_PER_SESSION:
+            return false
+        if self.response_bytes > DBD_MAX_RESPONSE_BYTES_PER_SESSION - byte_count:
+            return false
+        self.response_bytes = self.response_bytes + byte_count
+        true
+
+    pub me close():
+        self.closed = true
+
+pub class DbdPersistenceBudget:
+    """Durability admission state retained by the canonical daemon owner."""
+    healthy: bool
+    record_count: i64
+    journal_bytes: i64
+
+    pub static fn new() -> DbdPersistenceBudget:
+        DbdPersistenceBudget(healthy: true, record_count: 0, journal_bytes: 0)
+
+    pub static fn restored(record_count: i64, journal_bytes: i64) -> DbdPersistenceBudget:
+        val valid = record_count >= 0 and record_count <= DBD_MAX_JOURNAL_RECORDS and
+            journal_bytes >= 0 and journal_bytes <= DBD_MAX_JOURNAL_BYTES
+        DbdPersistenceBudget(healthy: valid, record_count: record_count,
+                             journal_bytes: journal_bytes)
+
+    pub fn can_append(line_bytes: i64) -> bool:
+        if not self.healthy or line_bytes <= 0 or
+            self.record_count >= DBD_MAX_JOURNAL_RECORDS:
+            return false
+        line_bytes <= DBD_MAX_JOURNAL_BYTES - self.journal_bytes
+
+    pub me commit_verified(line_bytes: i64) -> bool:
+        if not self.can_append(line_bytes):
+            return false
+        self.record_count = self.record_count + 1
+        self.journal_bytes = self.journal_bytes + line_bytes
+        true
+
+    pub me mark_unhealthy():
+        self.healthy = false
+
+fn _dbd_principal_valid(principal: text) -> bool:
+    if principal.len() <= 0 or principal.len() > DBD_MAX_PRINCIPAL_BYTES:
+        return false
+    var i: i64 = 0
+    while i < principal.len():
+        val code = principal.char_code_at(i)
+        if code < 33 or code > 126:
+            return false
+        i = i + 1
+    true
+
+fn _dbd_principal_bytes_valid(principal: [u8]) -> bool:
+    if principal.len().to_i64() <= 0 or
+        principal.len().to_i64() > DBD_MAX_PRINCIPAL_BYTES:
+        return false
+    for byte in principal:
+        if byte < 33u8 or byte > 126u8:
+            return false
+    true
+
+fn _dbd_digest_equal(left: text, right: text) -> bool:
+    # Both inputs are SHA-256 hex digests.  Iterate the full fixed width and
+    # combine every mismatch before deciding; never early-return on content.
+    var different: i64 = 0
+    var i: i64 = 0
+    while i < 64:
+        different = different |
+            (left.char_code_at(i) ^ right.char_code_at(i))
+        i = i + 1
+    different == 0
+
+pub class DbdCredentialProvider:
+    """Configured verifier material; never retains the credential bytes."""
+    configured: bool
+    principal: text
+    principal_digest: text
+    credential_digest: text
+
+    pub static fn new() -> DbdCredentialProvider:
+        DbdCredentialProvider(configured: false, principal: "",
+            principal_digest: DBD_UNKNOWN_PRINCIPAL_DIGEST,
+            credential_digest: DBD_UNKNOWN_CREDENTIAL_DIGEST)
+
+    pub me configure_bytes(principal: text, credential: [u8]) -> bool:
+        # A failed replacement revokes the previous verifier rather than
+        # silently continuing with stale credentials.
+        self.configured = false
+        self.principal = ""
+        self.principal_digest = DBD_UNKNOWN_PRINCIPAL_DIGEST
+        self.credential_digest = DBD_UNKNOWN_CREDENTIAL_DIGEST
+        if not _dbd_principal_valid(principal) or
+            credential.len().to_i64() < DBD_MIN_CREDENTIAL_BYTES or
+            credential.len().to_i64() > DBD_MAX_CREDENTIAL_BYTES:
+            return false
+        # The expanded SHA-256 schedule and final word projection are derived
+        # from credential bytes. Admit the verifier only if their volatile
+        # wipe/readback succeeds; a digest-only provider must not leave a
+        # compiler-elidable temporary secret workspace behind.
+        val credential_digest = sha256_u8_hex_zeroizing(credential)
+        if not credential_digest.?:
+            return false
+        self.principal = principal
+        self.principal_digest = sha256_text(principal)
+        self.credential_digest = credential_digest.unwrap()
+        self.configured = true
+        true
+
+    me configure_owned_digest(principal: text, credential_digest: text) -> bool:
+        """Install only a digest produced by this module's boot owner."""
+        self.revoke()
+        if not _dbd_principal_valid(principal) or credential_digest.len() != 64:
+            return false
+        self.principal = principal
+        self.principal_digest = sha256_text(principal)
+        self.credential_digest = credential_digest
+        self.configured = true
+        true
+
+    pub me revoke():
+        self.configured = false
+        self.principal = ""
+        self.principal_digest = DBD_UNKNOWN_PRINCIPAL_DIGEST
+        self.credential_digest = DBD_UNKNOWN_CREDENTIAL_DIGEST
+
+pub enum DbdBootCredentialStateV1:
+    Loading
+    Admitted
+    Quarantined
+    Revoked
+
+pub class DbdBootCredentialOwnerV1:
+    """Boot/reload credential owner that never retains raw credential bytes."""
+    state: DbdBootCredentialStateV1
+    principal: text
+    var stream: Sha256StreamV1
+    byte_count: u64
+    provider: DbdCredentialProvider
+    hash_workspace_zeroized: bool
+    last_error: text
+
+    pub static fn new(principal: text) -> DbdBootCredentialOwnerV1:
+        DbdBootCredentialOwnerV1(
+            state: DbdBootCredentialStateV1.Loading,
+            principal: principal,
+            stream: sha256_stream_v1_new(),
+            byte_count: 0u64,
+            provider: DbdCredentialProvider.new(),
+            hash_workspace_zeroized: false,
+            last_error: "")
+
+    me quarantine(reason: text) -> bool:
+        self.provider.revoke()
+        self.hash_workspace_zeroized = self.stream.zeroize()
+        self.state = DbdBootCredentialStateV1.Quarantined
+        self.last_error = reason
+        false
+
+    pub me admit_source(source: [u8]) -> bool:
+        """Hash and wipe the same authoritative mutable source in one step."""
+        if self.state != DbdBootCredentialStateV1.Loading:
+            val _ = secure_zero_u8_slots(source)
+            return self.quarantine("dbd-boot-credential-owner-not-loading")
+        if source.len() < DBD_MIN_CREDENTIAL_BYTES as u64 or
+            source.len() > DBD_MAX_CREDENTIAL_BYTES as u64:
+            val _ = secure_zero_u8_slots(source)
+            return self.quarantine("dbd-boot-credential-boundary-invalid")
+        var index: u64 = 0u64
+        while index < source.len():
+            if not self.stream.update_byte(source[index]):
+                val _ = secure_zero_u8_slots(source)
+                return self.quarantine("dbd-boot-credential-hash-rejected")
+            index = index + 1u64
+        self.byte_count = source.len()
+        val report = secure_zero_u8_slots(source)
+        if not report.verified() or report.slot_count != self.byte_count:
+            return self.quarantine("dbd-boot-credential-source-wipe-unverified")
+        val digest = self.stream.finish_hex()
+        if digest == nil:
+            return self.quarantine("dbd-boot-credential-hash-failed")
+        self.hash_workspace_zeroized = self.stream.zeroize()
+        if not self.hash_workspace_zeroized:
+            return self.quarantine("dbd-boot-credential-workspace-wipe-unverified")
+        if not self.provider.configure_owned_digest(self.principal, digest.unwrap()):
+            return self.quarantine("dbd-boot-credential-provider-rejected")
+        self.state = DbdBootCredentialStateV1.Admitted
+        self.last_error = ""
+        true
+
+    pub me begin_reload(principal: text) -> bool:
+        if self.state != DbdBootCredentialStateV1.Admitted:
+            return false
+        self.provider.revoke()
+        self.stream.reset()
+        self.state = DbdBootCredentialStateV1.Loading
+        self.principal = principal
+        self.byte_count = 0u64
+        self.hash_workspace_zeroized = false
+        self.last_error = ""
+        true
+
+    pub me revoke():
+        self.provider.revoke()
+        self.hash_workspace_zeroized = self.stream.zeroize()
+        self.principal = ""
+        self.byte_count = 0u64
+        self.state = DbdBootCredentialStateV1.Revoked
+        self.last_error = "dbd-boot-credential-revoked"
+
+pub class DbdAuthSession:
+    """One connection's bounded authentication attempts and admitted identity."""
+    session_id: i64
+    attempts: i64
+    authenticated: bool
+    identity: text
+    identity_generation: i64
+    closed: bool
+
+    pub static fn new(session_id: i64) -> DbdAuthSession:
+        DbdAuthSession(session_id: session_id, attempts: 0,
+            authenticated: false, identity: "", identity_generation: 0,
+            closed: session_id <= 0)
+
+    me begin_attempt() -> bool:
+        if self.closed or self.authenticated or
+            self.attempts >= DBD_MAX_AUTH_ATTEMPTS_PER_SESSION:
+            return false
+        self.attempts = self.attempts + 1
+        true
+
+    me reject_attempt() -> bool:
+        if self.attempts >= DBD_MAX_AUTH_ATTEMPTS_PER_SESSION:
+            self.closed = true
+        false
+
+    me commit_digest_authentication(
+        provider: DbdCredentialProvider,
+        principal_valid: bool,
+        supplied_principal_digest: text,
+        supplied_credential_digest: text
+    ) -> bool:
+        val principal_matches = _dbd_digest_equal(
+            provider.principal_digest, supplied_principal_digest)
+        val credential_matches = _dbd_digest_equal(
+            provider.credential_digest, supplied_credential_digest)
+        if provider.configured and principal_valid and
+            principal_matches and credential_matches:
+            self.authenticated = true
+            self.identity = provider.principal
+            self.identity_generation = self.identity_generation + 1
+            return true
+        self.reject_attempt()
+
+    pub me authenticate(
+        provider: DbdCredentialProvider,
+        principal: text,
+        candidate: [u8]
+    ) -> bool:
+        if not self.begin_attempt():
+            return false
+        if candidate.len().to_i64() < DBD_MIN_CREDENTIAL_BYTES or
+            candidate.len().to_i64() > DBD_MAX_CREDENTIAL_BYTES:
+            return self.reject_attempt()
+        val principal_valid = _dbd_principal_valid(principal)
+        val supplied_principal_digest = if principal_valid:
+            sha256_text(principal)
+        else:
+            DBD_UNKNOWN_PRINCIPAL_DIGEST
+        val supplied_credential_digest = sha256_u8_hex_zeroizing(candidate)
+        if not supplied_credential_digest.?:
+            return self.reject_attempt()
+        self.commit_digest_authentication(
+            provider, principal_valid, supplied_principal_digest,
+            supplied_credential_digest.unwrap())
+
+    pub me authenticate_bytes(
+        provider: DbdCredentialProvider,
+        principal: [u8],
+        candidate: [u8]
+    ) -> bool:
+        """Authenticate mutable wire fields without creating secret text."""
+        if not self.begin_attempt():
+            return false
+        if candidate.len().to_i64() < DBD_MIN_CREDENTIAL_BYTES or
+            candidate.len().to_i64() > DBD_MAX_CREDENTIAL_BYTES:
+            return self.reject_attempt()
+        val principal_valid = _dbd_principal_bytes_valid(principal)
+        val supplied_principal_digest = if principal_valid:
+            sha256_u8_hex(principal)
+        else:
+            DBD_UNKNOWN_PRINCIPAL_DIGEST
+        val supplied_credential_digest = sha256_u8_hex_zeroizing(candidate)
+        if not supplied_credential_digest.?:
+            return self.reject_attempt()
+        self.commit_digest_authentication(
+            provider, principal_valid, supplied_principal_digest,
+            supplied_credential_digest.unwrap())
+
+    pub fn can_dispatch() -> bool:
+        self.authenticated and not self.closed and self.identity != "" and
+            self.identity_generation > 0
+
+    pub me close():
+        self.authenticated = false
+        self.identity = ""
+        self.closed = true
+
+pub fn dbd_command_is_mutating(cmd: text) -> bool:
+    """A command mutates durable state (must be journaled) iff it is SET/DEL."""
+    val u = cmd.upper()
+    u == "SET" or u == "DEL"
+
+fn dbd_command_has_durable_journal_semantics(cmd: text) -> bool:
+    """Only SET and DEL have canonical durable journal replay semantics."""
+    val u = cmd.upper()
+    u == "SET" or u == "DEL"
+
+fn dbd_command_terminates_session(args: [text]) -> bool:
+    """QUIT terminates the authenticated session after sending its reply."""
+    args.len() > 0 and args[0].upper() == "QUIT"
+
+val DBD_MAX_TRANSACTION_COMMANDS_V1: i64 = 64
+
+enum DbdTransactionQueueStatusV1:
+    Queued
+    LimitExceeded
+    DurabilityUnsupported
+    InvalidControl
+    NotActive
+
+class DbdTransactionOwnerV1:
+    active: bool
+    failed: bool
+    commands: [[text]]
+
+    static fn new() -> DbdTransactionOwnerV1:
+        DbdTransactionOwnerV1(active: false, failed: false, commands: [])
+
+    me clear():
+        self.active = false
+        self.failed = false
+        self.commands = []
+
+    me begin(args: [text]) -> bool:
+        if self.active or args.len() != 1 or args[0].upper() != "MULTI":
+            return false
+        self.active = true
+        self.failed = false
+        self.commands = []
+        true
+
+    me discard() -> bool:
+        if not self.active:
+            return false
+        self.clear()
+        true
+
+    fn is_active() -> bool:
+        self.active
+
+    fn is_failed() -> bool:
+        self.failed
+
+    me queue(args: [text]) -> DbdTransactionQueueStatusV1:
+        if not self.active:
+            return DbdTransactionQueueStatusV1.NotActive
+        if args.len() == 0:
+            self.failed = true
+            return DbdTransactionQueueStatusV1.InvalidControl
+        val cmd = args[0].upper()
+        if cmd == "MULTI" or cmd == "EXEC" or cmd == "DISCARD" or cmd == "AUTH" or cmd == "QUIT":
+            self.failed = true
+            return DbdTransactionQueueStatusV1.InvalidControl
+        if dbd_command_is_mutating(cmd) and not dbd_command_has_durable_journal_semantics(cmd):
+            self.failed = true
+            return DbdTransactionQueueStatusV1.DurabilityUnsupported
+        if self.commands.len().to_i64() >= DBD_MAX_TRANSACTION_COMMANDS_V1:
+            self.failed = true
+            return DbdTransactionQueueStatusV1.LimitExceeded
+        self.commands.push(args)
+        DbdTransactionQueueStatusV1.Queued
+
+    me take_for_exec() -> [[text]]:
+        val taken = self.commands
+        self.clear()
+        taken
+
+fn _dbd_journal_scalar_safe(value: text) -> bool:
+    if value.len() > DBD_MAX_JOURNAL_LINE_BYTES:
+        return false
+    true
+
+pub fn dbd_journal_args_valid(args: [text]) -> bool:
+    if args.len() == 0 or args.len().to_i64() > DBD_MAX_JOURNAL_ARGS:
+        return false
+    for arg in args:
+        if not _dbd_journal_scalar_safe(arg):
+            return false
+    val cmd = args[0].upper()
+    if cmd == "SET":
+        args.len() == 3 and args[1].len() > 0
+    elif cmd == "DEL":
+        args.len() == 2 and args[1].len() > 0
+    else:
+        false
+
+pub fn dbd_encode_journal_line(args: [text]) -> text:
+    """Encode one mutating command as a single journal line: SPACE-joined args.
+
+    Returns "" (caller rejects) if any arg contains a space or newline, so the
+    line-oriented journal round-trips unambiguously through split(" ")/split("\\n").
+    """
+    if not dbd_journal_args_valid(args):
+        return ""
+    var body = ""
+    for arg in args:
+        body = body + " B" + base64_encode(arg)
+        # Reserve the fixed ``J1 `` prefix, 64-byte SHA-256, and separator.
+        if body.len() + 68 > DBD_MAX_JOURNAL_LINE_BYTES:
+            return ""
+    "J1 " + sha256_text(body) + body
+
+fn _dbd_decode_j1_journal_line(line: text) -> [text]:
+    var rejected: [text] = []
+    val fields = line.split(" ")
+    if fields.len() < 4 or fields[0] != "J1" or fields[1].len() != 64:
+        return rejected
+    var body = ""
+    var args: [text] = []
+    var i: u64 = 2
+    while i < fields.len():
+        val field = fields[i]
+        if not field.starts_with("B"):
+            return rejected
+        val encoded = field.substring(1, field.len())
+        val decoded = base64_decode(encoded)
+        # Require the one canonical representation; permissive or malformed
+        # base64 must never be normalized into a different durable command.
+        if base64_encode(decoded) != encoded:
+            return rejected
+        body = body + " " + field
+        args.push(decoded)
+        i = i + 1
+    if sha256_text(body) != fields[1] or not dbd_journal_args_valid(args):
+        return rejected
+    args
+
+pub fn dbd_decode_journal_line(line: text) -> [text]:
+    """Decode one journal line back into command args (whitespace split)."""
+    var args: [text] = []
+    if line.len() == 0 or line.len() > DBD_MAX_JOURNAL_LINE_BYTES:
+        return args
+    for tok in line.split(" "):
+        if tok.len() > 0:
+            args.push(tok)
+    args
+
+pub class DbdEngine:
+    """The real RESP store (RedisServer) plus journal replay.
+
+    dispatch() delegates verbatim to RedisServer.dispatch(); replay_journal()
+    re-dispatches each journaled command through that same method — so
+    reconstruction after a reboot uses the real engine, never a shadow copy
+    of its semantics.
+    """
+    engine: RedisServer
+
+    static fn new() -> DbdEngine:
+        DbdEngine(engine: RedisServer.create())
+
+    me dispatch(args: [text]) -> text:
+        self.engine.dispatch(args)
+
+    me replay_journal(log_text: text) -> i64:
+        """Replay a durable journal (newline-separated encoded commands) through
+        the real engine. Returns the number of commands replayed."""
+        if log_text.len() > DBD_MAX_JOURNAL_BYTES:
+            return -1
+        if log_text.len() > 0 and not log_text.ends_with("\n"):
+            return -1
+        # Validate the complete bounded journal before applying any mutation.
+        # A corrupt later record must not leave a partially reconstructed DB.
+        var commands: [[text]] = []
+        for line in log_text.split("\n"):
+            if line.len() > 0:
+                if commands.len() >= DBD_MAX_JOURNAL_RECORDS:
+                    return -1
+                val args = dbd_decode_journal_line(line)
+                if not dbd_journal_args_valid(args):
+                    return -1
+                commands.push(args)
+        for args in commands:
+            self.engine.dispatch(args)
+        commands.len().to_i64()
+
+pub fn dbd_parse_next_authenticated_command(
+    buffer: text
+) -> ([text], text, bool):
+    """Expose the canonical RESP parser only after transport authentication."""
+    match parse_next_request(buffer):
+        case Some(request): (request.args, request.rest, true)
+        case None: ([], buffer, false)

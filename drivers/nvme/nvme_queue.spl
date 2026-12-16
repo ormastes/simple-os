@@ -1,0 +1,209 @@
+# NVMe Queue Pair -- Submission/Completion Queue Management
+#
+# MDSOC: feature dimension, drivers layer
+# Manages paired submission and completion queues for NVMe communication.
+#
+# NVMe uses ring buffers with doorbell registers for producer/consumer sync:
+#   - Host writes SQEs to submission queue, rings SQ tail doorbell
+#   - Controller reads SQEs, posts CQEs to completion queue
+#   - Host reads CQEs, rings CQ head doorbell
+#   - Phase bit in CQE toggles on each wrap to distinguish new entries
+
+use os.kernel.boot.mmio.{mmio_read32, mmio_write32, mmio_write64}
+use os.kernel.log.klog_api.{log_init, log_info, log_warn, log_error, log_raw, log_raw_println}
+use std.io.dma.{dma_raw_sync_for_cpu, dma_raw_sync_for_device}
+
+# ============================================================================
+# NVMe Queue Pair
+# ============================================================================
+
+struct NvmeQueuePair:
+    """Paired submission/completion queue for NVMe commands.
+
+    Each queue pair has its own doorbell registers for SQ tail and CQ head.
+    The phase bit in CQE status word toggles on each wrap of the CQ.
+    """
+    sq_phys: u64        # Submission queue physical address (for DMA)
+    sq_virt: u64        # Submission queue virtual address (for CPU access)
+    cq_phys: u64        # Completion queue physical address
+    cq_virt: u64        # Completion queue virtual address
+    depth: u16          # Number of entries in each queue
+    sq_tail: u16        # Next SQ slot to write (producer index)
+    cq_head: u16        # Next CQ slot to read (consumer index)
+    phase: u8           # Expected phase tag (0 or 1, toggles on CQ wrap)
+    qid: u16            # Queue pair ID (0 = admin, 1+ = I/O)
+    sq_doorbell: u64    # Virtual address of SQ tail doorbell register
+    cq_doorbell: u64    # Virtual address of CQ head doorbell register
+    next_cmd_id: u16    # Next command ID to assign
+    sq_dma_handle: i64  # Allocator handle for non-coherent cache maintenance
+    cq_dma_handle: i64
+
+impl NvmeQueuePair:
+    static fn new(qid: u16, depth: u16) -> NvmeQueuePair:
+        """Create an uninitialized queue pair. Addresses must be set before use."""
+        NvmeQueuePair(
+            sq_phys: 0,
+            sq_virt: 0,
+            cq_phys: 0,
+            cq_virt: 0,
+            depth: depth,
+            sq_tail: 0,
+            cq_head: 0,
+            phase: 1,
+            qid: qid,
+            sq_doorbell: 0,
+            cq_doorbell: 0,
+            next_cmd_id: 0,
+            sq_dma_handle: -1,
+            cq_dma_handle: -1
+        )
+
+    me submit_command(opcode: u8, nsid: u32, prp1: u64, prp2: u64, cdw10: u32, cdw11: u32, cdw12: u32) -> u16:
+        """Submit a command to the submission queue. Returns assigned command ID.
+
+        Builds a 64-byte SQE at the current tail position:
+          DW0: opcode[7:0] | flags[15:8] | command_id[31:16]
+          DW1: NSID
+          DW2-3: reserved
+          DW4-5: metadata pointer (unused)
+          DW6-7: PRP1 (data pointer 1)
+          DW8-9: PRP2 (data pointer 2 / PRP list)
+          DW10-15: command-specific dwords
+        """
+        if self.sq_virt == 0 or self.cq_virt == 0:
+            log_info("[nvme] submit blocked: queue {self.qid} not initialized")
+            return 0xFFFF
+        if self.sq_doorbell == 0 or self.cq_doorbell == 0:
+            log_info("[nvme] submit blocked: queue {self.qid} doorbells unset")
+            return 0xFFFF
+        if self.depth == 0 or self.sq_tail >= self.depth:
+            log_info("[nvme] submit blocked: queue {self.qid} tail={self.sq_tail} depth={self.depth}")
+            return 0xFFFF
+
+        val cmd_id = self.next_cmd_id
+        val tail_u64 = self.sq_tail.to_u64()
+        val entry_addr = self.sq_virt + tail_u64 * 64
+        val sq_limit = self.sq_virt + self.depth.to_u64() * 64
+        if entry_addr + 64 > sq_limit:
+            log_info("[nvme] submit blocked: SQ entry out of range qid={self.qid} entry=0x{entry_addr}")
+            return 0xFFFF
+
+        # DW0: opcode (byte 0), flags=0 (byte 1), command_id (bytes 2-3)
+        val dw0 = opcode.to_u32() | (cmd_id.to_u32() << 16)
+        mmio_write32(entry_addr, dw0)
+        # DW1: Namespace ID
+        mmio_write32(entry_addr + 4, nsid)
+        # DW2-3: reserved
+        mmio_write32(entry_addr + 8, 0)
+        mmio_write32(entry_addr + 12, 0)
+        # DW4-5: metadata pointer (not used)
+        mmio_write64(entry_addr + 16, 0)
+        # DW6-7: PRP1
+        mmio_write64(entry_addr + 24, prp1)
+        # DW8-9: PRP2
+        mmio_write64(entry_addr + 32, prp2)
+        # DW10-15: command-specific
+        mmio_write32(entry_addr + 40, cdw10)
+        mmio_write32(entry_addr + 44, cdw11)
+        mmio_write32(entry_addr + 48, cdw12)
+        mmio_write32(entry_addr + 52, 0)
+        mmio_write32(entry_addr + 56, 0)
+        mmio_write32(entry_addr + 60, 0)
+
+        if self.sq_dma_handle >= 0:
+            dma_raw_sync_for_device(self.sq_dma_handle, 0)
+
+        # Advance tail (wraps at depth)
+        self.sq_tail = (self.sq_tail + 1) % self.depth
+        # Ring SQ tail doorbell
+        mmio_write32(self.sq_doorbell, self.sq_tail.to_u32())
+
+        self.next_cmd_id = self.next_cmd_id + 1
+        cmd_id
+
+    me poll_completion() -> bool:
+        """Poll for one completion entry. Returns true if a new CQE was consumed.
+
+        Checks the phase bit in the CQE status word (DW3, bit 16).
+        The controller sets the phase bit to match the expected phase.
+        On each full wrap of the CQ, the expected phase toggles.
+        """
+        if self.cq_virt == 0 or self.cq_doorbell == 0 or self.depth == 0:
+            return false
+        if self.cq_head >= self.depth:
+            log_info("[nvme] bad cq_head qid={self.qid} head={self.cq_head} depth={self.depth}")
+            return false
+        val head_u64 = self.cq_head.to_u64()
+        val entry_addr = self.cq_virt + head_u64 * 16
+        if self.cq_dma_handle >= 0:
+            dma_raw_sync_for_cpu(self.cq_dma_handle, 1)
+        # DW3 of CQE: bits[31:17] = status, bit[16] = phase, bits[15:0] = command_id
+        val dw3 = mmio_read32(entry_addr + 12)
+        val phase_bit = (dw3 >> 16) & 1
+        val phase_u32 = self.phase.to_u32()
+        if phase_bit != phase_u32:
+            return false
+
+        # New completion found -- advance head
+        self.cq_head = (self.cq_head + 1) % self.depth
+        if self.cq_head == 0:
+            # Wrapped around -- toggle expected phase
+            if self.phase == 0:
+                self.phase = 1
+            else:
+                self.phase = 0
+
+        # Ring CQ head doorbell to tell controller we consumed this entry
+        mmio_write32(self.cq_doorbell, self.cq_head.to_u32())
+        true
+
+    me get_completion_status() -> u32:
+        """Read the status field from the most recently consumed CQE.
+
+        Must be called after poll_completion() returns true.
+        Returns the full DW3 (status + phase + command_id).
+        """
+        # The CQE we just consumed is at (cq_head - 1), handle wrap
+        var prev_head = self.cq_head
+        if prev_head == 0:
+            prev_head = self.depth
+        prev_head = prev_head - 1
+        val prev_u64 = prev_head.to_u64()
+        val entry_addr = self.cq_virt + prev_u64 * 16
+        mmio_read32(entry_addr + 12)
+
+    me wait_completion(timeout_polls: u32) -> bool:
+        """Spin-poll for a completion entry within timeout.
+
+        Returns true if a completion arrived, false on timeout.
+        """
+        var i: u32 = 0
+        while i < timeout_polls:
+            if self.poll_completion():
+                return true
+            i = i + 1
+        false
+
+    me wait_completion_for_command(cmd_id: u16, timeout_polls: u32) -> bool:
+        """Spin-poll until the completion for cmd_id is consumed."""
+        var i: u32 = 0
+        while i < timeout_polls:
+            if self.poll_completion():
+                val status_dw3 = self.get_completion_status()
+                if (status_dw3 & 0xFFFFu32).to_u16() == cmd_id:
+                    return true
+            i = i + 1
+        false
+
+    me wait_completions(count: u32, timeout_polls: u32) -> Result<u32, text>:
+        """Drain count completions and return the first non-zero NVMe status."""
+        var completed: u32 = 0u32
+        while completed < count:
+            if not self.wait_completion(timeout_polls):
+                return Result.Err("nvme-completion-timeout")
+            val status_dw3 = self.get_completion_status()
+            val status_code = (status_dw3 >> 17) & 0x7FFu32
+            if status_code != 0u32:
+                return Result.Ok(status_code)
+            completed = completed + 1u32
+        Result.Ok(0u32)

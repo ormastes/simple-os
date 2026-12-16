@@ -26,6 +26,7 @@ MEMORY {
 SECTIONS {
     /* Code section — entry point must be first */
     .text : ALIGN(4K) {
+        _kernel_start = .;
         KEEP(*(.text.entry))        /* Boot entry point (_start) */
         . = ALIGN(32);              /* VBAR requires 32-byte alignment */
         *(.text.vectors)            /* Exception vector table */
@@ -35,6 +36,13 @@ SECTIONS {
     /* Read-only data */
     .rodata : ALIGN(4K) {
         *(.rodata*)
+    } > RAM
+
+    .simple_sandbox : ALIGN(4K) {
+        __simple_sandbox_start = .;
+        KEEP(*(.simple.sandbox*))
+        KEEP(*(.simple.mpu*))
+        __simple_sandbox_end = .;
     } > RAM
 
     /* Initialized read-write data */

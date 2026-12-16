@@ -1,0 +1,273 @@
+# Thread Shim -- Baremetal Thread Stubs for Single-Core Inline Mode
+#
+# MDSOC: feature dimension, concurrency layer
+# Status: B5 stub -- satisfies spl_thread_* extern linkage so the stdlib
+#         thread_sffi and http_server modules compile against SimpleOS.
+#         All thread operations are no-ops or return single-core defaults.
+#
+# Architecture:
+#   - spl_thread_create returns -1 (thread creation unsupported).
+#     The HTTP server bypasses HttpServer.start() and runs Worker.run()
+#     inline on the boot core.
+#   - spl_thread_join/detach return true (no-op success).
+#   - spl_thread_cpu_count returns 1 (single-core baremetal).
+#   - spl_thread_sleep busy-waits using the fake timer.
+#   - spl_thread_yield is a no-op.
+#   - Mutexes use one bounded boot-created runtime atomic word per handle and
+#     a single compare-and-swap against that state word.  The CAS is the
+#     runtime freestanding atomic ABI (compiled C, real hardware lock-free
+#     cmpxchg/lr-sc), never a @naked inline-asm thunk. The original @naked
+#     lowering defect was fixed separately; this provider deliberately avoids
+#     that dependency (bug naked_asm_lowering_miscompiles_simpleos_mutex_2026-09-01).
+#     Handles are
+#     scalar runtime atomic handles, so copied MutexHandle values still
+#     contend on the same canonical word.
+#   - Condition variables retain single-threaded immediate-return semantics.
+
+use os.kernel.log.klog_api.{log_raw_println}
+
+# ============================================================================
+# Thread Management Stubs
+# ============================================================================
+
+@export(C)
+fn spl_thread_create(entry_point: i64, arg: i64) -> i64:
+    """Spawn a new OS thread.
+
+    Baremetal stub: thread creation is not supported on single-core.
+    Returns -1 to signal failure. Callers should fall back to
+    inline execution.
+    """
+    log_raw_println("[thread_shim] spl_thread_create called -- returning -1 (single-core)")
+    return -1
+
+@export(C)
+fn spl_thread_join(handle: i64) -> bool:
+    """Wait for a thread to complete.
+
+    Baremetal stub: no threads to join. Always returns true.
+    """
+    true
+
+@export(C)
+fn spl_thread_detach(handle: i64) -> bool:
+    """Detach a thread.
+
+    Baremetal stub: no threads to detach. Always returns true.
+    """
+    true
+
+@export(C)
+fn spl_thread_current_id() -> i64:
+    """Get current thread ID.
+
+    Baremetal stub: always returns 0 (boot core).
+    """
+    0
+
+extern fn rt_time_now_ms() -> i64
+
+@export(C)
+fn spl_thread_sleep(millis: i64):
+    """Sleep the current thread for millis milliseconds.
+
+    Baremetal stub: busy-wait loop against the platform clock exported by
+    tls_shim. RISC-V uses the hardware timer; non-RISC-V baremetal still uses
+    the shim fake monotonic clock. On real hardware this would use a timer
+    interrupt or WFI.
+    """
+    if millis <= 0:
+        return
+
+    val start = rt_time_now_ms()
+    while (rt_time_now_ms() - start) < millis:
+        pass_dn
+
+@export(C)
+fn spl_thread_yield():
+    """Yield CPU to other threads.
+
+    Baremetal stub: no-op on single-core. On RISC-V this could
+    issue a WFI or pause hint, but there are no other threads
+    to yield to.
+    """
+    pass_dn
+
+@export(C)
+fn spl_thread_cpu_count() -> i64:
+    """Get number of available CPU cores.
+
+    Baremetal stub: returns 1 (single-core).
+    """
+    1
+
+# ============================================================================
+# Bare-metal Mutex Owner (CAS-based, no @naked)
+# ============================================================================
+
+val SIMPLEOS_MUTEX_CAPACITY: i64 = 256
+val SIMPLEOS_MUTEX_UNLOCKED: i64 = 0
+val SIMPLEOS_MUTEX_DESTROYED: i64 = 0xFFFFFFFF
+val SIMPLEOS_MUTEX_SPIN_LIMIT: i64 = 65536
+
+# Creation is a control-plane operation, allowed only during serialized boot,
+# before secondary cores or interrupts can enter code using this shim.  Words
+# are runtime atomic handles and are never freed: published scalar handles may
+# have been copied, so recycling a word would create an ABA lock.
+var g_mutex_words_issued: i64 = 0
+
+@unsafe(reason: "raw owned atomic-int handle allocation; zero and cross-kind handles are not typed", capabilities: [ffi])
+extern fn rt_atomic_int_new(initial: i64) -> i64
+@unsafe(reason: "raw atomic-int compare-exchange; invalid or stale handles fabricate false", capabilities: [ffi])
+extern fn rt_atomic_int_compare_exchange(handle: i64, current: i64, new_value: i64) -> bool
+
+# One compare/exchange boundary is kept here because ordinary Simple loads and
+# stores cannot establish cross-core exclusion.  The runtime freestanding
+# atomic ABI implements it as a true hardware compare-and-swap (lock cmpxchg
+# on x86_64, ldaxr/stlxr on arm64, lr.w.aq/sc.w.rl on riscv) compiled from C,
+# so it does not depend on the historical @naked lowering defect, which is
+# now fixed separately.  It returns true only for the transition
+# expected -> desired.  Acquisition is an atomic RMW; unlock/destroy
+# publication is a single release CAS.
+fn _mutex_cas(handle: i64, expected: i64, desired: i64) -> bool:
+    if handle <= 0:
+        return false
+    rt_atomic_int_compare_exchange(handle, expected, desired)
+
+# Lock words retain owner_id + 1.  Zero remains unlocked and all-ones remains
+# destroyed, so a caller that did not acquire the mutex cannot release it.
+# The owner identity is the shim thread identity: cores are not enumerable
+# without @naked cpuid/mpidr assembly, and bring-up is single-core and
+# serialized, so the boot context is always owner word 1.  An upgrade that
+# needs per-core ownership must land with the scheduler-backed blocking lock
+# (see the bug doc's SMP section), not by restoring @naked here.
+fn _mutex_owner_word() -> i64:
+    val owner_id = spl_thread_current_id()
+    if owner_id < 0 or owner_id >= SIMPLEOS_MUTEX_DESTROYED - 1:
+        return 0
+    owner_id + 1
+
+@export(C)
+fn spl_mutex_create() -> i64:
+    """Create a mutex.
+
+    Allocate one word from the bounded boot-lifetime runtime atomic handle
+    space.  This operation is deliberately not a concurrent allocator;
+    callers must create locks during serialized boot.  Exhaustion fails
+    closed with handle zero.
+    """
+    if g_mutex_words_issued >= SIMPLEOS_MUTEX_CAPACITY:
+        return 0
+    val handle = rt_atomic_int_new(SIMPLEOS_MUTEX_UNLOCKED)
+    if handle <= 0:
+        return 0
+    g_mutex_words_issued = g_mutex_words_issued + 1
+    handle
+
+@export(C)
+fn spl_mutex_lock(handle: i64) -> bool:
+    """Lock a mutex (blocking).
+
+    Spin for a fixed budget.  Interrupt handlers must use try_lock: blocking
+    while the interrupted context owns the same mutex cannot make progress.
+    """
+    val owner = _mutex_owner_word()
+    if owner == 0:
+        return false
+    var spins: i64 = 0
+    while spins < SIMPLEOS_MUTEX_SPIN_LIMIT:
+        if _mutex_cas(handle, SIMPLEOS_MUTEX_UNLOCKED, owner):
+            return true
+        spins = spins + 1
+    false
+
+@export(C)
+fn spl_mutex_try_lock(handle: i64) -> bool:
+    """Try to lock a mutex (non-blocking).
+
+    Performs exactly one acquire CAS and reports contention, invalid handles,
+    and destroyed handles as false.
+    """
+    val owner = _mutex_owner_word()
+    if owner == 0:
+        return false
+    _mutex_cas(handle, SIMPLEOS_MUTEX_UNLOCKED, owner)
+
+@export(C)
+fn spl_mutex_unlock(handle: i64) -> bool:
+    """Unlock a mutex.
+
+    Fail-stop on unlocked/destroyed/invalid handles: only the exact locked to
+    unlocked transition succeeds.  This catches double-unlock and stale-copy
+    misuse instead of silently publishing success.
+    """
+    val owner = _mutex_owner_word()
+    if owner == 0:
+        return false
+    _mutex_cas(handle, owner, SIMPLEOS_MUTEX_UNLOCKED)
+
+@export(C)
+fn spl_mutex_destroy(handle: i64):
+    """Destroy a mutex.
+
+    Mark an unlocked word terminal.  Locked and already-destroyed handles are
+    left unchanged.  Words are intentionally never recycled.
+    """
+    _ = _mutex_cas(handle, SIMPLEOS_MUTEX_UNLOCKED, SIMPLEOS_MUTEX_DESTROYED)
+
+# ============================================================================
+# Condition Variable Stubs (single-threaded: immediate return)
+# ============================================================================
+
+var g_next_condvar_handle: i64 = 1
+
+@export(C)
+fn spl_condvar_create() -> i64:
+    """Create a condition variable.
+
+    Baremetal stub: allocates a handle number.
+    """
+    val handle = g_next_condvar_handle
+    g_next_condvar_handle = g_next_condvar_handle + 1
+    handle
+
+@export(C)
+fn spl_condvar_wait(cv_handle: i64, mutex_handle: i64) -> bool:
+    """Wait on a condition variable.
+
+    Baremetal stub: returns immediately (single-threaded, no other
+    thread to signal).
+    """
+    true
+
+@export(C)
+fn spl_condvar_wait_timeout(cv_handle: i64, mutex_handle: i64, timeout_ms: i64) -> bool:
+    """Wait on a condition variable with timeout.
+
+    Baremetal stub: returns immediately (timeout).
+    """
+    false
+
+@export(C)
+fn spl_condvar_signal(handle: i64) -> bool:
+    """Signal one waiting thread.
+
+    Baremetal stub: no-op (no waiters).
+    """
+    true
+
+@export(C)
+fn spl_condvar_broadcast(handle: i64) -> bool:
+    """Signal all waiting threads.
+
+    Baremetal stub: no-op (no waiters).
+    """
+    true
+
+@export(C)
+fn spl_condvar_destroy(handle: i64):
+    """Destroy a condition variable.
+
+    Baremetal stub: no-op.
+    """
+    pass_dn

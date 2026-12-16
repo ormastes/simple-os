@@ -1,0 +1,219 @@
+# BlockDevice trait implementation for VirtioBlkDriver (read/write sector dispatch).
+use os.drivers.virtio.virtio_blk.*
+use os.drivers.virtio._VirtioBlk.driver_class.*
+# VirtIO Block Device Driver
+#
+# MDSOC: feature dimension, drivers layer
+# Implements BlockDevice trait for VirtIO block devices in QEMU.
+#
+# VirtIO-blk uses a single virtqueue for read/write requests.
+# Each request: header (type, sector) → data buffer → status byte.
+
+use os.drivers.virtio.virtio_common.{Virtqueue}
+use os.kernel.boot.mmio.{mmio_read8, mmio_read16, mmio_read32, mmio_write8, mmio_write16, mmio_write32, mmio_read64}
+use os.services.block_device.{BlockDevice}
+use std.fs_driver.block_device.{BlockDeviceDurabilityPortV1}
+use std.io.dma.{SharedDmaBuffer, dma_shared_sync_cpu_to_device, dma_shared_sync_device_to_cpu}
+use os.kernel.log.klog_api.{log_init, log_info, log_warn, log_error, log_raw, log_raw_println}
+
+# VirtIO MMIO probe constants for QEMU virt ARM acceptance lanes.
+impl BlockDevice for VirtioBlkDriver:
+    me read_sector(lba: u64) -> Result<[u8], text>:
+        self.read_sector_owned_bytes(lba)
+
+    me write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        """Write a single sector to device."""
+        if not self.initialized:
+            return Result.Err("device not initialized")
+        if lba >= self.capacity_sectors:
+            return Result.Err("write beyond disk capacity")
+        if data.len() != self.sector_size.to_i32():
+            return Result.Err("virtio-blk write requires exactly one sector")
+        val admission = _virtio_blk_request_begin()
+        if admission.is_err():
+            return Err(admission.unwrap_err())
+        val next_write_epoch = virtio_blk_next_write_epoch(g_virtio_blk_completed_write_epoch)
+        if next_write_epoch.is_err():
+            _virtio_blk_request_completed()
+            return Err(next_write_epoch.unwrap_err())
+        val data_len = self.sector_size.to_u64()
+        val dma_total = 16 + data_len + 1
+        val dma_result = _virtio_blk_alloc_dma(dma_total)
+        if dma_result.is_err():
+            _virtio_blk_request_completed()
+            return Result.Err("virtio-blk write DMA allocation failed")
+        val dma = dma_result.unwrap()
+        val header_addr = dma.virt_addr
+        val data_addr = header_addr + 16
+        val status_addr = data_addr + data_len
+
+        # Build 3-descriptor chain: header → data (driver-readable) → status
+        val desc0 = _virtq_alloc_desc()
+        val desc1 = _virtq_alloc_desc()
+        val desc2 = _virtq_alloc_desc()
+        if desc0 < 0 or desc1 < 0 or desc2 < 0:
+            _virtq_release_partial(desc0, desc1, desc2)
+            val _ = _virtio_blk_free_dma(dma.virt_addr, dma_total)
+            _virtio_blk_request_completed()
+            return Result.Err("no free descriptors")
+
+        # Header: VIRTIO_BLK_T_OUT (write)
+        mmio_write32(header_addr, 1)
+        mmio_write32(header_addr + 4, 0)
+        val w_lba_low = lba & 0xFFFFFFFF
+        val w_lba_low_u32 = w_lba_low.to_u32()
+        mmio_write32(header_addr + 8, w_lba_low_u32)
+        val w_lba_high = lba >> 32
+        val w_lba_high_u32 = w_lba_high.to_u32()
+        mmio_write32(header_addr + 12, w_lba_high_u32)
+
+        val d0_addr = _virtq_desc_addr(desc0.to_u32())
+        val w_ha_low = header_addr & 0xFFFFFFFF
+        val w_ha_low_u32 = w_ha_low.to_u32()
+        mmio_write32(d0_addr, w_ha_low_u32)
+        val w_ha_high = header_addr >> 32
+        val w_ha_high_u32 = w_ha_high.to_u32()
+        mmio_write32(d0_addr + 4, w_ha_high_u32)
+        mmio_write32(d0_addr + 8, 16)
+        val w_fn_u32 = 1
+        val w_d1_u32 = desc1.to_u32()
+        mmio_write32(d0_addr + 12, virtio_blk_descriptor_tail(w_fn_u32, w_d1_u32))
+
+        # Data buffer: bulk-copy caller slice into DMA memory (zero-copy write staging).
+        # Fat-pointer layout [data_ptr: u64, len: u64] — dereference header to get data base.
+        val data_hdr = unsafe_addr_of(data)
+        val data_src_ptr = mmio_read64(data_hdr)
+        rt_memcpy(data_addr.to_i64(), data_src_ptr.to_i64(), data_len.to_i64())
+
+        val d1_addr = _virtq_desc_addr(desc1.to_u32())
+        val w_da_low = data_addr & 0xFFFFFFFF
+        val w_da_low_u32 = w_da_low.to_u32()
+        mmio_write32(d1_addr, w_da_low_u32)
+        val w_da_high = data_addr >> 32
+        val w_da_high_u32 = w_da_high.to_u32()
+        mmio_write32(d1_addr + 4, w_da_high_u32)
+        mmio_write32(d1_addr + 8, self.sector_size)
+        val w_fn2_u32 = 1
+        val w_d2_u32 = desc2.to_u32()
+        mmio_write32(d1_addr + 12, virtio_blk_descriptor_tail(w_fn2_u32, w_d2_u32))
+
+        # Status byte: device-writable
+        val d2_addr = _virtq_desc_addr(desc2.to_u32())
+        val w_sa_low = status_addr & 0xFFFFFFFF
+        val w_sa_low_u32 = w_sa_low.to_u32()
+        mmio_write32(d2_addr, w_sa_low_u32)
+        val w_sa_high = status_addr >> 32
+        val w_sa_high_u32 = w_sa_high.to_u32()
+        mmio_write32(d2_addr + 4, w_sa_high_u32)
+        mmio_write32(d2_addr + 8, 1)
+        val w_fw_u32 = 2
+        mmio_write32(d2_addr + 12, virtio_blk_descriptor_tail(w_fw_u32, 0))
+
+        _virtio_blk_sync_for_device(dma.virt_addr, dma_total)
+        val w_avail_u16 = desc0.to_u16()
+        _virtq_push_avail(w_avail_u16.to_u32())
+        _virtio_blk_reg_write32(80, 0)
+
+        if not self.wait_completion(desc0.to_u32(), BLK_COMPLETION_TIMEOUT_POLLS):
+            _virtio_blk_request_indeterminate()
+            return Result.Err("virtio-blk write timeout")
+
+        _virtio_blk_sync_for_cpu(status_addr, 1)
+        val status = mmio_read8(status_addr)
+        if status != 0:
+            val wfd0 = desc0.to_u16()
+            val wfd1 = desc1.to_u16()
+            val wfd2 = desc2.to_u16()
+            _virtq_free_desc(wfd0.to_u32())
+            _virtq_free_desc(wfd1.to_u32())
+            _virtq_free_desc(wfd2.to_u32())
+            val _ = _virtio_blk_free_dma(dma.virt_addr, dma_total)
+            _virtio_blk_request_completed()
+            return Result.Err("virtio-blk write error (status={status})")
+
+        val wfd0 = desc0.to_u16()
+        val wfd1 = desc1.to_u16()
+        val wfd2 = desc2.to_u16()
+        _virtq_free_desc(wfd0.to_u32())
+        _virtq_free_desc(wfd1.to_u32())
+        _virtq_free_desc(wfd2.to_u32())
+        val _ = _virtio_blk_free_dma(dma.virt_addr, dma_total)
+        g_virtio_blk_completed_write_epoch = next_write_epoch.unwrap()
+        _virtio_blk_request_completed()
+        Result.Ok(true)
+
+    fn sector_size() -> u32:
+        self.sector_size
+
+    me flush() -> Result<bool, text>:
+        """Complete a VirtIO BLK_T_FLUSH request before acknowledging fsync."""
+        if not self.initialized:
+            return Err("device not initialized")
+        if not self.flush_supported:
+            return Err("virtio-blk FLUSH feature was not negotiated")
+        val admission = _virtio_blk_request_begin()
+        if admission.is_err():
+            return Err(admission.unwrap_err())
+        val flush_target_write_epoch = g_virtio_blk_completed_write_epoch
+        val dma_result = _virtio_blk_alloc_dma(17)
+        if dma_result.is_err():
+            _virtio_blk_request_completed()
+            return Err("virtio-blk flush DMA allocation failed")
+        val dma = dma_result.unwrap()
+        val header_addr = dma.virt_addr
+        val status_addr = header_addr + 16
+        val desc0 = _virtq_alloc_desc()
+        val desc1 = _virtq_alloc_desc()
+        if desc0 < 0 or desc1 < 0:
+            _virtq_release_partial(desc0, desc1, -1)
+            val _freed = _virtio_blk_free_dma(dma.virt_addr, 17)
+            _virtio_blk_request_completed()
+            return Err("no free descriptors")
+        mmio_write32(header_addr, VIRTIO_BLK_T_FLUSH)
+        mmio_write32(header_addr + 4, 0)
+        mmio_write32(header_addr + 8, 0)
+        mmio_write32(header_addr + 12, 0)
+        mmio_write8(status_addr, 0xFF)
+        val d0_addr = _virtq_desc_addr(desc0.to_u32())
+        mmio_write32(d0_addr, (header_addr & 0xFFFFFFFF).to_u32())
+        mmio_write32(d0_addr + 4, (header_addr >> 32).to_u32())
+        mmio_write32(d0_addr + 8, 16)
+        mmio_write32(d0_addr + 12, virtio_blk_descriptor_tail(1u32, desc1.to_u32()))
+        val d1_addr = _virtq_desc_addr(desc1.to_u32())
+        mmio_write32(d1_addr, (status_addr & 0xFFFFFFFF).to_u32())
+        mmio_write32(d1_addr + 4, (status_addr >> 32).to_u32())
+        mmio_write32(d1_addr + 8, 1)
+        mmio_write32(d1_addr + 12, virtio_blk_descriptor_tail(2u32, 0))
+        _virtio_blk_sync_for_device(dma.virt_addr, 17)
+        _virtq_push_avail(desc0.to_u32())
+        _virtio_blk_reg_write32(80, 0)
+        val completed = self.wait_completion(desc0.to_u32(), BLK_COMPLETION_TIMEOUT_POLLS)
+        if not completed:
+            _virtio_blk_request_indeterminate()
+            return Err("virtio-blk flush timeout; durability indeterminate")
+        _virtio_blk_sync_for_cpu(status_addr, 1)
+        val status = mmio_read8(status_addr)
+        _virtq_free_desc(desc0.to_u32())
+        _virtq_free_desc(desc1.to_u32())
+        val _freed = _virtio_blk_free_dma(dma.virt_addr, 17)
+        if status != VIRTIO_BLK_S_OK:
+            _virtio_blk_request_completed()
+            return Err("virtio-blk flush error (status={status})")
+        val durability = virtio_blk_flush_transition(
+            g_virtio_blk_completed_write_epoch,
+            g_virtio_blk_durable_write_epoch,
+            flush_target_write_epoch,
+            true)
+        if durability.is_err():
+            _virtio_blk_request_completed()
+            return Err(durability.unwrap_err())
+        g_virtio_blk_durable_write_epoch = durability.unwrap()
+        _virtio_blk_request_completed()
+        Ok(true)
+
+impl BlockDeviceDurabilityPortV1 for VirtioBlkDriver:
+    me flush_ordered() -> Result<bool, text>:
+        self.flush()
+
+    me fua_ordered() -> Result<bool, text>:
+        Err("virtio-blk FUA is not negotiated; use acknowledged FLUSH")

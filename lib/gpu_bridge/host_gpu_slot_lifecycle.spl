@@ -1,0 +1,228 @@
+#![allow(primitive_api)]
+# H1: Host GPU Offload Slot Lifecycle & Strict Positive/Negative Protocol Gate
+#
+# Implements protocol/device/format/limit negotiation (rejecting software
+# llvmpipe/lavapipe devices for strict hardware H1 and rejecting when V1 Venus
+# is enabled), bounded 6-state slot ring (Free->Encoding->Submitted->Completed->
+# Presented->Retired), generation-keyed retained resource uploads, non-blocking
+# fence polls, matched (frame_id, submit_id, fence_id) verification, per-stage
+# timing accounting, and mid-drag daemon restart epoch recovery.
+
+val H1_SLOT_FREE: i32 = 0
+val H1_SLOT_ENCODING: i32 = 1
+val H1_SLOT_SUBMITTED: i32 = 2
+val H1_SLOT_COMPLETED: i32 = 3
+val H1_SLOT_PRESENTED: i32 = 4
+val H1_SLOT_RETIRED: i32 = 5
+
+val H1_VERDICT_PASS: text = "PASS_H1"
+val H1_VERDICT_FAIL_DAEMON_ABSENT: text = "FAIL_H1_DAEMON_ABSENT"
+val H1_VERDICT_RECOVERY_CPU_FALLBACK: text = "RECOVERY_CPU_FALLBACK"
+
+struct H1NegotiationCaps:
+    protocol_version: i32
+    device_name: text
+    is_software_driver: bool
+    format_name: text
+    max_width: i32
+    max_height: i32
+    venus_active: bool
+
+struct H1SlotEntry:
+    slot_id: i32
+    state: i32
+    epoch: i64
+    frame_id: u64
+    submit_id: u64
+    fence_id: u64
+    consumer_refs: i32
+
+struct H1StageTimingsUs:
+    serialize_us: i64
+    upload_us: i64
+    execute_us: i64
+    readback_us: i64
+    present_us: i64
+
+struct H1CompletionAck:
+    epoch: i64
+    frame_id: u64
+    submit_id: u64
+    fence_id: u64
+    changed_pixels: i64
+    device_name: text
+    timings: H1StageTimingsUs
+
+class HostGpuSlotRing:
+    epoch: i64
+    daemon_alive: bool
+    strict_mode: bool
+    negotiated_device: text
+    slots: [H1SlotEntry]
+    cached_resource_generations: [text]
+    delta_ir_uploads: i64
+    full_ir_uploads: i64
+    rejected_stale_completions: i64
+    recovery_fallback_frames: i64
+    last_error: text
+    input_nonblocking: bool
+
+impl HostGpuSlotRing:
+    static fn new(slot_count: i32, strict_mode: bool) -> HostGpuSlotRing:
+        var s: [H1SlotEntry] = []
+        var i: i32 = 0
+        while i < slot_count:
+            s.push(H1SlotEntry(
+                slot_id: i,
+                state: H1_SLOT_FREE,
+                epoch: 1,
+                frame_id: 0u64,
+                submit_id: 0u64,
+                fence_id: 0u64,
+                consumer_refs: 0
+            ))
+            i = i + 1
+        HostGpuSlotRing(
+            epoch: 1,
+            daemon_alive: false,
+            strict_mode: strict_mode,
+            negotiated_device: "",
+            slots: s,
+            cached_resource_generations: [],
+            delta_ir_uploads: 0,
+            full_ir_uploads: 0,
+            rejected_stale_completions: 0,
+            recovery_fallback_frames: 0,
+            last_error: "",
+            input_nonblocking: true
+        )
+
+    me negotiate(caps: H1NegotiationCaps, daemon_present: bool) -> text:
+        if caps.venus_active:
+            self.last_error = "rejected:v1-venus-active-mutually-exclusive"
+            return self.last_error
+        if not daemon_present:
+            self.daemon_alive = false
+            self.last_error = "rejected:host-gpu-daemon-absent"
+            return self.last_error
+        if caps.protocol_version < 1:
+            self.last_error = "rejected:unsupported-protocol"
+            return self.last_error
+        val lower = caps.device_name.to_lower()
+        if caps.is_software_driver or lower.contains("llvmpipe") or lower.contains("lavapipe") or lower.contains("swiftshader"):
+            self.last_error = "rejected:software-driver-not-allowed-for-h1:{caps.device_name}"
+            return self.last_error
+        self.daemon_alive = true
+        self.negotiated_device = caps.device_name
+        self.last_error = ""
+        "ok:{caps.device_name}:{caps.format_name}"
+
+    me acquire_and_submit(slot_id: i32, frame_id: u64, submit_id: u64, fence_id: u64, resource_key: text) -> text:
+        if not self.daemon_alive:
+            if self.strict_mode:
+                self.last_error = H1_VERDICT_FAIL_DAEMON_ABSENT
+                return H1_VERDICT_FAIL_DAEMON_ABSENT
+            self.recovery_fallback_frames = self.recovery_fallback_frames + 1
+            return H1_VERDICT_RECOVERY_CPU_FALLBACK
+        if slot_id < 0 or slot_id >= self.slots.len():
+            return "rejected:invalid-slot"
+        val cur = self.slots[slot_id]
+        if cur.state != H1_SLOT_FREE and cur.state != H1_SLOT_RETIRED:
+            return "rejected:slot-busy"
+        # Encoding -> Submitted with retained generation resource delta check
+        var cached = false
+        for rk in self.cached_resource_generations:
+            if rk == resource_key:
+                cached = true
+        if cached:
+            self.delta_ir_uploads = self.delta_ir_uploads + 1
+        else:
+            self.cached_resource_generations.push(resource_key)
+            self.full_ir_uploads = self.full_ir_uploads + 1
+        self.slots[slot_id] = H1SlotEntry(
+            slot_id: slot_id,
+            state: H1_SLOT_SUBMITTED,
+            epoch: self.epoch,
+            frame_id: frame_id,
+            submit_id: submit_id,
+            fence_id: fence_id,
+            consumer_refs: 2
+        )
+        "ok"
+
+    me poll_fence_nonblocking(slot_id: i32, ack: H1CompletionAck) -> text:
+        if slot_id < 0 or slot_id >= self.slots.len():
+            return "rejected:invalid-slot"
+        val cur = self.slots[slot_id]
+        if ack.epoch != self.epoch or cur.epoch != self.epoch:
+            self.rejected_stale_completions = self.rejected_stale_completions + 1
+            return "rejected:stale-epoch"
+        if ack.frame_id != cur.frame_id or ack.submit_id != cur.submit_id or ack.fence_id != cur.fence_id:
+            self.rejected_stale_completions = self.rejected_stale_completions + 1
+            return "rejected:id-mismatch"
+        if ack.changed_pixels <= 0:
+            return "rejected:zero-changed-pixels"
+        self.slots[slot_id] = H1SlotEntry(
+            slot_id: cur.slot_id,
+            state: H1_SLOT_COMPLETED,
+            epoch: cur.epoch,
+            frame_id: cur.frame_id,
+            submit_id: cur.submit_id,
+            fence_id: cur.fence_id,
+            consumer_refs: cur.consumer_refs
+        )
+        "ok"
+
+    me mark_presented(slot_id: i32) -> bool:
+        if slot_id < 0 or slot_id >= self.slots.len():
+            return false
+        val cur = self.slots[slot_id]
+        if cur.state != H1_SLOT_COMPLETED:
+            return false
+        self.slots[slot_id] = H1SlotEntry(
+            slot_id: cur.slot_id,
+            state: H1_SLOT_PRESENTED,
+            epoch: cur.epoch,
+            frame_id: cur.frame_id,
+            submit_id: cur.submit_id,
+            fence_id: cur.fence_id,
+            consumer_refs: cur.consumer_refs - 1
+        )
+        true
+
+    me release_consumer(slot_id: i32) -> bool:
+        """Retire slot only once ALL consumers have released it."""
+        if slot_id < 0 or slot_id >= self.slots.len():
+            return false
+        val cur = self.slots[slot_id]
+        val next_refs = if cur.consumer_refs > 0: cur.consumer_refs - 1 else: 0
+        val next_state = if next_refs == 0: H1_SLOT_RETIRED else: cur.state
+        self.slots[slot_id] = H1SlotEntry(
+            slot_id: cur.slot_id,
+            state: next_state,
+            epoch: cur.epoch,
+            frame_id: cur.frame_id,
+            submit_id: cur.submit_id,
+            fence_id: cur.fence_id,
+            consumer_refs: next_refs
+        )
+        next_state == H1_SLOT_RETIRED
+
+    me handle_daemon_crash_and_restart():
+        """Increment epoch, drop retained cache, and recycle slots for clean rebuild."""
+        self.epoch = self.epoch + 1
+        self.cached_resource_generations = []
+        self.daemon_alive = true
+        var i = 0
+        while i < self.slots.len():
+            val s = self.slots[i]
+            self.slots[i] = H1SlotEntry(
+                slot_id: s.slot_id,
+                state: H1_SLOT_FREE,
+                epoch: self.epoch,
+                frame_id: 0u64,
+                submit_id: 0u64,
+                fence_id: 0u64,
+                consumer_refs: 0
+            )
+            i = i + 1

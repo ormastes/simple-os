@@ -1,0 +1,738 @@
+# POSIX File I/O — sync wrappers over async IPC
+#
+# These functions provide the standard POSIX file I/O API.
+# Internally they use async_io.spl for non-blocking IPC to the VFS service.
+# posix_open uses the shared bounded 132/133 VFS client transport. Each
+# transaction owns its anonymous reply port and retains the numeric VFS status.
+# FDs 0-2 are reserved for stdin/stdout/stderr (serial on baremetal).
+
+use os.kernel.errno.{ENOENT, ENOSYS, EMFILE}
+use os.kernel.fd_table.{fd_is_valid, fd_alloc, fd_set, fd_close, fd_dup, fd_dup2, fd_get_offset, fd_set_offset, fd_activate_task, fd_current_task, fd_release_task, fd_task_context_exists, fd_get_type, fd_get_status_flags, fd_get_backend_handle, fd_get_refcount}
+use os.kernel.fs.fd_table_descriptor_owner_support_v1.{FdTaskLifecycleKeyV1}
+use os.kernel.fs.active_fd_context_owner_v1.{
+    ACTIVE_FD_CONTEXT_LIMIT_V1, ActiveFdOperationV1,
+    ActiveFdContextLeaseV1, ActiveFdCleanupReceiptV1,
+    active_fd_context_begin_v1,
+    active_fd_context_authorize_operation_v1,
+    active_fd_context_reserve_cleanup_receipt_v1,
+    active_fd_context_finish_cleanup_receipt_v1,
+    active_fd_context_resume_cleanup_receipt_v1,
+    active_fd_context_end_v1
+}
+use os.kernel.async_io_rw.{sync_read, sync_write}
+use os.kernel.async_io_rw.{sync_write_observed_v1}
+use os.sosix.io_rw.{SosixSerialWriteObserverV1}
+use os.kernel.fd_table.{fd_execution_output_role_v1, FdExecutionOutputRoleV1}
+use os.kernel.scheduler.process_execution_observation.{
+    scheduler_execution_output_capture_begin_v1,
+    scheduler_execution_output_capture_append_v1,
+    scheduler_execution_output_capture_finish_v1
+}
+use os.kernel.pipe_compat.{pipe_read, pipe_write, pipe_close_read, pipe_close_write}
+use os.kernel.socket_compat.{posix_close_socket}
+use os.userlib.fs.{vfs_ipc_request_status_bytes}
+val VFS_OPEN: u32 = 1
+val VFS_READ: u32 = 2
+val VFS_WRITE: u32 = 3
+val VFS_CLOSE: u32 = 4
+val VFS_SEEK: u32 = 11
+
+val _VFS_IPC_BYTE_ARRAY_HEADER_BYTES: u64 = 16
+
+extern fn unsafe_addr_of(ref: any) -> u64
+
+val FD_IO_ROUTE_INVALID: u8 = 0
+val FD_IO_ROUTE_FILE: u8 = 1
+val FD_IO_ROUTE_SERIAL: u8 = 2
+val FD_IO_ROUTE_PIPE: u8 = 3
+val FD_IO_ROUTE_SOCKET: u8 = 4
+val POSIX_PREAD_EXACT_CHUNK_MAX: u64 = 4084
+val _VFS_READ_CHUNK_MAX: u64 = 4092
+val _VFS_WRITE_CHUNK_MAX: u64 = 4088
+val _FD_IO_O_ACCMODE: u32 = 3u32
+val _FD_IO_O_WRONLY: u32 = 1u32
+val _FD_IO_O_RDONLY: u32 = 0u32
+val _FD_IO_MAX_FDS: u64 = 256
+val _FD_IO_SEEK_SET: u32 = 0
+val _FD_IO_SEEK_CUR: u32 = 1
+val _FD_IO_SEEK_END: u32 = 2
+
+struct PosixPreadExactBytes:
+    status: i64
+    len: u64
+    data: [u8]
+
+struct SyntheticFdBytes:
+    handle: u64
+    bytes: [u8]
+
+var g_synthetic_fd_bytes_for_test: [SyntheticFdBytes] = []
+
+fn _set_synthetic_fd_bytes_for_test(handle: u64, bytes: [u8]):
+    """Test hook: register bytes returned by exact file-descriptor reads."""
+    g_synthetic_fd_bytes_for_test.push(SyntheticFdBytes(handle: handle, bytes: bytes))
+
+fn _clear_synthetic_fd_bytes_for_test():
+    """Test hook: drop synthetic exact-read entries."""
+    g_synthetic_fd_bytes_for_test = []
+
+fn _synthetic_fd_bytes_for_handle(handle: u64) -> SyntheticFdBytes?:
+    var idx = 0
+    while idx < g_synthetic_fd_bytes_for_test.len():
+        if g_synthetic_fd_bytes_for_test[idx].handle == handle:
+            return Some(g_synthetic_fd_bytes_for_test[idx])
+        idx = idx + 1
+    nil
+
+fn _posix_pread_exact_synthetic(handle: u64, offset: u64, len: u64) -> PosixPreadExactBytes?:
+    val entry = _synthetic_fd_bytes_for_handle(handle)
+    if entry == nil:
+        return nil
+    val synthetic = entry.unwrap()
+    if len == 0:
+        return Some(PosixPreadExactBytes(status: 0, len: 0, data: []))
+    if offset > synthetic.bytes.len() as u64:
+        return Some(_posix_pread_exact_error(-5))
+    if len > synthetic.bytes.len() as u64 - offset:
+        return Some(_posix_pread_exact_error(-5))
+
+    var data: [u8] = []
+    var idx: u64 = 0
+    while idx < len:
+        data.push(synthetic.bytes[offset + idx])
+        idx = idx + 1
+    Some(PosixPreadExactBytes(status: len as i64, len: len, data: data))
+
+fn fd_io_read_route(fd_type: u8) -> u8:
+    """Return the native backend route used by posix_read for an FD type."""
+    if fd_type == 1:
+        return FD_IO_ROUTE_FILE
+    if fd_type == 6:
+        return FD_IO_ROUTE_SERIAL
+    if fd_type == 2:
+        return FD_IO_ROUTE_PIPE
+    if fd_type == 4:
+        return FD_IO_ROUTE_SOCKET
+    FD_IO_ROUTE_INVALID
+
+fn fd_io_write_route(fd_type: u8) -> u8:
+    """Return the native backend route used by posix_write for an FD type."""
+    if fd_type == 1:
+        return FD_IO_ROUTE_FILE
+    if fd_type == 6:
+        return FD_IO_ROUTE_SERIAL
+    if fd_type == 3:
+        return FD_IO_ROUTE_PIPE
+    if fd_type == 4:
+        return FD_IO_ROUTE_SOCKET
+    FD_IO_ROUTE_INVALID
+
+fn fd_io_close_route(fd_type: u8) -> u8:
+    """Return the native backend route used by posix_close for an FD type."""
+    if fd_type == 1:
+        return FD_IO_ROUTE_FILE
+    if fd_type == 2 or fd_type == 3:
+        return FD_IO_ROUTE_PIPE
+    if fd_type == 6:
+        return FD_IO_ROUTE_SERIAL
+    if fd_type == 4:
+        return FD_IO_ROUTE_SOCKET
+    FD_IO_ROUTE_INVALID
+
+struct VfsIpcReply:
+    status: i32
+    payload: [u8]
+    transport_failed: bool
+
+fn _vfs_ipc_error(status: i32) -> VfsIpcReply:
+    """Return a failure for which no VFS close receipt was observed."""
+    VfsIpcReply(status: status, payload: [], transport_failed: true)
+
+# The last remote cleanup outcome is observable for callers such as dup2 that
+# must finish their POSIX local replacement even when target cleanup failed.
+var g_posix_vfs_cleanup_failure: i32 = 0
+
+fn posix_vfs_cleanup_failure() -> i32:
+    """Return the last observed VFS close cleanup failure, or zero."""
+    g_posix_vfs_cleanup_failure
+
+fn _record_posix_vfs_cleanup_failure(status: i32):
+    g_posix_vfs_cleanup_failure = status
+
+fn _vfs_ipc_request(method: u32, payload: [u8]) -> VfsIpcReply:
+    """Share the 132/133 transport while preserving POSIX status and cleanup."""
+    val result = vfs_ipc_request_status_bytes(method, payload)
+    if result.is_err():
+        return _vfs_ipc_error(-5)
+    val reply = result.unwrap()
+    VfsIpcReply(status: reply.status, payload: reply.payload, transport_failed: false)
+
+pub fn posix_open(path: text, flags: u32, mode: u32) -> i32:
+    """Open a file via VFS IPC service. Returns FD on success, -errno on error.
+
+    Sends a copied IPC request to the named VFS service with VFS_OPEN method.
+    The VFS service returns a handle which we map to a local FD.
+    """
+    # Allocate a local FD
+    val fd = fd_alloc()
+    if fd < 0:
+        return fd  # -EMFILE
+
+    # VFS OPEN payload: path(bytes) | NUL | flags(u32).  The request method is
+    # the copied-frame prefix added by _vfs_ipc_request, not legacy arg1.
+    var payload: [u8] = []
+    var pi: u64 = 0
+    while pi < path.len():
+        payload.push(path.byte_at(pi))
+        pi = pi + 1
+    payload.push(0u8)
+    _push_u32(payload, flags)
+
+    val reply = _vfs_ipc_request(VFS_OPEN, payload)
+    if reply.status < 0:
+        return reply.status
+    if reply.payload.len() != 8u64:
+        return -5
+    val vfs_handle = _read_u64(reply.payload, 0)
+
+    # Set up the FD entry
+    val set_result = fd_set(fd, 1, flags, vfs_handle)
+    if set_result < 0:
+        var close_payload: [u8] = []
+        _push_u64(close_payload, vfs_handle)
+        _vfs_ipc_request(VFS_CLOSE, close_payload)
+        return set_result
+    fd
+
+pub fn posix_read(fd: i32, buf: u64, count: u64) -> i64:
+    """Read from a file descriptor. Returns bytes read or -errno.
+
+    For serial and file FDs, blocks on the native async_io owner.
+    For pipe FDs, blocks on the native pipe backend.
+    """
+    if not fd_is_valid(fd):
+        return -9
+    val idx: u64 = fd as u64
+    val fd_type = fd_get_type(fd)
+    val route = fd_io_read_route(fd_type)
+
+    # Serial: use existing async_io path
+    if route == FD_IO_ROUTE_SERIAL:
+        return sync_read(fd, buf, count)
+
+    # Pipe reads stay native: POSIX blocks on top of the pipe ring buffer.
+    if route == FD_IO_ROUTE_PIPE:
+        return pipe_read(fd, buf, count)
+
+    # Socket reads are still delegated through the compatibility async path.
+    if route == FD_IO_ROUTE_SOCKET:
+        return sync_read(fd, buf, count)
+
+    if route != FD_IO_ROUTE_FILE:
+        return -9
+
+    if _fd_io_is_write_only(fd_get_status_flags(fd)):
+        return -9
+    if count == 0:
+        return 0
+
+    # VFS READ is handle(u64)|size(u64) and returns raw data after status.
+    # Copy each bounded reply directly to the caller's raw buffer and advance
+    # the shared offset by the actual reply byte count only.
+    val vfs_handle = fd_get_backend_handle(fd)
+    var total: u64 = 0
+    while total < count:
+        var chunk_len = count - total
+        if chunk_len > _VFS_READ_CHUNK_MAX:
+            chunk_len = _VFS_READ_CHUNK_MAX
+        var payload: [u8] = []
+        _push_u64(payload, vfs_handle)
+        _push_u64(payload, chunk_len)
+        val reply = _vfs_ipc_request(VFS_READ, payload)
+        if reply.status < 0:
+            if total > 0:
+                return total as i64
+            return reply.status as i64
+        val actual = reply.payload.len().to_u64()
+        if actual > chunk_len:
+            if total > 0:
+                return total as i64
+            return -5
+        var i: u64 = 0
+        while i < actual:
+            mmio_write8(buf + total + i, reply.payload[i])
+            i = i + 1
+        fd_set_offset(fd, fd_get_offset(fd) + actual)
+        total = total + actual
+        if actual < chunk_len:
+            return total as i64
+    total as i64
+
+fn _fd_io_is_write_only(flags: u32) -> bool:
+    (flags & _FD_IO_O_ACCMODE) == _FD_IO_O_WRONLY
+
+fn _fd_io_is_read_only(flags: u32) -> bool:
+    (flags & _FD_IO_O_ACCMODE) == _FD_IO_O_RDONLY
+
+fn _vfs_seek_file(handle: u64, offset: i64, whence: u32) -> VfsIpcReply:
+    """Seek an opened VFS handle using its copied handle-based frame."""
+    var payload: [u8] = []
+    _push_u64(payload, handle)
+    _push_u64(payload, offset as u64)
+    payload.push(whence as u8)
+    _vfs_ipc_request(VFS_SEEK, payload)
+
+fn _vfs_seek_fd_and_set_offset(fd: i32, offset: u64) -> i64:
+    """Set both VFS's handle cursor and the shared local descriptor offset."""
+    val reply = _vfs_seek_file(fd_get_backend_handle(fd), offset as i64, _FD_IO_SEEK_SET)
+    if reply.status < 0:
+        return reply.status as i64
+    if reply.payload.len() != 8u64:
+        return -5
+    fd_set_offset(fd, _read_u64(reply.payload, 0))
+    0
+
+fn _posix_pread_exact_after_restore(fd: i32, original_offset: u64, result: PosixPreadExactBytes) -> PosixPreadExactBytes:
+    """Restore the remote and local cursors before returning a pread result."""
+    val restore_result = _vfs_seek_fd_and_set_offset(fd, original_offset)
+    # Keep the local open-file-description semantics stable even if an
+    # interrupted remote restoration reports an error to the caller.
+    fd_set_offset(fd, original_offset)
+    if restore_result < 0:
+        return _posix_pread_exact_error(restore_result)
+    result
+
+fn _posix_pread_exact_error(status: i64) -> PosixPreadExactBytes:
+    PosixPreadExactBytes(status: status, len: 0, data: [])
+
+fn posix_pread_exact_bytes(fd: i32, offset: u64, len: u64) -> PosixPreadExactBytes:
+    """Read exactly `len` bytes from a file descriptor at `offset`.
+
+    The descriptor's shared open-file-description offset is restored before
+    returning, whether the read succeeds, short-reads, or fails.
+    """
+    if not fd_is_valid(fd):
+        return _posix_pread_exact_error(-9)
+    val idx: u64 = fd as u64
+    if fd_io_read_route(fd_get_type(fd)) != FD_IO_ROUTE_FILE:
+        return _posix_pread_exact_error(-9)
+    if _fd_io_is_write_only(fd_get_status_flags(fd)):
+        return _posix_pread_exact_error(-9)
+
+    val synthetic = _posix_pread_exact_synthetic(handle: fd_get_backend_handle(fd), offset: offset, len: len)
+    if synthetic != nil:
+        return synthetic.unwrap()
+
+    if len == 0:
+        return PosixPreadExactBytes(status: 0, len: 0, data: [])
+    val original_offset = fd_get_offset(fd)
+    val seek_result = _vfs_seek_fd_and_set_offset(fd, offset)
+    if seek_result < 0:
+        # A failed seek may still have reached the remote VFS after the local
+        # transaction lost its reply.  Attempt the same explicit SET restore
+        # used by every later pread terminal path before reporting the error.
+        return _posix_pread_exact_after_restore(fd, original_offset, _posix_pread_exact_error(seek_result))
+
+    var data: [u8] = []
+    var total: u64 = 0
+    while total < len:
+        var chunk_len = len - total
+        if chunk_len > POSIX_PREAD_EXACT_CHUNK_MAX:
+            chunk_len = POSIX_PREAD_EXACT_CHUNK_MAX
+
+        var chunk: [u8] = []
+        var zi: u64 = 0
+        while zi < chunk_len:
+            chunk.push(0u8)
+            zi = zi + 1
+
+        # A Simple byte array starts with its 16-byte runtime header; the VFS
+        # read must write into the first data byte, not that header.
+        val chunk_addr = unsafe_addr_of(chunk) + _VFS_IPC_BYTE_ARRAY_HEADER_BYTES
+        val read_result = posix_read(fd, buf: chunk_addr, count: chunk_len)
+        if read_result < 0:
+            return _posix_pread_exact_after_restore(fd, original_offset, _posix_pread_exact_error(read_result))
+        if read_result == 0:
+            return _posix_pread_exact_after_restore(fd, original_offset, _posix_pread_exact_error(-5))
+
+        val bytes_read = read_result as u64
+        if bytes_read > chunk_len:
+            return _posix_pread_exact_after_restore(fd, original_offset, _posix_pread_exact_error(-5))
+        if bytes_read < chunk_len:
+            return _posix_pread_exact_after_restore(fd, original_offset, _posix_pread_exact_error(-5))
+
+        var ci: u64 = 0
+        while ci < bytes_read:
+            data.push(chunk[ci])
+            ci = ci + 1
+        total = total + bytes_read
+
+    _posix_pread_exact_after_restore(fd, original_offset, PosixPreadExactBytes(status: total as i64, len: total, data: data))
+
+# @allow(primitive_api) syscall boundary: caller-owned fd, validated user address/count and scheduler task id retain their native ABI representation
+pub(package) fn posix_write_for_task_observation_v1(
+        fd: i32, buf: u64, count: u64, caller_id: u64) -> i64:
+    """Bind a syscall's actual caller and descriptor sink before serial output.
+
+    A changed descriptor context or failed owner reservation rejects the write
+    before emission with EAGAIN. Only a positively unobserved task or redirected
+    sink uses ordinary writing. A pending owner lease precedes every emitted byte.
+    """
+    if caller_id == 0u64: return posix_write(fd, buf, count)
+    if fd_current_task() != caller_id or not fd_task_context_exists(caller_id):
+        return -11
+    val role = fd_execution_output_role_v1(fd)
+    if role == FdExecutionOutputRoleV1.Unobserved:
+        return posix_write(fd, buf, count)
+    val started = scheduler_execution_output_capture_begin_v1(
+        caller_id, role == FdExecutionOutputRoleV1.Stderr)
+    if started.is_err(): return -11
+    val maybe_lease = started.unwrap()
+    if not maybe_lease.?: return posix_write(fd, buf, count)
+    val lease = maybe_lease.unwrap()
+    val observer = SosixSerialWriteObserverV1(on_emitted_batch: \bytes, accepted:
+        scheduler_execution_output_capture_append_v1(lease, bytes, accepted)
+    )
+    val result = sync_write_observed_v1(fd, buf, count, observer)
+    val emitted = if result > 0: result as u64 else: 0u64
+    _ = scheduler_execution_output_capture_finish_v1(lease, emitted)
+    result
+
+fn posix_write(fd: i32, buf: u64, count: u64) -> i64:
+    """Write to a file descriptor. Returns bytes written or -errno.
+
+    For serial and file FDs, blocks on the native async_io owner.
+    For pipe FDs, blocks on the native pipe backend.
+    """
+    if not fd_is_valid(fd):
+        return -9
+    val idx: u64 = fd as u64
+    val fd_type = fd_get_type(fd)
+    val route = fd_io_write_route(fd_type)
+
+    # Serial: use existing async_io path
+    if route == FD_IO_ROUTE_SERIAL:
+        return sync_write(fd, buf, count)
+
+    # Pipe writes stay native: POSIX blocks on top of the pipe ring buffer.
+    if route == FD_IO_ROUTE_PIPE:
+        return pipe_write(fd, buf, count)
+
+    # Socket writes are still delegated through the compatibility async path.
+    if route == FD_IO_ROUTE_SOCKET:
+        return sync_write(fd, buf, count)
+
+    if route != FD_IO_ROUTE_FILE:
+        return -9
+
+    if _fd_io_is_read_only(fd_get_status_flags(fd)):
+        return -9
+    if count == 0:
+        return 0
+
+    # VFS WRITE is handle(u64)|raw bytes and replies with a u64 byte count.
+    # Request data is copied from the caller's raw buffer in bounded frames.
+    val vfs_handle = fd_get_backend_handle(fd)
+    var total: u64 = 0
+    while total < count:
+        var chunk_len = count - total
+        if chunk_len > _VFS_WRITE_CHUNK_MAX:
+            chunk_len = _VFS_WRITE_CHUNK_MAX
+        var payload: [u8] = []
+        _push_u64(payload, vfs_handle)
+        var i: u64 = 0
+        while i < chunk_len:
+            payload.push(mmio_read8(buf + total + i))
+            i = i + 1
+        val reply = _vfs_ipc_request(VFS_WRITE, payload)
+        if reply.status < 0:
+            if total > 0:
+                return total as i64
+            return reply.status as i64
+        if reply.payload.len() != 8u64:
+            if total > 0:
+                return total as i64
+            return -5
+        val actual = _read_u64(reply.payload, 0)
+        if actual > chunk_len:
+            if total > 0:
+                return total as i64
+            return -5
+        fd_set_offset(fd, fd_get_offset(fd) + actual)
+        total = total + actual
+        if actual < chunk_len:
+            return total as i64
+    total as i64
+
+pub fn posix_close(fd: i32) -> i32:
+    """Close a file descriptor.
+
+    For file FDs, sends VFS_CLOSE IPC to release the VFS handle.
+    Then frees the local FD table entry.
+    """
+    if not fd_is_valid(fd):
+        return -9
+    _record_posix_vfs_cleanup_failure(0)
+    val idx: u64 = fd as u64
+    val fd_type = fd_get_type(fd)
+    val route = fd_io_close_route(fd_type)
+
+    if fd_type == 2:
+        return pipe_close_read(fd)
+    if fd_type == 3:
+        return pipe_close_write(fd)
+    if route == FD_IO_ROUTE_SOCKET:
+        return posix_close_socket(fd) as i32
+
+    # A duplicate shares one VFS open-file description. Only the final local
+    # alias may release that remote handle.
+    if route == FD_IO_ROUTE_FILE:
+        if fd_get_refcount(fd) > 1u32:
+            return fd_close(fd)
+        val vfs_handle = fd_get_backend_handle(fd)
+        var payload: [u8] = []
+        _push_u64(payload, vfs_handle)
+        val close_reply = _vfs_ipc_request(VFS_CLOSE, payload)
+        # No reply means the service may not have processed CLOSE.  Preserve
+        # the final local reference so the exact handle remains retryable.
+        if close_reply.transport_failed:
+            _record_posix_vfs_cleanup_failure(close_reply.status)
+            return close_reply.status
+        # A received VFS reply is a terminal driver outcome.  VfsManager
+        # retires the handle for both driver success and error, so retire the
+        # final local alias and surface that confirmed outcome to the caller.
+        if close_reply.status < 0:
+            fd_close(fd)
+            _record_posix_vfs_cleanup_failure(close_reply.status)
+            return close_reply.status
+        if close_reply.payload.len() != 8u64:
+            fd_close(fd)
+            _record_posix_vfs_cleanup_failure(-5)
+            return -5
+        if _read_u64(close_reply.payload, 0) != 1u64:
+            fd_close(fd)
+            _record_posix_vfs_cleanup_failure(-5)
+            return -5
+
+    fd_close(fd)
+
+fn posix_close_all_fds_with_backends() -> u32:
+    """Close every live descriptor in the active fd context through posix_close."""
+    var closed: u32 = 0u32
+    var i: u64 = 0
+    while i < _FD_IO_MAX_FDS:
+        if fd_is_valid(i as i32):
+            if posix_close(i as i32) == 0:
+                closed = closed + 1u32
+        i = i + 1
+    closed
+
+var _fd_cleanup_retry_initialized_v1 = false
+var _fd_cleanup_retry_task_v1: [u64] = []
+var _fd_cleanup_retry_generation_v1: [u64] = []
+var _fd_cleanup_retry_receipt_v1: [ActiveFdCleanupReceiptV1?] = []
+
+fn _fd_cleanup_retry_initialize_v1():
+    if _fd_cleanup_retry_initialized_v1: return
+    var i = 0
+    while i < ACTIVE_FD_CONTEXT_LIMIT_V1:
+        _fd_cleanup_retry_task_v1.push(0u64)
+        _fd_cleanup_retry_generation_v1.push(0u64)
+        _fd_cleanup_retry_receipt_v1.push(nil)
+        i = i + 1
+    _fd_cleanup_retry_initialized_v1 = true
+
+fn _fd_cleanup_retry_find_v1(owner: u64, lifecycle_generation: u64) -> i32:
+    _fd_cleanup_retry_initialize_v1()
+    var i = 0
+    while i < _fd_cleanup_retry_receipt_v1.len():
+        if (_fd_cleanup_retry_receipt_v1[i] != nil and
+            _fd_cleanup_retry_task_v1[i] == owner and
+            _fd_cleanup_retry_generation_v1[i] == lifecycle_generation):
+            return i
+        i = i + 1
+    -1
+
+fn _fd_cleanup_retry_store_v1(
+    owner: u64, lifecycle_generation: u64, receipt: ActiveFdCleanupReceiptV1
+) -> bool:
+    var index = _fd_cleanup_retry_find_v1(owner, lifecycle_generation)
+    if index < 0:
+        var i = 0
+        while i < _fd_cleanup_retry_receipt_v1.len():
+            if _fd_cleanup_retry_receipt_v1[i] == nil:
+                index = i
+                break
+            i = i + 1
+    if index < 0: return false
+    _fd_cleanup_retry_task_v1[index] = owner
+    _fd_cleanup_retry_generation_v1[index] = lifecycle_generation
+    _fd_cleanup_retry_receipt_v1[index] = Some(receipt)
+    true
+
+fn _fd_cleanup_retry_clear_v1(index: i32):
+    if index < 0 or index >= _fd_cleanup_retry_receipt_v1.len(): return
+    _fd_cleanup_retry_task_v1[index] = 0u64
+    _fd_cleanup_retry_generation_v1[index] = 0u64
+    _fd_cleanup_retry_receipt_v1[index] = nil
+
+fn posix_close_task_fds_with_backends(
+    owner: u64, lifecycle_generation: u64
+) -> u32:
+    """Close a lifecycle's descriptors under the active-context cleanup lease.
+
+    A failed backend close retains the owner-issued retry receipt.  A later
+    exit/reap attempt must consume that receipt; it cannot recreate ambient
+    authority from the numeric task id.
+    """
+    if owner == 0u64 or lifecycle_generation == 0u64:
+        return 0u32
+    val retry_index = _fd_cleanup_retry_find_v1(owner, lifecycle_generation)
+    val context_exists = fd_task_context_exists(owner)
+    if retry_index < 0 and not context_exists:
+        return 0u32
+    val previous_owner = fd_current_task()
+    var cleanup_receipt: ActiveFdCleanupReceiptV1? = nil
+    var lease_result: Result<ActiveFdContextLeaseV1, text>
+    if retry_index >= 0:
+        val retained = _fd_cleanup_retry_receipt_v1[retry_index]
+        if retained == nil: return 0u32
+        val resumed = active_fd_context_resume_cleanup_receipt_v1(retained.unwrap())
+        if resumed.is_err(): return 0u32
+        val resumed_cleanup = resumed.unwrap()
+        lease_result = Ok(resumed_cleanup.lease)
+        cleanup_receipt = Some(resumed_cleanup.receipt)
+        # Resume rotates the transaction coordinate.  Retain that successor
+        # until terminal completion so an authorization/finish error cannot
+        # strand a cleanup-reserved context without retry authority.
+        _fd_cleanup_retry_receipt_v1[retry_index] = cleanup_receipt
+    else:
+        lease_result = active_fd_context_begin_v1(FdTaskLifecycleKeyV1(
+            task_id: owner, lifecycle_generation: lifecycle_generation))
+    if lease_result.is_err(): return 0u32
+    var lease = lease_result.unwrap()
+    val authorized = active_fd_context_authorize_operation_v1(
+        lease, ActiveFdOperationV1.BackendClose)
+    if authorized.is_err():
+        _ = active_fd_context_end_v1(lease)
+        return 0u32
+    lease = authorized.unwrap()
+    if cleanup_receipt == nil:
+        val reserved = active_fd_context_reserve_cleanup_receipt_v1(lease)
+        if reserved.is_err():
+            _ = active_fd_context_end_v1(lease)
+            return 0u32
+        cleanup_receipt = Some(reserved.unwrap())
+    var closed: u32 = 0u32
+    if context_exists:
+        fd_activate_task(owner)
+        closed = posix_close_all_fds_with_backends()
+    # Do not discard a task context that still owns a VFS handle after a
+    # terminal close failure; keeping it active makes the failure retryable.
+    var has_live_fd = false
+    if context_exists:
+        var i: u64 = 0
+        while i < _FD_IO_MAX_FDS:
+            if fd_is_valid(i as i32):
+                has_live_fd = true
+            i = i + 1
+    val outcome = active_fd_context_finish_cleanup_receipt_v1(
+        lease, cleanup_receipt.unwrap(), not has_live_fd)
+    if outcome.is_ok():
+        val completed = outcome.unwrap()
+        if completed.terminal:
+            _fd_cleanup_retry_clear_v1(retry_index)
+            fd_release_task(owner)
+        elif completed.retry != nil:
+            _ = _fd_cleanup_retry_store_v1(
+                owner, lifecycle_generation, completed.retry.unwrap())
+    else:
+        # A non-consuming owner error leaves the submitted transaction
+        # coordinate as the only safe retry authority.
+        _ = _fd_cleanup_retry_store_v1(
+            owner, lifecycle_generation, cleanup_receipt.unwrap())
+    if previous_owner != owner:
+        fd_activate_task(previous_owner)
+    closed
+
+fn posix_lseek(fd: i32, offset: i64, whence: u32) -> i64:
+    """Reposition file offset. Returns new offset or -errno."""
+    if not fd_is_valid(fd):
+        return -9
+    val idx: u64 = fd as u64
+    if whence != _FD_IO_SEEK_SET and whence != _FD_IO_SEEK_CUR and whence != _FD_IO_SEEK_END:
+        return -22
+    if fd_io_read_route(fd_get_type(fd)) == FD_IO_ROUTE_FILE:
+        # VFS owns every file cursor. SET/CUR must cross the same boundary as
+        # END so later READ/WRITE and pread restoration stay coherent.
+        val reply = _vfs_seek_file(fd_get_backend_handle(fd), offset, whence)
+        if reply.status < 0:
+            return reply.status as i64
+        if reply.payload.len() != 8u64:
+            return -5
+        fd_set_offset(fd, _read_u64(reply.payload, 0))
+        return fd_get_offset(fd) as i64
+    if whence == _FD_IO_SEEK_SET:
+        fd_set_offset(fd, offset as u64)
+    elif whence == _FD_IO_SEEK_CUR:
+        fd_set_offset(fd, (fd_get_offset(fd) as i64 + offset) as u64)
+    fd_get_offset(fd) as i64
+
+pub fn posix_dup(fd: i32) -> i32:
+    """Duplicate a file descriptor."""
+    fd_dup(fd)
+
+pub fn posix_dup2(old_fd: i32, new_fd: i32) -> i32:
+    """Duplicate fd to a specific number with POSIX replacement semantics."""
+    if not fd_is_valid(old_fd):
+        return -9
+    if new_fd < 0 or (new_fd as u64) >= _FD_IO_MAX_FDS:
+        return -9
+    if old_fd == new_fd:
+        return new_fd
+    if fd_is_valid(new_fd):
+        # POSIX requires local replacement even when target cleanup fails.
+        # Preserve that cleanup outcome for inspection, but do not let it
+        # prevent new_fd from becoming an alias of old_fd.
+        posix_close(new_fd)
+        val duplicated = fd_dup2(old_fd, new_fd)
+        if duplicated < 0:
+            return duplicated
+        # `posix_close` recorded any target-cleanup failure.  dup2 itself
+        # reports its mandated local replacement result, so callers can use
+        # the receipt accessor without losing POSIX target replacement.
+        return duplicated
+    fd_dup2(old_fd, new_fd)
+
+# ============================================================================
+# Serialization Helpers
+# ============================================================================
+
+fn _push_u32(mut buf: [u8], val_: u32):
+    """Push a u32 in little-endian byte order."""
+    buf.push((val_ & 0xFF) as u8)
+    buf.push(((val_ >> 8) & 0xFF) as u8)
+    buf.push(((val_ >> 16) & 0xFF) as u8)
+    buf.push(((val_ >> 24) & 0xFF) as u8)
+
+fn _push_u64(buf: [u8], val_: u64):
+    """Push a u64 in little-endian byte order."""
+    _push_u32(buf, (val_ & 0xFFFFFFFF) as u32)
+    _push_u32(buf, ((val_ >> 32) & 0xFFFFFFFF) as u32)
+
+fn _read_i32(buf: [u8], offset: u64) -> i32:
+    """Read a little-endian i32 from a byte buffer."""
+    val b0 = buf[offset] as u32
+    val b1 = buf[offset + 1] as u32
+    val b2 = buf[offset + 2] as u32
+    val b3 = buf[offset + 3] as u32
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as i32
+
+fn _read_u64(buf: [u8], offset: u64) -> u64:
+    """Read a little-endian u64 from a byte buffer."""
+    val lo = _read_i32(buf, offset) as u64 & 0xFFFFFFFF
+    val hi = _read_i32(buf, offset + 4) as u64 & 0xFFFFFFFF
+    lo | (hi << 32)
+
+extern fn mmio_read8(addr: u64) -> u8
+extern fn mmio_write8(addr: u64, val_: u8)

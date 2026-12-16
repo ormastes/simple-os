@@ -1,0 +1,250 @@
+#![allow(primitive_api)] # SimpleOS kernel memory syscall ABI uses raw address, size, prot, and errno primitives
+# Memory Syscall Handlers — split from syscall.spl.
+# Contains _prot_to_vmflags, _handle_memory_map, _handle_memory_unmap,
+# _handle_memory_protect.
+
+use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
+use os.kernel.types.task_types.{TaskId}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, PageFrame, VmFlags, VM_PRESENT, VM_WRITABLE, VM_USER, VM_NO_EXECUTE}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.memory.vmm.{vmm_map_page, vmm_unmap_page, vmm_verify_user_write, vmm_read_pte, PAGE_SIZE, PTE_PRESENT, PTE_ADDR_MASK}
+use os.kernel.memory.memory_owned_pages.{memory_map_owned_pages, memory_release_owned_pages}
+use os.kernel.memory.memory_leveling_runtime.{memory_leveling_runtime_register_cpu_range}
+use os.kernel.memory.memory_swap_runtime.{memory_swap_runtime_poll_pmm_pressure, memory_swap_runtime_release_range}
+use os.kernel.memory.task_memory_budget.{task_memory_budget_reserve, task_memory_budget_release, task_memory_budget_pages}
+use os.kernel.ipc.syscall_shared.{_next_mmap_addr, _is_kernel_addr, NULL_GUARD_LIMIT, USER_BRK_BASE, USER_BRK_LIMIT}
+use os.kernel.ipc.syscall_spm.{_handle_brk_for_task, _handle_sys_mmap, _handle_sys_munmap}
+
+# ============================================================================
+# Container / Resource-Domain Memory Quota Helpers
+# ============================================================================
+
+fn _align_pages_up(size_bytes: u64) -> u64:
+    if size_bytes == 0u64:
+        return 0u64
+    (size_bytes + PAGE_SIZE - 1u64) / PAGE_SIZE
+
+fn _align_addr_page_up(addr: u64) -> u64:
+    if (addr % PAGE_SIZE) == 0u64:
+        return addr
+    ((addr / PAGE_SIZE) + 1u64) * PAGE_SIZE
+
+pub fn memory_quota_reserve_for_task(scheduler: Scheduler, owner: TaskId, page_count: u64) -> bool:
+    """Enforce resource-domain + task isolation memory ceiling before mapping.
+
+    Normal untracked kernel callers (not present in scheduler) bypass the quota
+    ledger. Tracked tasks with `max_memory_pages == 0` across their ancestry
+    remain unlimited while still recording mapped pages for ancestor checks.
+    """
+    if page_count == 0u64:
+        return true
+    val task_opt = scheduler.get_task(owner)
+    if task_opt.is_none():
+        return true
+    val task = task_opt.unwrap()
+    if task.security.resource_domain_id != 0u64:
+        if not scheduler.resource_memory_admits(owner, page_count):
+            return false
+    val limit_pages = task.isolation.max_memory_pages
+    task_memory_budget_reserve(owner, limit_pages, page_count)
+
+pub fn memory_quota_release_for_task(owner: TaskId, page_count: u64) -> bool:
+    """Release mapped pages previously charged to `owner`."""
+    if page_count == 0u64:
+        return true
+    task_memory_budget_release(owner, page_count)
+
+pub fn memory_quota_used_pages(owner: TaskId) -> u64:
+    """Current mapped-page charge recorded for `owner`."""
+    task_memory_budget_pages(owner)
+
+# ============================================================================
+# Memory Syscall Handlers
+# ============================================================================
+
+fn _prot_to_vmflags(prot: u64) -> VmFlags:
+    """Convert mmap-style protection bits to VmFlags.
+
+    prot bit 0 = read, bit 1 = write, bit 2 = exec.
+    Pages are always present and user-accessible.
+    Non-executable unless exec bit is set.
+    """
+    var bits: u32 = VM_PRESENT | VM_USER
+    if (prot & 2) != 0:
+        bits = bits | VM_WRITABLE
+    if (prot & 4) == 0 or (prot & 2) != 0:
+        bits = bits | VM_NO_EXECUTE
+    VmFlags(bits: bits)
+
+fn _handle_memory_map(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Map memory (mmap) using PMM + VMM.
+
+    Args:
+      arg0: address hint (0 = kernel picks via bump allocator)
+      arg1: size in bytes (rounded up to PAGE_SIZE)
+      arg2: protection flags (bit 0=read, bit 1=write, bit 2=exec)
+      arg3: map flags (bit 0=fixed, bit 2=anonymous)
+    Returns: virtual address of mapped region, or -12 (ENOMEM) on failure.
+    """
+    val hint = args.arg0
+    val size = args.arg1
+    val prot = args.arg2
+
+    if size == 0 or size > 0x40000000:
+        return SyscallResult(value: -22)
+
+    val page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE
+    if page_count == 0:
+        return SyscallResult(value: -22)
+
+    if hint != 0 and _is_kernel_addr(hint):
+        return SyscallResult(value: -1)
+
+    var base_addr: u64 = hint
+    if base_addr == 0:
+        base_addr = _next_mmap_addr
+
+    val owner = scheduler.get_current()
+    val owner_id = owner.id
+    val reserved_budget = memory_quota_reserve_for_task(scheduler, owner, page_count)
+    if not reserved_budget:
+        return SyscallResult(value: -12)
+
+    val flags = _prot_to_vmflags(prot)
+
+    if not memory_map_owned_pages(base_addr, page_count, flags):
+        val _rolled_back = memory_quota_release_for_task(owner, page_count)
+        return SyscallResult(value: -12)
+
+    val registered = memory_leveling_runtime_register_cpu_range(base_addr, page_count * PAGE_SIZE, owner_id)
+    if not registered.ok:
+        memory_release_owned_pages(base_addr, page_count)
+        val _rolled_back = memory_quota_release_for_task(owner, page_count)
+        return SyscallResult(value: -12)
+
+    if hint == 0:
+        _next_mmap_addr = base_addr + page_count * PAGE_SIZE
+
+    _ = memory_swap_runtime_poll_pmm_pressure()
+
+    SyscallResult(value: base_addr as i64)
+
+fn _handle_memory_unmap(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Unmap memory (munmap) via VMM.
+
+    Args:
+      arg0: virtual address (must be page-aligned)
+      arg1: size in bytes (rounded up to PAGE_SIZE)
+    Returns: 0 on success, -22 (EINVAL) if address not page-aligned.
+    """
+    val addr = args.arg0
+    val size = args.arg1
+
+    if (addr % PAGE_SIZE) != 0:
+        return SyscallResult(value: -22)
+
+    if addr < NULL_GUARD_LIMIT or _is_kernel_addr(addr):
+        return SyscallResult(value: -1)
+
+    val page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE
+    val owner = scheduler.get_current()
+    val owner_id = owner.id
+    val released = memory_swap_runtime_release_range(addr, page_count * PAGE_SIZE, owner_id)
+    if not released.ok:
+        return SyscallResult(value: -16)
+    memory_release_owned_pages(addr, page_count)
+    val _released_budget = memory_quota_release_for_task(owner, page_count)
+
+    SyscallResult(value: 0)
+
+fn _handle_memory_protect(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Change memory protection (mprotect) via VMM.
+
+    Args:
+      arg0: virtual address (must be page-aligned)
+      arg1: size in bytes (rounded up to PAGE_SIZE)
+      arg2: new protection flags (bit 0=read, bit 1=write, bit 2=exec)
+    Returns: 0 on success, -22 (EINVAL) if address not page-aligned,
+             -14 (EFAULT) if a page in the range is not mapped.
+    """
+    val addr = args.arg0
+    val size = args.arg1
+    val prot = args.arg2
+
+    if (addr % PAGE_SIZE) != 0:
+        return SyscallResult(value: -22)
+
+    if addr < NULL_GUARD_LIMIT or _is_kernel_addr(addr):
+        return SyscallResult(value: -1)
+
+    val page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE
+    val flags = _prot_to_vmflags(prot)
+
+    var offset: u64 = 0
+    while offset < page_count:
+        val virt = VirtAddr(addr: addr + offset * PAGE_SIZE)
+        val existing_pte = vmm_read_pte(virt)
+        if existing_pte == 0:
+            return SyscallResult(value: -14)
+        val phys_addr = existing_pte & PTE_ADDR_MASK
+        val phys = PhysAddr(addr: phys_addr)
+        vmm_map_page(virt, phys, flags)
+        offset = offset + 1
+
+    SyscallResult(value: 0)
+
+fn _handle_brk_with_quota(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Enforce resource-domain / max_memory_pages ceiling on brk heap growth."""
+    val owner = scheduler.get_current()
+    val requested = args.arg0
+    if requested == 0u64:
+        return _handle_brk_for_task(args, owner.id)
+    if requested < USER_BRK_BASE:
+        return SyscallResult(value: -22)
+    if requested > USER_BRK_LIMIT:
+        return SyscallResult(value: -12)
+    val query_args = SyscallArgs(id: 15u64, arg0: 0u64, arg1: 0u64, arg2: 0u64, arg3: 0u64, arg4: 0u64, arg5: 0u64)
+    val current_res = _handle_brk_for_task(query_args, owner.id)
+    if current_res.value < 0:
+        return current_res
+    val current_brk = current_res.value as u64
+    if requested < current_brk:
+        return SyscallResult(value: -22)
+    if requested == current_brk:
+        return SyscallResult(value: current_brk as i64)
+    val old_page = _align_addr_page_up(current_brk)
+    val new_page = _align_addr_page_up(requested)
+    var added_pages = 0u64
+    if new_page > old_page:
+        added_pages = (new_page - old_page) / PAGE_SIZE
+        if not memory_quota_reserve_for_task(scheduler, owner, added_pages):
+            return SyscallResult(value: -12)
+    val res = _handle_brk_for_task(args, owner.id)
+    if res.value < 0 and added_pages > 0u64:
+        val _rolled_back = memory_quota_release_for_task(owner, added_pages)
+    res
+
+fn _handle_sys_mmap_with_quota(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Enforce resource-domain / max_memory_pages ceiling on sys_mmap."""
+    val owner = scheduler.get_current()
+    val page_count = _align_pages_up(args.arg1)
+    if page_count > 0u64:
+        if not memory_quota_reserve_for_task(scheduler, owner, page_count):
+            return SyscallResult(value: -12)
+    val res = _handle_sys_mmap(args, owner.id)
+    if res.value < 0 and page_count > 0u64:
+        val _rolled_back = memory_quota_release_for_task(owner, page_count)
+    res
+
+fn _handle_sys_munmap_with_quota(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Release reserved memory budget pages on successful sys_munmap."""
+    val owner = scheduler.get_current()
+    val page_count = _align_pages_up(args.arg1)
+    val res = _handle_sys_munmap(args, owner.id)
+    if res.value >= 0 and page_count > 0u64:
+        val _released = memory_quota_release_for_task(owner, page_count)
+    res
+
+export _handle_memory_map, _handle_memory_unmap, _handle_memory_protect
+export _handle_brk_with_quota, _handle_sys_mmap_with_quota, _handle_sys_munmap_with_quota
+export memory_quota_reserve_for_task, memory_quota_release_for_task, memory_quota_used_pages

@@ -30,8 +30,9 @@
 
 use os.kernel.types.memory_types.{PhysAddr, VirtAddr, PageFrame, VmFlags}
 use os.kernel.boot.mmio.{mmio_read64, mmio_write64}
-use os.kernel.arch.riscv64.cpu.{csrw_satp, sfence_vma}
-use os.kernel.arch.riscv64.console.{serial_writeln}
+use os.kernel.arch.riscv64.cpu.{csrr_satp, csrw_satp, sfence_vma}
+use os.kernel.log.klog_api.{log_raw_println}
+use os.kernel.memory.pmm.{pmm_alloc_page, pmm_free_page}
 
 # ============================================================================
 # Constants
@@ -64,6 +65,9 @@ val SATP_MODE_SHIFT: u64 = 60
 
 # Identity map range: first 1GB for initial kernel
 val IDENTITY_MAP_END: u64 = 0x40000000      # 1GB
+val RV64_SUPERVISOR_MMIO_VPN2_SLOT: u64 = 0 # 0x00000000..0x3FFFFFFF
+val RV64_KERNEL_VPN2_SLOT: u64 = 2          # 0x80000000..0xBFFFFFFF
+val RV64_SV39_USER_MAX: u64 = 0x0000003FFFFFFFFF
 
 # ============================================================================
 # Virtual Memory Manager
@@ -78,8 +82,15 @@ struct Rv64VirtMemManager:
     root_ppn: u64           # Physical page number of root page table
     root_phys: u64          # Physical address of root page table
 
+pub struct Rv64Sv39ActivationResult:
+    root_phys: u64
+    satp_value: u64
+    satp_mode: u64
+    satp_root_ppn: u64
+    active: bool
+
 # Global VMM instance
-var g_vmm: Rv64VirtMemManager = Rv64VirtMemManager(
+var g_rv64_vmm: Rv64VirtMemManager = Rv64VirtMemManager(
     root_ppn: 0,
     root_phys: 0
 )
@@ -156,13 +167,6 @@ fn _vmflags_to_pte_bits(flags: VmFlags) -> u64:
 
     bits
 
-# ============================================================================
-# PMM Interface
-# ============================================================================
-
-extern fn pmm_alloc_page() -> PageFrame?
-extern fn pmm_free_page(frame: PageFrame)
-
 fn _alloc_table_page() -> u64:
     """Allocate a zeroed page for a new page table.
 
@@ -195,8 +199,14 @@ fn _ensure_table_entry(table_phys: u64, index: u64) -> u64:
     """
     val entry = _read_pte(table_phys, index)
 
-    if _pte_is_valid(entry) and not _pte_is_leaf(entry):
-        # Non-leaf valid entry — follow it to next level
+    if _pte_is_valid(entry):
+        if _pte_is_leaf(entry):
+            # A leaf is an owned mapping, not an absent table.  In particular,
+            # per-process roots inherit supervisor-only gigapages for MMIO and
+            # kernel RAM.  Replacing either leaf with a user table would remove
+            # the supervisor mapping and hand its VPN range to userspace.
+            return 0
+        # Non-leaf valid entry — follow it to next level.
         return _pte_phys_addr(entry)
 
     # Allocate new table
@@ -221,24 +231,24 @@ fn vmm_init():
     Does NOT activate paging yet — caller should do that after
     all initial mappings are established.
     """
-    serial_writeln("[VMM] Initializing Sv39 virtual memory manager...")
+    log_raw_println("[VMM] Initializing Sv39 virtual memory manager...")
 
     # Allocate root page table
     val root_phys = _alloc_table_page()
     if root_phys == 0:
-        serial_writeln("[VMM] FATAL: Could not allocate root page table")
+        log_raw_println("[VMM] FATAL: Could not allocate root page table")
         return
 
-    g_vmm.root_phys = root_phys
-    g_vmm.root_ppn = root_phys / PAGE_SIZE
+    g_rv64_vmm.root_phys = root_phys
+    g_rv64_vmm.root_ppn = root_phys / PAGE_SIZE
 
-    serial_writeln("[VMM] Root page table at physical 0x{root_phys}")
+    log_raw_println("[VMM] Root page table at physical 0x{root_phys}")
 
     # Identity-map first 1GB using 1GB megapage (level-2 leaf)
-    serial_writeln("[VMM] Identity-mapping first 1GB...")
+    log_raw_println("[VMM] Identity-mapping first 1GB...")
     _identity_map_1gb()
 
-    serial_writeln("[VMM] Sv39 VMM initialization complete")
+    log_raw_println("[VMM] Sv39 VMM initialization complete")
 
 fn _identity_map_1gb():
     """Identity-map first 1GB using a single gigapage.
@@ -248,7 +258,7 @@ fn _identity_map_1gb():
     Maps virtual 0x0..0x3FFF_FFFF to physical 0x0..0x3FFF_FFFF.
     Also maps 0x8000_0000..0xBFFF_FFFF for the RAM region.
     """
-    val root = g_vmm.root_phys
+    val root = g_rv64_vmm.root_phys
 
     # Map first 1GB (I/O space: PLIC, CLINT, UART, etc.)
     # VPN[2]=0 -> 0x00000000..0x3FFFFFFF
@@ -258,27 +268,47 @@ fn _identity_map_1gb():
     # Map RAM region: 0x80000000..0xBFFFFFFF
     # VPN[2]=2 -> 0x80000000..0xBFFFFFFF
     val ram_entry = _phys_to_pte_ppn(0x80000000) | PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D
-    _write_pte(root, 2, ram_entry)
+    _write_pte(root, RV64_KERNEL_VPN2_SLOT, ram_entry)
 
-    serial_writeln("[VMM] Identity-mapped: I/O [0x0..0x40000000] + RAM [0x80000000..0xC0000000]")
+    log_raw_println("[VMM] Identity-mapped: I/O [0x0..0x40000000] + RAM [0x80000000..0xC0000000]")
 
 # ============================================================================
 # Page Mapping (4KB pages)
 # ============================================================================
 
-fn vmm_map_page(virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool:
-    """Map a single 4KB virtual page to a physical frame.
+fn _riscv64_vmm_map_page_in_checked(
+    root_phys: u64, virt: VirtAddr, phys: PhysAddr, flags: VmFlags,
+    user_mapping: bool
+) -> bool:
+    """Map a single 4KB virtual page in the supplied Sv39 root.
 
     Walks the 3-level page table, creating intermediate tables as needed.
     Returns true on success, false on failure (e.g., out of memory).
     """
+    if root_phys == 0 or root_phys % PAGE_SIZE != 0:
+        return false
+
     val vaddr = virt.addr
     val paddr = phys.addr
-
-    val root = g_vmm.root_phys
+    # Accept only an aligned canonical Sv39 page with an encodable physical
+    # PPN.  User-root callers are further confined to the lower half and must
+    # carry an explicit user permission.  Reject W+X even when a caller
+    # bypasses the authenticated ELF load-plan gate.
+    val lower_canonical = vaddr <= RV64_SV39_USER_MAX - (PAGE_SIZE - 1)
+    val upper_canonical = vaddr >= 0xFFFFFFC000000000u64
+    if (vaddr % PAGE_SIZE != 0 or
+        (not lower_canonical and not upper_canonical) or
+        paddr % PAGE_SIZE != 0 or
+        (paddr / PAGE_SIZE) > (PTE_PPN_MASK >> PTE_PPN_SHIFT) or
+        not flags.present() or
+        (flags.writable() and not flags.no_execute())):
+        return false
+    if user_mapping and
+        (vaddr < PAGE_SIZE or not lower_canonical or not flags.user()):
+        return false
 
     # Walk Level 2 (VPN[2]) -> Level 1
-    val l1_phys = _ensure_table_entry(root, _vpn2(vaddr))
+    val l1_phys = _ensure_table_entry(root_phys, _vpn2(vaddr))
     if l1_phys == 0:
         return false
 
@@ -287,21 +317,36 @@ fn vmm_map_page(virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool:
     if l0_phys == 0:
         return false
 
-    # Write the leaf PTE at Level 0
+    # Mapping is create-only.  An existing leaf (or malformed non-leaf at L0)
+    # belongs to an earlier segment/stack mapping and must never be replaced.
+    if _pte_is_valid(_read_pte(l0_phys, _vpn0(vaddr))):
+        return false
+
+    # Write the leaf PTE at Level 0.
     val pte_flags = _vmflags_to_pte_bits(flags)
     val entry = _phys_to_pte_ppn(paddr) | pte_flags
     _write_pte(l0_phys, _vpn0(vaddr), entry)
 
     true
 
-fn vmm_unmap_page(virt: VirtAddr) -> bool:
+@allow(primitive_api)  # reason: raw Sv39 physical page-table root exposed for hal.paging facade
+pub fn riscv64_vmm_map_page_in(root_phys: u64, virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool:
+    """Create one non-overwriting user mapping in an explicit process root."""
+    _riscv64_vmm_map_page_in_checked(root_phys, virt, phys, flags, true)
+
+fn riscv64_vmm_map_page(virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool:
+    """Map a page in the active kernel Sv39 root."""
+    _riscv64_vmm_map_page_in_checked(
+        g_rv64_vmm.root_phys, virt, phys, flags, false)
+
+fn riscv64_vmm_unmap_page(virt: VirtAddr) -> bool:
     """Unmap a single 4KB virtual page.
 
     Clears the page table entry. Does NOT free the physical page.
     Returns true if the page was mapped, false if not.
     """
     val vaddr = virt.addr
-    val root = g_vmm.root_phys
+    val root = g_rv64_vmm.root_phys
 
     # Walk Level 2
     val l2_entry = _read_pte(root, _vpn2(vaddr))
@@ -331,14 +376,14 @@ fn vmm_unmap_page(virt: VirtAddr) -> bool:
 # Address Translation
 # ============================================================================
 
-fn vmm_translate(virt: VirtAddr) -> PhysAddr?:
+fn riscv64_vmm_translate(virt: VirtAddr) -> PhysAddr?:
     """Translate virtual address to physical by walking page tables.
 
     Handles superpages (1GB at level 2, 2MB at level 1).
     Returns nil if the address is not mapped.
     """
     val vaddr = virt.addr
-    val root = g_vmm.root_phys
+    val root = g_rv64_vmm.root_phys
 
     # Level 2
     val l2_entry = _read_pte(root, _vpn2(vaddr))
@@ -379,18 +424,38 @@ fn vmm_translate(virt: VirtAddr) -> PhysAddr?:
 # Address Space Management
 # ============================================================================
 
-fn vmm_create_address_space() -> u64:
+@allow(primitive_api)  # reason: raw Sv39 physical root table pointer address returned to VMM owner
+pub fn vmm_create_address_space() -> u64:
     """Create a new address space (root page table) for a process.
 
-    Allocates a fresh root page table and copies the kernel mappings
-    (upper entries) from the kernel's root table.
+    Allocates a fresh root page table and copies the supervisor-only kernel
+    RAM identity mapping plus the upper mappings from the kernel root.
     Returns the physical address of the new root table, or 0 on failure.
     """
+    val kernel_root = g_rv64_vmm.root_phys
+    if kernel_root == 0:
+        return 0
+
+    val supervisor_mmio_entry = _read_pte(kernel_root, RV64_SUPERVISOR_MMIO_VPN2_SLOT)
+    if not _pte_is_valid(supervisor_mmio_entry) or not _pte_is_leaf(supervisor_mmio_entry):
+        return 0
+    if (supervisor_mmio_entry & PTE_U) != 0:
+        return 0
+
+    val kernel_ram_entry = _read_pte(kernel_root, RV64_KERNEL_VPN2_SLOT)
+    if not _pte_is_valid(kernel_ram_entry) or not _pte_is_leaf(kernel_ram_entry):
+        return 0
+    if (kernel_ram_entry & PTE_U) != 0:
+        return 0
+
     val new_root_phys = _alloc_table_page()
     if new_root_phys == 0:
         return 0
 
-    val kernel_root = g_vmm.root_phys
+    # Trap handling under a user SATP still needs supervisor-only UART/PLIC in
+    # slot 0 and kernel RAM in slot 2. Userspace links in slot 4.
+    _write_pte(new_root_phys, RV64_SUPERVISOR_MMIO_VPN2_SLOT, supervisor_mmio_entry)
+    _write_pte(new_root_phys, RV64_KERNEL_VPN2_SLOT, kernel_ram_entry)
 
     # Copy kernel-space entries (upper half: indices 256..511)
     # This ensures kernel is mapped in every address space
@@ -418,9 +483,38 @@ fn vmm_activate():
 
     Call this after vmm_init() and all initial mappings are established.
     """
-    serial_writeln("[VMM] Activating Sv39 paging...")
-    vmm_switch_address_space(g_vmm.root_phys)
-    serial_writeln("[VMM] Sv39 paging active")
+    log_raw_println("[VMM] Activating Sv39 paging...")
+    vmm_switch_address_space(g_rv64_vmm.root_phys)
+    log_raw_println("[VMM] Sv39 paging active")
+
+pub fn rv64_sv39_activate_and_readback() -> Rv64Sv39ActivationResult:
+    """Initialize, activate, and verify the kernel Sv39 root from SATP.
+
+    `active` is true only when allocation produced a nonzero root and the SATP
+    readback reports mode 8 with that exact root PPN.  Callers may advance the
+    typed boot gate only from this returned fact.
+    """
+    if g_rv64_vmm.root_phys == 0:
+        vmm_init()
+    if g_rv64_vmm.root_phys == 0:
+        return Rv64Sv39ActivationResult(
+            root_phys: 0,
+            satp_value: csrr_satp(),
+            satp_mode: 0,
+            satp_root_ppn: 0,
+            active: false
+        )
+    vmm_activate()
+    val satp_value = csrr_satp()
+    val satp_mode = satp_value >> SATP_MODE_SHIFT
+    val satp_root_ppn = satp_value & 0x00000FFFFFFFFFFFu64
+    Rv64Sv39ActivationResult(
+        root_phys: g_rv64_vmm.root_phys,
+        satp_value: satp_value,
+        satp_mode: satp_mode,
+        satp_root_ppn: satp_root_ppn,
+        active: satp_mode == SATP_MODE_SV39 and satp_root_ppn == g_rv64_vmm.root_ppn
+    )
 
 # ============================================================================
 # Rv64Paging — HAL-Compatible Paging Interface
@@ -446,15 +540,15 @@ impl Rv64Paging:
 
     fn map_page(virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool:
         """Map a 4KB virtual page to a physical frame."""
-        vmm_map_page(virt, phys, flags)
+        riscv64_vmm_map_page(virt, phys, flags)
 
     fn unmap_page(virt: VirtAddr) -> bool:
         """Unmap a 4KB virtual page."""
-        vmm_unmap_page(virt)
+        riscv64_vmm_unmap_page(virt)
 
     fn translate(virt: VirtAddr) -> PhysAddr?:
         """Translate virtual to physical address."""
-        vmm_translate(virt)
+        riscv64_vmm_translate(virt)
 
     fn create_address_space() -> u64:
         """Create a new root page table for a process."""

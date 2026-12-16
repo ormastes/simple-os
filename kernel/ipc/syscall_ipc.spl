@@ -1,0 +1,456 @@
+# IPC Syscall Handlers — split from syscall.spl.
+# Contains _handle_ipc_send, _handle_ipc_recv, _handle_ipc_create_port,
+# _handle_ipc_destroy_port, _handle_ipc_connect, _handle_ipc_port_owner.
+
+use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
+use os.kernel.types.task_types.{TaskId, BlockReason}
+use os.kernel.types.ipc_types.{
+    IpcPort, IpcMessage, IPC_FLAG_ASYNC, IPC_FLAG_REPLY,
+    OwnedIpcReceiveStatus, OwnedIpcReceiveResult
+}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.ipc_wire.{ipc_wire_encode}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet}
+use os.kernel.memory.user_copy.{user_copyin_bytes_validated, user_copyout_bytes}
+use os.kernel.text_checked.{kernel_text_checked}
+use os.kernel.errno.{EAGAIN, EFAULT, EINVAL, EIO, EMSGSIZE, ENOENT, ENOSPC, ENOSYS, EPERM}
+
+# ============================================================================
+# IPC Syscall Handlers
+# ============================================================================
+
+struct IpcSyscallState:
+    result: SyscallResult
+    scheduler: Scheduler
+    ipc: IpcManager
+
+extern fn rt_copy_user_byte(addr: u64) -> u8
+extern fn unsafe_addr_of(ref: any) -> u64
+
+var g_ipc_syscall_receive_bytes: [u8] = []
+val IPC_SYSCALL_MAX_MESSAGE_BYTES: u64 = 4100u64  # method u32 + 4096-byte payload
+val IPC_SYSCALL_MAX_PORT_NAME_BYTES: u64 = 64u64
+val IPC_SYSCALL_BYTE_ARRAY_HEADER_BYTES: u64 = 16u64
+val IPC_OWNED_V1_HEADER_BYTES: u64 = 32u64
+val IPC_OWNED_V1_MAX_PAYLOAD_BYTES: u64 = 4096u64
+val IPC_OWNED_V1_REPLY_METHOD_FLAG: u64 = 0x80000000u64
+# Frozen SYS_IPC_SEND discriminator for copied service traffic.  No port or
+# payload property may select this ABI: every other arg4 value is legacy.
+val IPC_COPIED_SERVICE_TAG: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+fn _ipc_copy_user_text(addr: u64, length: u64) -> text?:
+    if val bytes = user_copyin_bytes_validated(addr, length):
+        # Invalid UTF-8 falls through to the same `nil` as a failed copyin:
+        # the port-lookup reader tests `== nil`, which a `None` would not match.
+        match kernel_text_checked(bytes):
+            case Ok(v): return Some(v)
+            case Err(_): ()
+    nil
+
+fn ipc_owned_v1_encode(header: IpcMessage, payload: [u8]) -> [u8]:
+    # Owned delivery carries no capabilities. Both receive ABIs derive the
+    # serialized length from the actual bytes, bounded by the wire page.
+    ipc_wire_encode(header.src_port, header.dst_port, header.method, header.flags, payload)
+
+fn _ipc_owned_state(value: i64, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
+    IpcSyscallState(result: SyscallResult(value: value), scheduler: scheduler, ipc: ipc)
+
+fn _ipc_owned_send_errno(value: i64) -> i64:
+    if value == 0:
+        return 0
+    if value == -1:
+        return -(ENOENT as i64)
+    if value == -2:
+        return -(EAGAIN as i64)
+    if value == -3 or value == -8:
+        return -(EPERM as i64)
+    if value == -4:
+        return -(EMSGSIZE as i64)
+    if value == -6 or value == -9:
+        return -(ENOSPC as i64)
+    -(EINVAL as i64)
+
+fn _handle_ipc_send_owned_v1_state(
+    args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager
+) -> IpcSyscallState:
+    """Copy one bounded 132 request and authenticate its claimed source port."""
+    var ipc_mgr = ipc
+    if args.arg3 > IPC_OWNED_V1_MAX_PAYLOAD_BYTES:
+        return _ipc_owned_state(-(EMSGSIZE as i64), scheduler, ipc_mgr)
+    if args.arg1 > 0xFFFFFFFFu64 or args.arg5 != 0u64:
+        return _ipc_owned_state(-(EINVAL as i64), scheduler, ipc_mgr)
+    val current = scheduler.get_current()
+    if not ipc_mgr.port_is_owned_by(args.arg4, current.id):
+        return _ipc_owned_state(-(EPERM as i64), scheduler, ipc_mgr)
+    val is_reply = (args.arg1 & IPC_OWNED_V1_REPLY_METHOD_FLAG) != 0u64
+    if not is_reply and ipc_mgr.port_owner_task_id(args.arg0) != current.id:
+        if val name = ipc_mgr.port_name(args.arg0):
+            if name == "" or not ipc_mgr.cap_check(
+                current, CapabilityKind.IpcConnect(port_name: name)
+            ):
+                return _ipc_owned_state(-(EPERM as i64), scheduler, ipc_mgr)
+        else:
+            return _ipc_owned_state(-(ENOENT as i64), scheduler, ipc_mgr)
+    var payload: [u8] = []
+    if args.arg3 != 0u64:
+        if val copied = user_copyin_bytes_validated(args.arg2, args.arg3):
+            payload = copied
+        else:
+            return _ipc_owned_state(-(EFAULT as i64), scheduler, ipc_mgr)
+    val flags = if is_reply: IPC_FLAG_REPLY else: IPC_FLAG_ASYNC
+    val method = (args.arg1 & 0x7FFFFFFFu64).to_u32()
+    if not is_reply and not _owned_net_listen_send_allowed(
+        ipc_mgr, current, args.arg0, method, payload
+    ):
+        return _ipc_owned_state(-(EPERM as i64), scheduler, ipc_mgr)
+    val header = IpcMessage(
+        src_port: args.arg4, dst_port: args.arg0,
+        method: method,
+        flags: flags, payload_len: args.arg3.to_u32(), cap_count: 0u32
+    )
+    val sent = ipc_mgr.send_owned_from_scheduler(scheduler, args.arg4, header, payload)
+    _ipc_owned_state(_ipc_owned_send_errno(sent), scheduler, ipc_mgr)
+
+fn _handle_ipc_recv_owned_v1_state(
+    args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager
+) -> IpcSyscallState:
+    """Copy the checked FIFO head to user storage, then consume that head."""
+    var ipc_mgr = ipc
+    if args.arg3 != 0u64 or args.arg4 != 0u64:
+        return _ipc_owned_state(-(ENOSYS as i64), scheduler, ipc_mgr)
+    if args.arg5 != 0u64:
+        return _ipc_owned_state(-(EINVAL as i64), scheduler, ipc_mgr)
+    val current = scheduler.get_current()
+    val port = IpcPort(id: args.arg0, owner: current.id)
+    val length = ipc_mgr.next_owned_payload_len(current, port)
+    if length == -1:
+        return _ipc_owned_state(-(ENOENT as i64), scheduler, ipc_mgr)
+    if length == -2:
+        return _ipc_owned_state(-(EPERM as i64), scheduler, ipc_mgr)
+    if length == -3:
+        return _ipc_owned_state(-(EAGAIN as i64), scheduler, ipc_mgr)
+    if length < 0:
+        return _ipc_owned_state(-(EIO as i64), scheduler, ipc_mgr)
+    val required = IPC_OWNED_V1_HEADER_BYTES + length as u64
+    if args.arg2 < required:
+        return _ipc_owned_state(-(EMSGSIZE as i64), scheduler, ipc_mgr)
+    if args.arg1 == 0u64:
+        return _ipc_owned_state(-(EFAULT as i64), scheduler, ipc_mgr)
+    val peeked = ipc_mgr.peek_owned(current, port)
+    if peeked.status != OwnedIpcReceiveStatus.Delivered:
+        return _ipc_owned_state(-(EIO as i64), scheduler, ipc_mgr)
+    if val header = peeked.header:
+        val bytes = ipc_owned_v1_encode(header, peeked.payload)
+        if user_copyout_bytes(args.arg1, bytes) != required as i64:
+            return _ipc_owned_state(-(EFAULT as i64), scheduler, ipc_mgr)
+        val consumed = ipc_mgr.recv_owned(current, port)
+        if consumed.status != OwnedIpcReceiveStatus.Delivered:
+            return _ipc_owned_state(-(EIO as i64), scheduler, ipc_mgr)
+        return _ipc_owned_state(required as i64, scheduler, ipc_mgr)
+    _ipc_owned_state(-(EIO as i64), scheduler, ipc_mgr)
+
+# Owned-record net broker wire values (frozen by src/os/userlib/ipc_protocol.spl
+# and the netstack service contract).  NET_BIND and NET_LISTEN carry the bound
+# local port as a little-endian u16 at payload bytes [8..10).
+val NET_BROKER_BIND_METHOD: u32 = 2u32
+val NET_BROKER_LISTEN_METHOD: u32 = 3u32
+val NET_BROKER_PORT_OFFSET: u64 = 8u64
+val NET_BROKER_MIN_PORT_BYTES: u64 = 10u64
+
+pub fn owned_net_listen_broker_allows(
+    caps: CapabilitySet, endpoint_name: text, method: u32, payload: [u8]
+) -> bool:
+    """Gate the owned-record net broker's bind/listen methods by exact NetListen.
+
+    The root service catalogue mints named listener authority (for example
+    NetListen(80) for the http service, see root_service_catalog.spl), and the
+    owned-record delivery path must check the requester's exact capability for
+    the wire-declared local port before a bind or listen reaches the net
+    service.  Non-net endpoints and methods other than NET_BIND/NET_LISTEN are
+    not this gate's authority boundary and pass through.  Truncated wire input
+    fails closed; there is deliberately no wildcard NetListen(0) fallback, so
+    the port in the message must match a held token exactly.
+    """
+    if endpoint_name != "net":
+        return true
+    if method != NET_BROKER_BIND_METHOD and method != NET_BROKER_LISTEN_METHOD:
+        return true
+    if payload.len() < NET_BROKER_MIN_PORT_BYTES:
+        return false
+    val port = (payload[NET_BROKER_PORT_OFFSET] as u16) |
+        ((payload[NET_BROKER_PORT_OFFSET + 1u64] as u16) << 8u16)
+    caps.has(CapabilityKind.NetListen(port: port))
+
+fn _owned_net_listen_send_allowed(
+    ipc: IpcManager, current: TaskId, dst_port: u64, method: u32, payload: [u8]
+) -> bool:
+    """Enforce exact NetListen(port) and live session validity before owned delivery."""
+    if val endpoint_name = ipc.port_name(dst_port):
+        val caps = if val held = ipc.capabilities_for_task(current):
+            held
+        else:
+            CapabilitySet.empty()
+        if not owned_net_listen_broker_allows(caps, endpoint_name, method, payload):
+            return false
+        if endpoint_name == "net" and (
+            method == NET_BROKER_BIND_METHOD or method == NET_BROKER_LISTEN_METHOD
+        ):
+            val port = (payload[NET_BROKER_PORT_OFFSET] as u16) |
+                ((payload[NET_BROKER_PORT_OFFSET + 1u64] as u16) << 8u16)
+            var mgr = ipc
+            return mgr.cap_check(current, CapabilityKind.NetListen(port: port))
+    true
+
+fn _ipc_read_user_u32(addr: u64) -> u32:
+    (rt_copy_user_byte(addr).to_u32() |
+        (rt_copy_user_byte(addr + 1u64).to_u32() << 8) |
+        (rt_copy_user_byte(addr + 2u64).to_u32() << 16) |
+        (rt_copy_user_byte(addr + 3u64).to_u32() << 24))
+
+fn _ipc_materialize_received(header: IpcMessage, payload: [u8]) -> i64:
+    g_ipc_syscall_receive_bytes = ipc_owned_v1_encode(header, payload)
+    # User-space decoders address the serialized IpcMessage at the first byte,
+    # not at the Simple array object's 16-byte runtime header.
+    (unsafe_addr_of(g_ipc_syscall_receive_bytes) + IPC_SYSCALL_BYTE_ARRAY_HEADER_BYTES).to_i64()
+
+fn _handle_ipc_send_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
+    """Send an IPC message.
+
+    Args (copied service form, arg4 == IPC_COPIED_SERVICE_TAG):
+      arg0: destination port ID
+      arg1: sender-owned reply/source port ID
+      arg2: payload pointer (userspace)
+      arg3: payload length
+    Args (legacy metadata form, any other arg4):
+      arg0: destination port ID
+      arg1: method
+      arg2: flags
+      arg4: declared payload length (no bytes are copied)
+    """
+    var sched = scheduler
+    var ipc_mgr = ipc
+    val current = sched.get_current()
+
+    # Dual ABI: legacy callers use (dst, method, flags, ptr, len), while
+    # copied service traffic uses (dst, source_port, byte_ptr, byte_len, TAG).
+    # The frozen tag is the sole discriminator so a legacy zero-length send
+    # remains legacy even when arg1 happens to be a caller-owned port.
+    if args.arg4 != IPC_COPIED_SERVICE_TAG:
+        val legacy = IpcMessage(
+            src_port: current.id, dst_port: args.arg0,
+            method: args.arg1.to_u32(), flags: args.arg2.to_u32(),
+            payload_len: args.arg4.to_u32(), cap_count: 0
+        )
+        val legacy_result = ipc_mgr.send(legacy)
+        if legacy_result == 0:
+            val legacy_waiter = ipc_mgr.get_first_waiter(args.arg0)
+            if legacy_waiter != nil:
+                sched.unblock_task_on_cpu(legacy_waiter, 0u32)
+        return IpcSyscallState(result: SyscallResult(value: legacy_result), scheduler: sched, ipc: ipc_mgr)
+
+    val claimed_source_port = args.arg1
+    # Authenticate the claimed source endpoint before its service/anonymous
+    # classification or any user-memory access.  Besides rejecting a forged
+    # sender deterministically, this preserves the copied-IPC boundary: an
+    # unowned source port must never authorize reading its caller's bytes.
+    if not ipc_mgr.port_is_owned_by(claimed_source_port, current.id):
+        return IpcSyscallState(result: SyscallResult(value: IPC_OWNED_SOURCE_OWNER_MISMATCH), scheduler: sched, ipc: ipc_mgr)
+    # Named service ports emit raw replies. Anonymous reply ports carry a
+    # request wire frame: method(u32 little-endian) followed by payload bytes.
+    val raw_reply = ipc_mgr.port_has_service_name(claimed_source_port)
+    val message_limit = if raw_reply: 4096u64 else: IPC_SYSCALL_MAX_MESSAGE_BYTES
+    # Reject before reading user memory. Requests reserve their first four
+    # bytes for the method; raw replies are capped at their full wire size.
+    if args.arg3 > message_limit or (not raw_reply and args.arg3 < 4u64):
+        return IpcSyscallState(result: SyscallResult(value: -4), scheduler: sched, ipc: ipc_mgr)
+    val method = if raw_reply: 0u32 else: _ipc_read_user_u32(args.arg2)
+    var payload: [u8] = []
+    var offset: u64 = if raw_reply: 0u64 else: 4u64
+    while offset < args.arg3:
+        payload.push(rt_copy_user_byte(args.arg2 + offset))
+        offset = offset + 1
+    val msg = IpcMessage(
+        src_port: claimed_source_port,
+        dst_port: args.arg0,
+        method: method,
+        flags: 0u32,
+        payload_len: payload.len().to_u32(),
+        cap_count: 0
+    )
+
+    if not raw_reply and not _owned_net_listen_send_allowed(
+        ipc_mgr, current, args.arg0, method, payload
+    ):
+        return IpcSyscallState(
+            result: SyscallResult(value: -(EPERM as i64)),
+            scheduler: sched, ipc: ipc_mgr
+        )
+
+    val result = ipc_mgr.send_owned_from_scheduler(sched, claimed_source_port, msg, payload)
+
+    # If send succeeded and there was a waiter, unblock it
+    if result == 0:
+        val waiter = ipc_mgr.get_first_waiter(args.arg0)
+        if waiter != nil:
+            val waiter_id = waiter
+            sched.unblock_task_on_cpu(waiter_id, 0u32)
+
+    IpcSyscallState(result: SyscallResult(value: result), scheduler: sched, ipc: ipc_mgr)
+
+fn _handle_ipc_send(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
+    _handle_ipc_send_state(args, scheduler, ipc).result
+
+fn _handle_ipc_recv_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
+    """Receive an IPC message.
+
+    Args:
+      arg0: port ID to receive from
+      arg1: timeout in milliseconds (0 = non-blocking, -1 = infinite)
+
+    Returns the kernel address of one materialized 32-byte-header envelope
+    for an owned message, 0 for a legacy metadata-only message, or a negative
+    status.  Syscall 21 has no destination-buffer form: arg2..arg5 are
+    ignored.  The caller-buffer receive ABI is syscall 133
+    (_handle_ipc_recv_owned_v1_state).
+    """
+    var sched = scheduler
+    var ipc_mgr = ipc
+    val port = IpcPort(id: args.arg0, owner: 0)
+    val timeout = args.arg1.to_i64()
+
+    val current = sched.get_current()
+    val received: OwnedIpcReceiveResult = ipc_mgr.recv_owned(current, port)
+    if received.status == OwnedIpcReceiveStatus.Delivered:
+        if val header = received.header:
+            return IpcSyscallState(result: SyscallResult(value: _ipc_materialize_received(header, received.payload)), scheduler: sched, ipc: ipc_mgr)
+        return IpcSyscallState(result: SyscallResult(value: -5), scheduler: sched, ipc: ipc_mgr)
+    if received.status == OwnedIpcReceiveStatus.MetadataOnly:
+        # Legacy callers historically receive a zero success result; preserve
+        # that ABI while source-port callers receive the materialized pointer.
+        return IpcSyscallState(result: SyscallResult(value: 0), scheduler: sched, ipc: ipc_mgr)
+    if received.status == OwnedIpcReceiveStatus.Unauthorized:
+        return IpcSyscallState(result: SyscallResult(value: -3), scheduler: sched, ipc: ipc_mgr)
+    if received.status == OwnedIpcReceiveStatus.MissingPort:
+        return IpcSyscallState(result: SyscallResult(value: -1), scheduler: sched, ipc: ipc_mgr)
+    if received.status == OwnedIpcReceiveStatus.InvalidState:
+        return IpcSyscallState(result: SyscallResult(value: -5), scheduler: sched, ipc: ipc_mgr)
+
+    # No message available
+    if timeout == 0:
+        # Non-blocking — return "would block"
+        return IpcSyscallState(result: SyscallResult(value: -11), scheduler: sched, ipc: ipc_mgr)    # EAGAIN
+
+    # Blocking recv — block the caller and add to waiter list
+    ipc_mgr.add_waiter(port, current)
+    sched.block_task(current, BlockReason.IpcRecv(port: args.arg0))
+    IpcSyscallState(result: SyscallResult(value: 0), scheduler: sched, ipc: ipc_mgr)
+
+fn _handle_ipc_recv(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
+    _handle_ipc_recv_state(args, scheduler, ipc).result
+
+fn _handle_ipc_create_port_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
+    """Create a new IPC port.
+
+    Args:
+      arg0: pointer to name string (userspace)
+      arg1: name length
+    """
+    var ipc_mgr = ipc
+    val current = scheduler.get_current()
+    if args.arg1 > IPC_SYSCALL_MAX_PORT_NAME_BYTES:
+        return IpcSyscallState(result: SyscallResult(value: -1), scheduler: scheduler, ipc: ipc_mgr)
+    var name = ""
+    if args.arg1 != 0u64:
+        if val copied_name = _ipc_copy_user_text(args.arg0, args.arg1):
+            name = copied_name
+        else:
+            return IpcSyscallState(
+                result: SyscallResult(value: -(EFAULT as i64)),
+                scheduler: scheduler, ipc: ipc_mgr
+            )
+    if name != "" and not ipc_mgr.cap_check(current, CapabilityKind.IpcListen(port_name: name)):
+        return IpcSyscallState(
+            result: SyscallResult(value: -(EPERM as i64)),
+            scheduler: scheduler, ipc: ipc_mgr
+        )
+    val port = ipc_mgr.create_port(current, name)
+    if port.id == 0u64:
+        # Both a full table and a duplicate service name are creation failures;
+        # never expose zero as a usable port ID to a userspace service.
+        return IpcSyscallState(result: SyscallResult(value: -1), scheduler: scheduler, ipc: ipc_mgr)
+    IpcSyscallState(result: SyscallResult(value: port.id.to_i64()), scheduler: scheduler, ipc: ipc_mgr)
+
+fn _handle_ipc_create_port(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
+    _handle_ipc_create_port_state(args, scheduler, ipc).result
+
+fn _handle_ipc_destroy_port_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
+    """Destroy arg0 only when it is a live port owned by the current task."""
+    var sched = scheduler
+    var ipc_mgr = ipc
+    val current = sched.get_current()
+    if not ipc_mgr.port_is_owned_by(args.arg0, current.id):
+        return IpcSyscallState(result: SyscallResult(value: -1), scheduler: sched, ipc: ipc_mgr)
+
+    # Wake every receive waiter before removing the port table entry.  The IPC
+    # manager exposes waiters FIFO, so closing a port has deterministic wake
+    # order and no blocked task retains a dead endpoint.
+    while true:
+        val waiter = ipc_mgr.get_first_waiter(args.arg0)
+        if waiter == nil:
+            break
+        val waiting_task = waiter
+        sched.unblock_task_on_cpu(waiting_task, 0u32)
+
+    if not ipc_mgr.destroy_port_owned(current, args.arg0):
+        return IpcSyscallState(result: SyscallResult(value: -1), scheduler: sched, ipc: ipc_mgr)
+    IpcSyscallState(result: SyscallResult(value: 0), scheduler: sched, ipc: ipc_mgr)
+
+fn _handle_ipc_destroy_port(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
+    _handle_ipc_destroy_port_state(args, scheduler, ipc).result
+
+fn _handle_ipc_connect_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
+    """Connect to an existing IPC port by name.
+
+    Args:
+      arg0: pointer to name string (userspace)
+      arg1: name length
+    """
+    var ipc_mgr = ipc
+    if args.arg1 == 0u64 or args.arg1 > IPC_SYSCALL_MAX_PORT_NAME_BYTES:
+        return IpcSyscallState(result: SyscallResult(value: -1), scheduler: scheduler, ipc: ipc_mgr)
+    val copied_name = _ipc_copy_user_text(args.arg0, args.arg1)
+    if copied_name == nil:
+        return IpcSyscallState(
+            result: SyscallResult(value: -(EFAULT as i64)),
+            scheduler: scheduler, ipc: ipc_mgr
+        )
+    val name = copied_name.unwrap()
+    val current = scheduler.get_current()
+    if not ipc_mgr.cap_check(current, CapabilityKind.IpcConnect(port_name: name)):
+        return IpcSyscallState(
+            result: SyscallResult(value: -(EPERM as i64)),
+            scheduler: scheduler, ipc: ipc_mgr
+        )
+    val port = ipc_mgr.connect(name)
+    if port != nil:
+        val p = port
+        return IpcSyscallState(result: SyscallResult(value: p.id.to_i64()), scheduler: scheduler, ipc: ipc_mgr)
+    IpcSyscallState(result: SyscallResult(value: -1), scheduler: scheduler, ipc: ipc_mgr)
+
+fn _handle_ipc_connect(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
+    _handle_ipc_connect_state(args, scheduler, ipc).result
+
+fn _handle_ipc_port_owner(args: SyscallArgs, ipc: IpcManager) -> SyscallResult:
+    """Return the authenticated task owner of arg0's live IPC port."""
+    val owner = ipc.port_owner_task_id(args.arg0)
+    if owner == 0:
+        return SyscallResult(value: -1)
+    SyscallResult(value: owner.to_i64())
+
+export IpcSyscallState, _handle_ipc_send, _handle_ipc_recv, _handle_ipc_create_port
+export _handle_ipc_destroy_port, _handle_ipc_connect, _handle_ipc_port_owner
+export _handle_ipc_send_state, _handle_ipc_recv_state, _handle_ipc_create_port_state
+export _handle_ipc_destroy_port_state, _handle_ipc_connect_state
+export _handle_ipc_send_owned_v1_state, _handle_ipc_recv_owned_v1_state
+export owned_net_listen_broker_allows

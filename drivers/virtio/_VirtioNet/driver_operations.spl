@@ -1,0 +1,724 @@
+# VirtioNetDriver operations: init, RX/TX virtqueue setup, and Ethernet frame send/receive.
+use os.drivers.virtio.virtio_net.*
+# VirtIO Network Device Driver — DeviceGrant-based PCI transport
+#
+# MDSOC: feature dimension, drivers layer
+# Provides Ethernet frame send/receive for the network stack service.
+# Uses two virtqueues: RX (queue 0) and TX (queue 1).
+#
+# VirtIO legacy PCI transport (BAR0 I/O register layout):
+#   0x00 host_features, 0x04 guest_features, 0x08 queue_pfn,
+#   0x0C queue_size, 0x0E queue_sel, 0x10 queue_notify,
+#   0x12 status, 0x13 isr, 0x14 mac[6], 0x1A link_status
+#
+# All DMA buffers are allocated via syscall 84 (AllocDma).
+# BAR0 is mapped via syscall 83 (MapBar).
+
+use os.kernel.types.device_mem_types.{DeviceGrant}
+use os.kernel.boot.mmio.{mmio_read8, mmio_read16, mmio_read32, mmio_write8, mmio_write16, mmio_write32}
+use os.userlib.syscall_raw.{syscall}
+use os.drivers.virtio.virtio_common.{VirtqDesc}
+use os.drivers.virtio.virtio_net_async.{VirtioNetRecvFuture, VirtioNetSendFuture}
+use os.kernel.log.klog_api.{log_init, log_info, log_warn, log_error, log_raw, log_raw_println}
+use os.apps.sshd.ssh_hex.{format_hex_width}
+
+extern fn unsafe_addr_of(ref: any) -> u64
+extern fn rt_arm64_virtio_net_init() -> i64
+extern fn rt_arm64_virtio_net_send(data_addr: u64, len: u64) -> i64
+extern fn rt_arm64_virtio_net_recv(out_addr: u64, max_len: u64) -> i64
+extern fn rt_arm64_virtio_net_mac_octet(index: u64) -> u64
+extern fn rt_arm64_virtio_net_ready() -> i64
+
+# ============================================================================
+# VirtIO Legacy PCI BAR0 Register Offsets
+# ============================================================================
+
+impl VirtioNetDriver:
+    static fn new() -> VirtioNetDriver:
+        VirtioNetDriver(
+            bar0_virt: 0, notif_id: 0, device_bdf: 0,
+            rx_desc_virt: 0, rx_avail_virt: 0, rx_used_virt: 0,
+            rx_desc_phys: 0, rx_queue_size: 0, rx_last_used: 0,
+            tx_desc_virt: 0, tx_avail_virt: 0, tx_used_virt: 0,
+            tx_desc_phys: 0, tx_queue_size: 0, tx_last_used: 0,
+            rx_bufs_virt: 0, rx_bufs_phys: 0, rx_bufs_allocation_id: 0,
+            rx_buf_virt: [0; 64], rx_buf_phys: [0; 64], rx_buf_allocation_id: [0; 64],
+            tx_bufs_virt: 0, tx_bufs_phys: 0, tx_bufs_allocation_id: 0,
+            tx_buf_virt: [0; 64], tx_buf_phys: [0; 64], tx_buf_allocation_id: [0; 64],
+            rx_queue_allocation_id: 0, tx_queue_allocation_id: 0,
+            mac0: 0, mac1: 0, mac2: 0, mac3: 0, mac4: 0, mac5: 0,
+            initialized: false,
+            transport_mode: VIRTIO_NET_TRANSPORT_PCI,
+            completion_mode: VIRTIO_NET_COMPLETION_AUTO,
+            tx_async_reserved: false
+        )
+
+    me init_arm64_mmio() -> Result<bool, text>:
+        """Initialize the QEMU virt modern VirtIO-MMIO NIC transport."""
+        val rc = rt_arm64_virtio_net_init()
+        if rc < 0:
+            return Err("ARM64 VirtIO-MMIO net init failed: {rc}")
+        self.transport_mode = VIRTIO_NET_TRANSPORT_ARM64_MMIO
+        self.completion_mode = VIRTIO_NET_COMPLETION_POLL
+        self.mac0 = rt_arm64_virtio_net_mac_octet(0).to_u8()
+        self.mac1 = rt_arm64_virtio_net_mac_octet(1).to_u8()
+        self.mac2 = rt_arm64_virtio_net_mac_octet(2).to_u8()
+        self.mac3 = rt_arm64_virtio_net_mac_octet(3).to_u8()
+        self.mac4 = rt_arm64_virtio_net_mac_octet(4).to_u8()
+        self.mac5 = rt_arm64_virtio_net_mac_octet(5).to_u8()
+        self.initialized = rt_arm64_virtio_net_ready() == 1
+        if not self.initialized:
+            return Err("ARM64 VirtIO-MMIO net did not publish ready")
+        Ok(true)
+
+    # ========================================================================
+    # Initialization from DeviceGrant
+    # ========================================================================
+
+    me init_from_grant(grant: DeviceGrant) -> Result<bool, text>:
+        """Initialize VirtIO network device from a kernel DeviceGrant.
+
+        Steps:
+          1. Map BAR0 via syscall 83
+          2. Reset device, negotiate features
+          3. Set up RX and TX virtqueues with DMA-allocated rings
+          4. Allocate and pre-post RX buffers
+          5. Allocate TX buffers
+          6. Read MAC address
+          7. Set DRIVER_OK
+        """
+        # -- Step 1: Map BAR0 --
+        val bar_result = syscall(83, grant.bar0_phys, grant.bar0_size, 0, 0, 0)
+        if bar_result < 0:
+            return Err("MapBar failed: error {bar_result}")
+        self.bar0_virt = bar_result as u64
+        self.notif_id = grant.irq_notification_id
+        log_info("[virtio] " + "[virtio-net] BAR0 mapped at virt=0x{self.bar0_virt}")
+
+        # -- Step 2: Reset and negotiate --
+        # Reset device
+        self.write_status(0)
+        # Set ACKNOWLEDGE
+        self.write_status(VIRTIO_STATUS_ACKNOWLEDGE)
+        # Set DRIVER
+        self.write_status(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER)
+
+        # Read host features and accept them (basic operation)
+        val host_features = mmio_read32(self.bar0_virt + VIRTIO_PCI_HOST_FEATURES)
+        mmio_write32(self.bar0_virt + VIRTIO_PCI_GUEST_FEATURES, host_features)
+
+        # Set FEATURES_OK
+        val feat_status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK
+        self.write_status(feat_status)
+
+        # Verify FEATURES_OK was accepted
+        val current_status = mmio_read8(self.bar0_virt + VIRTIO_PCI_STATUS)
+        if (current_status & VIRTIO_STATUS_FEATURES_OK) == 0:
+            self.write_status(VIRTIO_STATUS_FAILED)
+            return Err("Feature negotiation failed")
+
+        # -- Step 3: Set up RX virtqueue (queue 0) --
+        val rx_result = self.setup_virtqueue(VIRTIO_NET_RX_QUEUE)
+        if rx_result.is_err():
+            self.write_status(VIRTIO_STATUS_FAILED)
+            return Err("RX queue setup failed")
+        log_info("[virtio] " + "[virtio-net] RX queue ready (size={self.rx_queue_size})")
+
+        # -- Step 4: Set up TX virtqueue (queue 1) --
+        val tx_result = self.setup_virtqueue(VIRTIO_NET_TX_QUEUE)
+        if tx_result.is_err():
+            self.write_status(VIRTIO_STATUS_FAILED)
+            return Err("TX queue setup failed")
+        log_info("[virtio] " + "[virtio-net] TX queue ready (size={self.tx_queue_size})")
+
+        # -- Step 5: Allocate RX DMA buffers and pre-post descriptors --
+        val rx_buf_result = self.alloc_dma_buffers(RX_BUFFER_COUNT * BUFFER_SIZE)
+        if rx_buf_result.is_err():
+            self.write_status(VIRTIO_STATUS_FAILED)
+            return Err("RX buffer allocation failed")
+        self.rx_bufs_virt = rx_buf_result.unwrap_virt()
+        self.rx_bufs_phys = rx_buf_result.unwrap_phys()
+        log_info("[virtio] " + "[virtio-net] RX buffers: virt=0x{self.rx_bufs_virt} phys=0x{self.rx_bufs_phys}")
+
+        self.prepost_rx_descriptors()
+
+        # -- Step 6: Allocate TX DMA buffers --
+        val tx_buf_result = self.alloc_dma_buffers(TX_BUFFER_COUNT * BUFFER_SIZE)
+        if tx_buf_result.is_err():
+            self.write_status(VIRTIO_STATUS_FAILED)
+            return Err("TX buffer allocation failed")
+        self.tx_bufs_virt = tx_buf_result.unwrap_virt()
+        self.tx_bufs_phys = tx_buf_result.unwrap_phys()
+        log_info("[virtio] " + "[virtio-net] TX buffers: virt=0x{self.tx_bufs_virt} phys=0x{self.tx_bufs_phys}")
+
+        # -- Step 7: Read MAC address from config space --
+        self.read_mac_address()
+        log_info("[virtio] " + "[virtio-net] MAC={self.mac_string()}")
+
+        # -- Step 8: Set DRIVER_OK --
+        val ok_status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK
+        self.write_status(ok_status)
+        self.initialized = true
+
+        log_info("[virtio] " + "[virtio-net] Device initialized successfully")
+        Ok(true)
+
+    # ========================================================================
+    # Virtqueue Setup
+    # ========================================================================
+
+    me setup_virtqueue(queue_idx: u16) -> Result<bool, text>:
+        """Set up a single virtqueue: select, read size, allocate DMA, set PFN."""
+        # Select queue
+        mmio_write16(self.bar0_virt + VIRTIO_PCI_QUEUE_SEL, queue_idx)
+
+        # Read max queue size
+        val max_size = mmio_read16(self.bar0_virt + VIRTIO_PCI_QUEUE_SIZE)
+        if max_size == 0:
+            return Err("Queue {queue_idx} not available")
+
+        # Cap to 128 entries
+        var qsize: u16 = max_size
+        if qsize > 128:
+            qsize = 128
+
+        # Allocate DMA memory for the virtqueue rings
+        val total = virtqueue_total_size(qsize.to_u64())
+        val dma_result = self.alloc_dma_buffers(total)
+        if dma_result.is_err():
+            return Err("DMA alloc for queue {queue_idx} failed")
+        val ring_virt = dma_result.unwrap_virt()
+        val ring_phys = dma_result.unwrap_phys()
+
+        # Compute sub-region offsets
+        val desc_virt = ring_virt
+        val avail_virt = ring_virt + virtqueue_desc_size(qsize.to_u64())
+        val desc_avail = virtqueue_desc_size(qsize.to_u64()) + virtqueue_avail_size(qsize.to_u64())
+        val used_virt = ring_virt + ((desc_avail + 4095) & ~4095)
+
+        # Initialize descriptor free list: chain each desc -> next
+        var i: u16 = 0
+        while i < qsize - 1:
+            val desc_off = desc_virt + (i * 16).to_u64()
+            # next field is at offset 14 within descriptor
+            mmio_write16(desc_off + 14, i + 1)
+            i = i + 1
+        # Last descriptor: next = qsize (sentinel)
+        val last_off = desc_virt + ((qsize - 1) * 16).to_u64()
+        mmio_write16(last_off + 14, qsize)
+
+        # Zero the avail ring header (flags=0, idx=0)
+        mmio_write16(avail_virt, 0)
+        mmio_write16(avail_virt + 2, 0)
+
+        # Zero the used ring header (flags=0, idx=0)
+        mmio_write16(used_virt, 0)
+        mmio_write16(used_virt + 2, 0)
+
+        # Store queue metadata per queue index
+        if queue_idx == VIRTIO_NET_RX_QUEUE:
+            self.rx_desc_virt = desc_virt
+            self.rx_avail_virt = avail_virt
+            self.rx_used_virt = used_virt
+            self.rx_desc_phys = ring_phys
+            self.rx_queue_size = qsize
+            self.rx_last_used = 0
+        else:
+            self.tx_desc_virt = desc_virt
+            self.tx_avail_virt = avail_virt
+            self.tx_used_virt = used_virt
+            self.tx_desc_phys = ring_phys
+            self.tx_queue_size = qsize
+            self.tx_last_used = 0
+
+        # Tell device the queue PFN (phys >> 12) and finalize
+        val pfn = (ring_phys >> 12).to_u32()
+        mmio_write32(self.bar0_virt + VIRTIO_PCI_QUEUE_PFN, pfn)
+
+        Ok(true)
+
+    # ========================================================================
+    # DMA Buffer Allocation
+    # ========================================================================
+
+    fn alloc_dma_buffers(size: u64) -> DmaAllocResult:
+        """Allocate contiguous DMA buffer via syscall 84 (AllocDma).
+
+        Returns a DmaAllocResult with virt and phys addresses.
+        Syscall protocol: arg0=size, arg1=pointer to (phys:u64, virt:u64) result pair.
+        """
+        var phys_out: u64 = 0
+        var virt_out: u64 = 0
+        # result_pair layout: [phys:u64, virt:u64] — 16 bytes on stack
+        var result_pair: [u64; 2] = [0; 2]
+        val result = syscall(84, size, &result_pair as u64, self.device_bdf, 0, 0)
+        if result < 0:
+            return DmaAllocResult(virt: 0, phys: 0, ok: false)
+        # Read back from the result pair
+        phys_out = result_pair[0]
+        virt_out = result as u64
+        DmaAllocResult(virt: virt_out, phys: phys_out, ok: true)
+
+    # ========================================================================
+    # Pre-Post RX Descriptors
+    # ========================================================================
+
+    me prepost_rx_descriptors():
+        """Pre-post all RX descriptors with buffers for the device to fill.
+
+        Each RX descriptor points to a BUFFER_SIZE region for the device to
+        write received frames into (virtio-net header + ethernet frame).
+        """
+        var i: u64 = 0
+        val buffer_size_u32: u32 = 2048
+        val virtq_desc_f_write_u32: u32 = 2
+        while i < RX_BUFFER_COUNT and i < self.rx_queue_size.to_u64():
+            val desc_off = self.rx_desc_virt + (i * 16)
+            val buf_phys = self.rx_bufs_phys + (i * BUFFER_SIZE)
+
+            # Set descriptor: addr, len, flags=WRITE (device writes), next=0
+            val phys_low = (buf_phys & 0xFFFFFFFF).to_u32()
+            val phys_high = (buf_phys >> 32).to_u32()
+            mmio_write32(desc_off, phys_low)           # addr low
+            mmio_write32(desc_off + 4, phys_high)      # addr high
+            mmio_write32(desc_off + 8, buffer_size_u32)  # len
+            val flags = virtq_desc_f_write_u32
+            mmio_write32(desc_off + 12, flags << 16)   # flags (high 16) | next=0 (low 16)
+
+            # Add to available ring
+            val avail_idx = mmio_read16(self.rx_avail_virt + 2)
+            val ring_slot = self.rx_avail_virt + 4 + (avail_idx % self.rx_queue_size).to_u64() * 2
+            mmio_write16(ring_slot, i.to_u16())
+            mmio_write16(self.rx_avail_virt + 2, avail_idx + 1)
+
+            i = i + 1
+
+        # Notify device that RX buffers are available
+        mmio_write16(self.bar0_virt + VIRTIO_PCI_QUEUE_NOTIFY, VIRTIO_NET_RX_QUEUE)
+        log_info("[virtio] " + "[virtio-net] Pre-posted {i} RX descriptors")
+
+    # ========================================================================
+    # Register Access Helpers
+    # ========================================================================
+
+    fn write_status(status: u8):
+        """Write to the VirtIO PCI device status register."""
+        mmio_write8(self.bar0_virt + VIRTIO_PCI_STATUS, status)
+
+    fn read_isr() -> u8:
+        """Read and clear interrupt status register."""
+        mmio_read8(self.bar0_virt + VIRTIO_PCI_ISR)
+
+    me set_completion_mode(mode: u64):
+        if mode <= VIRTIO_NET_COMPLETION_AUTO:
+            self.completion_mode = mode
+
+    fn effective_completion_mode() -> u64:
+        if self.completion_mode == VIRTIO_NET_COMPLETION_AUTO:
+            VIRTIO_NET_COMPLETION_INTERRUPT
+        else:
+            self.completion_mode
+
+    me wait_for_tx_completion() -> Result<bool, text>:
+        var used_idx = mmio_read16(self.tx_used_virt + 2)
+        if self.effective_completion_mode() == VIRTIO_NET_COMPLETION_POLL:
+            var polls: u32 = 0
+            while used_idx == self.tx_last_used and polls < VIRTIO_NET_COMPLETION_POLL_LIMIT:
+                used_idx = mmio_read16(self.tx_used_virt + 2)
+                polls = polls + 1
+            if used_idx == self.tx_last_used:
+                return Err("TX completion poll timeout")
+        else:
+            val wait_result = syscall(26, self.notif_id, 0, 0, 0, 0)
+            if wait_result < 0:
+                return Err("TX notification wait failed: {wait_result}")
+            self.read_isr()
+            used_idx = mmio_read16(self.tx_used_virt + 2)
+            if used_idx == self.tx_last_used:
+                var polls: u32 = 0
+                while used_idx == self.tx_last_used and polls < VIRTIO_NET_COMPLETION_POLL_LIMIT:
+                    used_idx = mmio_read16(self.tx_used_virt + 2)
+                    polls = polls + 1
+                if used_idx == self.tx_last_used:
+                    return Err("TX completion timeout after notification")
+        self.tx_last_used = used_idx
+        Ok(true)
+
+    fn wait_for_rx_ready() -> bool:
+        var used_idx = mmio_read16(self.rx_used_virt + 2)
+        if self.effective_completion_mode() == VIRTIO_NET_COMPLETION_POLL:
+            var polls: u32 = 0
+            while used_idx == self.rx_last_used and polls < VIRTIO_NET_COMPLETION_POLL_LIMIT:
+                used_idx = mmio_read16(self.rx_used_virt + 2)
+                polls = polls + 1
+            used_idx != self.rx_last_used
+        else:
+            if used_idx == self.rx_last_used:
+                val wait_result = syscall(26, self.notif_id, 0, 0, 0, 0)
+                if wait_result < 0:
+                    return false
+                self.read_isr()
+                used_idx = mmio_read16(self.rx_used_virt + 2)
+                if used_idx == self.rx_last_used:
+                    var polls: u32 = 0
+                    while used_idx == self.rx_last_used and polls < VIRTIO_NET_COMPLETION_POLL_LIMIT:
+                        used_idx = mmio_read16(self.rx_used_virt + 2)
+                        polls = polls + 1
+            used_idx != self.rx_last_used
+
+    me send_frame_owned(data_phys: u64, len: u64) -> Result<bool, text>:
+        """Send using caller-owned payload DMA, keeping only the header local."""
+        if not self.initialized:
+            return Err("device not initialized")
+        if len > 1514:
+            return Err("frame too large: {len}")
+        if self.tx_queue_size < 2:
+            return Err("tx queue too small for owned send")
+
+        # Use two descriptors per packet: local header + caller-owned payload.
+        val packet_slots = (self.tx_queue_size / 2)
+        val slot = (self.tx_last_used % packet_slots).to_u64()
+        val head_idx = slot * 2
+        val payload_idx = head_idx + 1
+        val buf_virt = self.tx_bufs_virt + slot * BUFFER_SIZE
+        val buf_phys = self.tx_bufs_phys + slot * BUFFER_SIZE
+
+        mmio_write32(buf_virt, 0)
+        mmio_write32(buf_virt + 4, 0)
+        mmio_write16(buf_virt + 8, 0)
+
+        val header_off = self.tx_desc_virt + head_idx * 16
+        val header_low = (buf_phys & 0xFFFFFFFF).to_u32()
+        val header_high = (buf_phys >> 32).to_u32()
+        val virtio_net_hdr_size_u32: u32 = 10
+        val virtq_desc_f_next_u32: u32 = 1
+        mmio_write32(header_off, header_low)
+        mmio_write32(header_off + 4, header_high)
+        mmio_write32(header_off + 8, virtio_net_hdr_size_u32)
+        mmio_write32(header_off + 12, (virtq_desc_f_next_u32 << 16) | payload_idx.to_u32())
+
+        val payload_off = self.tx_desc_virt + payload_idx * 16
+        val payload_low = (data_phys & 0xFFFFFFFF).to_u32()
+        val payload_high = (data_phys >> 32).to_u32()
+        mmio_write32(payload_off, payload_low)
+        mmio_write32(payload_off + 4, payload_high)
+        mmio_write32(payload_off + 8, len.to_u32())
+        mmio_write32(payload_off + 12, 0)
+
+        val avail_idx = mmio_read16(self.tx_avail_virt + 2)
+        val ring_slot = self.tx_avail_virt + 4 + (avail_idx % self.tx_queue_size).to_u64() * 2
+        mmio_write16(ring_slot, head_idx.to_u16())
+        mmio_write16(self.tx_avail_virt + 2, avail_idx + 1)
+
+        mmio_write16(self.bar0_virt + VIRTIO_PCI_QUEUE_NOTIFY, VIRTIO_NET_TX_QUEUE)
+        val wait_result = self.wait_for_tx_completion()
+        if wait_result.is_err():
+            return Err(wait_result.unwrap_err())
+        Ok(true)
+
+    # ========================================================================
+    # MAC Address
+    # ========================================================================
+
+    me read_mac_address():
+        """Read the 6-byte MAC address from BAR0 device config space."""
+        self.mac0 = mmio_read8(self.bar0_virt + VIRTIO_NET_MAC_OFFSET)
+        self.mac1 = mmio_read8(self.bar0_virt + VIRTIO_NET_MAC_OFFSET + 1)
+        self.mac2 = mmio_read8(self.bar0_virt + VIRTIO_NET_MAC_OFFSET + 2)
+        self.mac3 = mmio_read8(self.bar0_virt + VIRTIO_NET_MAC_OFFSET + 3)
+        self.mac4 = mmio_read8(self.bar0_virt + VIRTIO_NET_MAC_OFFSET + 4)
+        self.mac5 = mmio_read8(self.bar0_virt + VIRTIO_NET_MAC_OFFSET + 5)
+
+    fn mac_string() -> text:
+        """Format MAC address as colon-separated hex string."""
+        val m0 = format_hex_width(self.mac0.to_u64(), 2)
+        val m1 = format_hex_width(self.mac1.to_u64(), 2)
+        val m2 = format_hex_width(self.mac2.to_u64(), 2)
+        val m3 = format_hex_width(self.mac3.to_u64(), 2)
+        val m4 = format_hex_width(self.mac4.to_u64(), 2)
+        val m5 = format_hex_width(self.mac5.to_u64(), 2)
+        "{m0}:{m1}:{m2}:{m3}:{m4}:{m5}"
+
+    # ========================================================================
+    # Send Frame
+    # ========================================================================
+
+    me send_frame(data_virt: u64, data_phys: u64, len: u64) -> Result<bool, text>:
+        """Send an Ethernet frame.
+
+        Writes a 10-byte virtio-net header (all zeros = no offload) followed
+        by the frame data into the next TX buffer, then submits to the TX
+        available ring and notifies the device.
+
+        Args:
+            data_virt: virtual address of frame data to send
+            data_phys: physical address of frame data when caller owns DMA
+            len: frame length in bytes (max 1514)
+        """
+        if not self.initialized:
+            return Err("device not initialized")
+        if len > 1514:
+            return Err("frame too large: {len}")
+        if self.transport_mode == VIRTIO_NET_TRANSPORT_ARM64_MMIO:
+            val sent = rt_arm64_virtio_net_send(data_virt, len)
+            if sent != len as i64:
+                return Err("ARM64 VirtIO-MMIO TX failed: {sent}")
+            return Ok(true)
+
+        # Pick a TX buffer slot (round-robin via tx_last_used as index)
+        val slot = (self.tx_last_used % self.tx_queue_size).to_u64()
+        val buf_virt = self.tx_bufs_virt + slot * BUFFER_SIZE
+        val buf_phys = self.tx_bufs_phys + slot * BUFFER_SIZE
+        val virtio_net_hdr_size_u64: u64 = 10
+
+        # Write virtio-net header (10 bytes, all zeros = no checksum/GSO offload)
+        # flags:u8=0, gso_type:u8=0, hdr_len:u16=0, gso_size:u16=0,
+        # csum_start:u16=0, csum_offset:u16=0
+        mmio_write32(buf_virt, 0)       # flags + gso_type + hdr_len(low)
+        mmio_write32(buf_virt + 4, 0)   # hdr_len(high) + gso_size + csum_start(low)
+        mmio_write16(buf_virt + 8, 0)   # csum_offset
+
+        # Copy frame data after the header
+        var i: u64 = 0
+        while i < len:
+            val byte = mmio_read8(data_virt + i)
+            mmio_write8(buf_virt + virtio_net_hdr_size_u64 + i, byte)
+            i = i + 1
+
+        # Set up TX descriptor by copying payload into driver-owned DMA.
+        val desc_off = self.tx_desc_virt + slot * 16
+        val total_len = virtio_net_hdr_size_u64 + len
+        val phys_low = (buf_phys & 0xFFFFFFFF).to_u32()
+        val phys_high = (buf_phys >> 32).to_u32()
+        mmio_write32(desc_off, phys_low)           # addr low
+        mmio_write32(desc_off + 4, phys_high)      # addr high
+        mmio_write32(desc_off + 8, total_len.to_u32())  # len
+        mmio_write32(desc_off + 12, 0)             # flags=0 (driver-readable), next=0
+
+        # Add to TX available ring
+        val avail_idx = mmio_read16(self.tx_avail_virt + 2)
+        val ring_slot = self.tx_avail_virt + 4 + (avail_idx % self.tx_queue_size).to_u64() * 2
+        mmio_write16(ring_slot, slot.to_u16())
+        mmio_write16(self.tx_avail_virt + 2, avail_idx + 1)
+
+        # Notify device (TX queue = 1)
+        mmio_write16(self.bar0_virt + VIRTIO_PCI_QUEUE_NOTIFY, VIRTIO_NET_TX_QUEUE)
+
+        val wait_result = self.wait_for_tx_completion()
+        if wait_result.is_err():
+            return Err(wait_result.unwrap_err())
+        Ok(true)
+
+    # ========================================================================
+    # Receive Frame
+    # ========================================================================
+
+    me recv_frame(buf_virt: u64, buf_len: u64) -> u64:
+        """Receive an Ethernet frame (blocks until frame arrives).
+
+        Waits on the IRQ notification, then reads the frame from the used
+        ring. Copies the frame (excluding the 10-byte virtio-net header)
+        into the caller's buffer.
+
+        Args:
+            buf_virt: virtual address of destination buffer
+            buf_len: size of destination buffer
+
+        Returns:
+            Frame length in bytes (excluding virtio-net header), or 0 on error.
+        """
+        if not self.initialized:
+            return 0
+        if self.transport_mode == VIRTIO_NET_TRANSPORT_ARM64_MMIO:
+            val received = rt_arm64_virtio_net_recv(buf_virt, buf_len)
+            if received <= 0:
+                return 0
+            return received as u64
+
+        # Check if there are already completed RX descriptors.
+        var used_idx = mmio_read16(self.rx_used_virt + 2)
+        if used_idx == self.rx_last_used:
+            if not self.wait_for_rx_ready():
+                return 0
+            used_idx = mmio_read16(self.rx_used_virt + 2)
+
+        if used_idx == self.rx_last_used:
+            return 0  # Still nothing (spurious IRQ)
+
+        # Read the used ring entry: (desc_id:u32, total_len:u32)
+        val ring_idx = self.rx_last_used % self.rx_queue_size
+        val used_entry = self.rx_used_virt + 4 + ring_idx.to_u64() * 8
+        val desc_id = mmio_read32(used_entry)
+        val total_len = mmio_read32(used_entry + 4)
+        self.rx_last_used = self.rx_last_used + 1
+
+        # Frame data starts after the 10-byte virtio-net header
+        val frame_len = total_len.to_u64() - VIRTIO_NET_HDR_SIZE
+        if frame_len == 0 or frame_len > buf_len:
+            # Re-post the descriptor and return 0
+            self.repost_rx_descriptor(desc_id.to_u16())
+            return 0
+
+        # Copy frame data from RX buffer to caller's buffer
+        val rx_buf = self.rx_bufs_virt + desc_id.to_u64() * BUFFER_SIZE + VIRTIO_NET_HDR_SIZE
+        var i: u64 = 0
+        while i < frame_len:
+            val byte = mmio_read8(rx_buf + i)
+            mmio_write8(buf_virt + i, byte)
+            i = i + 1
+
+        # Re-post the descriptor for future receives
+        self.repost_rx_descriptor(desc_id.to_u16())
+
+        frame_len
+
+    me repost_rx_descriptor(desc_idx: u16):
+        """Re-post a consumed RX descriptor back to the available ring."""
+        val avail_idx = mmio_read16(self.rx_avail_virt + 2)
+        val ring_slot = self.rx_avail_virt + 4 + (avail_idx % self.rx_queue_size).to_u64() * 2
+        mmio_write16(ring_slot, desc_idx)
+        mmio_write16(self.rx_avail_virt + 2, avail_idx + 1)
+        # Notify device that a new RX buffer is available
+        mmio_write16(self.bar0_virt + VIRTIO_PCI_QUEUE_NOTIFY, VIRTIO_NET_RX_QUEUE)
+
+    # ========================================================================
+    # Async / Non-Blocking Methods
+    # ========================================================================
+
+    me recv_frame_async(max_len: u64) -> VirtioNetRecvFuture:
+        """Create an async receive future (non-blocking).
+
+        Returns a VirtioNetRecvFuture that polls the RX used ring on each
+        executor tick. The device IRQ will wake the executor when a frame
+        arrives, so no busy-wait occurs between polls.
+
+        Call update_rx_tracking() after the future completes to keep the
+        driver's rx_last_used in sync.
+        """
+        VirtioNetRecvFuture(
+            rx_used_virt: self.rx_used_virt,
+            rx_last_used: self.rx_last_used,
+            rx_queue_size: self.rx_queue_size,
+            rx_bufs_virt: self.rx_bufs_virt,
+            rx_avail_virt: self.rx_avail_virt,
+            bar0_virt: self.bar0_virt,
+            notif_id: self.notif_id,
+            max_len: max_len,
+            completed: false,
+            frame_data: []
+        )
+
+    me send_frame_async(data_virt: u64, data_phys: u64, len: u64) -> Result<VirtioNetSendFuture, text>:
+        """Create an async send future (non-blocking).
+
+        Validates the frame length and picks a TX buffer slot, then returns
+        a VirtioNetSendFuture. The actual TX submission and completion
+        polling happen inside the future's poll method.
+
+        Call update_tx_tracking() after the future completes to keep the
+        driver's tx_last_used in sync.
+        """
+        if not self.initialized:
+            return Err("device not initialized")
+        if len > 1514:
+            return Err("frame too large: {len}")
+
+        val slot = (self.tx_last_used % self.tx_queue_size).to_u64()
+
+        Ok(VirtioNetSendFuture(
+            tx_used_virt: self.tx_used_virt,
+            tx_last_used: self.tx_last_used,
+            tx_queue_size: self.tx_queue_size,
+            bar0_virt: self.bar0_virt,
+            notif_id: self.notif_id,
+            submitted: false,
+            completed: false,
+            tx_desc_virt: self.tx_desc_virt,
+            tx_avail_virt: self.tx_avail_virt,
+            tx_bufs_virt: self.tx_bufs_virt,
+            tx_bufs_phys: self.tx_bufs_phys,
+            data_virt: data_virt,
+            data_len: len,
+            slot: slot
+        ))
+
+    me recv_frame_poll(buf_virt: u64, buf_len: u64) -> Result<u64, text>:
+        """Non-blocking receive: returns frame if available, Err if not.
+
+        Checks the RX used ring without blocking. If a completed descriptor
+        is present, copies the frame and reposts the descriptor. Otherwise
+        returns Err("no frame available") immediately.
+        """
+        if not self.initialized:
+            return Err("device not initialized")
+
+        val used_idx = mmio_read16(self.rx_used_virt + 2)
+        if used_idx == self.rx_last_used:
+            return Err("no frame available")
+
+        # Read the used ring entry
+        val ring_idx = self.rx_last_used % self.rx_queue_size
+        val used_entry = self.rx_used_virt + 4 + ring_idx.to_u64() * 8
+        val desc_id = mmio_read32(used_entry)
+        val total_len = mmio_read32(used_entry + 4)
+        self.rx_last_used = self.rx_last_used + 1
+
+        val frame_len = total_len.to_u64() - VIRTIO_NET_HDR_SIZE
+        if frame_len == 0 or frame_len > buf_len:
+            self.repost_rx_descriptor(desc_id.to_u16())
+            return Err("frame too large or empty")
+
+        # Copy frame data (skip virtio-net header)
+        val rx_buf = self.rx_bufs_virt + desc_id.to_u64() * BUFFER_SIZE + VIRTIO_NET_HDR_SIZE
+        var i: u64 = 0
+        while i < frame_len:
+            val byte = mmio_read8(rx_buf + i)
+            mmio_write8(buf_virt + i, byte)
+            i = i + 1
+
+        self.repost_rx_descriptor(desc_id.to_u16())
+        Ok(frame_len)
+
+    me update_rx_tracking(new_last_used: u16):
+        """Update rx_last_used after an async receive future completes.
+
+        The async future maintains its own copy of rx_last_used. Once the
+        future resolves, call this to synchronize the driver's state.
+        """
+        self.rx_last_used = new_last_used
+
+    me update_tx_tracking(new_last_used: u16):
+        """Update tx_last_used after an async send future completes.
+
+        The async future maintains its own copy of tx_last_used. Once the
+        future resolves, call this to synchronize the driver's state.
+        """
+        self.tx_last_used = new_last_used
+
+    # ========================================================================
+    # MAC Address as Array
+    # ========================================================================
+
+    fn mac_address() -> [u8]:
+        """Return MAC address as a 6-byte array."""
+        [self.mac0, self.mac1, self.mac2, self.mac3, self.mac4, self.mac5]
+
+    # ========================================================================
+    # Status Queries
+    # ========================================================================
+
+    fn link_up() -> bool:
+        """Check if network link is active."""
+        if not self.initialized:
+            return false
+        if self.transport_mode == VIRTIO_NET_TRANSPORT_ARM64_MMIO:
+            return rt_arm64_virtio_net_ready() == 1
+        val status = mmio_read16(self.bar0_virt + VIRTIO_NET_STATUS_OFFSET)
+        (status & 1) != 0
+
+    fn is_initialized() -> bool:
+        self.initialized
+
+# ============================================================================
+# DMA Allocation Result (baremetal-safe, no heap)
+# ============================================================================

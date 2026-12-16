@@ -13,9 +13,21 @@
 #
 # S-mode context for hart N = N*2 + 1 (M-mode=N*2, S-mode=N*2+1)
 
-use os.kernel.boot.mmio.{mmio_read32, mmio_write32}
-use os.kernel.arch.riscv64.cpu.{csrw_stvec, csrs_sie, csrc_sie, SIE_SEIE, SIE_STIE, SIE_SSIE}
+use os.kernel.boot.mmio.{mmio_read32, mmio_write32, mmio_write64, mmio_write8}
+use os.kernel.arch.riscv64.cpu.{read_tp, csrw_stvec, csrs_sie, csrc_sie, SIE_SEIE, SIE_STIE, SIE_SSIE}
+use os.kernel.smp.cpu_identity_runtime_surface_v1.{cpu_identity_runtime_resolve_or_unresolved_v1}
+use os.kernel.smp.cpu_topology_identity_owner_v1.{CpuHardwareIdentityKindV1}
 use os.kernel.arch.riscv64.console.{serial_writeln}
+use os.kernel.arch.riscv64.timer.{rv64_handle_timer_interrupt}
+use os.kernel.arch.riscv64.trap_runtime.{Rv64TrapRuntime}
+use os.kernel.arch.riscv64.scheduler_context_bridge.{Rv64SchedulerContextBridge, rv64_scheduler_preempt, rv64_scheduler_activate_selected_address_space}
+use os.kernel.arch.riscv64.trap_model.{RV64_CONTEXT_BYTES, Rv64TrapKind, classify_rv64_trap, rv64_syscall_args_from_context, rv64_apply_syscall_result, rv64_prepare_kernel_exit_context}
+use os.kernel.arch.arch_context.{Riscv64Context}
+use os.kernel.arch.riscv64.syscall.{rv64_syscall_handler_state}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.types.syscall_types.{KLogEntry}
 
 # ============================================================================
 # PLIC Constants (QEMU virt)
@@ -120,6 +132,21 @@ fn _plic_complete(context: u64, irq: u32):
 
 # Current hart's PLIC S-mode context
 var g_plic_context: u64 = 0
+var g_trap_runtime_installed: bool = false
+var g_trap_runtime: Rv64TrapRuntime? = nil
+var g_trap_scheduler: Scheduler = Scheduler.new_bootstrap()
+var g_trap_ipc: IpcManager = IpcManager.new()
+var g_trap_klog: KernelLog = KernelLog.new(256)
+var g_scheduler_contexts: Rv64SchedulerContextBridge = Rv64SchedulerContextBridge.new()
+
+# The current boot topology admits one runnable RISC-V hart and publishes its
+# exact hardware identity as logical CPU zero.  All state above is therefore
+# owned by that boot hart.  Never let an unresolved or secondary hart alias
+# these globals: they are intentionally not a silent SMP scheduler.
+fn _rv64_is_trap_owner_hart() -> bool:
+    cpu_identity_runtime_resolve_or_unresolved_v1(
+        CpuHardwareIdentityKindV1.RiscvHart, read_tp()
+    ) == 0u64
 
 # Trap handler table (up to 64 entries for simplicity)
 val MAX_HANDLERS: u64 = 64
@@ -129,7 +156,24 @@ var g_handler_table: [u64; 64] = [0; 64]
 # Trap Vector (extern — implemented in assembly or linked separately)
 # ============================================================================
 
-extern fn _rv64_trap_vector()
+use os.kernel.arch.riscv64.trap_vector.{_rv64_trap_vector}
+
+fn _log_trap_failure(message: text):
+    """Report a trap failure through the installed kernel log."""
+    if g_trap_runtime_installed:
+        g_trap_klog.write(3, 0, 0, message)
+
+fn _sync_trap_runtime_state():
+    """Mirror live RV64 trap globals back into the installed runtime bundle."""
+    if not g_trap_runtime_installed:
+        return
+    if g_trap_runtime == nil:
+        return
+    var runtime = g_trap_runtime.unwrap()
+    runtime.scheduler = g_trap_scheduler
+    runtime.ipc = g_trap_ipc
+    runtime.klog = g_trap_klog
+    g_trap_runtime = Some(runtime)
 
 # ============================================================================
 # Rv64Interrupt
@@ -144,17 +188,25 @@ struct Rv64Interrupt:
     pass_dn
 
 impl Rv64Interrupt:
-    fn init():
+    static fn init():
         """Initialize PLIC and configure stvec.
 
         Sets stvec to the trap vector address, configures PLIC
         threshold to 0 (accept all priorities), and enables
         S-mode external, timer, and software interrupts in sie.
         """
+        if not _rv64_is_trap_owner_hart():
+            # A secondary/unresolved hart must not enable interrupts against
+            # the boot hart's PLIC, Scheduler, or native-context table.
+            csrc_sie(SIE_SEIE | SIE_STIE | SIE_SSIE)
+            serial_writeln("[INT] refusing shared trap state on non-owner hart")
+            return
+
         serial_writeln("[INT] Initializing RISC-V interrupt controller...")
 
-        # Calculate S-mode context for hart 0
-        g_plic_context = _plic_s_context(0)
+        # PLIC contexts use the observed hardware hart identity, not the dense
+        # logical CPU number published to the scheduler topology.
+        g_plic_context = _plic_s_context(read_tp())
 
         # Set PLIC threshold to 0 (accept all priorities)
         _plic_set_threshold(g_plic_context, 0)
@@ -169,45 +221,77 @@ impl Rv64Interrupt:
         serial_writeln("[INT] PLIC context={g_plic_context}, threshold=0")
         serial_writeln("[INT] stvec set, SIE enabled (external+timer+software)")
 
-    fn enable_irq(irq: u32):
+    static fn install_runtime(scheduler: Scheduler, ipc: IpcManager, klog: KernelLog):
+        """Install runtime-owned objects for trap dispatch.
+
+        This keeps the eventual trap vector narrow: save a frame, call the
+        installed dispatcher, restore the returned frame.
+        """
+        rv64_install_trap_runtime(scheduler, ipc, klog)
+
+    static fn install_scheduler(scheduler: Scheduler) -> bool:
+        """Replace only the Scheduler in an installed trap runtime."""
+        rv64_install_trap_scheduler(scheduler)
+
+    static fn install_runtime_bundle(runtime: Rv64TrapRuntime):
+        """Install a precomposed runtime bundle for trap dispatch."""
+        rv64_install_runtime_bundle(runtime)
+
+    static fn install_bootstrap_runtime(log_capacity: u64):
+        """Install the minimal early-boot trap runtime bundle."""
+        rv64_install_bootstrap_runtime(log_capacity)
+
+    static fn runtime_installed() -> bool:
+        """Report whether the trap dispatcher has runtime objects installed."""
+        rv64_runtime_installed()
+
+    static fn enable_irq(irq: u32):
         """Enable a specific external IRQ line on the PLIC."""
-        if irq == 0 or irq > PLIC_MAX_IRQ:
+        if not _rv64_is_trap_owner_hart() or irq == 0 or irq > PLIC_MAX_IRQ:
             return
         _plic_enable_irq(g_plic_context, irq)
         # Set default priority to 1 if not already set
         _plic_set_priority(irq, 1)
 
-    fn disable_irq(irq: u32):
+    static fn disable_irq(irq: u32):
         """Disable a specific external IRQ line on the PLIC."""
-        if irq == 0 or irq > PLIC_MAX_IRQ:
+        if not _rv64_is_trap_owner_hart() or irq == 0 or irq > PLIC_MAX_IRQ:
             return
         _plic_disable_irq(g_plic_context, irq)
 
-    fn acknowledge(irq: u32):
+    static fn acknowledge(irq: u32):
         """Acknowledge (complete) an IRQ after handling it."""
+        if not _rv64_is_trap_owner_hart():
+            return
         _plic_complete(g_plic_context, irq)
 
-    fn claim() -> u32:
+    static fn claim() -> u32:
         """Claim the highest-priority pending IRQ. Returns 0 if none."""
+        if not _rv64_is_trap_owner_hart():
+            return 0
         _plic_claim(g_plic_context)
 
-    fn set_handler(irq: u32, handler: u64):
+    static fn set_handler(irq: u32, handler: u64):
         """Register a handler function address for an IRQ."""
-        if (irq as u64) < MAX_HANDLERS:
+        if _rv64_is_trap_owner_hart() and (irq as u64) < MAX_HANDLERS:
             g_handler_table[irq as u64] = handler
 
-    fn get_handler(irq: u32) -> u64:
+    static fn get_handler(irq: u32) -> u64:
         """Get the registered handler for an IRQ."""
-        if (irq as u64) < MAX_HANDLERS:
+        if _rv64_is_trap_owner_hart() and (irq as u64) < MAX_HANDLERS:
             return g_handler_table[irq as u64]
         0
 
-    fn set_priority(irq: u32, priority: u32):
+    static fn set_priority(irq: u32, priority: u32):
         """Set the priority level for a given IRQ."""
+        if not _rv64_is_trap_owner_hart():
+            return
         _plic_set_priority(irq, priority)
 
-    fn set_threshold(threshold: u32):
+    static fn set_threshold(threshold: u32):
         """Set the PLIC priority threshold for the current hart."""
+        if not _rv64_is_trap_owner_hart():
+            return
         _plic_set_threshold(g_plic_context, threshold)
 
 # ============================================================================
@@ -219,6 +303,8 @@ fn rv64_handle_external_interrupt():
 
     Called from the trap vector when scause indicates external interrupt.
     """
+    if not _rv64_is_trap_owner_hart():
+        return
     val irq = _plic_claim(g_plic_context)
     if irq == 0:
         return      # Spurious interrupt
@@ -227,8 +313,256 @@ fn rv64_handle_external_interrupt():
     if (irq as u64) < MAX_HANDLERS:
         val handler = g_handler_table[irq as u64]
         if handler != 0:
-            # Call the handler (cast u64 to function pointer)
-            pass_todo("call handler function pointer for IRQ")
+            serial_writeln("[INT] IRQ {irq} handler registered but indirect dispatch is not wired yet")
 
     # Complete the IRQ
     _plic_complete(g_plic_context, irq)
+
+fn rv64_dispatch_trap(
+    ctx: Riscv64Context,
+    contexts: &mut Rv64SchedulerContextBridge,
+    scheduler: &mut Scheduler,
+    ipc: &mut IpcManager,
+    klog: KernelLog
+) -> Result<Riscv64Context, text>:
+    """Dispatch an RV64 trap frame through the kernel's policy layer."""
+    if not _rv64_is_trap_owner_hart():
+        return Err("rv64 trap reached non-owner hart")
+    match classify_rv64_trap(ctx.scause):
+        case Rv64TrapKind.ExternalInterrupt:
+            rv64_handle_external_interrupt()
+            Ok(ctx)
+        case Rv64TrapKind.TimerInterrupt:
+            rv64_handle_timer_interrupt()
+            val preemption = rv64_scheduler_preempt(contexts, scheduler, ctx)?
+            if preemption.selected_task_id != preemption.previous_task_id:
+                rv64_scheduler_activate_selected_address_space(
+                    contexts, scheduler, preemption.selected_task_id
+                )?
+            Ok(preemption.context)
+        case Rv64TrapKind.SoftwareInterrupt:
+            serial_writeln("[INT] RV64 software interrupt")
+            Ok(ctx)
+        case Rv64TrapKind.UserEcall:
+            val state = rv64_syscall_handler_state(
+                rv64_syscall_args_from_context(ctx), scheduler, ipc, klog)
+            (*scheduler) = state.scheduler
+            (*ipc) = state.ipc
+            Ok(rv64_apply_syscall_result(ctx, state.result))
+        case Rv64TrapKind.SupervisorEcall:
+            Err("unsupported RV64 supervisor ecall trap at sepc={ctx.sepc}")
+        case Rv64TrapKind.Exception(code):
+            Err("fatal RV64 exception cause={code} at sepc={ctx.sepc}")
+        case Rv64TrapKind.Interrupt(code):
+            Err("unsupported RV64 interrupt cause={code}")
+
+fn rv64_install_trap_runtime(scheduler: Scheduler, ipc: IpcManager, klog: KernelLog):
+    """Install the kernel runtime objects used by the RV64 trap bridge.
+
+    This keeps the eventual `_rv64_trap_vector` handoff narrow: architecture
+    code only needs to save a trap frame and call the installed dispatcher.
+    """
+    if not _rv64_is_trap_owner_hart():
+        return
+    g_trap_scheduler = scheduler
+    g_trap_ipc = ipc
+    g_trap_klog = klog
+    g_trap_runtime = Some(Rv64TrapRuntime.new(scheduler, ipc, klog))
+    g_trap_runtime_installed = true
+
+fn rv64_install_trap_scheduler(scheduler: Scheduler) -> bool:
+    """Replace the trap Scheduler while preserving installed IPC and log state."""
+    if not _rv64_is_trap_owner_hart() or not g_trap_runtime_installed or g_trap_runtime == nil:
+        return false
+    g_trap_scheduler = scheduler
+    _sync_trap_runtime_state()
+    true
+
+fn rv64_install_runtime_bundle(runtime: Rv64TrapRuntime):
+    """Install a precomposed runtime bundle for RV64 trap dispatch."""
+    if not _rv64_is_trap_owner_hart():
+        return
+    g_trap_scheduler = runtime.scheduler
+    g_trap_ipc = runtime.ipc
+    g_trap_klog = runtime.klog
+    g_trap_runtime = Some(runtime)
+    g_trap_runtime_installed = true
+
+fn rv64_install_bootstrap_runtime(log_capacity: u64):
+    """Install the minimal early-boot trap runtime bundle."""
+    if not _rv64_is_trap_owner_hart():
+        return
+    val runtime = Rv64TrapRuntime.bootstrap(log_capacity)
+    g_trap_scheduler = runtime.scheduler
+    g_trap_ipc = runtime.ipc
+    g_trap_klog = runtime.klog
+    g_trap_runtime = Some(runtime)
+    g_trap_runtime_installed = true
+
+fn rv64_runtime_installed() -> bool:
+    """Report whether the RV64 trap bridge has runtime objects installed."""
+    _rv64_is_trap_owner_hart() and g_trap_runtime_installed
+
+fn rv64_bind_scheduler_context(task_id: u64, context: Riscv64Context) -> bool:
+    """Pre-admit a complete native context before first scheduler dispatch."""
+    if not _rv64_is_trap_owner_hart():
+        return false
+    var owner = g_scheduler_contexts
+    val bound = owner.bind(task_id, context)
+    g_scheduler_contexts = owner
+    bound
+
+fn rv64_install_scheduler_kernel_satp(satp: u64) -> bool:
+    """Install the exact supervisor SATP restored when scheduling kernel work."""
+    if not _rv64_is_trap_owner_hart():
+        return false
+    var owner = g_scheduler_contexts
+    val installed = owner.install_kernel_satp(satp)
+    g_scheduler_contexts = owner
+    installed
+
+fn rv64_read_trap_log(min_level: u8, offset: u64, max_count: u64) -> [KLogEntry]:
+    """Read entries from the installed trap runtime log buffer."""
+    if not _rv64_is_trap_owner_hart() or not g_trap_runtime_installed:
+        return []
+    g_trap_klog.read(min_level, offset, max_count)
+
+fn rv64_dispatch_installed_trap(ctx: Riscv64Context) -> Result<Riscv64Context, text>:
+    """Dispatch a trap frame through the installed kernel runtime objects."""
+    if not _rv64_is_trap_owner_hart():
+        return Err("rv64 trap reached non-owner hart")
+    if not g_trap_runtime_installed:
+        val message = "rv64 trap runtime is not installed"
+        _log_trap_failure(message)
+        return Err(message)
+
+    if classify_rv64_trap(ctx.scause) == Rv64TrapKind.UserEcall:
+        val state = rv64_syscall_handler_state(
+            rv64_syscall_args_from_context(ctx),
+            g_trap_scheduler,
+            g_trap_ipc,
+            g_trap_klog
+        )
+        g_trap_scheduler = state.scheduler
+        g_trap_ipc = state.ipc
+        _sync_trap_runtime_state()
+        return Ok(rv64_apply_syscall_result(ctx, state.result))
+
+    # Simple classes have value semantics. Take both mutable owners, loan them
+    # to dispatch, and publish their post-trap state before returning.
+    var scheduler_owner = g_trap_scheduler
+    var ipc_owner = g_trap_ipc
+    var contexts_owner = g_scheduler_contexts
+    val result = rv64_dispatch_trap(
+        ctx, &mut contexts_owner, &mut scheduler_owner, &mut ipc_owner,
+        g_trap_klog
+    )
+    g_trap_scheduler = scheduler_owner
+    g_trap_ipc = ipc_owner
+    g_scheduler_contexts = contexts_owner
+    if classify_rv64_trap(ctx.scause) == Rv64TrapKind.TimerInterrupt:
+        _sync_trap_runtime_state()
+    if result.is_err():
+        _log_trap_failure(result.err().unwrap())
+    result
+
+fn _rv64_ctx_store(addr: u64, ctx: Riscv64Context):
+    """Field-wise @repr(C) store of a Riscv64Context to a raw trap frame.
+
+    Replaces `*(addr as *mut Riscv64Context) = ctx`: a whole-struct store
+    through a Deref lvalue is rejected by the seed MIR lowering ("complex
+    lvalue: Deref"), which aborts every kernel build that pulls this file
+    in (x86_64 desktop builds reach it via user_entry_bridge because
+    @cfg-gated `use` lines are not arch-stripped by the seed import
+    scanner). Offsets are the @repr("C") layout asm contract already
+    fixed by RV64_CONTEXT_BYTES (544 = 34*8 GPR/CSR + 264 FP + 8 pad).
+    """
+    mmio_write64(addr + 0, ctx.ra)
+    mmio_write64(addr + 8, ctx.sp)
+    mmio_write64(addr + 16, ctx.gp)
+    mmio_write64(addr + 24, ctx.tp)
+    mmio_write64(addr + 32, ctx.t0)
+    mmio_write64(addr + 40, ctx.t1)
+    mmio_write64(addr + 48, ctx.t2)
+    mmio_write64(addr + 56, ctx.s0)
+    mmio_write64(addr + 64, ctx.s1)
+    mmio_write64(addr + 72, ctx.a0)
+    mmio_write64(addr + 80, ctx.a1)
+    mmio_write64(addr + 88, ctx.a2)
+    mmio_write64(addr + 96, ctx.a3)
+    mmio_write64(addr + 104, ctx.a4)
+    mmio_write64(addr + 112, ctx.a5)
+    mmio_write64(addr + 120, ctx.a6)
+    mmio_write64(addr + 128, ctx.a7)
+    mmio_write64(addr + 136, ctx.s2)
+    mmio_write64(addr + 144, ctx.s3)
+    mmio_write64(addr + 152, ctx.s4)
+    mmio_write64(addr + 160, ctx.s5)
+    mmio_write64(addr + 168, ctx.s6)
+    mmio_write64(addr + 176, ctx.s7)
+    mmio_write64(addr + 184, ctx.s8)
+    mmio_write64(addr + 192, ctx.s9)
+    mmio_write64(addr + 200, ctx.s10)
+    mmio_write64(addr + 208, ctx.s11)
+    mmio_write64(addr + 216, ctx.t3)
+    mmio_write64(addr + 224, ctx.t4)
+    mmio_write64(addr + 232, ctx.t5)
+    mmio_write64(addr + 240, ctx.t6)
+    mmio_write64(addr + 248, ctx.sepc)
+    mmio_write64(addr + 256, ctx.sstatus)
+    mmio_write64(addr + 264, ctx.scause)
+    var fp_i: u64 = 0
+    while fp_i < 264:
+        mmio_write8(addr + 272 + fp_i, ctx.fp_state.bytes[fp_i])
+        fp_i = fp_i + 1
+    mmio_write64(addr + 536, ctx.fp_pad)
+
+fn rv64_dispatch_trap_frame_ptr(ctx_addr: u64) -> i64:
+    """Dispatch an installed RV64 trap using an in-place trap-frame pointer.
+
+    This is the narrow ABI intended for the eventual `_rv64_trap_vector`
+    assembly handoff: save a `Riscv64Context`, pass its address here,
+    resume from the updated frame on success.
+    """
+    if not _rv64_is_trap_owner_hart():
+        return -1
+    if ctx_addr == 0:
+        _log_trap_failure("rv64 trap frame pointer is null")
+        return -1
+
+    unsafe:
+        val ctx_ptr = ctx_addr as *mut Riscv64Context
+        val current = *ctx_ptr
+
+        # A blocking exit resumes the kernel from the one saved frame placed
+        # immediately above this live trap frame by _rv64_enter_user.
+        if classify_rv64_trap(current.scause) == Rv64TrapKind.UserEcall:
+            val args = rv64_syscall_args_from_context(current)
+            if args.id == 0u64:
+                val saved_ptr = (ctx_addr + RV64_CONTEXT_BYTES) as *mut Riscv64Context
+                # Hoist the deref into a local before the call: passing
+                # `*saved_ptr` directly as a by-value struct argument needs an
+                # address-of on a Deref lvalue, which the seed MIR lowering
+                # rejects ("complex lvalue: Deref") and that aborts every
+                # x86_64 kernel build that pulls this file in via
+                # user_entry_bridge. Same pattern as `val current = *ctx_ptr`.
+                val saved = *saved_ptr
+                val prepared = rv64_prepare_kernel_exit_context(saved, args.arg0.to_i32())
+                if prepared.is_err():
+                    val error = prepared.err()
+                    _log_trap_failure(error.unwrap())
+                    return -1
+
+                # Validate before this call: syscall 0 mutates the installed
+                # Scheduler by marking its exact current task Zombie.
+                val dispatched = rv64_dispatch_installed_trap(current)
+                if dispatched.is_err():
+                    return -1
+                _rv64_ctx_store(ctx_addr, prepared.unwrap())
+                return 0
+
+        val result = rv64_dispatch_installed_trap(current)
+        if result.is_err():
+            return -1
+        _rv64_ctx_store(ctx_addr, result.unwrap())
+        0

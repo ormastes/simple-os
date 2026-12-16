@@ -1,0 +1,479 @@
+#![allow(primitive_api)] # ThemeService exposes port-id subscription and load_theme_file compatibility APIs
+
+# Theme Service — Dynamic Theme Management for SimpleOS
+#
+# Manages the active design system theme and notifies subscribers
+# (Compositor, GUI apps) when the theme changes.
+# Supports loading tokens from SDN snapshots and delivering versioned
+# ThemeChangedV1 notifications over injected IPC transports or local hooks.
+
+use common.ui.glass.tokens.{GlassDesignTokens}
+use common.ui.generated.aetheric_dark_theme_snapshot.{aetheric_dark_theme_render_snapshot}
+use common.ui.generated.fluid_dark_theme_snapshot.{fluid_dark_theme_render_snapshot}
+use common.ui.generated.fluid_light_theme_snapshot.{fluid_light_theme_render_snapshot}
+use common.ui.generated.liquid_light_theme_snapshot.{liquid_light_theme_render_snapshot}
+use common.ui.generated.liquid_dark_theme_snapshot.{liquid_dark_theme_render_snapshot}
+use common.ui.generated.aqua_light_theme_snapshot.{aqua_light_theme_render_snapshot}
+use common.ui.generated.aqua_dark_theme_snapshot.{aqua_dark_theme_render_snapshot}
+use common.ui.theme_render_snapshot.{ThemeRenderSnapshot, ThemeRoleColor, theme_role_color}
+use common.ui.theme_notification_protocol.{
+    ThemeChangedV1,
+    ThemeNotificationTransport,
+    ThemeNotificationDeliveryReport,
+    THEME_CHANGED_V1_METHOD,
+    THEME_NOTIFICATION_SEND_ASYNC,
+    THEME_NOTIFICATION_STATUS_OK,
+    THEME_NOTIFICATION_STATUS_STALE,
+    THEME_NOTIFICATION_STATUS_RETRYABLE,
+    THEME_NOTIFICATION_STATUS_DENIED,
+    theme_changed_v1_encode,
+    theme_notification_unique_subscribers,
+    theme_notification_send_all
+}
+use common.ui.wm_chrome_theme.{apply_theme_render_snapshot_to_wm_chrome}
+use nogc_sync_mut.ui.theme_package.{default_theme_id, resolve_theme_alias, theme_design_tokens, theme_package_render_snapshot}
+use os.kernel.ipc.ports.{IpcOutputPort}
+use os.kernel.types.ipc_types.{IpcMessage}
+use std.io_runtime.{env_get, file_exists, read_file_text_result}
+
+extern fn rt_array_data_ptr(array: [u8]) -> i64
+extern fn rt_alloc(size: i64) -> i64
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "raw byte store into the owned contiguous notification buffer; caller bounds the offset by the payload length", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_u8(ptr: i64, offset: i64, value: i64)
+
+val _THEME_REGISTRY_PATH: text = "config/themes/theme.sdn"
+
+# IPC Protocol for Theme Service
+# Message types:
+# 1: Get Current Theme (returns theme name + tokens)
+# 2: Set Theme (updates system-wide theme)
+# 3: Subscribe (adds caller port to notification list)
+# 4: ThemeChangedV1 notification (THEME_CHANGED_V1_METHOD)
+
+pub struct ThemeNotification:
+    subscriber_port: u64
+    theme_id: text
+    source_manifest_sha256: text
+    material_sha256: text
+    revision: u64
+    payload: [u8]
+    delivery_status: i64
+
+fn _resolve_asset_file_exists(path: text) -> bool:
+    if path == "":
+        return false
+    if file_exists(path):
+        return true
+    val root = env_get("SIMPLE_ASSET_ROOT") ?? ""
+    if root == "":
+        return false
+    file_exists("{root}/{path}")
+
+fn _safe_theme_id_token(id: text) -> bool:
+    if id == "" or id.contains("..") or id.contains("/") or id.contains("\\"):
+        return false
+    if id.trim() != id:
+        return false
+    var i: i64 = 0
+    while i < id.len():
+        val ch = id.char_code_at(i)
+        if ch < 32 or ch == 127 or ch == 32:
+            return false
+        i = i + 1
+    true
+
+fn _strip_sdn_scalar(raw: text) -> text:
+    var v = raw.trim()
+    if v.starts_with("\"") and v.ends_with("\"") and v.len() >= 2:
+        v = v[1:v.len() - 1]
+    elif v.starts_with("'") and v.ends_with("'") and v.len() >= 2:
+        v = v[1:v.len() - 1]
+    v.trim()
+
+fn _extract_theme_id_from_sdn(content: text) -> text:
+    # Support theme package SDN (`id: fluid_dark`), registry SDN (`default_theme: fluid_light`),
+    # and simple override SDN (`theme: dark`).
+    for key in ["id:", "theme:", "default_theme:"]:
+        for line in content.split("\n"):
+            val trimmed = line.trim()
+            if trimmed == "" or trimmed.starts_with("#"):
+                continue
+            if not line.starts_with(" ") and not line.starts_with("\t") and trimmed.starts_with(key):
+                val candidate = _strip_sdn_scalar(trimmed[key.len():])
+                if candidate != "":
+                    return candidate
+    ""
+
+fn _registry_has_theme_path(canonical_id: text) -> bool:
+    val reg_path = if file_exists(_THEME_REGISTRY_PATH):
+        _THEME_REGISTRY_PATH
+    else:
+        val root = env_get("SIMPLE_ASSET_ROOT") ?? ""
+        if root != "": "{root}/{_THEME_REGISTRY_PATH}" else: ""
+    if reg_path == "" or not file_exists(reg_path):
+        return false
+    match read_file_text_result(reg_path):
+        case Err(_): false
+        case Ok(content):
+            var in_themes = false
+            val key_prefix = "{canonical_id}:"
+            for line in content.split("\n"):
+                val trimmed = line.trim()
+                if trimmed == "" or trimmed.starts_with("#"):
+                    continue
+                if not line.starts_with(" ") and not line.starts_with("\t") and trimmed.ends_with(":"):
+                    in_themes = (trimmed == "themes:")
+                    continue
+                if in_themes and trimmed.starts_with(key_prefix):
+                    val path = _strip_sdn_scalar(trimmed[key_prefix.len():])
+                    return _resolve_asset_file_exists(path)
+            false
+
+fn _is_loadable_theme_id(canonical_id: text) -> bool:
+    if not _safe_theme_id_token(canonical_id):
+        return false
+    if _resolve_asset_file_exists("config/themes/{canonical_id}/theme.sdn"):
+        return true
+    _registry_has_theme_path(canonical_id)
+
+fn _snapshot_for_canonical_id(canonical_id: text) -> ThemeRenderSnapshot:
+    if canonical_id == "fluid_light":
+        return fluid_light_theme_render_snapshot()
+    if canonical_id == "fluid_dark":
+        return fluid_dark_theme_render_snapshot()
+    if canonical_id == "liquid_light":
+        return liquid_light_theme_render_snapshot()
+    if canonical_id == "liquid_dark":
+        return liquid_dark_theme_render_snapshot()
+    if canonical_id == "aqua_light":
+        return aqua_light_theme_render_snapshot()
+    if canonical_id == "aqua_dark":
+        return aqua_dark_theme_render_snapshot()
+    if canonical_id == "aetheric_dark":
+        return aetheric_dark_theme_render_snapshot()
+    theme_package_render_snapshot(canonical_id)
+
+fn _report_from_statuses(ports: [u64], statuses: [i64]) -> ThemeNotificationDeliveryReport:
+    var delivered: [u64] = []
+    var stale: [u64] = []
+    var retryable: [u64] = []
+    var denied: [u64] = []
+    var unknown: [u64] = []
+    var i = 0
+    while i < ports.len():
+        val port = ports[i]
+        val st = statuses[i]
+        if st == THEME_NOTIFICATION_STATUS_OK:
+            delivered = delivered.push(port)
+        elif st == THEME_NOTIFICATION_STATUS_STALE:
+            stale = stale.push(port)
+        elif st == THEME_NOTIFICATION_STATUS_RETRYABLE:
+            retryable = retryable.push(port)
+        elif st == THEME_NOTIFICATION_STATUS_DENIED:
+            denied = denied.push(port)
+        else:
+            unknown = unknown.push(port)
+        i = i + 1
+    ThemeNotificationDeliveryReport(
+        attempted_ports: ports,
+        statuses: statuses,
+        delivered_ports: delivered,
+        stale_ports: stale,
+        retryable_ports: retryable,
+        denied_ports: denied,
+        unknown_failure_ports: unknown
+    )
+
+class ThemeService:
+    active_theme_name: text
+    current_tokens: GlassDesignTokens
+    subscribers: [u64] # List of IPC ports to notify
+    revision: u64
+    source_port: u64
+    transport: ThemeNotificationTransport?
+    ipc_output_port: IpcOutputPort?
+    listeners: [fn(ThemeNotification)]
+    notifications: [ThemeNotification]
+    last_delivery_report: ThemeNotificationDeliveryReport?
+    last_error: text
+
+    static fn new() -> ThemeService:
+        val resolved_id = resolve_theme_alias(default_theme_id())
+        val resolved_tokens = theme_design_tokens(resolved_id)
+        ThemeService(
+            active_theme_name: resolved_id,
+            current_tokens: resolved_tokens,
+            subscribers: [],
+            revision: 1u64,
+            source_port: 1u64,
+            transport: None,
+            ipc_output_port: None,
+            listeners: [],
+            notifications: [],
+            last_delivery_report: None,
+            last_error: ""
+        )
+
+    static fn with_transport(transport: ThemeNotificationTransport) -> ThemeService:
+        var svc = ThemeService.new()
+        svc.set_transport(transport)
+        svc
+
+    static fn with_ipc_output_port(source_port: u64, port: IpcOutputPort) -> ThemeService:
+        var svc = ThemeService.new()
+        svc.set_ipc_output_port(source_port, port)
+        svc
+
+    me set_source_port(port: u64):
+        if port != 0u64:
+            self.source_port = port
+
+    me set_transport(transport: ThemeNotificationTransport):
+        self.transport = Some(transport)
+        if transport.source_port != 0u64:
+            self.source_port = transport.source_port
+
+    me set_ipc_output_port(source_port: u64, port: IpcOutputPort):
+        if source_port != 0u64:
+            self.source_port = source_port
+        self.ipc_output_port = Some(port)
+
+    me _apply_theme_id(target_id: text) -> bool:
+        val trimmed = target_id.trim()
+        if trimmed == "":
+            self.last_error = "theme id must not be empty"
+            return false
+        val canonical = resolve_theme_alias(trimmed)
+        if not _is_loadable_theme_id(canonical):
+            self.last_error = "unknown or unloadable theme: {trimmed}"
+            return false
+        val snap = _snapshot_for_canonical_id(canonical)
+        if snap.id != canonical or snap.source_manifest_sha256.len() != 64 or snap.material_sha256.len() != 64:
+            self.last_error = "invalid theme snapshot for: {canonical}"
+            return false
+        val next_tokens = theme_design_tokens(canonical)
+        self.active_theme_name = canonical
+        self.current_tokens = next_tokens
+        self.revision = self.revision + 1u64
+        self.last_error = ""
+        apply_theme_render_snapshot_to_wm_chrome(snap)
+        self._notify_all()
+        true
+
+    me set_theme(name: text) -> bool:
+        """Update the active theme and notify all subscribers."""
+        self._apply_theme_id(name)
+
+    me load_theme_file(path: text) -> bool:
+        """Read and validate a theme SDN file from disk and apply it.
+
+        Fails closed on missing, unreadable, empty, or unknown theme files
+        without modifying active theme state, revision, WM chrome, or
+        notifying subscribers.
+        """
+        val trimmed_path = path.trim()
+        if trimmed_path == "":
+            self.last_error = "theme file path must not be empty"
+            return false
+        match read_file_text_result(trimmed_path):
+            case Err(err):
+                self.last_error = "failed to read theme file '{trimmed_path}': {err}"
+                return false
+            case Ok(content):
+                if content.trim() == "":
+                    self.last_error = "empty theme file: {trimmed_path}"
+                    return false
+                val theme_id = _extract_theme_id_from_sdn(content)
+                if theme_id == "":
+                    self.last_error = "invalid theme file '{trimmed_path}': missing id/theme/default_theme"
+                    return false
+                self._apply_theme_id(theme_id)
+
+    me load_theme(name: text) -> bool:
+        """Load a theme id or compatibility alias from config/themes/theme.sdn."""
+        self._apply_theme_id(name)
+
+    me subscribe(port: u64):
+        """Register an IPC port to receive theme change notifications."""
+        if port == 0u64:
+            return
+        for existing in self.subscribers:
+            if existing == port:
+                return
+        self.subscribers = self.subscribers.push(port)
+
+    me unsubscribe(port: u64):
+        """Unregister an IPC port from theme change notifications."""
+        var kept: [u64] = []
+        for existing in self.subscribers:
+            if existing != port:
+                kept = kept.push(existing)
+        self.subscribers = kept
+
+    me subscribe_listener(listener: fn(ThemeNotification)):
+        """Register an in-process listener hook to receive ThemeNotification records."""
+        self.listeners = self.listeners.push(listener)
+
+    me clear_listeners():
+        self.listeners = []
+
+    me _send_via_transport(transport: ThemeNotificationTransport, unique_ports: [u64], payload: [u8]) -> Result<ThemeNotificationDeliveryReport, text>:
+        val direct_ptr = rt_array_data_ptr(payload)
+        if direct_ptr > 0:
+            return theme_notification_send_all(
+                transport,
+                unique_ports,
+                direct_ptr.to_u64(),
+                payload.len().to_u64()
+            )
+        # Boxed array fallback in interpreter contexts where rt_array_data_ptr returns 0:
+        # stage into an owned contiguous buffer for the synchronous send callback and free immediately.
+        val byte_len = payload.len()
+        val buf_ptr = rt_alloc(byte_len)
+        if buf_ptr <= 0:
+            return Err("theme_notification: failed to stage payload buffer")
+        var i: i64 = 0
+        while i < byte_len:
+            unsafe(capabilities: [ffi, raw_ptr]):
+                rt_ptr_write_u8(buf_ptr, i, payload[i].to_i64())
+            i = i + 1
+        val res = theme_notification_send_all(
+            transport,
+            unique_ports,
+            buf_ptr.to_u64(),
+            byte_len.to_u64()
+        )
+        rt_free(buf_ptr)
+        res
+
+    me _notify_all():
+        """Encode ThemeChangedV1 and deliver notifications to all subscribed ports and listeners."""
+        val snap = self.current_snapshot()
+        val msg = ThemeChangedV1(
+            canonical_theme_id: self.active_theme_name,
+            source_manifest_sha256: snap.source_manifest_sha256,
+            material_sha256: snap.material_sha256,
+            revision: self.revision
+        )
+        val payload: [u8] = match theme_changed_v1_encode(msg):
+            case Err(err):
+                self.last_error = err
+                return
+            case Ok(bytes):
+                bytes
+
+        val unique_ports = theme_notification_unique_subscribers(self.subscribers)
+        var statuses: [i64] = []
+
+        if unique_ports.len() > 0:
+            if val Some(transport) = self.transport:
+                match self._send_via_transport(transport, unique_ports, payload):
+                    case Ok(report):
+                        self.last_delivery_report = Some(report)
+                        statuses = report.statuses
+                    case Err(err):
+                        self.last_error = err
+                        for _port in unique_ports:
+                            statuses = statuses.push(THEME_NOTIFICATION_STATUS_DENIED)
+                        self.last_delivery_report = Some(_report_from_statuses(unique_ports, statuses))
+            elif val Some(ipc_port) = self.ipc_output_port:
+                for port in unique_ports:
+                    val ipc_msg = IpcMessage(
+                        src_port: self.source_port,
+                        dst_port: port,
+                        method: THEME_CHANGED_V1_METHOD,
+                        flags: THEME_NOTIFICATION_SEND_ASYNC,
+                        payload_len: payload.len().to_u32(),
+                        cap_count: 0u32
+                    )
+                    val st = ipc_port.send_fn(ipc_msg)
+                    statuses = statuses.push(st)
+                self.last_delivery_report = Some(_report_from_statuses(unique_ports, statuses))
+            else:
+                for _port in unique_ports:
+                    statuses = statuses.push(THEME_NOTIFICATION_STATUS_OK)
+                self.last_delivery_report = Some(_report_from_statuses(unique_ports, statuses))
+
+            var idx = 0
+            while idx < unique_ports.len():
+                val note = ThemeNotification(
+                    subscriber_port: unique_ports[idx],
+                    theme_id: self.active_theme_name,
+                    source_manifest_sha256: snap.source_manifest_sha256,
+                    material_sha256: snap.material_sha256,
+                    revision: self.revision,
+                    payload: payload,
+                    delivery_status: statuses[idx]
+                )
+                self.notifications = self.notifications.push(note)
+                for listener in self.listeners:
+                    listener(note)
+                idx = idx + 1
+        elif self.listeners.len() > 0:
+            val broadcast_note = ThemeNotification(
+                subscriber_port: 0u64,
+                theme_id: self.active_theme_name,
+                source_manifest_sha256: snap.source_manifest_sha256,
+                material_sha256: snap.material_sha256,
+                revision: self.revision,
+                payload: payload,
+                delivery_status: THEME_NOTIFICATION_STATUS_OK
+            )
+            for listener in self.listeners:
+                listener(broadcast_note)
+
+    fn current_revision() -> u64:
+        self.revision
+
+    fn pending_notifications_for(port: u64) -> [ThemeNotification]:
+        var out: [ThemeNotification] = []
+        for note in self.notifications:
+            if note.subscriber_port == port:
+                out = out.push(note)
+        out
+
+    me drain_notifications_for(port: u64) -> [ThemeNotification]:
+        var drained: [ThemeNotification] = []
+        var remaining: [ThemeNotification] = []
+        for note in self.notifications:
+            if note.subscriber_port == port:
+                drained = drained.push(note)
+            else:
+                remaining = remaining.push(note)
+        self.notifications = remaining
+        drained
+
+    fn all_notifications() -> [ThemeNotification]:
+        self.notifications
+
+    me clear_notifications():
+        self.notifications = []
+
+    fn delivery_report() -> ThemeNotificationDeliveryReport?:
+        self.last_delivery_report
+
+    fn last_error_message() -> text:
+        self.last_error
+
+    me get_tokens() -> GlassDesignTokens:
+        return self.current_tokens
+
+    fn current_snapshot() -> ThemeRenderSnapshot:
+        """Return the active theme's materialized render snapshot."""
+        val canonical = resolve_theme_alias(self.active_theme_name)
+        _snapshot_for_canonical_id(canonical)
+
+    fn role_color(role: text) -> ThemeRoleColor:
+        """Resolve a semantic theme role color from the active theme snapshot."""
+        theme_role_color(self.current_snapshot(), role)
+
+# Global instance for the kernel/compositor process
+var g_theme_service: ThemeService? = nil
+
+fn get_theme_service() -> ThemeService:
+    if val Some(existing) = g_theme_service:
+        return existing
+    val created = ThemeService.new()
+    g_theme_service = Some(created)
+    created

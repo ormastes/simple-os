@@ -6,36 +6,98 @@
 #
 # Uses double buffering: draw to back buffer, swap to front on vsync.
 
-use os.kernel.boot.ports.{FramebufferInfo}
-use os.kernel.boot.mmio.{mmio_write32}
+use os.kernel.boot.ports.{FramebufferInfo, framebuffer_info_phys_addr}
+use os.kernel.boot.mmio.{mmio_write32, mmio_read32, mmio_write64}
+use std.gpu.engine2d.framebuffer_surface.{FramebufferSurface}
+use std.gpu.engine2d.color.{blend}
+use std.gpu.engine2d.simd_kernels.{
+    native_pixel_rows_enabled, rt_engine2d_simd_blend_span_u32
+}
+use common.ui.glyph_bitmap_8x16.{get_glyph_8x16}
+use common.gpu.simpleos_host_gpu_protocol.{simpleos_host_gpu_readback_checksum_step, simpleos_host_gpu_readback_checksum_finalize}
+
+# Direct-LFB horizontal span fill (boot-stub C, raw-int args, no allocation).
+# Writes `count` ARGB8888 pixels at row `y` starting at column `x`, straight
+# into the hardware linear framebuffer registered at boot via rt_gui_set_fb.
+# Used only on the too-large-for-back-buffer path below (see put_pixel).
+extern fn rt_gui_hline(y: i64, x: i64, count: i64, color: i64)
+
+# Direct-LFB rectangle fill (boot-stub C, packed-int args, no allocation).
+# Fills the whole (x, y, w, h) rect in a single C-side row loop instead of
+# one Simple-side extern call per row -- see `clear`/`fill_rect` below: a
+# 2160-call-per-frame row loop for a 4K clear was slow enough, under the
+# taskbar-clock fault-recovery retry storm (each retry re-renders the
+# frame from scratch), to blow the per-attempt work budget and drive extra
+# retries before the render pipeline gave up -- each extra retry's other
+# allocations (offscreen surfaces, composition scratch) compounded on the
+# never-frees-anything bump heap into a heap-exhaustion panic that a plain
+# HEAD build (fast, bounds-checked-but-silently-truncated back-buffer
+# writes) never hit. One `rt_gui_fill4` call replaces 2160.
+extern fn rt_gui_fill4(xy: u64, wh: u64, color: u64, unused: u64) -> u64
+
+# Direct-LFB source-over span. Returns nonzero only after the complete clipped
+# row was written; zero asks the portable driver to retain its scalar fallback.
+@unsafe(
+    reason: "validated direct framebuffer MMIO source-over boundary; contract: 0 means the operation failed",
+    capabilities: [ffi, raw_ptr]
+)
+extern fn rt_gui_blend_span8(framebuffer_addr: u64, width: u32, height: u32, pitch: u32, xy: i64, src: [u32], src_offset: i64, count: i64) -> i64
 
 # ============================================================================
-# Color
+# FbColor
 # ============================================================================
 
-struct Color:
+struct FbColor:
     """32-bit ARGB color."""
     r: u8
     g: u8
     b: u8
     a: u8
 
-impl Color:
+impl FbColor:
     fn to_u32() -> u32:
         """Convert to 32-bit ARGB pixel value."""
         ((self.a.to_u32() << 24) | (self.r.to_u32() << 16) | (self.g.to_u32() << 8) | self.b.to_u32())
 
-    static fn rgb(r: u8, g: u8, b: u8) -> Color:
-        Color(r: r, g: g, b: b, a: 255)
+    static fn rgb(r: u8, g: u8, b: u8) -> FbColor:
+        FbColor(r: r, g: g, b: b, a: 255)
 
-    static fn black() -> Color: Color.rgb(0, 0, 0)
-    static fn white() -> Color: Color.rgb(255, 255, 255)
-    static fn red() -> Color: Color.rgb(255, 0, 0)
-    static fn green() -> Color: Color.rgb(0, 255, 0)
-    static fn blue() -> Color: Color.rgb(0, 0, 255)
-    static fn gray() -> Color: Color.rgb(128, 128, 128)
-    static fn dark_gray() -> Color: Color.rgb(64, 64, 64)
-    static fn light_gray() -> Color: Color.rgb(192, 192, 192)
+    static fn black() -> FbColor: FbColor.rgb(0, 0, 0)
+    static fn white() -> FbColor: FbColor.rgb(255, 255, 255)
+    static fn red() -> FbColor: FbColor.rgb(255, 0, 0)
+    static fn green() -> FbColor: FbColor.rgb(0, 255, 0)
+    static fn blue() -> FbColor: FbColor.rgb(0, 0, 255)
+    static fn gray() -> FbColor: FbColor.rgb(128, 128, 128)
+    static fn dark_gray() -> FbColor: FbColor.rgb(64, 64, 64)
+    static fn light_gray() -> FbColor: FbColor.rgb(192, 192, 192)
+
+struct DamageRect:
+    """Exclusive-end framebuffer damage rectangle."""
+    x1: u32
+    y1: u32
+    x2: u32
+    y2: u32
+    valid: bool
+
+impl DamageRect:
+    fn width() -> u32:
+        if not self.valid or self.x2 <= self.x1:
+            return 0
+        self.x2 - self.x1
+
+    fn height() -> u32:
+        if not self.valid or self.y2 <= self.y1:
+            return 0
+        self.y2 - self.y1
+
+struct FramebufferCapabilities:
+    """Display backend capability summary for compositor selection."""
+    backend_kind: text
+    width: u32
+    height: u32
+    bpp: u32
+    flush_mode: text
+    cache_policy: text
 
 # ============================================================================
 # Framebuffer Driver
@@ -44,510 +106,648 @@ impl Color:
 class FramebufferDriver:
     """Double-buffered framebuffer driver.
 
-    Draws to back buffer, swaps to front via memcpy.
-    Front buffer is the actual hardware framebuffer from Limine.
+    Three modes:
+    - Direct MMIO (`from_boot_info`): writes via `mmio_write32` against the
+      hardware framebuffer at `front_addr`. `host_buffer` is empty.
+    - Empty stub (`empty`): no-op for hosted mode where the hardware FB is
+      unused.
+    - Host-backed headless (`from_buffer`): writes go to the in-process
+      `host_buffer: [u32]` ARGB array. Used by backend parity tests so the
+      same `FramebufferDriver`-based render path can be exercised without
+      QEMU. See the wm_compare backend parity specs.
     """
-    front_addr: u64         # Hardware framebuffer address (from Limine)
-    back_buffer: [u32]      # Software back buffer
+    front_addr: u64         # Hardware framebuffer address (from Limine), 0 in headless mode
+    back_buffer: [u32]      # Software back buffer (currently unused)
+    host_buffer: [u32]      # Host-backed headless buffer (ARGB8888, len = w*h)
     width: u32
     height: u32
     pitch: u32              # Bytes per scanline
     bpp: u32                # Bits per pixel
-    dirty: bool             # Back buffer has changes
+    dirty: bool             # Buffer has changes
+    dirty_x1: u32
+    dirty_y1: u32
+    dirty_x2: u32
+    dirty_y2: u32
 
 impl FramebufferDriver:
-    static fn from_boot_info(fb: FramebufferInfo) -> FramebufferDriver:
-        """Create driver from Limine framebuffer info."""
-        val pixel_count = fb.width * fb.height
-        var back: [u32] = []
-        var i: u32 = 0
-        while i < pixel_count:
-            back.push(0)
-            i = i + 1
 
+    static fn empty() -> FramebufferDriver:
+        """Create a dummy driver (for hosted mode where hardware FB is unused)."""
         FramebufferDriver(
-            front_addr: fb.addr.addr,
-            back_buffer: back,
+            front_addr: 0,
+            back_buffer: [],
+            host_buffer: [],
+            width: 0,
+            height: 0,
+            pitch: 0,
+            bpp: 0,
+            dirty: false,
+            dirty_x1: 0,
+            dirty_y1: 0,
+            dirty_x2: 0,
+            dirty_y2: 0
+        )
+
+    static fn from_scanout_raw(addr: u64, width: u32, height: u32, pitch: u32, bpp: u32) -> FramebufferDriver:
+        """Create an MMIO-mode driver from raw scanout metadata.
+
+        The `from_boot_info` sibling for boards that discover the linear
+        framebuffer WITHOUT a Limine `FramebufferInfo` — riscv64 reads
+        address/geometry straight out of the VirtIO-GPU scanout reply. Same
+        direct-write mode: no back buffer, `put_pixel`/`fill_rect` write the
+        hardware framebuffer at `front_addr` and `read_pixel` reads it back
+        through `mmio_read32`, which is what makes a present verifiable.
+
+        This is the constructor named by
+        `src/os/services/wm/wm_host_2d_simpleos.spl` ("In MMIO mode
+        (`from_scanout_raw`, `front_addr != 0`) ..."); until 2026-09-01 that
+        documentation described a function that did not exist, and the one
+        caller — the tracked riscv64 desktop entry — could not compile. See
+        `doc/08_tracking/bug/riscv64_wm_closure_unbuildable_asm_clobber_string_2026-09-01.md`.
+        """
+        FramebufferDriver(
+            front_addr: addr,
+            back_buffer: [],
+            host_buffer: [],
+            width: width,
+            height: height,
+            pitch: pitch,
+            bpp: bpp,
+            dirty: false,
+            dirty_x1: 0,
+            dirty_y1: 0,
+            dirty_x2: 0,
+            dirty_y2: 0
+        )
+
+    static fn from_boot_info(fb: FramebufferInfo) -> FramebufferDriver:
+        """Create driver from Limine framebuffer info.
+
+        Direct-write mode: no back buffer allocated. All rendering
+        writes directly to the hardware framebuffer via MMIO.
+        """
+        FramebufferDriver(
+            front_addr: framebuffer_info_phys_addr(fb),
+            back_buffer: [],
+            host_buffer: [],
             width: fb.width,
             height: fb.height,
             pitch: fb.pitch,
             bpp: fb.bpp,
-            dirty: false
+            dirty: false,
+            dirty_x1: 0,
+            dirty_y1: 0,
+            dirty_x2: 0,
+            dirty_y2: 0
         )
 
-    me put_pixel(x: u32, y: u32, color: Color):
-        """Set a single pixel in the back buffer."""
+    static fn from_buffer(width: u32, height: u32) -> FramebufferDriver:
+        """Create a host-backed headless framebuffer driver.
+
+        The driver wraps an in-process `[u32]` ARGB8888 buffer of
+        `width * height` pixels. All draw/read methods route through
+        the buffer instead of MMIO. Used by the wm_compare backend parity
+        harness so `fb_backend` can be exercised without booting QEMU.
+
+        See the wm_compare backend parity specs.
+        """
+        val total = (width * height).to_i64()
+        var buf: [u32] = [0u32; total]
+        FramebufferDriver(
+            front_addr: 0,
+            back_buffer: [],
+            host_buffer: buf,
+            width: width,
+            height: height,
+            pitch: width * 4,
+            bpp: 32,
+            dirty: false,
+            dirty_x1: 0,
+            dirty_y1: 0,
+            dirty_x2: 0,
+            dirty_y2: 0
+        )
+
+    fn is_host_backed() -> bool:
+        """True if this driver is wrapping an in-process pixel buffer."""
+        self.front_addr == 0 and self.width > 0 and self.height > 0
+
+    fn host_pixels() -> [u32]:
+        """Snapshot of the host-backed pixel buffer (ARGB8888, row-major).
+
+        Returns an empty array on non-host-backed drivers. Callers that
+        want a stable snapshot should treat the result as read-only —
+        the array is the live buffer reference, not a copy.
+        """
+        self.host_buffer
+
+    me mark_dirty_rect(x: u32, y: u32, w: u32, h: u32):
+        """Record framebuffer damage using exclusive-end coordinates."""
+        if w == 0 or h == 0 or self.width == 0 or self.height == 0:
+            return
         if x >= self.width or y >= self.height:
             return
-        val index = y * self.width + x
-        self.back_buffer[index] = color.to_u32()
+        var x2_u = x.to_u64() + w.to_u64()
+        var y2_u = y.to_u64() + h.to_u64()
+        if x2_u > self.width.to_u64():
+            x2_u = self.width.to_u64()
+        if y2_u > self.height.to_u64():
+            y2_u = self.height.to_u64()
+        val x2 = x2_u.to_u32()
+        val y2 = y2_u.to_u32()
+        if x2 <= x or y2 <= y:
+            return
+        if not self.dirty:
+            self.dirty_x1 = x
+            self.dirty_y1 = y
+            self.dirty_x2 = x2
+            self.dirty_y2 = y2
+        else:
+            if x < self.dirty_x1:
+                self.dirty_x1 = x
+            if y < self.dirty_y1:
+                self.dirty_y1 = y
+            if x2 > self.dirty_x2:
+                self.dirty_x2 = x2
+            if y2 > self.dirty_y2:
+                self.dirty_y2 = y2
         self.dirty = true
 
-    me fill_rect(x: u32, y: u32, w: u32, h: u32, color: Color):
-        """Fill a rectangle in the back buffer."""
+    fn dirty_rect() -> DamageRect:
+        DamageRect(
+            x1: self.dirty_x1,
+            y1: self.dirty_y1,
+            x2: self.dirty_x2,
+            y2: self.dirty_y2,
+            valid: self.dirty
+        )
+
+    me clear_dirty():
+        self.dirty = false
+        self.dirty_x1 = 0
+        self.dirty_y1 = 0
+        self.dirty_x2 = 0
+        self.dirty_y2 = 0
+
+    fn capabilities() -> FramebufferCapabilities:
+        val backend = if self.front_addr == 0: "host-buffer" else: "framebuffer-mmio"
+        FramebufferCapabilities(
+            backend_kind: backend,
+            width: self.width,
+            height: self.height,
+            bpp: self.bpp,
+            flush_mode: "dirty-rect",
+            cache_policy: if self.front_addr == 0: "coherent" else: "uncached"
+        )
+
+    me present_argb32_from_mmio(source_addr: u64, source_width: u32, source_height: u32, source_bytes: i64, expected_checksum: i64) -> bool:
+        """Validate and present one complete ARGB32 MMIO readback without allocating."""
+        if source_addr == 0u64 or source_addr % 4u64 != 0u64 or source_width == 0u32 or source_height == 0u32:
+            return false
+        if self.bpp != 32u32 or source_width != self.width or source_height != self.height or expected_checksum <= 0:
+            return false
+        val max_u64 = 0xFFFFFFFFFFFFFFFFu64
+        val pixel_count = source_width.to_u64() * source_height.to_u64()
+        if pixel_count == 0u64 or pixel_count > max_u64 / 4u64:
+            return false
+        val exact_bytes = pixel_count * 4u64
+        if source_bytes <= 0 or source_bytes.to_u64() != exact_bytes or source_addr > max_u64 - exact_bytes:
+            return false
+        val row_bytes = source_width.to_u64() * 4u64
+        if self.pitch.to_u64() < row_bytes or self.pitch % 4u32 != 0u32:
+            return false
+        val last_row_offset = (source_height.to_u64() - 1u64) * self.pitch.to_u64()
+        if last_row_offset > max_u64 - row_bytes:
+            return false
+        val destination_span = last_row_offset + row_bytes
+        val host_backed = self.front_addr == 0u64
+        if host_backed:
+            if destination_span / 4u64 > self.host_buffer.len().to_u64():
+                return false
+        else:
+            if self.front_addr % 4u64 != 0u64 or self.front_addr > max_u64 - destination_span:
+                return false
+            val source_end = source_addr + exact_bytes
+            val destination_end = self.front_addr + destination_span
+            if source_addr < destination_end and self.front_addr < source_end:
+                return false
+
+        var checksum: i64 = 0
+        var index: u64 = 0u64
+        while index < pixel_count:
+            checksum = simpleos_host_gpu_readback_checksum_step(checksum, mmio_read32(source_addr + index * 4u64))
+            index = index + 1u64
+        if simpleos_host_gpu_readback_checksum_finalize(checksum) != expected_checksum:
+            return false
+
+        var row: u64 = 0u64
+        while row < source_height.to_u64():
+            var col: u64 = 0u64
+            while col < source_width.to_u64():
+                val pixel = mmio_read32(source_addr + (row * source_width.to_u64() + col) * 4u64)
+                val destination_offset = row * self.pitch.to_u64() + col * 4u64
+                if host_backed:
+                    self.host_buffer[(destination_offset / 4u64).to_i64()] = pixel
+                else:
+                    mmio_write32(self.front_addr + destination_offset, pixel)
+                col = col + 1u64
+            row = row + 1u64
+        self.mark_dirty_rect(0u32, 0u32, self.width, self.height)
+        self.clear_dirty()
+        true
+
+    me put_pixel_u32(x: u32, y: u32, pixel: u32):
+        """Set a single packed ARGB8888 pixel on the active surface."""
+        if x >= self.width or y >= self.height:
+            return
+        if self.front_addr != 0:
+            val offset = (y * self.width + x) * 4
+            mmio_write32(self.front_addr + offset.to_u64(), pixel)
+        else:
+            val idx = (y * self.width + x).to_i64()
+            if idx < self.host_buffer.length().to_i64():
+                self.host_buffer[idx] = pixel
+        self.mark_dirty_rect(x, y, 1, 1)
+
+    me blit_argb32(dst_x: u32, dst_y: u32, w: u32, h: u32, pixels: [u32]):
+        """Blit a packed ARGB8888 pixel buffer to the active surface."""
+        if dst_x >= self.width or dst_y >= self.height or w == 0u32 or h == 0u32:
+            return
+        var rw = w
+        if dst_x + rw > self.width:
+            rw = self.width - dst_x
+        var rh = h
+        if dst_y + rh > self.height:
+            rh = self.height - dst_y
+        val stride = self.width
+        val src_w = w.to_i64()
+        val pix_len = pixels.len()
+        if self.front_addr == 0:
+            val cap = self.host_buffer.length().to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val src_base = row.to_i64() * src_w
+                val dst_base = ((dst_y + row) * stride + dst_x).to_i64()
+                var col: u32 = 0
+                while col < rw:
+                    val s_idx = src_base + col.to_i64()
+                    val d_idx = dst_base + col.to_i64()
+                    if s_idx < pix_len and d_idx < cap:
+                        self.host_buffer[d_idx] = pixels[s_idx]
+                    col = col + 1
+                row = row + 1
+        else:
+            val rw_i = rw.to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val src_base = row.to_i64() * src_w
+                var addr = self.front_addr + (((dst_y + row) * stride + dst_x) * 4).to_u64()
+                var col: i64 = 0
+                if col < rw_i and (addr & 7u64) != 0u64:
+                    val s_idx = src_base + col
+                    if s_idx < pix_len:
+                        mmio_write32(addr, pixels[s_idx])
+                    addr = addr + 4u64
+                    col = col + 1
+                while col + 1 < rw_i:
+                    val s_idx = src_base + col
+                    if s_idx + 1 < pix_len:
+                        val pair = pixels[s_idx].to_u64() | (pixels[s_idx + 1].to_u64() << 32)
+                        mmio_write64(addr, pair)
+                    elif s_idx < pix_len:
+                        mmio_write32(addr, pixels[s_idx])
+                    addr = addr + 8u64
+                    col = col + 2
+                if col < rw_i:
+                    val s_idx = src_base + col
+                    if s_idx < pix_len:
+                        mmio_write32(addr, pixels[s_idx])
+                row = row + 1
+        self.mark_dirty_rect(dst_x, dst_y, rw, rh)
+
+    me put_pixel(x: u32, y: u32, color: FbColor):
+        """Set a single pixel on the active surface (MMIO or host buffer)."""
+        self.put_pixel_u32(x, y, color.to_u32())
+
+    me fill_rect(x: u32, y: u32, w: u32, h: u32, color: FbColor):
+        """Fill a rectangle on the active surface (MMIO or host buffer)."""
+        if x >= self.width or y >= self.height or w == 0u32 or h == 0u32:
+            return
+        var rw = w
+        if x + rw > self.width:
+            rw = self.width - x
+        var rh = h
+        if y + rh > self.height:
+            rh = self.height - y
         val pixel = color.to_u32()
-        var row: u32 = 0
-        while row < h:
-            val py = y + row
-            if py >= self.height:
-                return
-            var col: u32 = 0
-            while col < w:
-                val px = x + col
-                if px < self.width:
-                    val index = py * self.width + px
-                    self.back_buffer[index] = pixel
-                col = col + 1
-            row = row + 1
-        self.dirty = true
+        val host_backed = self.front_addr == 0
+        if not host_backed and self.back_buffer.len() == 0:
+            val xy = (x.to_u64() << 32) | y.to_u64()
+            val wh = (rw.to_u64() << 32) | rh.to_u64()
+            rt_gui_fill4(xy, wh, pixel.to_u64(), 0u64)
+            self.mark_dirty_rect(x, y, rw, rh)
+            return
+        val stride = self.width
+        if host_backed:
+            val cap = self.host_buffer.length().to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val dst_base = ((y + row) * stride + x).to_i64()
+                var col: u32 = 0
+                while col < rw:
+                    val idx = dst_base + col.to_i64()
+                    if idx < cap:
+                        self.host_buffer[idx] = pixel
+                    col = col + 1
+                row = row + 1
+        else:
+            val pair = pixel.to_u64() | (pixel.to_u64() << 32)
+            var row: u32 = 0
+            while row < rh:
+                var addr = self.front_addr + (((y + row) * stride + x) * 4).to_u64()
+                var rem = rw
+                if rem > 0u32 and (addr & 7u64) != 0u64:
+                    mmio_write32(addr, pixel)
+                    addr = addr + 4u64
+                    rem = rem - 1u32
+                while rem >= 2u32:
+                    mmio_write64(addr, pair)
+                    addr = addr + 8u64
+                    rem = rem - 2u32
+                if rem > 0u32:
+                    mmio_write32(addr, pixel)
+                row = row + 1
+        self.mark_dirty_rect(x, y, rw, rh)
 
-    me draw_char_8x16(x: u32, y: u32, ch: u8, fg: Color, bg: Color):
+    me draw_char_8x16(x: u32, y: u32, ch: u8, fg: FbColor, bg: FbColor):
         """Draw a single character using built-in 8x16 bitmap font.
 
         Each character is 8 pixels wide, 16 pixels tall.
         Font data from VGA ROM bitmap (PSF format).
         """
+        if x >= self.width or y >= self.height:
+            return
+        val rw = if y + 16u32 > self.height: self.height - y else: 16u32
+        val cw = if x + 8u32 > self.width: self.width - x else: 8u32
         val glyph = get_glyph_8x16(ch)
+        val fg_px = fg.to_u32()
+        val bg_px = bg.to_u32()
+        val stride = self.width
+        val host_backed = self.front_addr == 0
+        val cap = self.host_buffer.length().to_i64()
         var row: u32 = 0
-        while row < 16:
+        while row < rw:
             val bits = glyph[row]
+            val py = y + row
             var col: u32 = 0
-            while col < 8:
+            while col < cw:
                 val mask = 0x80 >> col
-                val color = if (bits & mask) != 0: fg else: bg
-                val px = x + col
-                val py = y + row
-                me put_pixel(px, py, color)
+                val px_val = if (bits & mask) != 0: fg_px else: bg_px
+                if host_backed:
+                    val idx = (py * stride + x + col).to_i64()
+                    if idx < cap:
+                        self.host_buffer[idx] = px_val
+                else:
+                    val offset = ((py * stride + x + col) * 4).to_u64()
+                    mmio_write32(self.front_addr + offset, px_val)
                 col = col + 1
             row = row + 1
+        self.mark_dirty_rect(x, y, cw, rw)
 
-    me draw_text(x: u32, y: u32, text_str: text, fg: Color, bg: Color):
+    me draw_text(x: u32, y: u32, text_str: text, fg: FbColor, bg: FbColor):
         """Draw a text string using 8x16 font."""
         var cx = x
         for ch in text_str:
-            val ch_byte = ch.to_u8()
-            me draw_char_8x16(cx, y, ch_byte, fg, bg)
+            val ch_byte = ch.char_code_at(0).to_u8()
+            self.draw_char_8x16(cx, y, ch_byte, fg, bg)
             cx = cx + 8
 
     me swap_buffers():
-        """Copy back buffer to front (hardware framebuffer)."""
-        if not self.dirty:
-            return
-        # Copy pixel by pixel via MMIO writes
-        var i: u32 = 0
-        val total = self.width * self.height
-        while i < total:
-            val byte_offset = i * 4
-            val offset = byte_offset.to_u64()
-            val addr = self.front_addr + offset
-            mmio_write32(addr, self.back_buffer[i])
-            i = i + 1
-        self.dirty = false
+        """No-op in direct-write mode (already writing to hardware FB)."""
+        self.clear_dirty()
 
-    me clear(color: Color):
-        """Clear entire back buffer."""
+    me present_rect(x: u32, y: u32, w: u32, h: u32):
+        """Present a bounded region when the backend supports partial flush."""
+        self.mark_dirty_rect(x, y, w, h)
+        self.clear_dirty()
+
+    me flush_dirty_rects():
+        """Flush tracked damage and clear the damage state.
+
+        Direct-MMIO and host-backed framebuffer modes write pixels eagerly, so
+        this currently clears bookkeeping. GPU backends consume the same
+        DamageRect contract before issuing transfer/flush commands.
+        """
+        self.clear_dirty()
+
+    me clear(color: FbColor):
+        """Clear entire framebuffer (MMIO or host buffer)."""
         val pixel = color.to_u32()
-        var i: u32 = 0
         val total = self.width * self.height
-        while i < total:
-            self.back_buffer[i] = pixel
-            i = i + 1
-        self.dirty = true
+        if self.front_addr != 0:
+            if self.back_buffer.len() == 0:
+                val wh = (self.width.to_u64() << 32) | self.height.to_u64()
+                rt_gui_fill4(0u64, wh, pixel.to_u64(), 0u64)
+            else:
+                var i: u32 = 0
+                while i < total:
+                    val offset = (i * 4).to_u64()
+                    mmio_write32(self.front_addr + offset, pixel)
+                    i = i + 1
+        else:
+            val cap = self.host_buffer.length().to_i64()
+            var j: i64 = 0
+            val tot_i = total.to_i64()
+            while j < tot_i and j < cap:
+                self.host_buffer[j] = pixel
+                j = j + 1
+        self.mark_dirty_rect(0, 0, self.width, self.height)
 
     fn pixel_count() -> u32:
         self.width * self.height
 
-# ============================================================================
-# VGA 8x16 Bitmap Font (stub — first 128 ASCII glyphs)
-# ============================================================================
+    me blend_pixel(x: u32, y: u32, color: FbColor, alpha: u8):
+        """Alpha-blend a pixel on the active surface (MMIO or host buffer)."""
+        if x >= self.width or y >= self.height or alpha == 0:
+            return
+        if alpha == 255:
+            val opaque = FbColor(r: color.r, g: color.g, b: color.b, a: 255)
+            self.put_pixel(x, y, opaque)
+            return
+        # weights sum to 255, so the divide must be /255 (a >>8 left alpha=255
+        # at 254/255 and alpha=0 darkening the background by one level).
+        val inv = 255 - alpha.to_u32()
+        val sr = color.r.to_u32()
+        val sg = color.g.to_u32()
+        val sb = color.b.to_u32()
+        var dst: u32 = 0
+        if self.front_addr != 0:
+            val offset = ((y * self.width + x) * 4).to_u64()
+            dst = mmio_read32(self.front_addr + offset)
+        else:
+            val idx = (y * self.width + x).to_i64()
+            if idx >= self.host_buffer.length().to_i64():
+                return
+            dst = self.host_buffer[idx]
+        val dr = (dst >> 16) & 0xFF
+        val dg = (dst >> 8) & 0xFF
+        val db = dst & 0xFF
+        val rr = (sr * alpha.to_u32() + dr * inv + 127) / 255
+        val rg = (sg * alpha.to_u32() + dg * inv + 127) / 255
+        val rb = (sb * alpha.to_u32() + db * inv + 127) / 255
+        val out = 0xFF000000 | (rr << 16) | (rg << 8) | rb
+        if self.front_addr != 0:
+            val offset2 = ((y * self.width + x) * 4).to_u64()
+            mmio_write32(self.front_addr + offset2, out)
+        else:
+            val idx2 = (y * self.width + x).to_i64()
+            self.host_buffer[idx2] = out
+        self.mark_dirty_rect(x, y, 1, 1)
 
-fn get_glyph_8x16(ch: u8) -> [u8]:
-    """Return 16-byte glyph bitmap for ASCII character.
+    me blend_rect(x: u32, y: u32, w: u32, h: u32, color: FbColor, alpha: u8):
+        """Alpha-blend a filled rectangle directly on the hardware framebuffer."""
+        if x >= self.width or y >= self.height or w == 0u32 or h == 0u32 or alpha == 0u8:
+            return
+        var rw = w
+        if x + rw > self.width:
+            rw = self.width - x
+        var rh = h
+        if y + rh > self.height:
+            rh = self.height - y
+        if alpha == 255u8:
+            val opaque = FbColor(r: color.r, g: color.g, b: color.b, a: 255)
+            self.fill_rect(x, y, rw, rh, opaque)
+            return
+        val a32 = alpha.to_u32()
+        val inv = 255u32 - a32
+        val sr_a = color.r.to_u32() * a32 + 127u32
+        val sg_a = color.g.to_u32() * a32 + 127u32
+        val sb_a = color.b.to_u32() * a32 + 127u32
+        val stride = self.width
+        if self.front_addr == 0:
+            val cap = self.host_buffer.length().to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val row_base = ((y + row) * stride + x).to_i64()
+                var col: u32 = 0
+                while col < rw:
+                    val idx = row_base + col.to_i64()
+                    if idx < cap:
+                        val dst = self.host_buffer[idx]
+                        val dr = (dst >> 16) & 0xFF
+                        val dg = (dst >> 8) & 0xFF
+                        val db = dst & 0xFF
+                        val rr = (sr_a + dr * inv) / 255u32
+                        val rg = (sg_a + dg * inv) / 255u32
+                        val rb = (sb_a + db * inv) / 255u32
+                        self.host_buffer[idx] = 0xFF000000u32 | (rr << 16) | (rg << 8) | rb
+                    col = col + 1
+                row = row + 1
+        else:
+            var row: u32 = 0
+            while row < rh:
+                var addr = self.front_addr + (((y + row) * stride + x) * 4).to_u64()
+                var col: u32 = 0
+                while col < rw:
+                    val dst = mmio_read32(addr)
+                    val dr = (dst >> 16) & 0xFF
+                    val dg = (dst >> 8) & 0xFF
+                    val db = dst & 0xFF
+                    val rr = (sr_a + dr * inv) / 255u32
+                    val rg = (sg_a + dg * inv) / 255u32
+                    val rb = (sb_a + db * inv) / 255u32
+                    mmio_write32(addr, 0xFF000000u32 | (rr << 16) | (rg << 8) | rb)
+                    addr = addr + 4u64
+                    col = col + 1
+                row = row + 1
+        self.mark_dirty_rect(x, y, rw, rh)
 
-    Each byte represents one row (MSB = leftmost pixel).
-    Standard VGA 8x16 bitmap font covering printable ASCII 0x20-0x7E.
-    """
-    # 0x20 Space
-    if ch == 0x20:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x21 !
-    if ch == 0x21:
-        return [0x00, 0x00, 0x18, 0x3C, 0x3C, 0x3C, 0x18, 0x18,
-                0x18, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00]
-    # 0x22 "
-    if ch == 0x22:
-        return [0x00, 0x66, 0x66, 0x66, 0x24, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x23 #
-    if ch == 0x23:
-        return [0x00, 0x00, 0x00, 0x6C, 0x6C, 0xFE, 0x6C, 0x6C,
-                0x6C, 0xFE, 0x6C, 0x6C, 0x00, 0x00, 0x00, 0x00]
-    # 0x24 $
-    if ch == 0x24:
-        return [0x18, 0x18, 0x7C, 0xC6, 0xC2, 0xC0, 0x7C, 0x06,
-                0x06, 0x86, 0xC6, 0x7C, 0x18, 0x18, 0x00, 0x00]
-    # 0x25 %
-    if ch == 0x25:
-        return [0x00, 0x00, 0x00, 0x00, 0xC2, 0xC6, 0x0C, 0x18,
-                0x30, 0x60, 0xC6, 0x86, 0x00, 0x00, 0x00, 0x00]
-    # 0x26 &
-    if ch == 0x26:
-        return [0x00, 0x00, 0x38, 0x6C, 0x6C, 0x38, 0x76, 0xDC,
-                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00]
-    # 0x27 '
-    if ch == 0x27:
-        return [0x00, 0x30, 0x30, 0x30, 0x60, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x28 (
-    if ch == 0x28:
-        return [0x00, 0x00, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x30,
-                0x30, 0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00]
-    # 0x29 )
-    if ch == 0x29:
-        return [0x00, 0x00, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x0C,
-                0x0C, 0x0C, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00]
-    # 0x2A *
-    if ch == 0x2A:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x3C, 0xFF,
-                0x3C, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x2B +
-    if ch == 0x2B:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x7E,
-                0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x2C ,
-    if ch == 0x2C:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x18, 0x18, 0x18, 0x30, 0x00, 0x00, 0x00]
-    # 0x2D -
-    if ch == 0x2D:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFE,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x2E .
-    if ch == 0x2E:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00]
-    # 0x2F /
-    if ch == 0x2F:
-        return [0x00, 0x00, 0x00, 0x00, 0x02, 0x06, 0x0C, 0x18,
-                0x30, 0x60, 0xC0, 0x80, 0x00, 0x00, 0x00, 0x00]
-    # 0x30 0
-    if ch == 0x30:
-        return [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xCE, 0xDE, 0xF6,
-                0xE6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x31 1
-    if ch == 0x31:
-        return [0x00, 0x00, 0x18, 0x38, 0x78, 0x18, 0x18, 0x18,
-                0x18, 0x18, 0x18, 0x7E, 0x00, 0x00, 0x00, 0x00]
-    # 0x32 2
-    if ch == 0x32:
-        return [0x00, 0x00, 0x7C, 0xC6, 0x06, 0x0C, 0x18, 0x30,
-                0x60, 0xC0, 0xC6, 0xFE, 0x00, 0x00, 0x00, 0x00]
-    # 0x33 3
-    if ch == 0x33:
-        return [0x00, 0x00, 0x7C, 0xC6, 0x06, 0x06, 0x3C, 0x06,
-                0x06, 0x06, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x34 4
-    if ch == 0x34:
-        return [0x00, 0x00, 0x0C, 0x1C, 0x3C, 0x6C, 0xCC, 0xFE,
-                0x0C, 0x0C, 0x0C, 0x1E, 0x00, 0x00, 0x00, 0x00]
-    # 0x35 5
-    if ch == 0x35:
-        return [0x00, 0x00, 0xFE, 0xC0, 0xC0, 0xC0, 0xFC, 0x06,
-                0x06, 0x06, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x36 6
-    if ch == 0x36:
-        return [0x00, 0x00, 0x38, 0x60, 0xC0, 0xC0, 0xFC, 0xC6,
-                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x37 7
-    if ch == 0x37:
-        return [0x00, 0x00, 0xFE, 0xC6, 0x06, 0x06, 0x0C, 0x18,
-                0x30, 0x30, 0x30, 0x30, 0x00, 0x00, 0x00, 0x00]
-    # 0x38 8
-    if ch == 0x38:
-        return [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0x7C, 0xC6,
-                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x39 9
-    if ch == 0x39:
-        return [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0x7E, 0x06,
-                0x06, 0x06, 0x0C, 0x78, 0x00, 0x00, 0x00, 0x00]
-    # 0x3A :
-    if ch == 0x3A:
-        return [0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00,
-                0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x3B ;
-    if ch == 0x3B:
-        return [0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00,
-                0x00, 0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00]
-    # 0x3C <
-    if ch == 0x3C:
-        return [0x00, 0x00, 0x00, 0x06, 0x0C, 0x18, 0x30, 0x60,
-                0x30, 0x18, 0x0C, 0x06, 0x00, 0x00, 0x00, 0x00]
-    # 0x3D =
-    if ch == 0x3D:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00,
-                0x7E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x3E >
-    if ch == 0x3E:
-        return [0x00, 0x00, 0x00, 0x60, 0x30, 0x18, 0x0C, 0x06,
-                0x0C, 0x18, 0x30, 0x60, 0x00, 0x00, 0x00, 0x00]
-    # 0x3F ?
-    if ch == 0x3F:
-        return [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0x0C, 0x18, 0x18,
-                0x18, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00]
-    # 0x40 @
-    if ch == 0x40:
-        return [0x00, 0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xDE, 0xDE,
-                0xDE, 0xDC, 0xC0, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x41 A
-    if ch == 0x41:
-        return [0x00, 0x00, 0x10, 0x38, 0x6C, 0xC6, 0xC6, 0xFE,
-                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00]
-    # 0x42 B
-    if ch == 0x42:
-        return [0x00, 0x00, 0xFC, 0x66, 0x66, 0x66, 0x7C, 0x66,
-                0x66, 0x66, 0x66, 0xFC, 0x00, 0x00, 0x00, 0x00]
-    # 0x43 C
-    if ch == 0x43:
-        return [0x00, 0x00, 0x3C, 0x66, 0xC2, 0xC0, 0xC0, 0xC0,
-                0xC0, 0xC2, 0x66, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x44 D
-    if ch == 0x44:
-        return [0x00, 0x00, 0xF8, 0x6C, 0x66, 0x66, 0x66, 0x66,
-                0x66, 0x66, 0x6C, 0xF8, 0x00, 0x00, 0x00, 0x00]
-    # 0x45 E
-    if ch == 0x45:
-        return [0x00, 0x00, 0xFE, 0x66, 0x62, 0x68, 0x78, 0x68,
-                0x60, 0x62, 0x66, 0xFE, 0x00, 0x00, 0x00, 0x00]
-    # 0x46 F
-    if ch == 0x46:
-        return [0x00, 0x00, 0xFE, 0x66, 0x62, 0x68, 0x78, 0x68,
-                0x60, 0x60, 0x60, 0xF0, 0x00, 0x00, 0x00, 0x00]
-    # 0x47 G
-    if ch == 0x47:
-        return [0x00, 0x00, 0x3C, 0x66, 0xC2, 0xC0, 0xC0, 0xDE,
-                0xC6, 0xC6, 0x66, 0x3A, 0x00, 0x00, 0x00, 0x00]
-    # 0x48 H
-    if ch == 0x48:
-        return [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xFE, 0xC6,
-                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00]
-    # 0x49 I
-    if ch == 0x49:
-        return [0x00, 0x00, 0x3C, 0x18, 0x18, 0x18, 0x18, 0x18,
-                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x4A J
-    if ch == 0x4A:
-        return [0x00, 0x00, 0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C,
-                0xCC, 0xCC, 0xCC, 0x78, 0x00, 0x00, 0x00, 0x00]
-    # 0x4B K
-    if ch == 0x4B:
-        return [0x00, 0x00, 0xE6, 0x66, 0x66, 0x6C, 0x78, 0x78,
-                0x6C, 0x66, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00]
-    # 0x4C L
-    if ch == 0x4C:
-        return [0x00, 0x00, 0xF0, 0x60, 0x60, 0x60, 0x60, 0x60,
-                0x60, 0x62, 0x66, 0xFE, 0x00, 0x00, 0x00, 0x00]
-    # 0x4D M
-    if ch == 0x4D:
-        return [0x00, 0x00, 0xC6, 0xEE, 0xFE, 0xFE, 0xD6, 0xC6,
-                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00]
-    # 0x4E N
-    if ch == 0x4E:
-        return [0x00, 0x00, 0xC6, 0xE6, 0xF6, 0xFE, 0xDE, 0xCE,
-                0xC6, 0xC6, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00]
-    # 0x4F O
-    if ch == 0x4F:
-        return [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
-                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x50 P
-    if ch == 0x50:
-        return [0x00, 0x00, 0xFC, 0x66, 0x66, 0x66, 0x7C, 0x60,
-                0x60, 0x60, 0x60, 0xF0, 0x00, 0x00, 0x00, 0x00]
-    # 0x51 Q
-    if ch == 0x51:
-        return [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
-                0xC6, 0xD6, 0xDE, 0x7C, 0x0C, 0x0E, 0x00, 0x00]
-    # 0x52 R
-    if ch == 0x52:
-        return [0x00, 0x00, 0xFC, 0x66, 0x66, 0x66, 0x7C, 0x6C,
-                0x66, 0x66, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00]
-    # 0x53 S
-    if ch == 0x53:
-        return [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0x60, 0x38, 0x0C,
-                0x06, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x54 T
-    if ch == 0x54:
-        return [0x00, 0x00, 0xFF, 0xDB, 0x99, 0x18, 0x18, 0x18,
-                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x55 U
-    if ch == 0x55:
-        return [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
-                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x56 V
-    if ch == 0x56:
-        return [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6,
-                0xC6, 0x6C, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00]
-    # 0x57 W
-    if ch == 0x57:
-        return [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0xD6, 0xD6,
-                0xD6, 0xFE, 0xEE, 0x6C, 0x00, 0x00, 0x00, 0x00]
-    # 0x58 X
-    if ch == 0x58:
-        return [0x00, 0x00, 0xC6, 0xC6, 0x6C, 0x7C, 0x38, 0x38,
-                0x7C, 0x6C, 0xC6, 0xC6, 0x00, 0x00, 0x00, 0x00]
-    # 0x59 Y
-    if ch == 0x59:
-        return [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0x6C, 0x38, 0x18,
-                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x5A Z
-    if ch == 0x5A:
-        return [0x00, 0x00, 0xFE, 0xC6, 0x86, 0x0C, 0x18, 0x30,
-                0x60, 0xC2, 0xC6, 0xFE, 0x00, 0x00, 0x00, 0x00]
-    # 0x5B [
-    if ch == 0x5B:
-        return [0x00, 0x00, 0x3C, 0x30, 0x30, 0x30, 0x30, 0x30,
-                0x30, 0x30, 0x30, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x5C backslash
-    if ch == 0x5C:
-        return [0x00, 0x00, 0x00, 0x80, 0xC0, 0xE0, 0x70, 0x38,
-                0x1C, 0x0E, 0x06, 0x02, 0x00, 0x00, 0x00, 0x00]
-    # 0x5D ]
-    if ch == 0x5D:
-        return [0x00, 0x00, 0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C,
-                0x0C, 0x0C, 0x0C, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x5E ^
-    if ch == 0x5E:
-        return [0x10, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x5F _
-    if ch == 0x5F:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00]
-    # 0x60 `
-    if ch == 0x60:
-        return [0x00, 0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    # 0x61 a
-    if ch == 0x61:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x0C, 0x7C,
-                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00]
-    # 0x62 b
-    if ch == 0x62:
-        return [0x00, 0x00, 0xE0, 0x60, 0x60, 0x78, 0x6C, 0x66,
-                0x66, 0x66, 0x66, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x63 c
-    if ch == 0x63:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0xC0,
-                0xC0, 0xC0, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x64 d
-    if ch == 0x64:
-        return [0x00, 0x00, 0x1C, 0x0C, 0x0C, 0x3C, 0x6C, 0xCC,
-                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00]
-    # 0x65 e
-    if ch == 0x65:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0xFE,
-                0xC0, 0xC0, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x66 f
-    if ch == 0x66:
-        return [0x00, 0x00, 0x1C, 0x36, 0x32, 0x30, 0x78, 0x30,
-                0x30, 0x30, 0x30, 0x78, 0x00, 0x00, 0x00, 0x00]
-    # 0x67 g
-    if ch == 0x67:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0xCC, 0xCC,
-                0xCC, 0xCC, 0x7C, 0x0C, 0xCC, 0x78, 0x00, 0x00]
-    # 0x68 h
-    if ch == 0x68:
-        return [0x00, 0x00, 0xE0, 0x60, 0x60, 0x6C, 0x76, 0x66,
-                0x66, 0x66, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00]
-    # 0x69 i
-    if ch == 0x69:
-        return [0x00, 0x00, 0x18, 0x18, 0x00, 0x38, 0x18, 0x18,
-                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x6A j
-    if ch == 0x6A:
-        return [0x00, 0x00, 0x06, 0x06, 0x00, 0x0E, 0x06, 0x06,
-                0x06, 0x06, 0x06, 0x06, 0x66, 0x3C, 0x00, 0x00]
-    # 0x6B k
-    if ch == 0x6B:
-        return [0x00, 0x00, 0xE0, 0x60, 0x60, 0x66, 0x6C, 0x78,
-                0x78, 0x6C, 0x66, 0xE6, 0x00, 0x00, 0x00, 0x00]
-    # 0x6C l
-    if ch == 0x6C:
-        return [0x00, 0x00, 0x38, 0x18, 0x18, 0x18, 0x18, 0x18,
-                0x18, 0x18, 0x18, 0x3C, 0x00, 0x00, 0x00, 0x00]
-    # 0x6D m
-    if ch == 0x6D:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xEC, 0xFE, 0xD6,
-                0xD6, 0xD6, 0xD6, 0xC6, 0x00, 0x00, 0x00, 0x00]
-    # 0x6E n
-    if ch == 0x6E:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xDC, 0x66, 0x66,
-                0x66, 0x66, 0x66, 0x66, 0x00, 0x00, 0x00, 0x00]
-    # 0x6F o
-    if ch == 0x6F:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0xC6,
-                0xC6, 0xC6, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x70 p
-    if ch == 0x70:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xDC, 0x66, 0x66,
-                0x66, 0x66, 0x7C, 0x60, 0x60, 0xF0, 0x00, 0x00]
-    # 0x71 q
-    if ch == 0x71:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0xCC, 0xCC,
-                0xCC, 0xCC, 0x7C, 0x0C, 0x0C, 0x1E, 0x00, 0x00]
-    # 0x72 r
-    if ch == 0x72:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xDC, 0x76, 0x66,
-                0x60, 0x60, 0x60, 0xF0, 0x00, 0x00, 0x00, 0x00]
-    # 0x73 s
-    if ch == 0x73:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0xC6, 0x60,
-                0x38, 0x0C, 0xC6, 0x7C, 0x00, 0x00, 0x00, 0x00]
-    # 0x74 t
-    if ch == 0x74:
-        return [0x00, 0x00, 0x10, 0x30, 0x30, 0xFC, 0x30, 0x30,
-                0x30, 0x30, 0x36, 0x1C, 0x00, 0x00, 0x00, 0x00]
-    # 0x75 u
-    if ch == 0x75:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC,
-                0xCC, 0xCC, 0xCC, 0x76, 0x00, 0x00, 0x00, 0x00]
-    # 0x76 v
-    if ch == 0x76:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xC6, 0xC6, 0xC6,
-                0xC6, 0xC6, 0x6C, 0x38, 0x00, 0x00, 0x00, 0x00]
-    # 0x77 w
-    if ch == 0x77:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xC6, 0xC6, 0xD6,
-                0xD6, 0xD6, 0xFE, 0x6C, 0x00, 0x00, 0x00, 0x00]
-    # 0x78 x
-    if ch == 0x78:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xC6, 0x6C, 0x38,
-                0x38, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00]
-    # 0x79 y
-    if ch == 0x79:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xC6, 0xC6, 0xC6,
-                0xC6, 0xC6, 0x7E, 0x06, 0x0C, 0xF8, 0x00, 0x00]
-    # 0x7A z
-    if ch == 0x7A:
-        return [0x00, 0x00, 0x00, 0x00, 0x00, 0xFE, 0xCC, 0x18,
-                0x30, 0x60, 0xC6, 0xFE, 0x00, 0x00, 0x00, 0x00]
-    # 0x7B {
-    if ch == 0x7B:
-        return [0x00, 0x00, 0x0E, 0x18, 0x18, 0x18, 0x70, 0x18,
-                0x18, 0x18, 0x18, 0x0E, 0x00, 0x00, 0x00, 0x00]
-    # 0x7C |
-    if ch == 0x7C:
-        return [0x00, 0x00, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18,
-                0x18, 0x18, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00]
-    # 0x7D }
-    if ch == 0x7D:
-        return [0x00, 0x00, 0x70, 0x18, 0x18, 0x18, 0x0E, 0x18,
-                0x18, 0x18, 0x18, 0x70, 0x00, 0x00, 0x00, 0x00]
-    # 0x7E ~
-    if ch == 0x7E:
-        return [0x00, 0x00, 0x76, 0xDC, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    fn read_pixel(x: u32, y: u32) -> u32:
+        """Read a pixel from the active surface (MMIO or host buffer)."""
+        if x >= self.width or y >= self.height:
+            return 0
+        if self.front_addr != 0:
+            val offset = ((y * self.width + x) * 4).to_u64()
+            return mmio_read32(self.front_addr + offset)
+        val idx = (y * self.width + x).to_i64()
+        if idx >= self.host_buffer.length().to_i64():
+            return 0
+        self.host_buffer[idx]
 
-    # Default: filled block for unknown/non-printable chars
-    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+fn framebuffer_argb_to_color(argb: u32) -> FbColor:
+    FbColor(
+        r: ((argb >> 16) & 0xFF).to_u8(),
+        g: ((argb >> 8) & 0xFF).to_u8(),
+        b: (argb & 0xFF).to_u8(),
+        a: ((argb >> 24) & 0xFF).to_u8()
+    )
+
+impl FramebufferSurface for FramebufferDriver:
+    fn framebuffer_width() -> u32:
+        self.width
+
+    fn framebuffer_height() -> u32:
+        self.height
+
+    me framebuffer_clear_argb(color: u32):
+        self.clear(framebuffer_argb_to_color(color))
+
+    me framebuffer_fill_rect_argb(x: u32, y: u32, w: u32, h: u32, color: u32):
+        self.fill_rect(x, y, w, h, framebuffer_argb_to_color(color))
+
+    me framebuffer_put_pixel_argb(x: u32, y: u32, color: u32):
+        self.put_pixel_u32(x, y, color)
+
+    me framebuffer_blend_span_argb(x: u32, y: u32, src: [u32], src_offset: i32, count: i32):
+        if y >= self.height or x >= self.width or src_offset < 0 or count <= 0:
+            return
+        var safe_count = count
+        if safe_count.to_u32() > self.width - x:
+            safe_count = (self.width - x).to_i32()
+        if src_offset.to_i64() + safe_count.to_i64() > src.len():
+            safe_count = (src.len() - src_offset.to_i64()).to_i32()
+        if safe_count <= 0:
+            return
+        val dst_offset = (y * self.width + x).to_i64()
+        var buffered = false
+        if self.front_addr != 0u64:
+            buffered = self.back_buffer.len() > 0
+        if native_pixel_rows_enabled():
+            if self.front_addr == 0u64:
+                self.host_buffer = rt_engine2d_simd_blend_span_u32(
+                    self.host_buffer, dst_offset, src,
+                    src_offset.to_i64(), safe_count.to_i64())
+                self.mark_dirty_rect(x, y, safe_count.to_u32(), 1u32)
+                return
+            if buffered:
+                self.back_buffer = rt_engine2d_simd_blend_span_u32(
+                    self.back_buffer, dst_offset, src,
+                    src_offset.to_i64(), safe_count.to_i64())
+                self.mark_dirty_rect(x, y, safe_count.to_u32(), 1u32)
+                return
+        if self.front_addr != 0u64 and not buffered:
+            val xy = (x.to_i64() << 32) | y.to_i64()
+            if rt_gui_blend_span8(
+                self.front_addr, self.width, self.height, self.pitch, xy, src,
+                src_offset.to_i64(), safe_count.to_i64()) != 0:
+                self.mark_dirty_rect(x, y, safe_count.to_u32(), 1u32)
+                return
+        # Direct LFB and non-native hosts preserve exact straight-alpha
+        # semantics without constructing temporary destination rows.
+        var i = 0
+        while i < safe_count:
+            val px = x + i.to_u32()
+            val source = src[src_offset.to_i64() + i.to_i64()]
+            val alpha = source >> 24
+            if alpha == 255u32:
+                self.framebuffer_put_pixel_argb(px, y, source)
+            elif alpha != 0u32:
+                val destination = self.read_pixel(px, y)
+                self.framebuffer_put_pixel_argb(px, y, blend(source, destination))
+            i += 1
+
+    fn framebuffer_read_pixel_argb(x: u32, y: u32) -> u32:
+        self.read_pixel(x, y)
+
+    me framebuffer_present():
+        self.swap_buffers()

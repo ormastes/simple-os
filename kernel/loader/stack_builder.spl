@@ -1,0 +1,391 @@
+# Kernel User-Stack Builder — SysV Initial Stack Frame
+#
+# Builds the initial userspace stack for a freshly spawned process so that
+# libc `_start` can recover `argc`, `argv`, `envp`, and the auxiliary vector
+# per the System V ABI (RISC-V and x86_64 both use the same protocol).
+#
+# Stack layout (low -> high addresses), after the kernel memcpy's the
+# serialized bytes to the TOP of the user stack page range:
+#
+#     initial_sp ->  argc (native ABI word)
+#                    argv[0], argv[1], ..., NULL
+#                    envp[0], envp[1], ..., NULL
+#                    auxv entries (pairs of native ABI words), AT_NULL,0
+#                    optional 16 caller-supplied random bytes (for AT_RANDOM)
+#                    argv/envp string pool (NUL-terminated)
+#                    padding to 16-byte alignment of initial_sp
+#
+# The caller receives `StackBuildResult { sp, bytes }`. `bytes` is the
+# blob to memcpy to (stack_top - bytes.len()). `sp` is the final user
+# stack pointer to load into the context register (RISC-V sp, x86_64 rsp).
+
+val AT_NULL:     u64 = 0
+val AT_IGNORE:   u64 = 1
+val AT_EXECFD:   u64 = 2
+val AT_PHDR:     u64 = 3
+val AT_PHENT:    u64 = 4
+val AT_PHNUM:    u64 = 5
+val AT_PAGESZ:   u64 = 6
+val AT_BASE:     u64 = 7
+val AT_FLAGS:    u64 = 8
+val AT_ENTRY:    u64 = 9
+val AT_NOTELF:   u64 = 10
+val AT_UID:      u64 = 11
+val AT_EUID:     u64 = 12
+val AT_GID:      u64 = 13
+val AT_EGID:     u64 = 14
+val AT_PLATFORM: u64 = 15
+val AT_HWCAP:    u64 = 16
+val AT_CLKTCK:   u64 = 17
+val AT_SECURE:   u64 = 23
+val AT_BASE_PLATFORM: u64 = 24
+val AT_RANDOM:   u64 = 25
+val AT_HWCAP2:   u64 = 26
+val AT_EXECFN:   u64 = 31
+
+val DEFAULT_USER_STACK_SIZE: u64 = 0x800000
+val MAX_USER_STACK_SIZE: u64 = 0x8000000
+val USER_PAGE_SIZE: u64 = 0x1000
+val AUX_RANDOM_BYTES: u64 = 0x10
+val STACK_BUILDER_U64_MAX: u64 = 0xffffffffffffffffu64
+
+extern fn rt_text_to_bytes(s: text) -> [u8]
+extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+
+pub struct AuxEntry:
+    """Single auxiliary vector entry (type, value) written to the stack."""
+    aux_type: u64
+    value: u64
+
+pub struct StackBuildResult:
+    """Serialized initial stack frame ready to be copied to the user stack.
+
+    `sp` is the final user stack pointer (points at `argc`). `bytes` is the
+    full serialized frame — the kernel writes it so that the last byte sits
+    at (stack_top - 1). `sp = stack_top - bytes.len()` (after padding for
+    16-byte alignment).
+    """
+    sp: u64
+    bytes: [u8]
+
+enum StackBuildError:
+    InvalidStackBounds
+    UnsupportedAbi
+    FrameTooLarge
+    ArithmeticOverflow
+    InvalidEntropy
+    EmbeddedNul
+    InvalidAuxv
+    InvalidFramePointer
+    SerializationMismatch
+
+fn stack_build_result_sp(result: StackBuildResult) -> u64:
+    result.sp
+
+fn stack_build_result_bytes(result: StackBuildResult) -> [u8]:
+    result.bytes
+
+pub fn compute_stack_size(image_size: u64) -> u64:
+    """Pick a user-stack size based on binary image size.
+
+    Toolchain binaries like clang need 80-120 MB of scratch. Scale with
+    binary size (/ 8) but never below 8 MB or above 128 MB.
+    """
+    var scaled: u64 = image_size / 8
+    if scaled < DEFAULT_USER_STACK_SIZE:
+        scaled = DEFAULT_USER_STACK_SIZE
+    if scaled > MAX_USER_STACK_SIZE:
+        scaled = MAX_USER_STACK_SIZE
+    scaled
+
+pub fn build_initial_stack_checked(
+    stack_top: u64,
+    stack_size: u64,
+    abi_word_size: u64,
+    random_bytes: [u8],
+    argv: [text],
+    envp: [text],
+    auxv: [AuxEntry]
+) -> Result<StackBuildResult, StackBuildError>:
+    """Construct the initial SysV user-mode stack frame.
+
+    The returned `bytes` are laid out so that position 0 of the blob is
+    the LOWEST address (where `argc` lives) and the last byte is at
+    `stack_top - 1`. The kernel memcpy's `bytes` to
+    `stack_top - bytes.len()`, then sets the userspace sp to that base.
+
+    Every scalar and pointer slot uses `abi_word_size`, which must be four for
+    ELF32 or eight for ELF64. `random_bytes` must contain
+    exactly 16 bytes to emit AT_RANDOM, or be empty to omit AT_RANDOM. It is
+    never synthesized. Caller entries precede the AT_NULL terminator.
+    """
+    if stack_size == 0 or stack_size > MAX_USER_STACK_SIZE or stack_top < stack_size:
+        return Err(StackBuildError.InvalidStackBounds)
+    if abi_word_size != 4 and abi_word_size != 8:
+        return Err(StackBuildError.UnsupportedAbi)
+    if random_bytes.len() != 0 and random_bytes.len() != AUX_RANDOM_BYTES as i64:
+        return Err(StackBuildError.InvalidEntropy)
+    val stack_bottom = stack_top - stack_size
+    val argc: u64 = argv.len() as u64
+    val envc: u64 = envp.len() as u64
+    val auxc: u64 = auxv.len() as u64
+
+    # Even empty strings consume one byte and each vector element consumes at
+    # least one pointer slot. Reject impossible counts before doing arithmetic
+    # or allocating address tables.
+    if (argc > stack_size / abi_word_size or
+        envc > stack_size / abi_word_size or
+        auxc > stack_size / (abi_word_size * 2)):
+        return Err(StackBuildError.FrameTooLarge)
+
+    # Compute the string-pool addresses while materializing each text value
+    # exactly once.  Keep the original validation/layout order (entropy, every
+    # argv item, then every envp item) so callers observe the same first error.
+    var top: u64 = stack_top
+    val has_random = random_bytes.len() == AUX_RANDOM_BYTES as i64
+    var random_addr: u64 = 0
+    if has_random:
+        if top - stack_bottom < AUX_RANDOM_BYTES:
+            return Err(StackBuildError.FrameTooLarge)
+        top = top - AUX_RANDOM_BYTES
+        random_addr = top
+
+    var argv_bytes: [[u8]] = []
+    var argv_addrs: [u64] = []
+    var argv_string_size: u64 = 0
+    var i: i64 = 0
+    val argc_i = argv.len()
+    while i < argc_i:
+        val raw = rt_text_to_bytes(argv[i])
+        var raw_index: i64 = 0
+        val raw_count = raw.len()
+        while raw_index < raw_count:
+            if raw[raw_index] == 0:
+                return Err(StackBuildError.EmbeddedNul)
+            raw_index = raw_index + 1
+        val raw_len = raw_count as u64
+        if raw_len == STACK_BUILDER_U64_MAX or
+           argv_string_size > STACK_BUILDER_U64_MAX - raw_len - 1:
+            return Err(StackBuildError.ArithmeticOverflow)
+        val slen: u64 = raw_len + 1
+        if top - stack_bottom < slen:
+            return Err(StackBuildError.FrameTooLarge)
+        argv_string_size = argv_string_size + slen
+        top = top - slen
+        argv_bytes.push(raw)
+        argv_addrs.push(top)
+        i = i + 1
+
+    var envp_bytes: [[u8]] = []
+    var envp_addrs: [u64] = []
+    var envp_string_size: u64 = 0
+    var j: i64 = 0
+    val envc_i = envp.len()
+    while j < envc_i:
+        val raw2 = rt_text_to_bytes(envp[j])
+        var raw_index2: i64 = 0
+        val raw_count2 = raw2.len()
+        while raw_index2 < raw_count2:
+            if raw2[raw_index2] == 0:
+                return Err(StackBuildError.EmbeddedNul)
+            raw_index2 = raw_index2 + 1
+        val raw_len2 = raw_count2 as u64
+        if raw_len2 == STACK_BUILDER_U64_MAX or
+           envp_string_size > STACK_BUILDER_U64_MAX - raw_len2 - 1:
+            return Err(StackBuildError.ArithmeticOverflow)
+        val slen2: u64 = raw_len2 + 1
+        if top - stack_bottom < slen2:
+            return Err(StackBuildError.FrameTooLarge)
+        envp_string_size = envp_string_size + slen2
+        top = top - slen2
+        envp_bytes.push(raw2)
+        envp_addrs.push(top)
+        j = j + 1
+
+    val execfn_addr: u64 = if argv_addrs.len() > 0: argv_addrs[0] else: 0 as u64
+
+    # ELF32 exposes 32-bit pointers and auxv values. Reject truncation rather
+    # than silently serializing the low word of an invalid address/value.
+    if abi_word_size == 4:
+        if random_addr > 0xffffffffu64 or execfn_addr > 0xffffffffu64:
+            return Err(StackBuildError.InvalidFramePointer)
+        for address in argv_addrs:
+            if address > 0xffffffffu64:
+                return Err(StackBuildError.InvalidFramePointer)
+        for address in envp_addrs:
+            if address > 0xffffffffu64:
+                return Err(StackBuildError.InvalidFramePointer)
+        for entry in auxv:
+            if entry.aux_type > 0xffffffffu64 or entry.value > 0xffffffffu64:
+                return Err(StackBuildError.InvalidAuxv)
+
+    # --- Build the full auxv: defaults + caller-supplied + AT_NULL terminator.
+    var full_aux: [AuxEntry] = []
+    full_aux.push(AuxEntry(aux_type: AT_PAGESZ, value: USER_PAGE_SIZE))
+    if has_random:
+        full_aux.push(AuxEntry(aux_type: AT_RANDOM, value: random_addr))
+    if execfn_addr != 0:
+        full_aux.push(AuxEntry(aux_type: AT_EXECFN, value: execfn_addr))
+    var k: i64 = 0
+    val auxc_i = auxv.len()
+    while k < auxc_i:
+        if (auxv[k].aux_type == AT_NULL or
+            auxv[k].aux_type == AT_PAGESZ or
+            auxv[k].aux_type == AT_RANDOM or
+            auxv[k].aux_type == AT_EXECFN):
+            return Err(StackBuildError.InvalidAuxv)
+        full_aux.push(auxv[k])
+        k = k + 1
+    full_aux.push(AuxEntry(aux_type: AT_NULL, value: 0))
+
+    # --- Compute total size of the fixed area (argc + argv ptrs + NUL
+    # + envp ptrs + NUL + auxv pairs). Each slot is one ABI word.
+    val n_argv: u64 = argv.len() as u64
+    val n_envp: u64 = envp.len() as u64
+    val n_aux:  u64 = full_aux.len() as u64
+    # Counts were bounded by stack_size above, but addition can still overflow
+    # when several individually-valid counts are combined.
+    if n_aux > STACK_BUILDER_U64_MAX / 2:
+        return Err(StackBuildError.ArithmeticOverflow)
+    val aux_slots = n_aux * 2
+    if n_argv > STACK_BUILDER_U64_MAX - n_envp - 3:
+        return Err(StackBuildError.ArithmeticOverflow)
+    val vector_slots = n_argv + n_envp + 3
+    if vector_slots > STACK_BUILDER_U64_MAX - aux_slots:
+        return Err(StackBuildError.ArithmeticOverflow)
+    val fixed_slots: u64 = vector_slots + aux_slots
+    if fixed_slots > STACK_BUILDER_U64_MAX / abi_word_size:
+        return Err(StackBuildError.ArithmeticOverflow)
+    val fixed_size: u64 = fixed_slots * abi_word_size
+
+    # Base address of the fixed region must be 16-byte aligned (SysV).
+    # `sp` points at argc. Align by growing fixed_size downward.
+    if top - stack_bottom < fixed_size:
+        return Err(StackBuildError.FrameTooLarge)
+    var sp: u64 = top - fixed_size
+    val pad: u64 = sp & 0xf
+    if sp - stack_bottom < pad:
+        return Err(StackBuildError.FrameTooLarge)
+    sp = sp - pad
+    val total_size: u64 = stack_top - sp
+    if total_size > stack_size:
+        return Err(StackBuildError.FrameTooLarge)
+
+    # Every address exposed to userspace must name storage in this exact frame.
+    if has_random:
+        if random_addr < sp or random_addr >= stack_top:
+            return Err(StackBuildError.InvalidFramePointer)
+    var pv: i64 = 0
+    while pv < argv_addrs.len():
+        if argv_addrs[pv] < sp or argv_addrs[pv] >= stack_top:
+            return Err(StackBuildError.InvalidFramePointer)
+        pv = pv + 1
+    pv = 0
+    while pv < envp_addrs.len():
+        if envp_addrs[pv] < sp or envp_addrs[pv] >= stack_top:
+            return Err(StackBuildError.InvalidFramePointer)
+        pv = pv + 1
+
+    # Allocate the checked final length once, then fill it sequentially.  This
+    # avoids capacity growth and the by-value append helpers that could copy the
+    # accumulated prefix for every scalar or payload.
+    val bytes_opt = rt_byte_array_new_len(total_size as i64)
+    if bytes_opt.is_none():
+        # absent: allocation failed; the stack image cannot be serialized.
+        return Err(StackBuildError.SerializationMismatch)
+    val bytes = bytes_opt.unwrap()
+    if bytes.len() as u64 != total_size:
+        return Err(StackBuildError.SerializationMismatch)
+    var cursor: i64 = 0
+
+    # argc, argv pointers + NULL, envp pointers + NULL, and auxv words.
+    var word: u64 = n_argv
+    var word_byte: i64 = 0
+    while word_byte < abi_word_size as i64:
+        bytes[cursor] = (word & 0xff) as u8
+        word = word >> 8
+        cursor = cursor + 1
+        word_byte = word_byte + 1
+
+    var a: i64 = 0
+    while a < argc_i:
+        word = argv_addrs[a]
+        word_byte = 0
+        while word_byte < abi_word_size as i64:
+            bytes[cursor] = (word & 0xff) as u8
+            word = word >> 8
+            cursor = cursor + 1
+            word_byte = word_byte + 1
+        a = a + 1
+    cursor = cursor + abi_word_size as i64
+
+    var e: i64 = 0
+    while e < envc_i:
+        word = envp_addrs[e]
+        word_byte = 0
+        while word_byte < abi_word_size as i64:
+            bytes[cursor] = (word & 0xff) as u8
+            word = word >> 8
+            cursor = cursor + 1
+            word_byte = word_byte + 1
+        e = e + 1
+    cursor = cursor + abi_word_size as i64
+
+    var x: i64 = 0
+    val auxn_i = full_aux.len()
+    while x < auxn_i:
+        val ent = full_aux[x]
+        word = ent.aux_type
+        word_byte = 0
+        while word_byte < abi_word_size as i64:
+            bytes[cursor] = (word & 0xff) as u8
+            word = word >> 8
+            cursor = cursor + 1
+            word_byte = word_byte + 1
+        word = ent.value
+        word_byte = 0
+        while word_byte < abi_word_size as i64:
+            bytes[cursor] = (word & 0xff) as u8
+            word = word >> 8
+            cursor = cursor + 1
+            word_byte = word_byte + 1
+        x = x + 1
+
+    # The allocator zero-initializes the exact frame, so NULL slots and the
+    # alignment gap require only cursor movement.
+    cursor = cursor + (pad as i64)
+
+    # envp strings (low->high: envp[last]..envp[0]).
+    var ee_count: i64 = envc_i
+    while ee_count > 0:
+        ee_count = ee_count - 1
+        val env_raw = envp_bytes[ee_count]
+        var env_byte: i64 = 0
+        while env_byte < env_raw.len():
+            bytes[cursor] = env_raw[env_byte]
+            cursor = cursor + 1
+            env_byte = env_byte + 1
+        cursor = cursor + 1
+
+    # argv strings (argv[last]..argv[0] — addr[0] is highest).
+    var aa_count: i64 = argc_i
+    while aa_count > 0:
+        aa_count = aa_count - 1
+        val arg_raw = argv_bytes[aa_count]
+        var arg_byte: i64 = 0
+        while arg_byte < arg_raw.len():
+            bytes[cursor] = arg_raw[arg_byte]
+            cursor = cursor + 1
+            arg_byte = arg_byte + 1
+        cursor = cursor + 1
+
+    # Exact caller-owned entropy for AT_RANDOM, when requested.
+    var random_index: i64 = 0
+    while random_index < random_bytes.len():
+        bytes[cursor] = random_bytes[random_index]
+        cursor = cursor + 1
+        random_index = random_index + 1
+
+    if cursor as u64 != total_size:
+        return Err(StackBuildError.SerializationMismatch)
+    Ok(StackBuildResult(sp: sp, bytes: bytes))

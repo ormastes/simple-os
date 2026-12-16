@@ -1,0 +1,311 @@
+# NVFS N7a — inline compression layer.
+#
+# Design: doc/05_design/nvfs_design_v3.md §V3-2.
+# Ordering: plaintext → compress → (encrypt) → on-disk.
+# ARC stores decompressed blocks (§V3-2.5).
+#
+# LZ4 (algo=1) layout:
+#     [u32 decompressed_len LE | LZ4 block (std.common.compress.lz4)]
+#   The encoder only keeps this form when it is strictly smaller than the
+#   input; otherwise the extent is stored raw with algo=0 (§V3-2.3).
+#   Legacy N7a stub data ([u32 len | verbatim copy], always len+4 bytes) stays
+#   readable: a real LZ4 extent is always shorter than decompressed_len, a
+#   legacy one is exactly decompressed_len + 4, so the sizes never collide.
+#
+# Zstd3/Zstd19 (algo=2/3) layout:
+#     [u32 decompressed_len LE | Zstandard frame (std.common.compress.zstd)]
+#   Same strictly-smaller-or-raw fallback and the same legacy size
+#   disambiguation as LZ4: a real frame extent is shorter than decompressed_len,
+#   a legacy tagged-copy one is exactly decompressed_len + 4.
+#
+# Forward-incompatibility (one way only): new readers decode old extents, but an
+# OLD reader (tagged-copy stub, before the real Zstd encoder) given a NEW real
+# frame extent checks only the u32 length prefix, then returns the frame bytes
+# verbatim with ok=true: silent corruption, not an error. Nothing on disk tells
+# the two encodings apart for an old reader. The pmap entry has only the
+# compress_algo tag (same tags 2/3 for both forms). Superblock.version and
+# feature_bits exist, but no reader checks them, so setting them would not
+# protect an old reader. NVFS is in-memory only (N1, no persisted volumes), so
+# no such mixed volume exists yet. Before NVFS persists data, gate this with a
+# superblock feature bit that readers must check.
+
+use std.fs_driver.error.{FsError}
+use std.common.compress.lz4.{lz4_compress_block, lz4_decompress_block_bounded}
+use std.common.compress.types.{CompressionCodec}
+use std.common.compress.utilities.{compression_options}
+use std.common.compress.zstd.{zstd_compress_frame, zstd_decompress_frame}
+
+# ---------------------------------------------------------------------------
+# CompressAlgo enum (§V3-5.3)
+# ---------------------------------------------------------------------------
+
+enum CompressAlgo:
+    """Compression algorithm tag stored in v3 pmap entry compress_algo byte.
+
+    None   = 0 — No compression; v2 default.
+    LZ4    = 1 — LZ4 block with u32 length header (real encoder; legacy tagged-copy still decodes).
+    Zstd3  = 2 — Zstd level 3 (real pure-Simple encoder; legacy tagged-copy still decodes).
+    Zstd19 = 3 — Zstd level 19; archival-only; not for hot paths.
+    """
+    None
+    LZ4
+    Zstd3
+    Zstd19
+
+impl CompressAlgo:
+    fn tag() -> u8:
+        """Return the on-disk tag byte for this algorithm."""
+        match self:
+            case CompressAlgo.None:   0
+            case CompressAlgo.LZ4:   1
+            case CompressAlgo.Zstd3: 2
+            case CompressAlgo.Zstd19: 3
+
+    static fn from_tag(tag: u8) -> Result<CompressAlgo, FsError>:
+        """Decode an on-disk tag byte back to a CompressAlgo."""
+        if tag == 0:
+            return Ok(CompressAlgo.None)
+        if tag == 1:
+            return Ok(CompressAlgo.LZ4)
+        if tag == 2:
+            return Ok(CompressAlgo.Zstd3)
+        if tag == 3:
+            return Ok(CompressAlgo.Zstd19)
+        Err(FsError.InvalidArg)
+
+# ---------------------------------------------------------------------------
+# StorageClass ordinals (mirrors arena.spl class_tag convention)
+# Ordinals are the same as the NVFS design doc class table.
+# ---------------------------------------------------------------------------
+
+# META_DURABLE = 0 — No compression (latency-sensitive metadata).
+# DB_WAL       = 1 — No compression (sequential log; incompressible in practice).
+# DB_TEMP      = 2 — LZ4 (ephemeral; space saving with negligible latency budget).
+# MODEL_IMMUTABLE = 3 — None (ML weight tensors are dense float16/bfloat16).
+# GENERAL_MUTABLE = 4 — Zstd3 (general files benefit most).
+# CHECKPOINT_SNAPSHOT = 5 — LZ4 (read-rarely; fast compress on write).
+
+fn class_default_algo(class_tag: i32) -> u8:
+    """Return the default CompressAlgo tag for a given StorageClass ordinal.
+
+    Class-aware policy per §V3-2.1:
+      META_DURABLE(0)        → None(0)
+      DB_WAL(1)              → None(0)
+      DB_TEMP(2)             → LZ4(1)
+      MODEL_IMMUTABLE(3)     → None(0)
+      GENERAL_MUTABLE(4)     → Zstd3(2)
+      CHECKPOINT_SNAPSHOT(5) → LZ4(1)
+      unknown                → None(0)
+    """
+    if class_tag == 2:
+        return 1   # DB_TEMP → LZ4
+    if class_tag == 4:
+        return 2   # GENERAL_MUTABLE → Zstd3
+    if class_tag == 5:
+        return 1   # CHECKPOINT_SNAPSHOT → LZ4
+    0              # META_DURABLE, DB_WAL, MODEL_IMMUTABLE, unknown → None
+
+# ---------------------------------------------------------------------------
+# CompressResult — output of compress_extent
+# ---------------------------------------------------------------------------
+
+struct CompressResult:
+    """Result of compressing one extent.
+
+    algo          — algorithm actually used (0=None if incompressible or class=None).
+    data          — compressed bytes (or raw bytes if algo=None).
+    compressed_len — byte length of `data` (= raw len when algo=None).
+    """
+    algo:           u8
+    data:           [u8]
+    compressed_len: u32
+
+# ---------------------------------------------------------------------------
+# DecompressResult — output of decompress_extent
+# ---------------------------------------------------------------------------
+
+struct DecompressResult:
+    """Result of decompressing one extent."""
+    ok:   bool
+    data: [u8]
+
+# ---------------------------------------------------------------------------
+# Internal helpers — _put_u32_le / _get_u32_le
+# ---------------------------------------------------------------------------
+
+fn _put_u32_le_c(mut buf: [u8], off: i64, v: u32):
+    """Write v as 4 LE bytes into buf at positions off..off+3."""
+    var i = 0
+    var x = v
+    while i < 4:
+        buf[off + i] = (x & 0xFF) as u8
+        x = x / 256
+        i = i + 1
+
+fn _get_u32_le_c(buf: [u8], off: i64) -> u32:
+    """Read 4 LE bytes from buf at off; return u32."""
+    var result: u32 = 0
+    var shift: u32 = 1
+    var i = 0
+    while i < 4:
+        result = result + (buf[off + i] as u32) * shift
+        shift = shift * 256
+        i = i + 1
+    result
+
+# ---------------------------------------------------------------------------
+# LZ4/Zstd extents and the legacy tagged-copy frame
+#
+# LZ4:         [4 bytes: decompressed_len LE | LZ4 block], kept only when
+#              strictly smaller than the input (else stored raw, algo 0).
+# Tagged copy: [4 bytes: decompressed_len LE | raw bytes] = len + 4 bytes;
+#              legacy N7a LZ4/Zstd extents (still decodable).
+# ---------------------------------------------------------------------------
+
+fn _lz4_compress(plaintext: [u8]) -> [u8]:
+    """Real LZ4: [u32 decompressed_len LE | LZ4 block]."""
+    val dlen = plaintext.len() as u32
+    val block = lz4_compress_block(plaintext)
+    var out: [u8] = []
+    out.push((dlen & 0xFF) as u8)
+    out.push(((dlen / 256) & 0xFF) as u8)
+    out.push(((dlen / 65536) & 0xFF) as u8)
+    out.push(((dlen / 16777216) & 0xFF) as u8)
+    var i = 0
+    while i < block.len():
+        out.push(block[i])
+        i = i + 1
+    out
+
+fn _copy_payload(compressed: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i = 4
+    while i < compressed.len():
+        out.push(compressed[i])
+        i = i + 1
+    out
+
+fn _lz4_decompress(compressed: [u8], decompressed_len: u32) -> DecompressResult:
+    """Decode a real LZ4 extent, or a legacy tagged-copy one (len + 4 bytes)."""
+    if compressed.len() < 4:
+        return DecompressResult(ok: false, data: [])
+    val stored_len = _get_u32_le_c(compressed, 0)
+    if stored_len != decompressed_len:
+        return DecompressResult(ok: false, data: [])
+    val payload = _copy_payload(compressed)
+    if compressed.len() as i64 == decompressed_len as i64 + 4:
+        # Legacy N7a stub: verbatim copy.
+        return DecompressResult(ok: true, data: payload)
+    match lz4_decompress_block_bounded(payload, decompressed_len as i64):
+        case Ok(out):
+            if out.len() as i64 != decompressed_len as i64:
+                return DecompressResult(ok: false, data: [])
+            DecompressResult(ok: true, data: out)
+        case Err(_):
+            DecompressResult(ok: false, data: [])
+
+fn _zstd_compress(plaintext: [u8], level: i64) -> [u8]:
+    """Real Zstd: [u32 decompressed_len LE | Zstandard frame]."""
+    val dlen = plaintext.len() as u32
+    val frame = zstd_compress_frame(plaintext, compression_options(CompressionCodec.zstd, level))
+    var out: [u8] = []
+    out.push((dlen & 0xFF) as u8)
+    out.push(((dlen / 256) & 0xFF) as u8)
+    out.push(((dlen / 65536) & 0xFF) as u8)
+    out.push(((dlen / 16777216) & 0xFF) as u8)
+    var i = 0
+    while i < frame.len():
+        out.push(frame[i])
+        i = i + 1
+    out
+
+fn _zstd_decompress(compressed: [u8], decompressed_len: u32) -> DecompressResult:
+    """Decode a real Zstd extent, or a legacy tagged-copy one (len + 4 bytes)."""
+    if compressed.len() < 4:
+        return DecompressResult(ok: false, data: [])
+    if _get_u32_le_c(compressed, 0) != decompressed_len:
+        return DecompressResult(ok: false, data: [])
+    val payload = _copy_payload(compressed)
+    if compressed.len() as i64 == decompressed_len as i64 + 4:
+        # Legacy N7a stub: verbatim copy.
+        return DecompressResult(ok: true, data: payload)
+    match zstd_decompress_frame(payload):
+        case Ok(out):
+            if out.len() as i64 != decompressed_len as i64:
+                return DecompressResult(ok: false, data: [])
+            DecompressResult(ok: true, data: out)
+        case Err(_):
+            DecompressResult(ok: false, data: [])
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+fn compress_extent(plaintext: [u8], class_tag: i32) -> CompressResult:
+    """Compress plaintext according to the class-aware policy (§V3-2.1).
+
+    class_tag is the StorageClass ordinal (same convention as arena.spl).
+
+    Returns a CompressResult:
+      - algo=0 when class policy is None (META_DURABLE, DB_WAL, MODEL_IMMUTABLE).
+      - algo=1/2/3 with compressed data when compression fires.
+        LZ4/Zstd fall back to algo=0 (raw) when it does not shrink the data.
+
+    The compressed_len field always equals data.len().
+    """
+    val algo_tag = class_default_algo(class_tag)
+    if algo_tag == 0:
+        # Class policy: skip compression.
+        val n = plaintext.len() as u32
+        return CompressResult(algo: 0, data: plaintext, compressed_len: n)
+
+    # Apply compression
+    var cdata: [u8] = []
+    if algo_tag == 1:
+        cdata = _lz4_compress(plaintext)
+    # Real Zstd frames for tags 2/3: old tagged-copy readers misread these as
+    # verbatim data (see the forward-incompatibility note at the top of this file).
+    if algo_tag == 2:
+        cdata = _zstd_compress(plaintext, 3)
+    if algo_tag == 3:
+        cdata = _zstd_compress(plaintext, 19)
+
+    # Incompressible fallback (§V3-2.3): keep the encoded form only if it is
+    # strictly smaller than the input.
+    if cdata.len() >= plaintext.len():
+        return CompressResult(algo: 0, data: plaintext, compressed_len: plaintext.len() as u32)
+
+    CompressResult(
+        algo:           algo_tag,
+        data:           cdata,
+        compressed_len: cdata.len() as u32
+    )
+
+fn decompress_extent(compressed: [u8], compressed_len: u32, decompressed_len: u32, algo: u8) -> DecompressResult:
+    """Decompress a compressed extent block (§V3-2.4 read path).
+
+    compressed       — raw bytes read from disk (length = compressed_len).
+    compressed_len   — expected byte count of compressed (from pmap entry).
+    decompressed_len — expected plaintext size (logical block size, typically 4096).
+    algo             — CompressAlgo tag (0=None, 1=LZ4, 2=Zstd3, 3=Zstd19).
+
+    When algo=0 (None), returns compressed directly (no-op path).
+    Returns DecompressResult(ok: false, ...) on length mismatch or format error.
+    """
+    if algo == 0:
+        # No compression: return raw bytes.
+        return DecompressResult(ok: true, data: compressed)
+
+    # Validate compressed_len matches what we were passed.
+    if compressed.len() as u32 != compressed_len:
+        return DecompressResult(ok: false, data: [])
+
+    if algo == 1:
+        return _lz4_decompress(compressed, decompressed_len)
+    if algo == 2:
+        return _zstd_decompress(compressed, decompressed_len)
+    if algo == 3:
+        return _zstd_decompress(compressed, decompressed_len)
+
+    # Unknown algo tag.
+    DecompressResult(ok: false, data: [])

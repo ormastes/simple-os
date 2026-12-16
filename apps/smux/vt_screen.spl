@@ -1,0 +1,754 @@
+use os.apps.smux.vt_snapshot.{vt_history_text, vt_history_text_joined, vt_history_count, vt_set_history_limit, vt_text, vt_styled_text, vt_replies, vt_clear_replies, vt_bracketed_paste, vt_cursor_visible, vt_alt_screen, vt_application_cursor}
+use os.apps.smux.vt_retention.*
+use std.common.text_bytes.{text_to_bytes}
+# vt_screen.spl — The visible screen of a terminal pane.
+#
+# A full-screen program (an agent TUI, an editor, ConPTY itself) does not print
+# lines; it moves the cursor and overwrites cells. Keeping its output as a line
+# log shows every frame it ever drew. This applies the output to a rows x cols
+# grid of cells instead, so a capture is what the program currently shows.
+#
+# A cell holds one character (not one byte), so box drawing and other
+# multi-byte UTF-8 is never cut in half. A wide character (CJK, emoji) takes two
+# cells: the character, then an empty continuation cell ("").
+#
+# Covered: printable text with wrap and scroll, CR/LF/BS/TAB, save/restore
+# cursor (ESC 7/8, CSI s/u), and the CSI layout sequences ConPTY and common TUIs
+# emit — CUP/HVP (H f), CUU/CUD/CUF/CUB (A B C D), CHA (G), VPA (d), EL (K),
+# ED (J), ECH (X), ICH/DCH (@ P), IL/DL (L M), SU/SD (S T) and the scroll
+# region (r); synchronized output (CSI ?2026 h/l, so a capture never shows a
+# half-drawn frame); the alternate screen (?1049 / ?1047 / ?47); cursor
+# visibility (?25); application cursor (?1); bracketed paste (?2004); and SGR attributes (m) kept per
+# cell for the styled capture.
+#
+# Terminal queries a TUI sends at startup get a pending reply (`vt_replies`)
+# that the owner writes back to the child: DSR (CSI 5n / 6n), DA1 (CSI c),
+# DA2 (CSI > c), XTVERSION (CSI > q), DECRQM (CSI ? Pm $ p), window size
+# (CSI 18 t), colour scheme (CSI ? 996 n) and OSC 10/11 colour queries. The
+# kitty keyboard query (CSI ? u) is deliberately left unanswered: silence is
+# the "not supported" answer, so the child keeps sending plain keys (a raw ESC
+# stays ESC) instead of CSI-u encodings.
+#
+# OSC titles/hyperlinks, DCS/APC strings, charset designators and anything else
+# are consumed and dropped rather than printed as garbage.
+#
+# Pure: state in, state out. No I/O.
+use os.apps.smux.vt_history.{vt_history_bound, vt_history_trim,
+    vt_history_append, vt_history_capture, vt_grid_text, vt_grid_styled_text}
+
+use os.apps.smux.vt_types.{VtPen, VtModes, VtAlt, VtScreen}
+use os.apps.smux.vt_capture_state.{vt_wrap_new, vt_wrap_shift, vt_wrap_trim,
+    vt_wrap_append, vt_mark_dirty, vt_rows_equal, vt_row_equal, vt_view_equal, vt_rows_copy, vt_wrap_copy}
+
+fn _blank_row(cols: i64, blank: text) -> [text]:
+    var r: [text] = []
+    var i = 0
+    while i < cols:
+        r.push(blank)
+        i = i + 1
+    r
+
+fn _blank_grid(rows: i64, cols: i64, blank: text) -> [[text]]:
+    var g: [[text]] = []
+    var i = 0
+    while i < rows:
+        g.push(_blank_row(cols, blank))
+        i = i + 1
+    g
+
+fn _pen_default() -> VtPen:
+    VtPen(bold: false, dim: false, italic: false, underline: false,
+        reverse: false, fg: "", bg: "")
+
+pub fn vt_new(rows: i64, cols: i64) -> VtScreen:
+    val r = if rows > 0: rows else: 24
+    val c = if cols > 0: cols else: 80
+    val modes = VtModes(cursor_visible: true, bracketed: false,
+        pen: _pen_default(), pen_sgr: "", replies: "", osc: "", application_cursor: false)
+    val alt = VtAlt(on: false, cells: [], attrs: [], wrapped: [], cell_loss: [], row: 0, col: 0)
+    VtScreen(rows: r, cols: c, cells: _blank_grid(r, c, " "),
+        attrs: _blank_grid(r, c, ""), wrapped: vt_wrap_new(r), cell_loss: vt_loss_new(r), row: 0, col: 0, saved_row: 0,
+        saved_col: 0, top: 0, bottom: r - 1, mode: 0, params: "", frozen: [],
+        frozen_attrs: [], frozen_wrapped: [], frozen_loss: [], frozen_row: 0, frozen_col: 0, frozen_cursor_visible: true,
+        history: [], history_attrs: [], history_wrapped: [], history_loss: [], history_limit: 2000,
+        frozen_history: [], frozen_history_attrs: [], frozen_history_wrapped: [], frozen_history_loss: [],
+        discarded_controls: 0, capture_dirty: false,
+        modes: modes, alt: alt)
+
+fn _clamp(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    v
+
+# The n-th `;`-separated CSI parameter, or `fallback` when absent/empty/zero.
+fn _param(params: text, n: i64, fallback: i64) -> i64:
+    var clean = params
+    if clean.starts_with("?") or clean.starts_with(">"):
+        clean = clean[1:]
+    val parts = clean.split(";")
+    if n >= parts.len():
+        return fallback
+    val v = parts[n].to_int() ?? 0
+    if v <= 0:
+        return fallback
+    v
+
+fn _at(s0: VtScreen, row: i64, col: i64) -> VtScreen:
+    var s = s0
+    s.row = _clamp(row, 0, s.rows - 1)
+    s.col = _clamp(col, 0, s.cols)
+    s
+
+fn _with_parser(s0: VtScreen, mode: i64, params: text) -> VtScreen:
+    var s = s0
+    s.mode = mode
+    s.params = params
+    s
+
+fn _reply(s0: VtScreen, bytes: text) -> VtScreen:
+    var s = s0
+    var m = s.modes
+    m.replies = m.replies + bytes
+    s.modes = m
+    s
+
+fn _erase(grid: [[text]], cols: i64, row: i64, from: i64, to: i64, blank: text) -> [[text]]:
+    var out = grid
+    var line = out[row]
+    var c = _clamp(from, 0, cols)
+    val end = _clamp(to, 0, cols)
+    while c < end:
+        line[c] = blank
+        c = c + 1
+    out[row] = line
+    out
+
+fn _erase_both(s0: VtScreen, row: i64, from: i64, to: i64) -> VtScreen:
+    var s = s0
+    s.cells = _erase(s.cells, s.cols, row, from, to, " ")
+    s.attrs = _erase(s.attrs, s.cols, row, from, to, "")
+    s.cell_loss = vt_loss_clear(s.cell_loss, row, from, to)
+    if from <= 0 and to >= s.cols:
+        var wraps = s.wrapped
+        wraps[row] = false
+        s.wrapped = wraps
+    vt_mark_dirty(s, not vt_row_equal(s0.cells[row], s.cells[row]) or not vt_row_equal(s0.attrs[row], s.attrs[row]) or s0.wrapped[row] != s.wrapped[row] or s0.cell_loss[row].len() != s.cell_loss[row].len())
+
+# Removes `n` rows at `at` inside the scroll region and opens blank rows at the
+# region bottom (scroll up / delete lines).
+fn _pull_rows(grid: [[text]], bottom: i64, at: i64, n: i64, cols: i64, blank: text) -> [[text]]:
+    var out = grid
+    var k = 0
+    while k < n:
+        var r = at
+        while r < bottom:
+            out[r] = out[r + 1]
+            r = r + 1
+        out[bottom] = _blank_row(cols, blank)
+        k = k + 1
+    out
+
+# Opens `n` blank rows at `at`, pushing rows below it off the region bottom
+# (scroll down / insert lines).
+fn _push_rows(grid: [[text]], bottom: i64, at: i64, n: i64, cols: i64, blank: text) -> [[text]]:
+    var out = grid
+    var k = 0
+    while k < n:
+        var r = bottom
+        while r > at:
+            out[r] = out[r - 1]
+            r = r - 1
+        out[at] = _blank_row(cols, blank)
+        k = k + 1
+    out
+
+fn _scroll_up(s0: VtScreen, at: i64, n: i64, save: bool) -> VtScreen:
+    var s = s0
+    val count = _clamp(n, 0, s.bottom - at + 1)
+    if save and not s.alt.on and at == 0 and s.top == 0 and s.bottom == s.rows - 1:
+        var i = 0
+        while i < count:
+            s.history = vt_history_append(s.history, s.cells[i], s.history_limit)
+            s.history_attrs = vt_history_append(s.history_attrs, s.attrs[i], s.history_limit)
+            s.history_wrapped = vt_wrap_append(s.history_wrapped, s.wrapped[i], s.history_limit)
+            s.history_loss = vt_loss_append(s.history_loss, s.cell_loss[i], s.history_limit)
+            i = i + 1
+    s.cells = _pull_rows(s.cells, s.bottom, at, count, s.cols, " ")
+    s.attrs = _pull_rows(s.attrs, s.bottom, at, count, s.cols, "")
+    s.wrapped = vt_wrap_shift(s.wrapped, s.bottom, at, count, false)
+    s.cell_loss = vt_loss_shift(s.cell_loss, s.bottom, at, count, false)
+    vt_mark_dirty(s, not vt_view_equal(s0, s))
+
+fn _scroll_down(s0: VtScreen, at: i64, n: i64) -> VtScreen:
+    var s = s0
+    val count = _clamp(n, 0, s.bottom - at + 1)
+    s.cells = _push_rows(s.cells, s.bottom, at, count, s.cols, " ")
+    s.attrs = _push_rows(s.attrs, s.bottom, at, count, s.cols, "")
+    s.wrapped = vt_wrap_shift(s.wrapped, s.bottom, at, count, true)
+    s.cell_loss = vt_loss_shift(s.cell_loss, s.bottom, at, count, true)
+    vt_mark_dirty(s, not vt_view_equal(s0, s))
+
+fn _newline(s: VtScreen) -> VtScreen:
+    if s.row == s.bottom:
+        return _scroll_up(s, s.top, 1, true)
+    _at(s, s.row + 1, s.col)
+
+fn _hard_newline(screen: VtScreen) -> VtScreen:
+    var s = screen
+    val changed = s.wrapped[s.row]
+    var wraps = s.wrapped
+    wraps[s.row] = false
+    s.wrapped = wraps
+    _newline(vt_mark_dirty(s, changed))
+
+fn _in(ch: text, lo: text, hi: text) -> bool:
+    ch >= lo and ch <= hi
+
+# Cells a character occupies: 0 for combining marks / variation selectors /
+# zero-width joiners, 2 for East Asian wide and emoji, else 1.
+pub fn vt_cell_width(ch: text) -> i64:
+    # A stored cell can include combining marks. Width belongs to its first
+    # scalar, not a lexicographic comparison of the complete cell string.
+    for scalar in ch:
+        return _char_width(scalar)
+    return 0
+
+fn _char_width(ch: text) -> i64:
+    if ch < "\u{300}":
+        return 1
+    if _in(ch, "\u{300}", "\u{36F}") or _in(ch, "\u{200B}", "\u{200F}") or _in(ch, "\u{FE00}", "\u{FE0F}"):
+        return 0
+    if ch < "\u{1100}":
+        return 1
+    if _in(ch, "\u{1100}", "\u{115F}") or _in(ch, "\u{2E80}", "\u{303E}") or _in(ch, "\u{3040}", "\u{A4CF}"):
+        return 2
+    if _in(ch, "\u{AC00}", "\u{D7A3}") or _in(ch, "\u{F900}", "\u{FAFF}") or _in(ch, "\u{FE30}", "\u{FE4F}"):
+        return 2
+    if _in(ch, "\u{FF00}", "\u{FF60}") or _in(ch, "\u{FFE0}", "\u{FFE6}"):
+        return 2
+    if _in(ch, "\u{1F300}", "\u{1F64F}") or _in(ch, "\u{1F900}", "\u{1F9FF}") or _in(ch, "\u{20000}", "\u{3FFFD}"):
+        return 2
+    1
+
+fn _put_char(s0: VtScreen, ch: text) -> VtScreen:
+    var s = s0
+    var w = _char_width(ch)
+    if w == 0:
+        # A combining mark joins the character drawn just before it.
+        var c = s.col - 1
+        if c >= 0 and c < s.cols and s.cells[s.row][c] == "":
+            c = c - 1
+        if c >= 0 and c < s.cols:
+            if text_to_bytes(s.cells[s.row][c]).len() + text_to_bytes(ch).len() > 256:
+                val prior_count = s.cell_loss[s.row].len()
+                s.cell_loss = vt_loss_note(s.cell_loss, s.row, c)
+                return vt_mark_dirty(s, prior_count != s.cell_loss[s.row].len())
+            var cells = s.cells
+            var line = cells[s.row]
+            line[c] = line[c] + ch
+            cells[s.row] = line
+            s.cells = cells
+            s = vt_mark_dirty(s, true)
+        return s
+    if w > s.cols:
+        w = 1
+    if s.col + w > s.cols:
+        var wraps = s.wrapped
+        val changed = not wraps[s.row]
+        wraps[s.row] = true
+        s.wrapped = wraps
+        s = vt_mark_dirty(s, changed)
+        s = _newline(_at(s, s.row, 0))
+    var cells = s.cells
+    var attrs = s.attrs
+    var line = cells[s.row]
+    var aline = attrs[s.row]
+    var changed = line[s.col] != ch or aline[s.col] != s.modes.pen_sgr
+    val old_loss_count = s.cell_loss[s.row].len()
+    s.cell_loss = vt_loss_clear(s.cell_loss, s.row, s.col, s.col + w)
+    # Overwriting either half of a wide character blanks the other half.
+    if line[s.col] == "" and s.col > 0:
+        s.cell_loss = vt_loss_clear(s.cell_loss, s.row, s.col - 1, s.col)
+        changed = changed or line[s.col - 1] != " "
+        line[s.col - 1] = " "
+    if s.col + w < s.cols and line[s.col + w] == "":
+        changed = true
+        line[s.col + w] = " "
+    line[s.col] = ch
+    aline[s.col] = s.modes.pen_sgr
+    if w == 2:
+        changed = changed or line[s.col + 1] != "" or aline[s.col + 1] != s.modes.pen_sgr
+        line[s.col + 1] = ""
+        aline[s.col + 1] = s.modes.pen_sgr
+    cells[s.row] = line
+    attrs[s.row] = aline
+    s.cells = cells
+    s.attrs = attrs
+    s.col = s.col + w
+    changed = changed or old_loss_count != s.cell_loss[s.row].len()
+    vt_mark_dirty(s, changed)
+
+fn _shift_line(line0: [text], col: i64, n: i64, cols: i64, insert: bool, blank: text) -> [text]:
+    var line = line0
+    if insert:
+        var c = cols - 1
+        while c >= col + n:
+            line[c] = line[c - n]
+            c = c - 1
+        var i = col
+        while i < col + n and i < cols:
+            line[i] = blank
+            i = i + 1
+    else:
+        var c = col
+        while c < cols:
+            line[c] = if c + n < cols: line[c + n] else: blank
+            c = c + 1
+    line
+
+fn _row_edit(s0: VtScreen, final: text, n: i64) -> VtScreen:
+    var s = s0
+    val insert = final == "@"
+    var cells = s.cells
+    var attrs = s.attrs
+    cells[s.row] = _shift_line(cells[s.row], s.col, n, s.cols, insert, " ")
+    attrs[s.row] = _shift_line(attrs[s.row], s.col, n, s.cols, insert, "")
+    s.cells = cells
+    s.attrs = attrs
+    s.cell_loss = vt_loss_edit(s.cell_loss, s.row, s.col, n, s.cols, insert)
+    vt_mark_dirty(s, not vt_row_equal(s0.cells[s.row], s.cells[s.row]) or not vt_row_equal(s0.attrs[s.row], s.attrs[s.row]) or not vt_loss_equal(s0.cell_loss, s.cell_loss))
+
+# --- SGR -------------------------------------------------------------------
+
+fn _pen_sgr(p: VtPen) -> text:
+    var parts: [text] = []
+    if p.bold:
+        parts.push("1")
+    if p.dim:
+        parts.push("2")
+    if p.italic:
+        parts.push("3")
+    if p.underline:
+        parts.push("4")
+    if p.reverse:
+        parts.push("7")
+    if p.fg != "":
+        parts.push(p.fg)
+    if p.bg != "":
+        parts.push(p.bg)
+    parts.join(";")
+
+fn _sgr(pen: VtPen, params: text) -> VtPen:
+    var p = pen
+    val norm = params.replace("::", ":").replace(":", ";")
+    val parts = norm.split(";")
+    val count = parts.len()
+    var i = 0
+    while i < count:
+        val n = parts[i].to_int() ?? 0
+        if n == 38 or n == 48:
+            val kind = if i + 1 < count: parts[i + 1].to_int() ?? 0 else: 0
+            var color = ""
+            if kind == 5 and i + 2 < count:
+                color = "5;" + parts[i + 2]
+                i = i + 2
+            elif kind == 2 and i + 4 < count:
+                color = "2;" + parts[i + 2] + ";" + parts[i + 3] + ";" + parts[i + 4]
+                i = i + 4
+            if color != "":
+                if n == 38:
+                    p.fg = "38;" + color
+                else:
+                    p.bg = "48;" + color
+        elif n == 0:
+            p = _pen_default()
+        elif n == 1:
+            p.bold = true
+        elif n == 2:
+            p.dim = true
+        elif n == 3:
+            p.italic = true
+        elif n == 4:
+            p.underline = true
+        elif n == 7:
+            p.reverse = true
+        elif n == 22:
+            p.bold = false
+            p.dim = false
+        elif n == 23:
+            p.italic = false
+        elif n == 24:
+            p.underline = false
+        elif n == 27:
+            p.reverse = false
+        elif (n >= 30 and n <= 37) or (n >= 90 and n <= 97):
+            p.fg = n.to_text()
+        elif n == 39:
+            p.fg = ""
+        elif (n >= 40 and n <= 47) or (n >= 100 and n <= 107):
+            p.bg = n.to_text()
+        elif n == 49:
+            p.bg = ""
+        i = i + 1
+    p
+
+fn _apply_sgr(s0: VtScreen, params: text) -> VtScreen:
+    var s = s0
+    var m = s.modes
+    m.pen = _sgr(m.pen, params)
+    m.pen_sgr = _pen_sgr(m.pen)
+    s.modes = m
+    s
+
+# --- DEC private modes -----------------------------------------------------
+
+fn _set_alt(s0: VtScreen, on: bool, with_cursor: bool) -> VtScreen:
+    var s = s0
+    if on == s.alt.on:
+        return s
+    if on:
+        s.alt = VtAlt(on: true, cells: vt_rows_copy(s.cells), attrs: vt_rows_copy(s.attrs), wrapped: vt_wrap_copy(s.wrapped), cell_loss: vt_loss_copy(s.cell_loss), row: s.row, col: s.col)
+        s.cells = _blank_grid(s.rows, s.cols, " ")
+        s.attrs = _blank_grid(s.rows, s.cols, "")
+        s.wrapped = vt_wrap_new(s.rows)
+        s.cell_loss = vt_loss_new(s.rows)
+        return vt_mark_dirty(s, not vt_view_equal(s0, s))
+    s.cells = s.alt.cells
+    s.attrs = s.alt.attrs
+    s.wrapped = s.alt.wrapped
+    s.cell_loss = s.alt.cell_loss
+    if with_cursor:
+        s.row = s.alt.row
+        s.col = s.alt.col
+    s.alt = VtAlt(on: false, cells: [], attrs: [], wrapped: [], cell_loss: [], row: 0, col: 0)
+    vt_mark_dirty(s, not vt_view_equal(s0, s))
+
+fn _dec_mode(s0: VtScreen, n: i64, on: bool) -> VtScreen:
+    var s = s0
+    if n == 2026:
+        if on:
+            if s.frozen.len() == 0:
+                s.frozen = vt_rows_copy(s.cells)
+                s.frozen_attrs = vt_rows_copy(s.attrs)
+                s.frozen_wrapped = vt_wrap_copy(s.wrapped)
+                s.frozen_loss = vt_loss_copy(s.cell_loss)
+                s.frozen_row = s.row
+                s.frozen_col = s.col
+                s.frozen_cursor_visible = s.modes.cursor_visible
+                s.frozen_history = if s.alt.on: [] else: vt_rows_copy(s.history)
+                s.frozen_history_attrs = if s.alt.on: [] else: vt_rows_copy(s.history_attrs)
+                s.frozen_history_wrapped = if s.alt.on: [] else: vt_wrap_copy(s.history_wrapped)
+                s.frozen_history_loss = if s.alt.on: [] else: vt_loss_copy(s.history_loss)
+        else:
+            s.frozen = []
+            s.frozen_attrs = []
+            s.frozen_history = []
+            s.frozen_wrapped = []
+            s.frozen_history_attrs = []
+            s.frozen_history_wrapped = []
+            s.frozen_loss = []
+            s.frozen_history_loss = []
+            s = vt_mark_dirty(s, not vt_view_equal(s0, s))
+        return s
+    if n == 1 or n == 25 or n == 2004:
+        var m = s.modes
+        if n == 1:
+            m.application_cursor = on
+        elif n == 25:
+            m.cursor_visible = on
+        else:
+            m.bracketed = on
+        s.modes = m
+        return s
+    if n == 1049:
+        return _set_alt(s, on, true)
+    if n == 1047 or n == 47:
+        return _set_alt(s, on, false)
+    s
+
+# DECRQM answer: 1 set, 2 reset, 0 unknown.
+fn _dec_mode_state(s: VtScreen, n: i64) -> i64:
+    var is_set = false
+    if n == 2026:
+        is_set = s.frozen.len() > 0
+    elif n == 1:
+        is_set = s.modes.application_cursor
+    elif n == 25:
+        is_set = s.modes.cursor_visible
+    elif n == 2004:
+        is_set = s.modes.bracketed
+    elif n == 1049 or n == 1047 or n == 47:
+        is_set = s.alt.on
+    else:
+        return 0
+    if is_set: 1 else: 2
+
+# --- Queries ---------------------------------------------------------------
+
+fn _query(s: VtScreen, final: text, params: text) -> VtScreen:
+    val esc = "\x1b"
+    if final == "n" and params == "6":
+        val col = _clamp(s.col, 0, s.cols - 1)
+        return _reply(s, esc + "[" + (s.row + 1).to_text() + ";" + (col + 1).to_text() + "R")
+    if final == "n" and params == "5":
+        return _reply(s, esc + "[0n")
+    if final == "n" and params == "?996":
+        return _reply(s, esc + "[?997;1n")
+    if final == "c" and (params == "" or params == "0"):
+        return _reply(s, esc + "[?62;22c")
+    if final == "c" and (params == ">" or params == ">0"):
+        return _reply(s, esc + "[>0;0;0c")
+    if final == "q" and (params == ">" or params == ">0"):
+        return _reply(s, esc + "P>|smux" + esc + "\\")
+    if final == "p" and params.starts_with("?") and params.ends_with("$"):
+        val n = params[1:params.len() - 1].to_int() ?? 0
+        return _reply(s, esc + "[?" + n.to_text() + ";" + _dec_mode_state(s, n).to_text() + "$y")
+    if final == "t" and params == "18":
+        return _reply(s, esc + "[8;" + s.rows.to_text() + ";" + s.cols.to_text() + "t")
+    s
+
+fn _csi(s0: VtScreen, final: text, params: text) -> VtScreen:
+    var s = s0
+    if final == "m":
+        if params.starts_with(">") or params.starts_with("?") or params.starts_with("<"):
+            return s
+        return _apply_sgr(s, params)
+    if params.starts_with("?") and (final == "h" or final == "l"):
+        for part in params[1:].split(";"):
+            s = _dec_mode(s, part.to_int() ?? 0, final == "h")
+        return s
+    if final == "H" or final == "f":
+        return _at(s, _param(params, 0, 1) - 1, _param(params, 1, 1) - 1)
+    if final == "A":
+        return _at(s, s.row - _param(params, 0, 1), s.col)
+    if final == "B":
+        return _at(s, s.row + _param(params, 0, 1), s.col)
+    if final == "C":
+        return _at(s, s.row, s.col + _param(params, 0, 1))
+    if final == "D":
+        return _at(s, s.row, s.col - _param(params, 0, 1))
+    if final == "G":
+        return _at(s, s.row, _param(params, 0, 1) - 1)
+    if final == "d":
+        return _at(s, _param(params, 0, 1) - 1, s.col)
+    if final == "s" and params == "":
+        s.saved_row = s.row
+        s.saved_col = s.col
+        return s
+    if final == "u" and params == "":
+        return _at(s, s.saved_row, s.saved_col)
+    if final == "X":
+        return _erase_both(s, s.row, s.col, s.col + _param(params, 0, 1))
+    if final == "@" or final == "P":
+        return _row_edit(s, final, _clamp(_param(params, 0, 1), 1, s.cols))
+    if final == "L" and s.row >= s.top and s.row <= s.bottom:
+        return _at(_scroll_down(s, s.row, _param(params, 0, 1)), s.row, 0)
+    if final == "M" and s.row >= s.top and s.row <= s.bottom:
+        return _at(_scroll_up(s, s.row, _param(params, 0, 1), false), s.row, 0)
+    if final == "S":
+        return _scroll_up(s, s.top, _param(params, 0, 1), true)
+    if final == "T":
+        return _scroll_down(s, s.top, _param(params, 0, 1))
+    if final == "r" and not params.starts_with("?"):
+        val top = _clamp(_param(params, 0, 1) - 1, 0, s.rows - 1)
+        val bottom = _clamp(_param(params, 1, s.rows) - 1, top, s.rows - 1)
+        s.top = top
+        s.bottom = bottom
+        return _at(s, 0, 0)
+    if final == "K":
+        val how = params.to_int() ?? 0
+        if how == 1:
+            return _erase_both(s, s.row, 0, s.col + 1)
+        if how == 2:
+            return _erase_both(s, s.row, 0, s.cols)
+        return _erase_both(s, s.row, s.col, s.cols)
+    if final == "J":
+        val how = params.to_int() ?? 0
+        if how == 3:
+            val changed = s.history.len() > 0 and not s.alt.on
+            s.history = []
+            s.history_attrs = []
+            s.history_wrapped = []
+            s.history_loss = []
+            return vt_mark_dirty(s, changed)
+        var r = 0
+        while r < s.rows:
+            if how >= 2 or (how == 1 and r < s.row) or (how == 0 and r > s.row):
+                s = _erase_both(s, r, 0, s.cols)
+            r = r + 1
+        if how == 1:
+            s = _erase_both(s, s.row, 0, s.col + 1)
+        elif how == 0:
+            s = _erase_both(s, s.row, s.col, s.cols)
+        return s
+    _query(s, final, params)
+
+# An OSC string ended (`bel` tells whether by BEL or by ST, which the reply
+# mirrors). Only the colour queries need an answer.
+fn _osc_end(s0: VtScreen, bel: bool) -> VtScreen:
+    var s = s0
+    val body = s.modes.osc
+    var m = s.modes
+    m.osc = ""
+    s.modes = m
+    val esc = "\x1b"
+    val term = if bel: "\x07" else: esc + "\\"
+    if body == "10;?":
+        return _reply(s, esc + "]10;rgb:d0d0/d0d0/d0d0" + term)
+    if body == "11;?":
+        return _reply(s, esc + "]11;rgb:0000/0000/0000" + term)
+    s
+
+fn _osc_char(s0: VtScreen, ch: text) -> VtScreen:
+    var s = s0
+    if s.modes.osc.len() < 16:
+        var m = s.modes
+        m.osc = m.osc + ch
+        s.modes = m
+    s
+
+# Applies raw terminal output to the screen.
+pub fn vt_feed(screen: VtScreen, raw: text) -> VtScreen:
+    val esc = "\x1b"
+    val bel = "\x07"
+    var s = screen
+    s.capture_dirty = false
+    for ch in raw.chars():
+        if s.mode == 0:
+            if ch == esc:
+                s = _with_parser(s, 1, "")
+            elif ch == "\r":
+                s = _at(s, s.row, 0)
+            elif ch == "\n":
+                s = _hard_newline(s)
+            elif ch == "\b":
+                s = _at(s, s.row, s.col - 1)
+            elif ch == "\t":
+                s = _at(s, s.row, (s.col / 8 + 1) * 8)
+            elif ch >= " " and ch != "\x7f":
+                s = _put_char(s, ch)
+        elif s.mode == 1:
+            if ch == "[":
+                s = _with_parser(s, 2, "")
+            elif ch == "]":
+                var m = s.modes
+                m.osc = ""
+                s.modes = m
+                s = _with_parser(s, 3, "")
+            elif ch == "7":
+                s = _with_parser(_csi(s, "s", ""), 0, "")
+            elif ch == "8":
+                s = _with_parser(_csi(s, "u", ""), 0, "")
+            elif ch == "c":
+                val prior = s
+                s = vt_set_history_limit(vt_new(s.rows, s.cols), s.history_limit)
+                s.capture_dirty = prior.capture_dirty or not vt_view_equal(prior, s)
+            elif ch == "P" or ch == "_" or ch == "^" or ch == "X":
+                s = _with_parser(s, 4, "")
+            elif ch == "(" or ch == ")" or ch == "*" or ch == "+" or ch == "#" or ch == "%":
+                s = _with_parser(s, 5, "")
+            else:
+                s = _with_parser(s, 0, "")
+        elif s.mode == 2:
+            if ch >= "@" and ch <= "~":
+                s = _with_parser(_csi(s, ch, s.params), 0, "")
+            elif ch == esc:
+                s = _with_parser(s, 1, "")
+                if s.discarded_controls < 18446744073709551615u64:
+                    s.discarded_controls = s.discarded_controls + 1
+            else:
+                val parameters = s.params + ch
+                if ch < " " or ch > "?" or text_to_bytes(parameters).len() > 256:
+                    s = _with_parser(s, 6, "")
+                    if s.discarded_controls < 18446744073709551615u64:
+                        s.discarded_controls = s.discarded_controls + 1
+                else:
+                    s = _with_parser(s, 2, parameters)
+        elif s.mode == 6:
+            # Discard oversized CSI through its terminator; ESC cancels it.
+            if ch == esc: s = _with_parser(s, 1, "")
+            elif ch >= "@" and ch <= "~": s = _with_parser(s, 0, "")
+        elif s.mode == 3:
+            if ch == bel:
+                s = _with_parser(_osc_end(s, true), 0, "")
+            elif ch == esc:
+                s = _with_parser(_osc_end(s, false), 1, "")
+            else:
+                s = _osc_char(s, ch)
+        elif s.mode == 4:
+            if ch == esc:
+                s = _with_parser(s, 1, "")
+            elif ch == bel:
+                s = _with_parser(s, 0, "")
+        else:
+            s = _with_parser(s, 0, "")
+    s
+
+fn _fit(grid: [[text]], old_rows: i64, old_cols: i64, r: i64, c: i64, blank: text) -> [[text]]:
+    var out: [[text]] = []
+    var i = 0
+    while i < r:
+        var line = _blank_row(c, blank)
+        if i < old_rows and i < grid.len():
+            val old = grid[i]
+            var j = 0
+            while j < c and j < old_cols:
+                line[j] = old[j]
+                j = j + 1
+        out.push(line)
+        i = i + 1
+    out
+
+# Re-sizes the grid to rows x cols, keeping what is drawn: existing cells stay
+# at their row/column, rows and columns beyond the new size are dropped, new
+# ones are blank. The cursor is clamped inside and the scroll region is reset to
+# the full screen (a program that set one redraws after SIGWINCH anyway). The
+# main screen held behind the alternate screen is re-sized the same way.
+pub fn vt_resize(screen: VtScreen, rows: i64, cols: i64) -> VtScreen:
+    var s = screen
+    val r = if rows > 0: rows else: screen.rows
+    val c = if cols > 0: cols else: screen.cols
+    s.cells = _fit(screen.cells, screen.rows, screen.cols, r, c, " ")
+    s.attrs = _fit(screen.attrs, screen.rows, screen.cols, r, c, "")
+    s.cell_loss = vt_loss_fit(screen.cell_loss, r, c)
+    # Physical resize does not reflow; clipped rows lose their soft continuation.
+    s.wrapped = vt_wrap_new(r)
+    if c == screen.cols:
+        for i in 0..r:
+            if i < screen.wrapped.len(): s.wrapped[i] = screen.wrapped[i]
+    if screen.alt.on:
+        var alt_wraps = vt_wrap_new(r)
+        if c == screen.cols:
+            for i in 0..r:
+                if i < screen.alt.wrapped.len(): alt_wraps[i] = screen.alt.wrapped[i]
+        s.alt = VtAlt(on: true,
+            cells: _fit(screen.alt.cells, screen.rows, screen.cols, r, c, " "),
+            attrs: _fit(screen.alt.attrs, screen.rows, screen.cols, r, c, ""),
+            wrapped: alt_wraps,
+            cell_loss: vt_loss_fit(screen.alt.cell_loss, r, c),
+            row: _clamp(screen.alt.row, 0, r - 1), col: _clamp(screen.alt.col, 0, c))
+    s.rows = r
+    s.cols = c
+    s.row = _clamp(screen.row, 0, r - 1)
+    s.col = _clamp(screen.col, 0, c)
+    s.saved_row = _clamp(screen.saved_row, 0, r - 1)
+    s.saved_col = _clamp(screen.saved_col, 0, c)
+    s.top = 0
+    s.bottom = r - 1
+    s.frozen = []
+    s.frozen_attrs = []
+    s.frozen_history = []
+    s.frozen_wrapped = []
+    s.frozen_history_attrs = []
+    s.frozen_history_wrapped = []
+    s.frozen_loss = []
+    s.frozen_history_loss = []
+    s.capture_dirty = not vt_view_equal(screen, s)
+    s
+
+export VtScreen, vt_new, vt_feed, vt_resize, vt_text, vt_styled_text,
+    vt_replies, vt_clear_replies, vt_bracketed_paste, vt_cursor_visible,
+    vt_alt_screen, vt_application_cursor
+export vt_history_text, vt_history_text_joined, vt_history_count, vt_set_history_limit

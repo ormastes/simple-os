@@ -1,0 +1,1271 @@
+# Process Syscall Handlers — split from syscall.spl.
+# Contains _handle_exit, _handle_yield, _handle_spawn, _handle_wait,
+# _handle_fork, _handle_exec, _handle_waitpid, _handle_pipe, _handle_dup2,
+# _handle_dup, _handle_dlopen, _handle_dlsym, _handle_dlclose,
+# _handle_poll, _handle_fcntl, _handle_getpid,
+# and copy-from-user helpers.
+
+use os.kernel.types.syscall_types.{
+    SyscallArgs, SyscallResult, SYSCALL13_AUTHENTICATED_RUN_ABI_V1, SYSCALL13_SPAWN_ARGV_ABI_V1
+}
+use os.kernel.types.task_types.{TaskId, TaskPriority, BlockReason}
+use std.common.contracts.sosix.time_v1.{
+    sosix_time_ceil_div_u64, sosix_time_deadline_from_ticks
+}
+# NOTE: `spawn_full()` is no longer called directly here — every ambient grant
+# now goes through `spawn_authority_ambient_caps()`, which returns `spawn_full()`
+# for authorized callers and the pledged deny-all set for everyone else.
+use os.kernel.loader.spawn_authority.{spawn_authority_ambient_caps, spawn_authority_bootstrap_sealed, spawn_authority_check_spawn, spawn_authority_spawn_caps, spawn_authority_current_recipe}
+use os.kernel.loader.spawn_recipes.{spawn_recipe_is_migrated, spawn_recipe_seed_parent_caps}
+use os.kernel.loader.authenticated_fs_exec_submission_service_v1.{
+    authenticated_fs_exec_user_submit_syscall_v1
+}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.types.vmspace_types.{ProcessVmSpace}
+use os.kernel.scheduler.scheduler.{Scheduler, wait_collect_result_pid, wait_collect_result_status, wait_collect_result_error}
+use os.kernel.scheduler.scheduler_security_types.{task_security_binding_managed_child}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.notif_global.{g_notification_table}
+use os.kernel.ipc.notification.{notification_wait_any, notification_register_multi_waiter}
+use os.kernel.log.klog.{KernelLog, klog_write}
+use os.kernel.log.klog_api.{log_raw_println}
+use os.kernel.loader.executable_source.{canonical_seeded_path_from_bytes, resolve_executable_bytes}
+use os.kernel.loader.app_registry.{app_registry_lookup, app_registry_cached_boot_app_id}
+use os.kernel.loader.builtin_binary_registry.{resolve_builtin_binary}
+use os.kernel.loader.process_image.{build_user_process_image}
+use os.kernel.loader.loader_api.{loader_dynopen_bytes, loader_dynsym, loader_dynclose}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.memory.vmm.{vmm_new_process_space, vmm_teardown_user_space, vmm_verify_user_write, vmm_copyin_string_vector, vmm_copyin_packed_string_vector, vmm_copyin_bytes_from_space, vmm_copy_string_vector_result_ok, vmm_copy_string_vector_result_errno, vmm_copy_string_vector_result_values}
+use os.kernel.boot.mmio.{mmio_read16, mmio_read32, mmio_write16, mmio_write32}
+use os.kernel.ipc.capability.{register_task_vmspace, task_vmspace_of}
+use os.kernel.pipe_compat.{posix_pipe}
+use os.kernel.fd_io.{posix_close, posix_dup, posix_dup2, posix_lseek}
+use os.kernel.fd_table.{fd_prepare_fork_to_task, fd_dup_from, fd_is_valid, fd_get_cloexec, fd_set_cloexec, fd_get_status_flags, fd_set_status_flags, fd_get_object_id, fd_poll_ready, fd_poll_notification, fd_current_task, MAX_FDS}
+use os.kernel.fs.fat32_fd_table.{fat32_fd_alias, fat32_fd_is_registered, fat32_fd_object_id, fat32_fd_clear, fat32_fd_clear_task}
+use os.kernel.errno.{EACCES, EFAULT, EINVAL, ENAMETOOLONG}
+use os.kernel.text_checked.{kernel_text_checked}
+use os.kernel.ipc.syscall_shared.{_u64_to_priority, CURRENT_EXEC_ARCH, MAX_BINARY_PATH_LEN, MAX_EXEC_ARG_COUNT, MAX_EXEC_ENV_COUNT, MAX_EXEC_STRING_LEN, MAX_EXEC_TOTAL_STRING_BYTES, _is_userspace_ptr, _is_userspace_range, _use_x86_64_direct_spawn_handoff, _alloc_x86_64_direct_spawn_pid}
+use os.kernel.ipc.syscall_spm.{g_current_vmspace}
+use os.kernel.ipc.syscall_device.{_dma_release_task_allocs}
+use os.kernel.lifecycle.task_cleanup.{task_cleanup}
+use os.kernel.ipc.capability.{_vma_range_readable}
+use os.kernel.types.task_types.{TaskState}
+use os.kernel.ipc.syscall_ipc.{IpcSyscallState}
+use os.ai_cli_js_node_contract.{AiCliManifest, ai_cli_process_spawn_decision}
+use os.tools.simplebox.simplebox_artifact_contract.{simplebox_resolve_canonical_path_v1}
+
+extern fn rt_copy_user_byte(ptr_addr: u64) -> u8
+
+# ============================================================================
+# Process Syscall Handlers
+# ============================================================================
+
+var g_ai_cli_process_manifest: AiCliManifest? = nil
+
+fn _close_all_live_fds_with_backends() -> u32:
+    """Close every live descriptor through the backend-aware POSIX path."""
+    var closed: u32 = 0u32
+    var i: u64 = 0
+    while i < MAX_FDS:
+        if fd_is_valid(i as i32):
+            posix_close(i as i32)
+            closed = closed + 1u32
+        i = i + 1
+    closed
+
+fn _publish_fat32_dup_alias(task_id: u64, old_fd: i32, duplicated_fd: i32) -> i32:
+    """Mirror a successful generic fd duplication into the FAT32 object owner.
+
+    A non-FAT32 source must clear any replaced target mapping. A FAT32 source
+    attaches the new descriptor to the same canonical object, so positioned
+    and sequential operations share metadata while only sequential operations
+    advance the shared cursor.
+    """
+    if duplicated_fd < 0:
+        return duplicated_fd
+    if not fat32_fd_is_registered(task_id, old_fd):
+        fat32_fd_clear(task_id, duplicated_fd)
+        return duplicated_fd
+    val aliased = fat32_fd_alias(task_id, old_fd, task_id, duplicated_fd)
+    if aliased.is_err():
+        return aliased.unwrap_err()
+    duplicated_fd
+
+fn _publish_fat32_fork_aliases(parent_task_id: u64, child_task_id: u64):
+    """Mirror the generic fd-context fork into canonical FAT32 aliases."""
+    var fd = 0i32
+    while fd.to_u64() < MAX_FDS:
+        if fd_is_valid(fd) and fat32_fd_is_registered(parent_task_id, fd):
+            val _alias = fat32_fd_alias(parent_task_id, fd, child_task_id, fd)
+        fd = fd + 1
+
+fn _close_cloexec_fds_with_backends() -> u32:
+    """Apply exec close-on-exec cleanup through backend-aware close."""
+    var closed: u32 = 0u32
+    var i: u64 = 0
+    while i < MAX_FDS:
+        if fd_is_valid(i as i32) and fd_get_cloexec(i as i32):
+            posix_close(i as i32)
+            closed = closed + 1u32
+        i = i + 1
+    closed
+
+fn set_ai_cli_process_manifest_for_test(manifest: AiCliManifest):
+    g_ai_cli_process_manifest = manifest
+
+fn clear_ai_cli_process_manifest_for_test():
+    g_ai_cli_process_manifest = nil
+
+fn _process_grant_denial_reason_for_path(path: text) -> text:
+    if not g_ai_cli_process_manifest.?:
+        return ""
+    val manifest = g_ai_cli_process_manifest
+    val decision = ai_cli_process_spawn_decision(manifest, "spawn", path)
+    if decision.allowed:
+        return ""
+    decision.reason
+
+fn _process_grant_errno_for_path(path: text, klog: KernelLog) -> i64:
+    val reason = _process_grant_denial_reason_for_path(path)
+    if reason == "":
+        return 0
+    var log = klog
+    klog_write(log, 3, 1, 0, "process grant denied path={path} reason={reason}")
+    0 - EACCES as i64
+
+fn _process_grant_errno_for_resolved_artifact(path: text, klog: KernelLog) -> i64:
+    """Bind process admission to the request and the filesystem artifact.
+
+    Executable resolution normalizes every path and maps SimpleBox applet
+    aliases onto `/bin/simplebox`. Checking only the caller spelling allowed a
+    manifest grant for an alias or non-canonical path to reach an artifact that
+    the same manifest denied explicitly. Preserve command-level policy, then
+    require the independently resolved artifact identity as well.
+    """
+    val requested_errno = _process_grant_errno_for_path(path, klog)
+    if requested_errno < 0:
+        return requested_errno
+    val artifact_path = simplebox_resolve_canonical_path_v1(path)
+    if artifact_path == path:
+        return 0
+    _process_grant_errno_for_path(artifact_path, klog)
+
+fn _resolved_artifact_path_from_bytes(path: text, path_bytes: [u8]) -> text:
+    """Resolve once using the registry/SimpleBox order used by loading.
+
+    `resolve_executable_bytes_from_path_bytes` resolves registered aliases
+    before applying the SimpleBox artifact mapping. Returning that identity
+    lets admission and the subsequent load share one snapshot instead of
+    looking through the mutable registry twice.
+    """
+    val seeded_path = canonical_seeded_path_from_bytes(path_bytes)
+    simplebox_resolve_canonical_path_v1(
+        if seeded_path != nil: seeded_path.unwrap() else: path)
+
+fn _process_grant_errno_for_artifact(
+    requested_path: text, artifact_path: text, klog: KernelLog
+) -> i64:
+    val requested_errno = _process_grant_errno_for_path(requested_path, klog)
+    if requested_errno < 0:
+        return requested_errno
+    if artifact_path == requested_path:
+        return 0
+    _process_grant_errno_for_path(artifact_path, klog)
+
+# ============================================================================
+# Ambient-spawn authority gate (master plan 5.4 — loader/spawn_authority.spl)
+# ============================================================================
+#
+# FREESTANDING DISCIPLINE: these are plain `fn`s over scalar values, no classes
+# and no trait-object dispatch, and they add at most one extra frame in front of
+# an already-deep spawn call chain (the kernel stack is tight — see
+# fs_exec_resolve.spl's header).
+
+fn _ambient_spawn_caller(scheduler: Scheduler) -> i64:
+    """Task id of the caller about to take the ambient `spawn_full()` path.
+
+    `Scheduler.get_current()` is the same source `_handle_getpid` uses, so the
+    id here is exactly the pid the caller sees. During boot no user task is
+    current, which yields 0 — the kernel-origin/root sentinel the guard and
+    `cap_exec_gate` both use, so the boot path stays allowed."""
+    scheduler.get_current().id.to_i64()
+
+fn _ambient_spawn_denied(caller: i64) -> bool:
+    """True when the ambient full-authority spawn path is refused for `caller`.
+
+    Refusal is only possible after `spawn_authority_seal_bootstrap()`; while the
+    bootstrap window is open every caller is allowed (fail-open boot, fail-closed
+    afterwards). The redundant `bootstrap_sealed()` re-check keeps that invariant
+    explicit at the call site rather than implicit in the guard.
+
+    A caller that declared a MIGRATED recipe (master plan §5.4) is never refused
+    here: it is not asking for ambient authority at all, and
+    `_spawn_caps_for` mints it an attenuated pouch instead. That is what makes
+    arming the boot seal a no-op for legitimate userland spawns."""
+    if spawn_authority_check_spawn(caller, _declared_spawn_recipe()) == 0:
+        return false
+    if not spawn_authority_bootstrap_sealed():
+        return false
+    # `spawn_authority_ambient_caps` is what keeps the guard's audit counter, so
+    # take (and drop) the powerless set it hands back on the refusal path.
+    val _refused_caps = spawn_authority_ambient_caps(caller)
+    true
+
+fn _declared_spawn_recipe() -> i64:
+    """The SpawnSpec recipe declared by the caller for the spawn in flight.
+
+    Read from the same scalar the fs-exec bridge uses (`spawn_authority.spl`
+    "Caller propagation"), because syscall 13's ABI has no recipe argument.
+
+    TODO(boot-seal): carry the recipe id as an explicit syscall argument so a
+    genuine ring-3 caller can declare it across the privilege boundary. The
+    scalar only propagates for in-image callers (launcher, boot services), which
+    is every migrated caller today."""
+    spawn_authority_current_recipe()
+
+fn _spawn_caps_for(caller: i64) -> CapabilitySet:
+    """The capability set to install for the spawn in flight.
+
+    No declared recipe -> the unchanged ambient path, bit-for-bit as before.
+    Declared migrated recipe -> a `spawn_with_cspace` mint bounded by the
+    caller's seeded root grant (see `spawn_recipe_seed_parent_caps`)."""
+    val recipe = _declared_spawn_recipe()
+    if not spawn_recipe_is_migrated(recipe):
+        return spawn_authority_ambient_caps(caller)
+    val owner = if caller < 0: 0u64 else: caller.to_u64()
+    spawn_authority_spawn_caps(caller, recipe, spawn_recipe_seed_parent_caps(recipe, owner))
+
+pub struct ProcessSyscallState:
+    """Explicit two-field runtime-state threading result for process syscalls
+    that mutate the Scheduler but not the IpcManager (mirrors
+    SpawnBinaryDirectState/IpcSyscallState). Callers must adopt the returned
+    `scheduler` — Scheduler instances behave as value-copied across a plain
+    function-call boundary in this codebase, so a mutation made inside one of
+    these handlers is otherwise invisible once the call returns.
+
+    Handlers that also mutate IpcManager (currently only exit, which revokes
+    capabilities) use the three-field IpcSyscallState instead; everything
+    else takes/returns only a Scheduler so a throwaway IpcManager is never
+    constructed just to satisfy a signature."""
+    result: SyscallResult
+    scheduler: Scheduler
+
+fn _handle_exit_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> IpcSyscallState:
+    """State-threading variant of _handle_exit (mirrors IpcSyscallState).
+
+    Scheduler/IpcManager instances behave as value-copied across this call
+    boundary, so callers must adopt the returned `scheduler`/`ipc` fields
+    rather than relying on in-place mutation of the instances passed in."""
+    val code = args.arg0
+    var sched = scheduler
+    val exiting_task = sched.get_current()
+
+    # Step 1: Release DMA records first so the ownership table cannot retain
+    # stale live entries after task_cleanup unmaps resources.
+    _dma_release_task_allocs(exiting_task)
+
+    # Step 2: Clean up remaining kernel resources tracked by task_cleanup
+    task_cleanup(exiting_task.id)
+
+    # Step 3: Revoke all capabilities held by this task
+    var ipc_mgr = ipc
+    ipc_mgr.cap_manager.revoke_all_for_task(exiting_task)
+
+    # Step 4: Close process descriptors for the current process lifecycle.
+    _close_all_live_fds_with_backends()
+    fat32_fd_clear_task(exiting_task.id)
+
+    # Step 4: Mark as zombie in scheduler
+    sched.exit_task(code.to_i32())
+
+    # exit_task does not return to the caller; the scheduler picks next task.
+    # This result is never seen by the exiting task.
+    IpcSyscallState(result: SyscallResult(value: 0), scheduler: sched, ipc: ipc_mgr)
+
+fn _handle_exit(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager) -> SyscallResult:
+    """Exit the current task with the given exit code.
+
+    Performs full resource cleanup before marking the task as zombie:
+      1. Clean up kernel resources (notifications, IRQ routes, DMA, BAR mappings)
+      2. Revoke all capabilities granted to the task
+      3. Mark the task as zombie in the scheduler
+
+    Legacy result-only wrapper: callers that need the scheduler/ipc mutations
+    to survive the call must use _handle_exit_state instead."""
+    _handle_exit_state(args, scheduler, ipc).result
+
+fn _handle_yield_state(scheduler: Scheduler) -> ProcessSyscallState:
+    """State-threading variant of _handle_yield (mirrors ProcessSyscallState)."""
+    var sched = scheduler
+    sched.yield_current()
+    ProcessSyscallState(result: SyscallResult(value: 0), scheduler: sched)
+
+fn _handle_yield(scheduler: Scheduler) -> SyscallResult:
+    """Yield the current task's time slice.
+
+    Legacy result-only wrapper: callers that need the scheduler's yield-state
+    mutation to survive the call must use _handle_yield_state instead."""
+    _handle_yield_state(scheduler).result
+
+fn _handle_spawn_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscallState:
+    """State-threading variant of _handle_spawn (mirrors ProcessSyscallState).
+
+    Callers must adopt the returned `scheduler` — the newly created task only
+    exists in the callee's copy otherwise (mirrors SpawnBinaryDirectState)."""
+    val entry = args.arg0
+    val priority = _u64_to_priority(args.arg1)
+    val caller_task = scheduler.get_current()
+    if not scheduler.resource_process_admits(caller_task):
+        return ProcessSyscallState(result: SyscallResult(value: -11), scheduler: scheduler)
+    val caller = _ambient_spawn_caller(scheduler)
+    if _ambient_spawn_denied(caller):
+        return ProcessSyscallState(result: SyscallResult(value: 0 - EACCES as i64), scheduler: scheduler)
+    val caps = _spawn_caps_for(caller)
+
+    var sched = scheduler
+    val caller_tcb = sched.get_task(caller_task)
+    val task_id = sched.create_task(entry, priority, caps)
+    if task_id.id != 0u64 and caller_tcb.is_some():
+        val parent_tcb = caller_tcb.unwrap()
+        if parent_tcb.security.policy_bound:
+            val _bound = sched.bind_managed_child_security(
+                task_id,
+                task_security_binding_managed_child(
+                    parent_tcb.id.id, parent_tcb.security.resource_domain_id, task_id))
+    ProcessSyscallState(result: SyscallResult(value: task_id.id.to_i64()), scheduler: sched)
+
+fn _handle_spawn(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Spawn a new task.
+
+    Args:
+      arg0: entry point address
+      arg1: priority (0=Realtime, 1=High, 2=Normal, 3=Low, 4=Idle)
+
+    Legacy result-only wrapper: callers that need the newly created task to
+    be visible afterward must use _handle_spawn_state instead."""
+    # Boot/init compat: raw entry-address spawn still needs ambient authority
+    # until the AT_SIMPLE_CSPACE injection ABI lands (P3). Route through the
+    # named spawn_full() wrapper so the ambient grant stays auditable — the
+    # least-authority default lives in spawn_with_cspace (cspace_spawn.spl).
+    # Gate 1/3: once bootstrap is sealed only the root task keeps that wrapper.
+    _handle_spawn_state(args, scheduler).result
+
+fn _handle_wait_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscallState:
+    """State-threading variant of _handle_wait (mirrors ProcessSyscallState)."""
+    var sched = scheduler
+    val current = sched.get_current()
+    val result = sched.wait_for(current, TaskId(id: args.arg0))
+    if result == -11:
+        return ProcessSyscallState(result: SyscallResult(value: 0), scheduler: sched)
+    ProcessSyscallState(result: SyscallResult(value: result.to_i64()), scheduler: sched)
+
+fn _handle_wait(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Wait for a child task to exit.
+
+    Args:
+      arg0: child task ID (0 = any child)
+      arg1: options (bit 0 = WNOHANG)
+
+    Blocks the caller until the child exits, then returns the exit code.
+    Legacy result-only wrapper: callers that need the scheduler's block-state
+    mutation to survive the call must use _handle_wait_state instead."""
+    _handle_wait_state(args, scheduler).result
+
+fn _handle_fork_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscallState:
+    """State-threading variant of _handle_fork (mirrors ProcessSyscallState).
+
+    Callers must adopt the returned `scheduler` — the cloned child task only
+    exists in the callee's copy otherwise."""
+    val _a = args
+    var sched = scheduler
+    val parent = sched.get_current()
+    if not sched.resource_process_admits(parent):
+        return ProcessSyscallState(result: SyscallResult(value: -11), scheduler: sched)
+    val child = sched.clone_task(parent)
+    if child.id == 0:
+        return ProcessSyscallState(result: SyscallResult(value: -12), scheduler: sched)
+    fd_prepare_fork_to_task(child.id)
+    _publish_fat32_fork_aliases(parent.id, child.id)
+    ProcessSyscallState(result: SyscallResult(value: child.id.to_i64()), scheduler: sched)
+
+fn _handle_fork(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Fork the current scheduler task.
+
+    Args are reserved for future clone flags. Returns the child task ID in the
+    parent. Child-side register fixup to return 0 lands with context resume.
+    Legacy result-only wrapper: callers that need the cloned task to be
+    visible afterward must use _handle_fork_state instead."""
+    _handle_fork_state(args, scheduler).result
+
+fn _handle_exec_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscallState:
+    """State-threading variant of _handle_exec (mirrors ProcessSyscallState).
+
+    Callers must adopt the returned `scheduler` — exec_image's task-image
+    replacement only lands in the callee's copy otherwise, which is exactly
+    why a plain `syscall_handler(...)` call could never make a task spawned
+    earlier in the same sequence visible to a subsequent exec call. See
+    doc/08_tracking/bug/execve_spec_blocked_by_dead_ipc_cap_gate_and_missing_rt_copy_user_byte_2026-08-06.md."""
+    if args.arg0 == 0 or args.arg1 == 0:
+        return ProcessSyscallState(result: SyscallResult(value: 0 - EINVAL as i64), scheduler: scheduler)
+    if args.arg1 > MAX_BINARY_PATH_LEN:
+        return ProcessSyscallState(result: SyscallResult(value: 0 - ENAMETOOLONG as i64), scheduler: scheduler)
+    val path_bytes_result = _copy_user_bytes(args.arg0, args.arg1)
+    if path_bytes_result.is_err():
+        return ProcessSyscallState(result: SyscallResult(value: 0 - EFAULT as i64), scheduler: scheduler)
+
+    val path_bytes = path_bytes_result.unwrap()
+    val path: text = match kernel_text_checked(path_bytes):
+        case Ok(p): p
+        case Err(e): return ProcessSyscallState(result: SyscallResult(value: 0 - e as i64), scheduler: scheduler)
+    val artifact_path = _resolved_artifact_path_from_bytes(path, path_bytes)
+    val grant_errno = _process_grant_errno_for_artifact(
+        path, artifact_path, KernelLog.new(16))
+    if grant_errno < 0:
+        return ProcessSyscallState(result: SyscallResult(value: grant_errno), scheduler: scheduler)
+    val bytes_result = resolve_executable_bytes(artifact_path, CURRENT_EXEC_ARCH)
+    if bytes_result.is_err():
+        return ProcessSyscallState(result: SyscallResult(value: -2), scheduler: scheduler)
+
+    val argv_result = vmm_copyin_string_vector(
+        args.arg2,
+        MAX_EXEC_ARG_COUNT,
+        MAX_EXEC_STRING_LEN,
+        MAX_EXEC_TOTAL_STRING_BYTES
+    )
+    if not vmm_copy_string_vector_result_ok(argv_result):
+        return ProcessSyscallState(result: SyscallResult(value: 0 - vmm_copy_string_vector_result_errno(argv_result) as i64), scheduler: scheduler)
+    val envp_result = vmm_copyin_string_vector(
+        args.arg3,
+        MAX_EXEC_ENV_COUNT,
+        MAX_EXEC_STRING_LEN,
+        MAX_EXEC_TOTAL_STRING_BYTES
+    )
+    if not vmm_copy_string_vector_result_ok(envp_result):
+        return ProcessSyscallState(result: SyscallResult(value: 0 - vmm_copy_string_vector_result_errno(envp_result) as i64), scheduler: scheduler)
+
+    val image_result = build_user_process_image(
+        path,
+        bytes_result.unwrap(),
+        CURRENT_EXEC_ARCH,
+        vmm_copy_string_vector_result_values(argv_result),
+        vmm_copy_string_vector_result_values(envp_result)
+    )
+    if image_result.is_err():
+        return ProcessSyscallState(result: SyscallResult(value: -8), scheduler: scheduler)
+
+    var sched = scheduler
+    val current = sched.get_current()
+    val result = sched.exec_image(current, image_result.unwrap())
+    if result == 0:
+        _close_cloexec_fds_with_backends()
+        val old_space = task_vmspace_of(current.id.to_u32())
+        if old_space != nil:
+            _ = vmm_teardown_user_space(old_space.unwrap())
+        val exec_space = vmm_new_process_space(0, 0)
+        register_task_vmspace(current.id.to_u32(), exec_space)
+    ProcessSyscallState(result: SyscallResult(value: result.to_i64()), scheduler: sched)
+
+fn _handle_exec(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Execve process-image replacement.
+
+    This kernel-facing ABI accepts arg0=path pointer and arg1=path length.
+    arg2/arg3 are optional userspace char** vectors for argv/envp. Null
+    vectors preserve the legacy path where the image builder seeds argv[0]
+    from the executable path.
+
+    Legacy result-only wrapper: callers that need the exec'd task-image
+    mutation to survive the call must use _handle_exec_state instead."""
+    _handle_exec_state(args, scheduler).result
+
+fn _encode_wait_status(exit_code: i32) -> u32:
+    """Encode a normal-exit status compatible with WEXITSTATUS."""
+    (((exit_code as u32) & 0xFF) << 8)
+
+fn _write_wait_status(ptr: u64, exit_code: i32) -> i64:
+    """Copy an encoded wait status to userspace when the pointer is present."""
+    if ptr == 0:
+        return 0
+    if not _is_userspace_ptr(ptr):
+        return -14
+    if not vmm_verify_user_write(ptr, 4):
+        return -14
+    mmio_write32(ptr, _encode_wait_status(exit_code))
+    0
+
+fn _validate_wait_status_ptr(ptr: u64) -> i64:
+    """Validate waitpid status copyout before consuming a zombie child."""
+    if ptr == 0:
+        return 0
+    if not _is_userspace_ptr(ptr):
+        return -14
+    if not vmm_verify_user_write(ptr, 4):
+        return -14
+    0
+
+fn _handle_waitpid_state(args: SyscallArgs, scheduler: Scheduler) -> ProcessSyscallState:
+    """State-threading variant of _handle_waitpid (mirrors ProcessSyscallState)."""
+    val any_child = args.arg0 == 0xFFFFFFFFFFFFFFFF
+    val selector = if any_child: TaskId(id: 0) else: TaskId(id: args.arg0)
+    val nohang = (args.arg2 & 1) != 0
+    var sched = scheduler
+    val current = sched.get_current()
+    val status_ptr_check = _validate_wait_status_ptr(args.arg1)
+    if status_ptr_check < 0:
+        return ProcessSyscallState(result: SyscallResult(value: status_ptr_check), scheduler: sched)
+    val result = sched.wait_for_collect(current, selector, not nohang)
+    val result_error = wait_collect_result_error(result)
+    if result_error == -11:
+        return ProcessSyscallState(result: SyscallResult(value: 0), scheduler: sched)
+    if result_error < 0:
+        return ProcessSyscallState(result: SyscallResult(value: result_error.to_i64()), scheduler: sched)
+
+    val status_write = _write_wait_status(args.arg1, wait_collect_result_status(result))
+    if status_write < 0:
+        return ProcessSyscallState(result: SyscallResult(value: status_write), scheduler: sched)
+    ProcessSyscallState(result: SyscallResult(value: wait_collect_result_pid(result).to_i64()), scheduler: sched)
+
+fn _handle_waitpid(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """Waitpid-compatible wrapper around Scheduler.wait_for.
+
+    Args:
+      arg0: pid, or u64::MAX for any child
+      arg1: status pointer, optional
+      arg2: options (bit 0 = WNOHANG)
+
+    Legacy result-only wrapper: callers that need the scheduler's reap-state
+    mutation to survive the call must use _handle_waitpid_state instead."""
+    _handle_waitpid_state(args, scheduler).result
+
+fn _handle_pipe(args: SyscallArgs) -> SyscallResult:
+    """Create a POSIX pipe and copy fd[0]/fd[1] to the user array."""
+    if args.arg0 == 0:
+        return SyscallResult(value: -14)
+    if not _is_userspace_ptr(args.arg0):
+        return SyscallResult(value: -14)
+    if not vmm_verify_user_write(args.arg0, 8):
+        return SyscallResult(value: -14)
+    SyscallResult(value: posix_pipe(args.arg0, args.arg0 + 4) as i64)
+
+fn _handle_dup2(args: SyscallArgs) -> SyscallResult:
+    """Duplicate oldfd onto newfd using POSIX dup2 replacement semantics."""
+    val task_id = fd_current_task()
+    val duplicated = posix_dup2(args.arg0 as i32, args.arg1 as i32)
+    SyscallResult(value: _publish_fat32_dup_alias(
+        task_id, args.arg0 as i32, duplicated) as i64)
+
+fn _handle_dup(args: SyscallArgs) -> SyscallResult:
+    """Duplicate oldfd to the lowest available descriptor."""
+    val task_id = fd_current_task()
+    val duplicated = posix_dup(args.arg0 as i32)
+    SyscallResult(value: _publish_fat32_dup_alias(
+        task_id, args.arg0 as i32, duplicated) as i64)
+
+fn _handle_dlopen(args: SyscallArgs) -> SyscallResult:
+    """Load a path-backed dynamic object and return a kernel registry handle.
+
+    ABI:
+      arg0: path pointer
+      arg1: path length
+      arg2: mode flags (reserved)
+    """
+    val _mode = args.arg2
+    val path_result = _copy_user_text(args.arg0, args.arg1)
+    if path_result.is_err():
+        return SyscallResult(value: -14)
+    val path = path_result.unwrap()
+    val bytes_result = resolve_executable_bytes(path, CURRENT_EXEC_ARCH)
+    if bytes_result.is_err():
+        return SyscallResult(value: -2)
+    SyscallResult(value: loader_dynopen_bytes(path, bytes_result.unwrap()))
+
+fn _handle_dlsym(args: SyscallArgs) -> SyscallResult:
+    """Resolve a symbol from a kernel dynamic-library handle.
+
+    ABI:
+      arg0: handle returned by DlOpen
+      arg1: symbol-name pointer
+      arg2: symbol-name length
+    """
+    val name_result = _copy_user_text(args.arg1, args.arg2)
+    if name_result.is_err():
+        return SyscallResult(value: -14)
+    SyscallResult(value: loader_dynsym(args.arg0 as i64, name_result.unwrap()))
+
+fn _handle_dlclose(args: SyscallArgs) -> SyscallResult:
+    """Close one reference to a kernel dynamic-library handle."""
+    SyscallResult(value: loader_dynclose(args.arg0 as i64))
+
+fn _handle_poll(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    """poll(2)-compatible readiness scan over user pollfd entries.
+
+    ABI:
+      arg0: struct pollfd* (fd: i32, events: i16, revents: i16)
+      arg1: nfds
+      arg2: timeout_ms (-1 = block on fd notifications, 0 = nonblocking,
+            >0 = block until fd notification or scheduler sleep deadline)
+    """
+    val fds_ptr = args.arg0
+    val nfds = args.arg1
+    var sched = scheduler
+    val current = sched.get_current()
+    val task_id = current.id
+    val timeout_infinite = (args.arg2 & 0x8000000000000000) != 0
+    if nfds == 0:
+        if timeout_infinite:
+            sched.block_task(current, BlockReason.Sleep(until_ns: 0xFFFFFFFFFFFFFFFF))
+        elif args.arg2 > 0:
+            val ticks = sosix_time_ceil_div_u64(args.arg2, 10u64)
+            val deadline_ns = sosix_time_deadline_from_ticks(
+                sched.tick_count(), ticks, 10000000u64)
+            sched.block_task(current, BlockReason.Sleep(until_ns: deadline_ns))
+        return SyscallResult(value: 0)
+    if fds_ptr == 0:
+        return SyscallResult(value: -14)
+    if nfds > 64:
+        return SyscallResult(value: -22)
+    val bytes = nfds * 8
+    if fds_ptr + bytes < fds_ptr:
+        return SyscallResult(value: -14)
+    if not _is_userspace_ptr(fds_ptr):
+        return SyscallResult(value: -14)
+    if not _is_userspace_ptr(fds_ptr + bytes - 1):
+        return SyscallResult(value: -14)
+    if not vmm_verify_user_write(fds_ptr, bytes):
+        return SyscallResult(value: -14)
+
+    var ready: i64 = 0
+    var i: u64 = 0
+    while i < nfds:
+        val entry = fds_ptr + i * 8
+        val fd = mmio_read32(entry) as i32
+        val events = mmio_read16(entry + 4) as i16
+        var revents: i16 = 0
+        if fd >= 0:
+            revents = fd_poll_ready(fd, events)
+        mmio_write16(entry + 6, revents as u16)
+        if revents != 0:
+            ready = ready + 1
+        i = i + 1
+    if ready > 0:
+        return SyscallResult(value: ready)
+    if args.arg2 == 0:
+        return SyscallResult(value: 0)
+
+    var ids: [u64] = []
+    var blockable_count: u64 = 0
+    i = 0
+    while i < nfds:
+        val entry = fds_ptr + i * 8
+        val fd = mmio_read32(entry) as i32
+        val events = mmio_read16(entry + 4) as i16
+        if fd >= 0:
+            val notif = fd_poll_notification(fd, events)
+            if notif != 0:
+                blockable_count = blockable_count + 1
+                if ids.len() < 4:
+                    ids.push(notif)
+        i = i + 1
+    if blockable_count > 4:
+        return SyscallResult(value: -22)
+
+    if ids.len() == 0:
+        if timeout_infinite:
+            sched.block_task(current, BlockReason.Sleep(until_ns: 0xFFFFFFFFFFFFFFFF))
+        elif args.arg2 > 0:
+            val ticks = sosix_time_ceil_div_u64(args.arg2, 10u64)
+            val deadline_ns = sosix_time_deadline_from_ticks(
+                sched.tick_count(), ticks, 10000000u64)
+            sched.block_task(current, BlockReason.Sleep(until_ns: deadline_ns))
+        return SyscallResult(value: 0)
+
+    val count = ids.len()
+    val result = notification_wait_any(g_notification_table, ids, count, task_id)
+    if result != 0:
+        ready = 0
+        i = 0
+        while i < nfds:
+            val entry = fds_ptr + i * 8
+            val fd = mmio_read32(entry) as i32
+            val events = mmio_read16(entry + 4) as i16
+            var revents: i16 = 0
+            if fd >= 0:
+                revents = fd_poll_ready(fd, events)
+            mmio_write16(entry + 6, revents as u16)
+            if revents != 0:
+                ready = ready + 1
+            i = i + 1
+        return SyscallResult(value: ready)
+
+    if timeout_infinite:
+        notification_register_multi_waiter(g_notification_table, ids, count, task_id)
+        sched.block_task(current, BlockReason.Notification(id: ids[0]))
+    elif args.arg2 > 0:
+        notification_register_multi_waiter(g_notification_table, ids, count, task_id)
+        val ticks = sosix_time_ceil_div_u64(args.arg2, 10u64)
+        val deadline_ns = sosix_time_deadline_from_ticks(
+            sched.tick_count(), ticks, 10000000u64)
+        sched.block_task(current, BlockReason.Sleep(until_ns: deadline_ns))
+    SyscallResult(value: 0)
+
+fn _handle_fcntl(args: SyscallArgs) -> SyscallResult:
+    """fcntl subset for descriptor flags and nonblocking status flags."""
+    val fd = args.arg0 as i32
+    val cmd = args.arg1 as i32
+    val arg = args.arg2
+    val F_DUPFD: i32 = 0
+    val F_GETFD: i32 = 1
+    val F_SETFD: i32 = 2
+    val F_GETFL: i32 = 3
+    val F_SETFL: i32 = 4
+    val F_DUPFD_CLOEXEC: i32 = 1030
+    val F_SIMPLEOS_GET_OFD: i32 = 1397686273
+
+    if cmd == F_DUPFD:
+        val duplicated = fd_dup_from(fd, arg as i32, false)
+        return SyscallResult(value: _publish_fat32_dup_alias(
+            fd_current_task(), fd, duplicated) as i64)
+    if cmd == F_DUPFD_CLOEXEC:
+        val duplicated = fd_dup_from(fd, arg as i32, true)
+        return SyscallResult(value: _publish_fat32_dup_alias(
+            fd_current_task(), fd, duplicated) as i64)
+    if not fd_is_valid(fd):
+        return SyscallResult(value: -9)
+    if cmd == F_GETFD:
+        return SyscallResult(value: if fd_get_cloexec(fd): 1 else: 0)
+    if cmd == F_SETFD:
+        return SyscallResult(value: fd_set_cloexec(fd, (arg & 1) != 0) as i64)
+    if cmd == F_GETFL:
+        return SyscallResult(value: fd_get_status_flags(fd) as i64)
+    if cmd == F_SETFL:
+        return SyscallResult(value: fd_set_status_flags(fd, arg as u32) as i64)
+    if cmd == F_SIMPLEOS_GET_OFD:
+        val fat32_object_id = fat32_fd_object_id(fd_current_task(), fd)
+        if fat32_object_id != 0u64:
+            return SyscallResult(value: fat32_object_id as i64)
+        return SyscallResult(value: fd_get_object_id(fd) as i64)
+    SyscallResult(value: -22)
+
+fn _handle_getpid(scheduler: Scheduler) -> SyscallResult:
+    """Return the current task's ID."""
+    val current = scheduler.get_current()
+    SyscallResult(value: current.id.to_i64())
+
+# ============================================================================
+# Copy-from-user helpers (used by spawn/exec/dlopen only)
+# ============================================================================
+
+fn _copy_user_bytes(ptr_addr: u64, len: u64) -> Result<[u8], text>:
+    if ptr_addr == 0:
+        return Err("null path pointer")
+    if len == 0:
+        return Err("empty path")
+    if len > MAX_BINARY_PATH_LEN:
+        return Err("path too long")
+    if ptr_addr + len < ptr_addr:
+        return Err("path pointer overflow")
+    var bytes: [u8] = []
+    var i: u64 = 0
+    while i < len:
+        bytes.push(rt_copy_user_byte(ptr_addr + i))
+        i = i + 1
+    Ok(bytes)
+
+fn _copy_user_text(ptr_addr: u64, len: u64) -> Result<text, text>:
+    log_raw_println("[syscall13] copy_user_text enter")
+    val bytes_result = _copy_user_bytes(ptr_addr, len)
+    if bytes_result.is_err():
+        return Err(bytes_result.err().unwrap())
+    log_raw_println("[syscall13] copy_user_text ok")
+    val s: text = match kernel_text_checked(bytes_result.unwrap()):
+        case Ok(v): v
+        case Err(_): return Err("invalid utf-8 path")
+    Ok(s)
+
+fn _is_user_read_range(ptr: u64, len: u64) -> bool:
+    if not _is_userspace_range(ptr, len):
+        return false
+    if g_current_vmspace.vma_count > 0 as u64:
+        return _vma_range_readable(g_current_vmspace, ptr, len)
+    true
+
+fn _copy_user_u64(ptr_addr: u64) -> Result<u64, text>:
+    if not _is_user_read_range(ptr_addr, 8):
+        return Err("bad user pointer")
+    var value: u64 = 0
+    var i: u64 = 0
+    while i < 8:
+        val current = ptr_addr + i
+        if current < ptr_addr:
+            return Err("u64 pointer overflow")
+        if not _is_user_read_range(current, 1):
+            return Err("bad user pointer")
+        val b = rt_copy_user_byte(current)
+        value = value | (b.to_u64() << (i * 8))
+        i = i + 1
+    Ok(value)
+
+fn _copy_user_cstr(ptr_addr: u64, max_len: u64) -> Result<text, text>:
+    if ptr_addr == 0:
+        return Err("null string pointer")
+    var bytes: [u8] = []
+    var i: u64 = 0
+    while i < max_len:
+        val current = ptr_addr + i
+        if current < ptr_addr:
+            return Err("string pointer overflow")
+        if not _is_user_read_range(current, 1):
+            return Err("bad string pointer")
+        val b = rt_copy_user_byte(current)
+        if b == 0u8:
+            val s: text = match kernel_text_checked(bytes):
+                case Ok(v): v
+                case Err(_): return Err("invalid utf-8 string")
+            return Ok(s)
+        bytes.push(b)
+        i = i + 1
+    Err("unterminated string")
+
+fn _copy_user_string_vector(vec_ptr: u64, max_count: u64) -> Result<[text], text>:
+    if vec_ptr == 0:
+        return Ok([])
+    var out: [text] = []
+    var total_bytes: u64 = 0
+    var i: u64 = 0
+    while i < max_count:
+        val offset = i * 8
+        val slot = vec_ptr + offset
+        if slot < vec_ptr:
+            return Err("vector pointer overflow")
+        val item_ptr_result = _copy_user_u64(slot)
+        if item_ptr_result.is_err():
+            return Err(item_ptr_result.err().unwrap())
+        val item_ptr = item_ptr_result.unwrap()
+        if item_ptr == 0:
+            return Ok(out)
+        val item_result = _copy_user_cstr(item_ptr, MAX_EXEC_STRING_LEN)
+        if item_result.is_err():
+            return Err(item_result.err().unwrap())
+        val item = item_result.unwrap()
+        val item_bytes = (item.len() as u64) + 1
+        if total_bytes + item_bytes < total_bytes:
+            return Err("argument byte overflow")
+        total_bytes = total_bytes + item_bytes
+        if total_bytes > MAX_EXEC_TOTAL_STRING_BYTES:
+            return Err("argument bytes too large")
+        out.push(item)
+        i = i + 1
+    Err("string vector not terminated")
+
+fn _copy_authenticated_packed_argv_v1(
+    base_ptr: u64,
+    table_offset: u64
+) -> Result<[text], text>:
+    """Copy the canonical packed argv encoding without pointer alias freedom.
+
+    Every offset must exactly follow the preceding NUL-terminated string and
+    the final string must end exactly at the table. This makes the serialized
+    byte region bounded by `table_offset`; offsets cannot redirect copying to
+    unrelated user memory even though legacy packed-vector ABI permits it.
+    """
+    if base_ptr == 0 or table_offset == 0 or
+        table_offset > MAX_EXEC_TOTAL_STRING_BYTES or
+        table_offset > 0xffffffffffffffffu64 - base_ptr:
+        return Err("invalid packed argv bounds")
+    val table_ptr = base_ptr + table_offset
+    var out: [text] = []
+    var expected_offset: u64 = 0
+    var i: u64 = 0
+    while i < MAX_EXEC_ARG_COUNT:
+        if i > (0xffffffffffffffffu64 / 8u64):
+            return Err("argv table overflow")
+        val slot = table_ptr + i * 8u64
+        if slot < table_ptr:
+            return Err("argv table overflow")
+        val offset_result = _copy_user_u64(slot)
+        if offset_result.is_err():
+            return Err(offset_result.err().unwrap())
+        val offset = offset_result.unwrap()
+        if offset == 0u64 and i > 0u64:
+            if expected_offset != table_offset:
+                return Err("argv string region is not exact")
+            return Ok(out)
+        if offset != expected_offset or offset >= table_offset:
+            return Err("argv offset is not canonical")
+        val remaining = table_offset - offset
+        val string_limit = if remaining < MAX_EXEC_STRING_LEN:
+            remaining
+        else:
+            MAX_EXEC_STRING_LEN
+        val item_result = _copy_user_cstr(base_ptr + offset, string_limit)
+        if item_result.is_err():
+            return Err(item_result.err().unwrap())
+        val item = item_result.unwrap()
+        val item_bytes = item.len().to_u64() + 1u64
+        if item_bytes > remaining:
+            return Err("argv string exceeds packed region")
+        expected_offset = expected_offset + item_bytes
+        out.push(item)
+        i = i + 1u64
+    Err("argv count exceeds limit")
+
+fn _handle_spawn_binary_state(args: SyscallArgs, scheduler: Scheduler, klog: KernelLog) -> ProcessSyscallState:
+    """State-threading variant of _handle_spawn_binary (mirrors
+    ProcessSyscallState and dispatch_spawn_binary_direct_state). Callers must
+    adopt the returned `scheduler` — the newly created task only exists in
+    the callee's copy otherwise."""
+    log_raw_println("[syscall13] handle_spawn_binary enter")
+    if args.arg0 == 0 or args.arg1 == 0:
+        return ProcessSyscallState(result: SyscallResult(value: -22), scheduler: scheduler)
+    val caller_task = scheduler.get_current()
+    if not scheduler.resource_process_admits(caller_task):
+        return ProcessSyscallState(result: SyscallResult(value: -11), scheduler: scheduler)
+    val path_bytes_result = _copy_user_bytes(args.arg0, args.arg1)
+    if path_bytes_result.is_err():
+        return ProcessSyscallState(result: SyscallResult(value: -22), scheduler: scheduler)
+
+    val path_bytes = path_bytes_result.unwrap()
+    val path: text = match kernel_text_checked(path_bytes):
+        case Ok(p): p
+        case Err(e): return ProcessSyscallState(result: SyscallResult(value: 0 - e as i64), scheduler: scheduler)
+    log_raw_println("[syscall13] path decoded")
+    val requested_grant_errno = _process_grant_errno_for_path(path, klog)
+    if requested_grant_errno < 0:
+        return ProcessSyscallState(result: SyscallResult(value: requested_grant_errno), scheduler: scheduler)
+
+    # Tagged authenticated-run ABI:
+    #   arg0 path pointer, arg1 path length, arg2 packed argv base,
+    #   arg3 recipe, arg4 argv table offset, arg5 fixed v1 tag.
+    # The caller identity is derived from scheduler state, never accepted from
+    # user memory.  There is deliberately no envp in v1.  The loader-owned
+    # service requires a pre-armed exact caller/path/recipe tuple and returns
+    # the real synchronous exit/error code rather than fabricating a pid.
+    if args.arg5 == SYSCALL13_AUTHENTICATED_RUN_ABI_V1:
+        if args.arg2 == 0 or args.arg4 == 0 or args.arg3 > 0x7fffffffffffffffu64:
+            return ProcessSyscallState(
+                result: SyscallResult(value: 0 - EINVAL as i64),
+                scheduler: scheduler)
+        val argv_result = _copy_authenticated_packed_argv_v1(
+            args.arg2, args.arg4)
+        if argv_result.is_err():
+            return ProcessSyscallState(
+                result: SyscallResult(value: 0 - EFAULT as i64),
+                scheduler: scheduler)
+        val argv = argv_result.unwrap()
+        if argv.len() == 0 or argv[0] != path:
+            return ProcessSyscallState(
+                result: SyscallResult(value: 0 - EINVAL as i64),
+                scheduler: scheduler)
+        val execution = scheduler.current_execution_snapshot_v1()
+        if not execution.?:
+            return ProcessSyscallState(
+                result: SyscallResult(value: 0 - EACCES as i64),
+                scheduler: scheduler)
+        val caller = scheduler.get_current().id.to_i64()
+        val execution_result = authenticated_fs_exec_user_submit_syscall_v1(
+            scheduler, execution.unwrap(), caller, path, argv,
+            args.arg3 as i64)
+        return ProcessSyscallState(
+            result: SyscallResult(value: execution_result.exit_code),
+            scheduler: execution_result.scheduler)
+
+    val artifact_path = _resolved_artifact_path_from_bytes(path, path_bytes)
+    if artifact_path != path:
+        val artifact_grant_errno = _process_grant_errno_for_path(
+            artifact_path, klog)
+        if artifact_grant_errno < 0:
+            return ProcessSyscallState(
+                result: SyscallResult(value: artifact_grant_errno),
+                scheduler: scheduler)
+    val arch = CURRENT_EXEC_ARCH
+    val bytes_result = resolve_executable_bytes(artifact_path, arch)
+    log_raw_println("[syscall13] resolve_executable_bytes returned")
+    if bytes_result.is_err():
+        var log = klog
+        klog_write(log, 3, 1, 0, "spawn_binary rejected unknown binary: {path}")
+        return ProcessSyscallState(result: SyscallResult(value: -2), scheduler: scheduler)
+    var sp_argv: [text] = []
+    var sp_envp: [text] = []
+    var priority_raw = args.arg2
+    if args.arg4 == SYSCALL13_SPAWN_ARGV_ABI_V1:
+        if args.arg3 == 0:
+            return ProcessSyscallState(result: SyscallResult(value: 0 - EINVAL as i64), scheduler: scheduler)
+        val argv_result = vmm_copyin_string_vector(
+            args.arg3,
+            MAX_EXEC_ARG_COUNT,
+            MAX_EXEC_STRING_LEN,
+            MAX_EXEC_TOTAL_STRING_BYTES
+        )
+        if not vmm_copy_string_vector_result_ok(argv_result):
+            return ProcessSyscallState(result: SyscallResult(value: 0 - vmm_copy_string_vector_result_errno(argv_result) as i64), scheduler: scheduler)
+        sp_argv = vmm_copy_string_vector_result_values(argv_result)
+        if sp_argv.len() == 0 or sp_argv[0].len() == 0:
+            return ProcessSyscallState(result: SyscallResult(value: 0 - EINVAL as i64), scheduler: scheduler)
+    elif args.arg4 != 0:
+        val argv_result = vmm_copyin_packed_string_vector(
+            args.arg2,
+            args.arg4,
+            MAX_EXEC_ARG_COUNT,
+            MAX_EXEC_STRING_LEN,
+            MAX_EXEC_TOTAL_STRING_BYTES
+        )
+        if not vmm_copy_string_vector_result_ok(argv_result):
+            return ProcessSyscallState(result: SyscallResult(value: 0 - vmm_copy_string_vector_result_errno(argv_result) as i64), scheduler: scheduler)
+        val envp_result = vmm_copyin_packed_string_vector(
+            args.arg3,
+            args.arg5,
+            MAX_EXEC_ENV_COUNT,
+            MAX_EXEC_STRING_LEN,
+            MAX_EXEC_TOTAL_STRING_BYTES
+        )
+        if not vmm_copy_string_vector_result_ok(envp_result):
+            return ProcessSyscallState(result: SyscallResult(value: 0 - vmm_copy_string_vector_result_errno(envp_result) as i64), scheduler: scheduler)
+        sp_argv = vmm_copy_string_vector_result_values(argv_result)
+        sp_envp = vmm_copy_string_vector_result_values(envp_result)
+        priority_raw = 0
+    val image_result = build_user_process_image(path, bytes_result.unwrap(), arch, sp_argv, sp_envp)
+    if image_result.is_ok():
+        val priority = _u64_to_priority(priority_raw)
+        # Boot/init compat wrapper (see spawn_full); migrates to a per-image
+        # SpawnSpec pouch once the injection ABI is wired at boot.
+        # Gate 2/3: sealed bootstrap -> non-root callers get EACCES, not caps.
+        val caller = _ambient_spawn_caller(scheduler)
+        if _ambient_spawn_denied(caller):
+            return ProcessSyscallState(result: SyscallResult(value: 0 - EACCES as i64), scheduler: scheduler)
+        val caps = _spawn_caps_for(caller)
+        var sched = scheduler
+        # A reservation may consume an identity and still fail publication;
+        # another CPU may also advance the global identity counter. Only the
+        # child owner can report the identity it actually created.
+        val pid = sched.create_user_task_pid(image_result.unwrap(), priority, caps)
+        if pid == 0:
+            return ProcessSyscallState(result: SyscallResult(value: -12), scheduler: sched)
+        val caller_tcb = sched.get_task(caller_task)
+        if caller_tcb.is_some():
+            val parent_tcb = caller_tcb.unwrap()
+            if parent_tcb.security.policy_bound:
+                val child_id = TaskId(id: pid)
+                val _bound = sched.bind_managed_child_security(
+                    child_id,
+                    task_security_binding_managed_child(
+                        parent_tcb.id.id, parent_tcb.security.resource_domain_id, child_id))
+
+        # The scheduler registered the child's mapped physical address space.
+        # Replacing it with a zero-root placeholder loses the initial argv stack
+        # and makes subsequent capability-mediated copy-in use the wrong root.
+        return ProcessSyscallState(result: SyscallResult(value: pid.to_i64()), scheduler: sched)
+
+    var log = klog
+    klog_write(log, 3, 1, 0, "spawn_binary rejected invalid executable: {path}")
+    ProcessSyscallState(result: SyscallResult(value: -8), scheduler: scheduler)
+
+fn _handle_spawn_binary(args: SyscallArgs, scheduler: Scheduler, klog: KernelLog) -> SyscallResult:
+    """Spawn a task from a binary path.
+
+    Args:
+      arg0: userspace pointer to path bytes
+      arg1: path length
+      arg2: argv packed-buffer base, or legacy priority
+      arg3: envp packed-buffer base
+      arg4: argv pointer-table offset
+      arg5: envp pointer-table offset
+
+    When arg4 is SYSCALL13_SPAWN_ARGV_ABI_V1, arg2 retains priority and
+    arg3 is a bounded NULL-terminated u64 char** argv. The image owns copied
+    text values before a child is created; envp is empty in this form.
+
+    When arg5 is SYSCALL13_AUTHENTICATED_RUN_ABI_V1, arg3 is instead the
+    explicit recipe and arg4 locates a single packed argv vector. That tagged
+    form is a synchronous authenticated execution request: its nonnegative
+    return is the real program exit result, not a pid.
+
+    Legacy result-only wrapper: callers that need the newly created task to
+    be visible afterward must use _handle_spawn_binary_state instead."""
+    _handle_spawn_binary_state(args, scheduler, klog).result
+
+fn _direct_spawn_app_id_path(app_id: u64) -> text?:
+    val canonical = _legacy_app_id_to_name(app_id)
+    if canonical == nil:
+        return nil
+    val entry = app_registry_lookup(canonical.unwrap())
+    if entry == nil:
+        # Registry not populated (early boot / hosted unit tests): fall back
+        # to the legacy canonical path. Grant checks and executable
+        # resolution still gate the spawn downstream, so nothing is weakened.
+        return canonical
+    Some(entry.unwrap().canonical_path)
+
+fn _legacy_app_id_to_name(app_id: u64) -> text?:
+    # NOTE: written as if/elif because interpreter `match` on a u64 parameter
+    # against integer literal cases fails to match across module boundaries
+    # (returns the default arm); `==` comparisons work. Known interpreter bug —
+    # see doc/08_tracking bug entry for interp u64 match dispatch.
+    if app_id == 1:
+        Some("/sys/apps/browser_demo")
+    elif app_id == 2:
+        Some("/sys/apps/file_manager")
+    elif app_id == 3:
+        Some("/sys/apps/hello_world")
+    elif app_id == 103:
+        Some("/sys/apps/hello_world")
+    elif app_id == 4:
+        Some("/sys/apps/shell")
+    elif app_id == 5:
+        Some("/sys/apps/editor")
+    elif app_id == 12:
+        Some("/sys/apps/clang")
+    else:
+        nil
+
+pub struct SpawnBinaryDirectState:
+    """Explicit runtime-state threading result for direct SpawnBinary dispatch.
+
+    Scheduler instances have value semantics across call boundaries, so the
+    task created by create_user_task_pid only exists in the callee's copy.
+    Callers must adopt the returned scheduler (mirrors IpcSyscallState)."""
+    pid: i64
+    scheduler: Scheduler
+
+fn _spawn_from_resolved_bytes_for_arch_state(path: text, path_bytes: [u8], bytes: [u8], priority_raw: u64, scheduler: Scheduler, klog: KernelLog, arch: Architecture) -> SpawnBinaryDirectState:
+    val _path_bytes = path_bytes
+    val priority = _u64_to_priority(priority_raw)
+    val caller_task = scheduler.get_current()
+    if not scheduler.resource_process_admits(caller_task):
+        return SpawnBinaryDirectState(pid: -11, scheduler: scheduler)
+    # Boot/init compat wrapper (see spawn_full); migrates to a per-image
+    # SpawnSpec pouch once the injection ABI is wired at boot.
+    # Gate 3/3: sealed bootstrap -> non-root callers get EACCES, not caps.
+    val caller = _ambient_spawn_caller(scheduler)
+    if _ambient_spawn_denied(caller):
+        return SpawnBinaryDirectState(pid: 0 - EACCES as i64, scheduler: scheduler)
+    val caps = _spawn_caps_for(caller)
+    var sched = scheduler
+    log_raw_println("[syscall13] staged create_user_task begin")
+    val pid = sched.create_user_task_from_bytes_pid(path, bytes, arch, priority, caps)
+    log_raw_println("[syscall13] staged create_user_task returned pid={pid}")
+    if pid == 0:
+        var log = klog
+        klog_write(log, 3, 1, 0, "spawn_binary rejected invalid executable: {path}")
+        return SpawnBinaryDirectState(pid: -8, scheduler: sched)
+    val caller_tcb = sched.get_task(caller_task)
+    if caller_tcb.is_some():
+        val parent_tcb = caller_tcb.unwrap()
+        if parent_tcb.security.policy_bound:
+            val child_id = TaskId(id: pid)
+            val _bound = sched.bind_managed_child_security(
+                child_id,
+                task_security_binding_managed_child(
+                    parent_tcb.id.id, parent_tcb.security.resource_domain_id, child_id))
+    SpawnBinaryDirectState(pid: pid as i64, scheduler: sched)
+
+fn _spawn_from_resolved_bytes_for_arch(path: text, path_bytes: [u8], bytes: [u8], priority_raw: u64, scheduler: Scheduler, klog: KernelLog, arch: Architecture) -> i64:
+    _spawn_from_resolved_bytes_for_arch_state(path, path_bytes, bytes, priority_raw, scheduler, klog, arch).pid
+
+fn _spawn_from_resolved_bytes_state(path: text, path_bytes: [u8], bytes: [u8], priority_raw: u64, scheduler: Scheduler, klog: KernelLog) -> SpawnBinaryDirectState:
+    _spawn_from_resolved_bytes_for_arch_state(path, path_bytes, bytes, priority_raw, scheduler, klog, CURRENT_EXEC_ARCH)
+
+fn _builtin_binary_path_for_spawn(path: text) -> text:
+    if path.ends_with(".smf") and path.len() > 4:
+        return path.substring(0, path.len() - 4)
+    path
+
+fn _is_builtin_binary_path(path: text) -> bool:
+    resolve_builtin_binary(_builtin_binary_path_for_spawn(path)).is_some()
+
+pub fn dispatch_spawn_binary_direct_state(path_ptr: u64, path_len: u64, priority_raw: u64, scheduler: Scheduler, klog: KernelLog) -> SpawnBinaryDirectState:
+    """SpawnBinary bridge returning updated scheduler state for cross-module callers.
+
+    Mirrors syscall_handler_ipc_state: callers outside this module must thread
+    the returned scheduler back into their globals instead of relying on
+    in-place mutation of the passed instance."""
+    log_raw_println("[syscall13] dispatch_direct enter")
+    if path_len == 0:
+        var path = ""
+        if path_ptr == 1u64:
+            path = "/sys/apps/browser_demo"
+        elif path_ptr == 2u64:
+            path = "/sys/apps/file_manager"
+        elif path_ptr == 3u64 or path_ptr == 103u64:
+            path = "/sys/apps/hello_world"
+        elif path_ptr == 4u64:
+            path = "/sys/apps/shell"
+        elif path_ptr == 5u64:
+            path = "/sys/apps/editor"
+        elif path_ptr == 12u64:
+            path = "/sys/apps/clang"
+        if path == "":
+            return SpawnBinaryDirectState(pid: -14, scheduler: scheduler)
+        val grant_errno = _process_grant_errno_for_resolved_artifact(path, klog)
+        if grant_errno < 0:
+            return SpawnBinaryDirectState(pid: grant_errno, scheduler: scheduler)
+        val boot_bytes = app_registry_cached_boot_app_id(path_ptr)
+        if boot_bytes.len() > 4:
+            return _spawn_from_resolved_bytes_state(path, [], boot_bytes, priority_raw, scheduler, klog)
+        val bytes_result = resolve_executable_bytes(path, CURRENT_EXEC_ARCH)
+        if bytes_result.is_ok():
+            return _spawn_from_resolved_bytes_state(path, [], bytes_result.unwrap(), priority_raw, scheduler, klog)
+        if _is_builtin_binary_path(path):
+            log_raw_println("[syscall13] builtin resident fallback path={path}")
+            return SpawnBinaryDirectState(pid: -2, scheduler: scheduler)
+        return SpawnBinaryDirectState(pid: -14, scheduler: scheduler)
+
+    if path_len > MAX_BINARY_PATH_LEN:
+        log_raw_println("[syscall13] dispatch_direct path too long")
+        return SpawnBinaryDirectState(pid: -14, scheduler: scheduler)
+    val path_bytes_result = _copy_user_bytes(path_ptr, path_len)
+    if path_bytes_result.is_err():
+        log_raw_println("[syscall13] dispatch_direct path copy failed")
+        return SpawnBinaryDirectState(pid: -14, scheduler: scheduler)
+
+    val path_bytes = path_bytes_result.unwrap()
+    val path: text = match kernel_text_checked(path_bytes):
+        case Ok(p): p
+        case Err(e): return SpawnBinaryDirectState(pid: 0 - e as i64, scheduler: scheduler)
+    log_raw_println("[syscall13] dispatch_direct path-ready len={path_len} path={path}")
+    val artifact_path = _resolved_artifact_path_from_bytes(path, path_bytes)
+    val grant_errno = _process_grant_errno_for_artifact(
+        path, artifact_path, klog)
+    if grant_errno < 0:
+        return SpawnBinaryDirectState(pid: grant_errno, scheduler: scheduler)
+    val arch = CURRENT_EXEC_ARCH
+    log_raw_println("[syscall13] dispatch_direct arch-ready")
+
+    val bytes_result = resolve_executable_bytes(artifact_path, arch)
+    log_raw_println("[syscall13] dispatch_direct resolve returned")
+    if bytes_result.is_ok():
+        log_raw_println("[syscall13] vfs bytes ok; exec handoff active")
+        return _spawn_from_resolved_bytes_state(path, path_bytes, bytes_result.unwrap(), priority_raw, scheduler, klog)
+
+    if _is_builtin_binary_path(path):
+        log_raw_println("[syscall13] builtin resident fallback path={path}")
+        return SpawnBinaryDirectState(pid: -2, scheduler: scheduler)
+
+    if bytes_result.is_err():
+        var log = klog
+        klog_write(log, 3, 1, 0, "spawn_binary rejected unknown binary: {path}")
+        return SpawnBinaryDirectState(pid: -2, scheduler: scheduler)
+
+    SpawnBinaryDirectState(pid: -2, scheduler: scheduler)
+
+pub fn dispatch_spawn_binary_syscall_state(args: SyscallArgs, scheduler: Scheduler, klog: KernelLog) -> SpawnBinaryDirectState:
+    """Route the installed architecture bridges without losing argv or state."""
+    if args.arg4 == SYSCALL13_SPAWN_ARGV_ABI_V1:
+        val state = _handle_spawn_binary_state(args, scheduler, klog)
+        return SpawnBinaryDirectState(pid: state.result.value, scheduler: state.scheduler)
+    dispatch_spawn_binary_direct_state(args.arg0, args.arg1, args.arg2, scheduler, klog)
+
+fn dispatch_spawn_binary_direct(path_ptr: u64, path_len: u64, priority_raw: u64, scheduler: Scheduler, klog: KernelLog) -> i64:
+    """Dedicated SpawnBinary bridge that avoids the generic syscall wrapper.
+
+    Result-only legacy entrypoint: the scheduler mutation is NOT visible to
+    the caller (value semantics). Use dispatch_spawn_binary_direct_state when
+    the spawned task must survive in the caller's scheduler."""
+    dispatch_spawn_binary_direct_state(path_ptr, path_len, priority_raw, scheduler, klog).pid
+
+export _handle_exit, _handle_exit_state, _handle_yield, _handle_yield_state
+export _handle_spawn, _handle_spawn_state, _handle_wait, _handle_wait_state
+export _handle_fork, _handle_fork_state, _handle_exec, _handle_exec_state
+export _handle_waitpid, _handle_waitpid_state, _handle_pipe, _handle_dup2
+export _handle_dup, _handle_dlopen, _handle_dlsym, _handle_dlclose
+export _handle_poll, _handle_fcntl, _handle_getpid, _handle_spawn_binary
+export _handle_spawn_binary_state, dispatch_spawn_binary_direct
+export dispatch_spawn_binary_direct_state, SpawnBinaryDirectState
