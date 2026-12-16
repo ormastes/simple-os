@@ -1,0 +1,766 @@
+#![allow(REQC004)]
+# VFS Init Hub — public VFS API surface for read, size, exec, and test helpers
+#
+# MDSOC: feature dimension, vfs layer
+#
+# This file is the public hub for the VFS service layer. It imports from:
+#   vfs_block_adapters.spl  — CNvmeBlockAdapter, NvmeBlockAdapter
+#   vfs_boot_init.spl       — boot globals (g_root_fat32, g_vfs, etc.) and boot init fns
+#   vfs_dispatch.spl        — per-driver dispatch helpers
+#   vfs_write_ops.spl       — write, delete, cursor, readdir, exists, removable media
+#
+# This file provides:
+#   - Path/text helpers used by read fns (private)
+#   - Hosted NVFS read helpers (private)
+#   - Exec read path helpers (g_vfs_read_executable_bytes, g_vfs_read_fat32_path_bytes)
+#   - FAT32 root read helpers (private)
+#   - Public read API: g_vfs_read_file_text, g_vfs_read_file_bytes, g_vfs_file_size
+#   - Test helpers: _clear_vfs_rootfs_for_test, _mount_hosted_rootfs_for_test
+
+use os.services.vfs.vfs.{VfsManager, Filesystem}
+use os.services.fat32.shared_fat32_driver.{SharedFat32Driver as Fat32Core}
+use os.services.block_device.{BlockDevice}
+use os.services.vfs.vfs_boot_init.{
+    g_root_fat32, g_root_nvfs_hosted, g_vfs_initialized, g_mount_table, g_vfs,
+    g_c_adapter,
+    VfsFileSize,
+    vfs_boot_init, vfs_boot_init_production, vfs_boot_init_virtio_fat32, vfs_boot_init_riscv64_virtio_fat32,
+    vfs_boot_probe_pure_simple_nvme_adapter,
+    vfs_boot_storage_provider, vfs_boot_storage_is_pure_simple,
+    vfs_boot_storage_acceptance_ready,
+    vfs_boot_read_pure_nvme_fat32_path_bytes,
+    vfs_service_start, vfs_service_init_port, vfs_service_poll,
+    vfs_is_ready, vfs_get_manager,
+    vfs_ambient_allows, vfs_ambient_in_container, vfs_ambient_enforce,
+    vfs_ambient_enter_container, vfs_ambient_enter_container_view,
+    vfs_ambient_enter_rootless_container, vfs_ambient_leave_container,
+    vfs_state_reset_rootfs, vfs_state_commit_root_nvfs, vfs_state_mount,
+    vfs_state_mark_rootfs_ready
+}
+use os.services.vfs.vfs_dispatch.{
+    g_vfs_dispatch_read_file_text, g_vfs_dispatch_read_file_bytes,
+    g_vfs_dispatch_file_size, g_vfs_dispatch_file_exists,
+    g_vfs_dispatch_write_file_text, g_vfs_dispatch_write_file_bytes,
+    g_vfs_dispatch_delete_file
+}
+use os.services.vfs.dbfs_mount_capability.{
+    dbfs_vfs_mount_capability_clear_v1,
+    dbfs_vfs_mount_capability_publish_driver_v1
+}
+use os.services.vfs.vfs_write_ops.{
+    g_vfs_select_file, g_vfs_get_selected_file, g_vfs_clear_selected_file,
+    g_vfs_write_file_text, g_vfs_write_file_bytes,
+    g_vfs_delete_file, g_vfs_readdir, g_vfs_file_exists,
+    g_vfs_abs_path, g_vfs_root_path,
+    vfs_mount_removable, vfs_unmount_removable
+}
+use os.services.vfs.nvme_filesystem_mounts.{vfs_nvme_driver_instance_for_lease_checked}
+use os.drivers.nvme.nvme_storage_model.{NvmeFilesystemLease, NvmeFilesystemConsumer}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.types.{Path, MountOptions, OpenFlags}
+use std.fs_driver.nvfs_posix_driver.{nvfs_posix_pread_bytes_owned}
+use os.kernel.types.fs_types.{FileFlags, DirEntry, FsNodeKind}
+use common.string_core.{str_char_at, char_from_code}
+use std.fs_driver.nvfs_posix_driver.{nvfs_posix_pread_bytes_owned}
+use os.kernel.log.klog_api.{log_raw_println}
+use os.kernel.loader.app_registry.{
+    app_registry_load, app_registry_load_hardcoded_fallback,
+    app_registry_fat32_alias, app_registry_root_alias,
+    app_registry_cached_bytes, app_registry_cache_bytes,
+    app_registry_boot_seed_entries, app_registry_lookup
+}
+use os.kernel.boot.mmio.{mmio_read32, mmio_write32, mmio_read64, mmio_read16, mmio_read8, mmio_write8}
+extern fn serial_println(msg: text)
+extern fn rt_text_to_bytes(s: text) -> [u8]
+use os.services.vfs.c_nvme_block_adapter.{
+    c_fat32_bridge_backed, c_fat32_path_read_buffer_addr, c_fat32_read_path,
+    c_fat32_read_path_size, c_fat32_read_path_array
+}
+
+# Largest pinned font is 25,125,512 bytes; keep pure-Simple reads bounded.
+val FAT32_PATH_READ_BUFFER_MAX: u64 = 33554432
+val C_FAT32_PATH_READ_BUFFER_MAX: u64 = 33554432
+# Keep the hosted NVFS root fast path aligned with vfs_dispatch's whole-file
+# ceiling.  This path runs before mount-table dispatch, so corrupt metadata
+# must not be able to request an unbounded kernel allocation here.
+val HOSTED_NVFS_ROOT_MAX_FILE_BYTES: i64 = 536870912
+
+# ============================================================================
+# Private helpers
+# ============================================================================
+
+fn _vfs_c_fat32_bridge_allowed() -> bool:
+    g_vfs_initialized and not vfs_boot_storage_is_pure_simple() and c_fat32_bridge_backed()
+
+# `g_vfs_abs_path` / `g_vfs_root_path` / `_vfs_text_to_bytes` used to be
+# duplicated verbatim here. Deleted by lane VFSBYPASS — the path helpers are
+# imported from vfs_write_ops (one owner), and `_vfs_text_to_bytes` had no
+# caller in this module at all.
+
+fn _vfs_bytes_to_text(buf: [u8], count: i64) -> text:
+    var result: text = ""
+    var i: i64 = 0
+    while i < count and i < buf.len():
+        # `.chr()` has no native-lane lowering (empty on baremetal);
+        # char_from_code is pure Simple and kernel-proven.
+        val b: i64 = buf[i as i32] as i64
+        result = result + char_from_code(b)
+        i = i + 1
+    result
+
+fn _clone_bytes(buf: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < buf.len():
+        out.push(buf[i])
+        i = i + 1
+    out
+
+# ============================================================================
+# Test helpers
+# ============================================================================
+
+pub fn _clear_vfs_rootfs_for_test():
+    """Reset rootfs-related globals so hosted driver tests start clean."""
+    vfs_state_reset_rootfs()
+    dbfs_vfs_mount_capability_clear_v1()
+
+pub fn vfs_mount_rootfs(driver: DriverInstance) -> Result<(), text>:
+    """Mount an already constructed root driver; production NVMe callers should use vfs_mount_rootfs_from_nvme_lease_checked."""
+    dbfs_vfs_mount_capability_clear_v1()
+    match driver:
+        case DbFs(dbfs):
+            val mount_r = vfs_state_mount("/", driver, MountOptions.default())
+            if mount_r.is_err():
+                return Err("vfs_mount_rootfs: mount failed")
+            dbfs_vfs_mount_capability_publish_driver_v1(
+                dbfs.durability_serialization_ready())
+        case NvfsPosix(d):
+            vfs_state_commit_root_nvfs(d)
+        case _:
+            val mount_r = vfs_state_mount("/", driver, MountOptions.default())
+            if mount_r.is_err():
+                return Err("vfs_mount_rootfs: mount failed")
+    vfs_state_mark_rootfs_ready()
+    Ok(())
+
+pub fn vfs_mount_rootfs_from_nvme_lease_checked(
+    name: text,
+    dev: BlockDevice,
+    lease: NvmeFilesystemLease,
+    consumer: NvmeFilesystemConsumer,
+    active_leases: [NvmeFilesystemLease]
+) -> Result<(), text>:
+    """Build and mount a root filesystem only through the checked NVMe lease contract."""
+    val driver_r = vfs_nvme_driver_instance_for_lease_checked(name, dev, lease, consumer, active_leases)
+    if driver_r.is_err():
+        return Err(driver_r.unwrap_err())
+    vfs_mount_rootfs(driver_r.unwrap())
+
+pub fn _mount_hosted_rootfs_for_test(driver: DriverInstance) -> bool:
+    """Mount a hosted driver at `/` for SimpleOS rootfs helper tests."""
+    _clear_vfs_rootfs_for_test()
+    val r = vfs_mount_rootfs(driver)
+    r.is_ok()
+
+# ============================================================================
+# Hosted NVFS read helpers
+# ============================================================================
+
+fn _g_vfs_root_nvfs_hosted_read_file_bytes(path: text) -> [u8]:
+    if g_root_nvfs_hosted == nil:
+        return []
+    var driver = g_root_nvfs_hosted.unwrap()
+    val relpath = Path(raw: path)
+    val stat_r = driver.stat(relpath)
+    if stat_r.is_err():
+        vfs_state_commit_root_nvfs(driver)
+        return []
+    val size = stat_r.unwrap().size.to_i64()
+    if size <= 0 or size > HOSTED_NVFS_ROOT_MAX_FILE_BYTES:
+        vfs_state_commit_root_nvfs(driver)
+        return []
+    val open_r = driver.open(relpath, OpenFlags.read_only())
+    if open_r.is_err():
+        vfs_state_commit_root_nvfs(driver)
+        return []
+    val handle = open_r.unwrap()
+    val (read_driver, read_r) = nvfs_posix_pread_bytes_owned(driver, handle, 0, size)
+    driver = read_driver
+    driver.close(handle)
+    vfs_state_commit_root_nvfs(driver)
+    if read_r.is_err():
+        return []
+    val buf = read_r.unwrap()
+    # A whole-file consumer must never treat a short/torn read as an
+    # executable or data file.  The byte-returning driver API preserves the
+    # data across Simple's value boundary and avoids a zero-fill plus clone.
+    if buf.len() as i64 != size:
+        return []
+    buf
+
+fn _g_vfs_root_nvfs_hosted_read_file_text(path: text) -> text:
+    val bytes = _g_vfs_root_nvfs_hosted_read_file_bytes(path)
+    if bytes.len() <= 0:
+        return ""
+    _vfs_bytes_to_text(bytes, bytes.len())
+
+fn _g_vfs_root_nvfs_hosted_file_size(path: text) -> i64:
+    if g_root_nvfs_hosted == nil:
+        return -1
+    val driver = g_root_nvfs_hosted.unwrap()
+    val stat_r = driver.stat(Path(raw: path))
+    vfs_state_commit_root_nvfs(driver)
+    if stat_r.is_err():
+        return -1
+    stat_r.unwrap().size.to_i64()
+
+# ============================================================================
+# Exec disk alias helper
+# ============================================================================
+
+fn _vfs_exec_disk_alias(path: text) -> text:
+    val fat32 = app_registry_fat32_alias(path)
+    if fat32 != nil:
+        return fat32.unwrap()
+    path
+
+# ============================================================================
+# C FAT32 bridge helpers
+# ============================================================================
+
+fn _known_app_has_elf_magic(buf_addr: u64) -> bool:
+    if mmio_read8(buf_addr) != 0x7F.to_u8():
+        return false
+    if mmio_read8(buf_addr + 1) != 0x45.to_u8():
+        return false
+    if mmio_read8(buf_addr + 2) != 0x4C.to_u8():
+        return false
+    if mmio_read8(buf_addr + 3) != 0x46.to_u8():
+        return false
+    true
+
+fn _copy_bytes_from_addr(addr: u64, size: u64) -> [u8]:
+    var out: [u8] = []
+    var i: u64 = 0
+    while i < size:
+        out.push(mmio_read8(addr + i))
+        i = i + 1
+    out
+
+fn _cache_c_fat32_exec_bytes(path: text) -> [u8]:
+    if not _vfs_c_fat32_bridge_allowed():
+        return []
+    val signed_size = c_fat32_read_path_size(path)
+    if signed_size <= 4:
+        return []
+    val file_size = signed_size.to_u64()
+    if file_size > C_FAT32_PATH_READ_BUFFER_MAX:
+        return []
+    val read_result = c_fat32_read_path(path)
+    if read_result != 0:
+        return []
+    if not _known_app_has_elf_magic(c_fat32_path_read_buffer_addr()):
+        return []
+    _copy_bytes_from_addr(c_fat32_path_read_buffer_addr(), file_size)
+
+fn _cache_lazy_exec_bytes(path: text, bytes: [u8]) -> [u8]:
+    app_registry_cache_bytes(path, bytes)
+    bytes
+
+fn _cache_exec_bytes_if_valid(cache_key: text, path: text, bytes: [u8]) -> [u8]:
+    if bytes.len() <= 4:
+        return []
+    _cache_lazy_exec_bytes(cache_key, bytes)
+
+pub fn g_vfs_read_fat32_path_bytes(path: text) -> [u8]:
+    """Read arbitrary FAT32 bytes through the C-backed QEMU boot bridge.
+
+    AMBIENT CONTAINER GATE — see `g_vfs_write_file_text` in vfs_write_ops.spl.
+    """
+    if not vfs_ambient_allows("read", g_vfs_root_path(path)):
+        return []
+    if vfs_boot_storage_is_pure_simple():
+        return vfs_boot_read_pure_nvme_fat32_path_bytes(path)
+    if not _vfs_c_fat32_bridge_allowed():
+        return []
+    if path == "":
+        return []
+    val signed_size = c_fat32_read_path_size(path)
+    if signed_size <= 0:
+        return []
+    val file_size = signed_size.to_u64()
+    if file_size > C_FAT32_PATH_READ_BUFFER_MAX:
+        log_raw_println("[vfs-root] c_fat32_path_read_oversize path={path} bytes={file_size}")
+        return []
+    val out = c_fat32_read_path_array(path)
+    if out.len() <= 0 or out.len().to_u64() != file_size:
+        log_raw_println("[vfs-root] c_fat32_path_read_failed path={path} bytes={out.len()} expected={file_size}")
+        return []
+    log_raw_println("[vfs-root] c_fat32_path_read_ok path={path} bytes={out.len()}")
+    out
+
+# ============================================================================
+# FAT32 root driver helpers
+# ============================================================================
+
+fn g_vfs_root_read_file_text(driver: Fat32Core, path: text) -> text:
+    val flags = FileFlags(read: true, write: false, create: false, append: false, truncate: false, directory: false)
+    val open_r = driver.open(path, flags)
+    if open_r.is_err():
+        return ""
+    val handle = open_r.unwrap()
+    val read_r = driver.read(handle, 65536)
+    driver.close(handle)
+    if read_r.is_err():
+        return ""
+    val data = read_r.unwrap()
+    var result: text = ""
+    var i: i32 = 0
+    while i < data.len():
+        val b: i64 = data[i] as i64
+        result = result + char_from_code(b)
+        i = i + 1
+    result
+
+fn _g_vfs_root_read_file_bytes_once(driver: Fat32Core, path: text) -> [u8]:
+    val flags = FileFlags(read: true, write: false, create: false, append: false, truncate: false, directory: false)
+    val stat_r = driver.stat(path)
+    if stat_r.is_err():
+        log_raw_println("[vfs-root] stat_failed path={path}")
+    else:
+        log_raw_println("[vfs-root] stat_ok path={path} size={stat_r.unwrap().size}")
+    val open_r = driver.open(path, flags)
+    if open_r.is_err():
+        log_raw_println("[vfs-root] open_failed path={path}")
+        return []
+    val handle = open_r.unwrap()
+    val read_r = driver.read(handle, FAT32_PATH_READ_BUFFER_MAX)
+    driver.close(handle)
+    if read_r.is_err():
+        log_raw_println("[vfs-root] read_failed path={path}")
+        return []
+    val data = read_r.unwrap()
+    log_raw_println("[vfs-root] read_ok path={path} bytes={data.len()}")
+    data
+
+fn g_vfs_root_read_file_bytes(driver: Fat32Core, path: text) -> [u8]:
+    val cached = _g_vfs_root_read_file_bytes_once(driver, path)
+    if cached.len() > 0:
+        return cached
+
+    # Retry with a fresh mount on the same block adapter so filesystem-backed
+    # app exec can still use real disk bytes when the persisted driver fails.
+    var retry_driver = Fat32Core.new(g_c_adapter)
+    val retry_mount = retry_driver.mount("", "")
+    if retry_mount.is_err():
+        log_raw_println("[vfs-root] retry_mount_failed path={path} err={retry_mount.unwrap_err()}")
+        return []
+    log_raw_println("[vfs-root] retry_mount_ok path={path}")
+    val retried = _g_vfs_root_read_file_bytes_once(retry_driver, path)
+    if retried.len() > 0:
+        return retried
+
+    []
+
+fn g_vfs_root_file_size(driver: Fat32Core, path: text) -> i64:
+    val stat_r = driver.stat(path)
+    if stat_r.is_err():
+        return -1
+    stat_r.unwrap().size.to_i64()
+
+# ============================================================================
+# Exec read path
+# ============================================================================
+
+fn _vfs_read_mounted_exec_candidate(path: text) -> [u8]:
+    if path == "":
+        return []
+    g_vfs_read_file_bytes(path)
+
+fn _vfs_read_direct_exec_candidate(cache_key: text, path: text) -> [u8]:
+    val cached = app_registry_cached_bytes(cache_key)
+    if cached.len() > 0:
+        return cached
+    val bytes = g_vfs_read_fat32_path_bytes(path)
+    if bytes.len() <= 0:
+        return []
+    _cache_exec_bytes_if_valid(cache_key, path, bytes)
+
+pub fn g_vfs_read_executable_bytes(name: text) -> [u8]:
+    """Read seeded executable bytes, preferring the registry cache then FAT32 path bridge.
+
+    AMBIENT CONTAINER GATE, applied BEFORE the registry cache: a cache hit is
+    still a read of a path the caller may not name, and serving executable
+    bytes across a namespace boundary is the escape this lane exists to close.
+    """
+    if not vfs_ambient_allows("read", g_vfs_root_path(name)):
+        return []
+    # 1. Check registry cache
+    val cached = app_registry_cached_bytes(name)
+    if cached.len() > 0:
+        return cached
+    val root_name = g_vfs_root_path(name)
+    if root_name != name:
+        val root_cached = app_registry_cached_bytes(root_name)
+        if root_cached.len() > 0:
+            return root_cached
+    # 1b. Pure-Simple scalar/direct FAT32 reader, BEFORE the g_vfs_initialized
+    # gate below -- exactly mirroring g_vfs_read_file_bytes (which is what makes
+    # /SYS/FONTS/<short-name> readable on this same boot). Without this the
+    # executable path was the ONLY disk consumer still gated on the hosted
+    # Fat32Core mount, which x86_64 skips for the C8
+    # "blockdevice-dispatch-codegen-bug"; every process spawn then failed with a
+    # clean negative even though the disk carried /SYS/APPS/<leaf>.SMF and the
+    # direct reader resolves those paths explicitly (see
+    # vfs_boot_read_pure_nvme_fat32_path_bytes' /SYS/APPS/ branch). The direct
+    # reader never touches g_root_fat32 / the BlockDevice trait object and
+    # internally no-ops (returns []) when it is not ready, so this stays a
+    # harmless probe on virtio-blk and disk-less boots. No _clone_bytes: the
+    # reader returns a freshly-built, unaliased array.
+    val direct_exec_bytes = vfs_boot_read_pure_nvme_fat32_path_bytes(name)
+    if direct_exec_bytes.len() > 0:
+        return direct_exec_bytes
+    if root_name != name:
+        val direct_root_exec_bytes = vfs_boot_read_pure_nvme_fat32_path_bytes(root_name)
+        if direct_root_exec_bytes.len() > 0:
+            return direct_root_exec_bytes
+    # 1c. Same reader via the registry's 8.3 aliases, so a canonical logical
+    # name ("/sys/apps/browser_demo") resolves without the caller having to
+    # retry each alias itself.
+    val direct_fat32_alias = app_registry_fat32_alias(name)
+    if direct_fat32_alias != nil:
+        val direct_alias_bytes = vfs_boot_read_pure_nvme_fat32_path_bytes(direct_fat32_alias.unwrap())
+        if direct_alias_bytes.len() > 0:
+            return direct_alias_bytes
+    val direct_root_alias = app_registry_root_alias(name)
+    if direct_root_alias != nil:
+        val direct_root_alias_bytes = vfs_boot_read_pure_nvme_fat32_path_bytes(direct_root_alias.unwrap())
+        if direct_root_alias_bytes.len() > 0:
+            return direct_root_alias_bytes
+    # No root filesystem mounted (disk-less WM harness): every disk-backed
+    # candidate below dispatches through g_root_fat32.unwrap().stat(), and
+    # native-build miscompiles the `Option<SharedFat32Driver> != nil` guard so a
+    # genuinely-nil root reports non-nil, yielding a null driver whose .stat()
+    # faults cr2=0x0 (looped forever by RIP+2 recovery). Gate on the reliable
+    # g_vfs_initialized bool: the registry cache above is the only usable source,
+    # so return empty and let spawn surface a clean ENOENT/negative.
+    if not g_vfs_initialized:
+        return []
+    # 2. Try VFS mounted read
+    val mounted_bytes = _vfs_read_mounted_exec_candidate(name)
+    if mounted_bytes.len() > 0:
+        return mounted_bytes
+    if root_name != name:
+        val mounted_root_bytes = _vfs_read_mounted_exec_candidate(root_name)
+        if mounted_root_bytes.len() > 0:
+            return mounted_root_bytes
+    # 3. Try FAT32 alias from registry
+    val fat32_alias = app_registry_fat32_alias(name)
+    if fat32_alias != nil:
+        val alias_name = fat32_alias.unwrap()
+        val mounted_alias_bytes = _vfs_read_mounted_exec_candidate(alias_name)
+        if mounted_alias_bytes.len() > 0:
+            return mounted_alias_bytes
+    if root_name != name:
+        val root_fat32_alias = app_registry_fat32_alias(root_name)
+        if root_fat32_alias != nil:
+            val root_alias = root_fat32_alias.unwrap()
+            val mounted_root_alias_bytes = _vfs_read_mounted_exec_candidate(root_alias)
+            if mounted_root_alias_bytes.len() > 0:
+                return mounted_root_alias_bytes
+    # 4. Try root alias from registry
+    val root_disk_opt = app_registry_root_alias(name)
+    if root_disk_opt != nil:
+        val root_disk_alias = root_disk_opt.unwrap()
+        val mounted_root_disk_bytes = _vfs_read_mounted_exec_candidate(root_disk_alias)
+        if mounted_root_disk_bytes.len() > 0:
+            return mounted_root_disk_bytes
+    if root_name != name:
+        val root_disk_root_opt = app_registry_root_alias(root_name)
+        if root_disk_root_opt != nil:
+            val root_disk_alias_root = root_disk_root_opt.unwrap()
+            val mounted_root_disk_root_bytes = _vfs_read_mounted_exec_candidate(root_disk_alias_root)
+            if mounted_root_disk_root_bytes.len() > 0:
+                return mounted_root_disk_root_bytes
+    # 5. Try direct FAT32 path read (arbitrary exe support)
+    val direct_path_bytes = _vfs_read_direct_exec_candidate(name, name)
+    if direct_path_bytes.len() > 0:
+        return direct_path_bytes
+    if root_name != name:
+        val root_path_bytes = _vfs_read_direct_exec_candidate(root_name, root_name)
+        if root_path_bytes.len() > 0:
+            return root_path_bytes
+    if root_disk_opt != nil:
+        val root_disk_direct = root_disk_opt.unwrap()
+        if root_disk_direct != name:
+            val root_disk_bytes = _vfs_read_direct_exec_candidate(root_disk_direct, root_disk_direct)
+            if root_disk_bytes.len() > 0:
+                return root_disk_bytes
+    if fat32_alias != nil:
+        val alias_direct = fat32_alias.unwrap()
+        if alias_direct != name:
+            val alias_bytes = _vfs_read_direct_exec_candidate(alias_direct, alias_direct)
+            if alias_bytes.len() > 0:
+                return alias_bytes
+    # 6. Nothing found
+    []
+
+# ============================================================================
+# Public read API
+# ============================================================================
+
+pub fn g_vfs_read_file_text(name: text) -> text:
+    """Read an entire file as text via the mount table.
+
+    Accepts bare FAT32 names ("HELLO.TXT") or absolute paths ("/HELLO.TXT").
+    Returns empty string on any error (mirrors rt_fat32_read_file_text semantics).
+    Prefer this over rt_fat32_read_file_text for all new callers.
+
+    AMBIENT CONTAINER GATE — see `g_vfs_write_file_text` in vfs_write_ops.spl.
+    """
+    if not vfs_ambient_allows("read", g_vfs_root_path(name)):
+        return ""
+    if g_root_fat32 != nil:
+        return g_vfs_root_read_file_text(g_root_fat32.unwrap(), g_vfs_root_path(name))
+    if g_root_nvfs_hosted != nil:
+        return _g_vfs_root_nvfs_hosted_read_file_text(g_vfs_root_path(name))
+    # Hosted RV64 still relies on the transitional C FAT32 path bridge for
+    # metadata files like /SYS/APPS/SIMPLECLI.CAT and /SYS/TOOLSET.SDN.
+    val bridged_bytes = g_vfs_read_file_bytes(name)
+    if bridged_bytes.len() > 0:
+        return _vfs_bytes_to_text(bridged_bytes, bridged_bytes.len())
+    val abs = g_vfs_abs_path(name)
+    val entry_opt = g_mount_table.unwrap().lookup(abs)
+    if not entry_opt.?:
+        return ""
+    val entry = entry_opt.unwrap()
+    val mp_len = entry.mount_point.len()
+    var rel_raw: text = ""
+    var ci: i64 = mp_len
+    while ci < abs.raw.len():
+        rel_raw = rel_raw + str_char_at(abs.raw, ci)
+        ci = ci + 1
+    if rel_raw == "":
+        rel_raw = abs.raw
+    val relpath = Path(raw: rel_raw)
+    val driver_r = g_mount_table.unwrap().resolve_driver(abs.raw)
+    if driver_r.is_err():
+        return ""
+    g_vfs_dispatch_read_file_text(driver_r.unwrap(), relpath)
+
+pub fn g_vfs_read_file_bytes(name: text) -> [u8]:
+    """Read an entire file as bytes via the mount table.
+
+    Accepts bare FAT32 names ("HELLO.TXT") or absolute paths ("/HELLO.TXT").
+    Returns an empty byte array on any error.
+
+    AMBIENT CONTAINER GATE, applied before the registry cache — same reasoning
+    as `g_vfs_read_executable_bytes`.
+    """
+    if not vfs_ambient_allows("read", g_vfs_root_path(name)):
+        return []
+    val seeded_exec = app_registry_cached_bytes(name)
+    if seeded_exec.len() > 0:
+        return _clone_bytes(seeded_exec)
+    # Try the pure-Simple scalar/direct FAT32 reader FIRST, before the
+    # g_vfs_initialized gate below. vfs_boot_read_pure_nvme_fat32_path_bytes
+    # never touches g_root_fat32 / the BlockDevice trait object -- it walks
+    # FAT32 directories and cluster chains via raw mmio reads into a DMA
+    # scratch buffer (see vfs_boot_init.spl) -- so it is safe to call even
+    # when the hosted Fat32Core mount was skipped for the C8
+    # "blockdevice-dispatch-codegen-bug" and g_vfs_initialized never became
+    # true. It internally no-ops (returns []) when the direct reader itself
+    # isn't ready, so this is a harmless probe on every other boot path
+    # (virtio-blk, disk-less harness, etc). This is what unblocks reading
+    # /SYS/FONTS/<short-name> for the pinned taskbar-clock font when the
+    # hosted mount is degraded but the disk and direct reader are healthy.
+    # NO _clone_bytes on these: the direct reader returns a freshly-built,
+    # unaliased array, and on the SimpleOS bump heap (no free) cloning a
+    # 1.7MB font blob would permanently burn another ~2-3.5MB per read.
+    val direct_scalar_bytes = vfs_boot_read_pure_nvme_fat32_path_bytes(name)
+    if direct_scalar_bytes.len() > 0:
+        return direct_scalar_bytes
+    val root_name_direct = g_vfs_root_path(name)
+    if root_name_direct != name:
+        val direct_scalar_root_bytes = vfs_boot_read_pure_nvme_fat32_path_bytes(root_name_direct)
+        if direct_scalar_root_bytes.len() > 0:
+            return direct_scalar_root_bytes
+    # No root filesystem mounted (e.g. the disk-less WM harness where the NVMe
+    # exec probe failed): the trait-device FAT32 read machinery below dispatches
+    # through g_root_fat32.unwrap().stat(), and native-build miscompiles the
+    # `Option<SharedFat32Driver> != nil` guard on the line below — a genuinely-nil
+    # g_root_fat32 reports non-nil, so .unwrap() yields a null driver and .stat()
+    # faults cr2=0x0, which the x86 RIP+2 fault recovery turns into an infinite
+    # loop. Gate on the reliable g_vfs_initialized bool instead: when no fs is
+    # mounted the registry cache above is the only honest source, so return empty.
+    if not g_vfs_initialized:
+        return []
+    if g_root_fat32 != nil:
+        val root_bytes = g_vfs_root_read_file_bytes(g_root_fat32.unwrap(), g_vfs_root_path(name))
+        if root_bytes.len() > 0:
+            return _clone_bytes(root_bytes)
+        val root_alias_name = _vfs_exec_disk_alias(name)
+        if root_alias_name != name:
+            val root_alias_bytes = g_vfs_root_read_file_bytes(g_root_fat32.unwrap(), g_vfs_root_path(root_alias_name))
+            if root_alias_bytes.len() > 0:
+                return _clone_bytes(root_alias_bytes)
+        val root_name_first = g_vfs_root_path(name)
+        val root_alias_first = _vfs_exec_disk_alias(root_name_first)
+        if root_alias_first != root_name_first:
+            val root_alias_path_bytes = g_vfs_root_read_file_bytes(g_root_fat32.unwrap(), root_alias_first)
+            if root_alias_path_bytes.len() > 0:
+                return _clone_bytes(root_alias_path_bytes)
+    if g_root_nvfs_hosted != nil:
+        return _g_vfs_root_nvfs_hosted_read_file_bytes(g_vfs_root_path(name))
+    val abs_first = g_vfs_abs_path(name)
+    val entry_first_opt = g_mount_table.unwrap().lookup(abs_first)
+    if entry_first_opt.?:
+        val entry_first = entry_first_opt.unwrap()
+        val mp_len_first = entry_first.mount_point.len()
+        var rel_raw_first: text = ""
+        var ci_first: i64 = mp_len_first
+        while ci_first < abs_first.raw.len():
+            rel_raw_first = rel_raw_first + str_char_at(abs_first.raw, ci_first)
+            ci_first = ci_first + 1
+        if rel_raw_first == "":
+            rel_raw_first = abs_first.raw
+        val driver_first_r = g_mount_table.unwrap().resolve_driver(abs_first.raw)
+        if driver_first_r.is_err():
+            return []
+        val mounted_bytes = g_vfs_dispatch_read_file_bytes(driver_first_r.unwrap(), Path(raw: rel_raw_first))
+        if mounted_bytes.len() > 0:
+            # Dispatch returns a fresh result buffer for every concrete driver:
+            # FAT32/NVFS/NVFS-POSIX/RAMFS allocate their read destination here,
+            # while DBFS returns a newly materialized read result. Transfer that
+            # value directly instead of cloning the whole file a second time.
+            # Cached registry bytes above still require `_clone_bytes` because
+            # those arrays remain owned by the persistent registry entry.
+            return mounted_bytes
+    # Compatibility fallback for existing boot media that still expose the
+    # transitional C FAT32 bridge.
+    val direct_path_bytes = g_vfs_read_fat32_path_bytes(name)
+    if direct_path_bytes.len() > 0:
+        return direct_path_bytes
+    val root_name = g_vfs_root_path(name)
+    val root_path_bytes = g_vfs_read_fat32_path_bytes(root_name)
+    if root_path_bytes.len() > 0:
+        return root_path_bytes
+    val alias_name = _vfs_exec_disk_alias(name)
+    if alias_name != name:
+        val alias_bytes = g_vfs_read_fat32_path_bytes(alias_name)
+        if alias_bytes.len() > 0:
+            return alias_bytes
+    val root_alias = _vfs_exec_disk_alias(root_name)
+    if root_alias != root_name:
+        val root_alias_bytes = g_vfs_read_fat32_path_bytes(root_alias)
+        if root_alias_bytes.len() > 0:
+            return root_alias_bytes
+    val abs = g_vfs_abs_path(name)
+    val entry_opt = g_mount_table.unwrap().lookup(abs)
+    if not entry_opt.?:
+        return []
+    val entry = entry_opt.unwrap()
+    val mp_len = entry.mount_point.len()
+    var rel_raw: text = ""
+    var ci: i64 = mp_len
+    while ci < abs.raw.len():
+        rel_raw = rel_raw + str_char_at(abs.raw, ci)
+        ci = ci + 1
+    if rel_raw == "":
+        rel_raw = abs.raw
+    val relpath = Path(raw: rel_raw)
+    val driver_r = g_mount_table.unwrap().resolve_driver(abs.raw)
+    if driver_r.is_err():
+        return []
+    g_vfs_dispatch_read_file_bytes(driver_r.unwrap(), relpath)
+
+pub fn g_vfs_file_size(name: text) -> Option<VfsFileSize>:
+    """Return file size in bytes via the mount table, or nil on error.
+
+    Accepts bare FAT32 names or absolute paths.
+    Prefer this over rt_fat32_file_size for all new callers.
+
+    AMBIENT CONTAINER GATE — size is existence plus a side channel.
+    """
+    if not vfs_ambient_allows("stat", g_vfs_root_path(name)):
+        return nil
+    if g_root_fat32 != nil:
+        val root_size_first = g_vfs_root_file_size(g_root_fat32.unwrap(), g_vfs_root_path(name))
+        if root_size_first >= 0:
+            return Some(VfsFileSize(bytes: root_size_first))
+        val root_alias_name = _vfs_exec_disk_alias(name)
+        if root_alias_name != name:
+            val root_alias_size = g_vfs_root_file_size(g_root_fat32.unwrap(), g_vfs_root_path(root_alias_name))
+            if root_alias_size >= 0:
+                return Some(VfsFileSize(bytes: root_alias_size))
+        val root_name_first = g_vfs_root_path(name)
+        val root_alias_first = _vfs_exec_disk_alias(root_name_first)
+        if root_alias_first != root_name_first:
+            val root_alias_path_size = g_vfs_root_file_size(g_root_fat32.unwrap(), root_alias_first)
+            if root_alias_path_size >= 0:
+                return Some(VfsFileSize(bytes: root_alias_path_size))
+    if g_root_nvfs_hosted != nil:
+        val hosted_size = _g_vfs_root_nvfs_hosted_file_size(g_vfs_root_path(name))
+        if hosted_size >= 0:
+            return Some(VfsFileSize(bytes: hosted_size))
+        return nil
+    val abs_first = g_vfs_abs_path(name)
+    val entry_first_opt = g_mount_table.unwrap().lookup(abs_first)
+    if entry_first_opt.?:
+        val entry_first = entry_first_opt.unwrap()
+        val mp_len_first = entry_first.mount_point.len()
+        var rel_raw_first: text = ""
+        var ci_first: i64 = mp_len_first
+        while ci_first < abs_first.raw.len():
+            rel_raw_first = rel_raw_first + str_char_at(abs_first.raw, ci_first)
+            ci_first = ci_first + 1
+        if rel_raw_first == "":
+            rel_raw_first = abs_first.raw
+        val driver_first_r = g_mount_table.unwrap().resolve_driver(abs_first.raw)
+        if driver_first_r.is_err():
+            return nil
+        val mounted_size = g_vfs_dispatch_file_size(driver_first_r.unwrap(), Path(raw: rel_raw_first))
+        if mounted_size >= 0:
+            return Some(VfsFileSize(bytes: mounted_size))
+    # Compatibility fallback for transitional C FAT32 bridge readers.
+    val root_name = g_vfs_root_path(name)
+    if _vfs_c_fat32_bridge_allowed():
+        val direct_size = c_fat32_read_path_size(name)
+        if direct_size > 0:
+            return Some(VfsFileSize(bytes: direct_size))
+        val root_size = c_fat32_read_path_size(root_name)
+        if root_size > 0:
+            return Some(VfsFileSize(bytes: root_size))
+        val alias_name = _vfs_exec_disk_alias(name)
+        if alias_name != name:
+            val alias_size = c_fat32_read_path_size(alias_name)
+            if alias_size > 0:
+                return Some(VfsFileSize(bytes: alias_size))
+        val root_alias = _vfs_exec_disk_alias(root_name)
+        if root_alias != root_name:
+            val root_alias_size = c_fat32_read_path_size(root_alias)
+            if root_alias_size > 0:
+                return Some(VfsFileSize(bytes: root_alias_size))
+    val abs = g_vfs_abs_path(name)
+    val entry_opt = g_mount_table.unwrap().lookup(abs)
+    if not entry_opt.?:
+        return nil
+    val entry = entry_opt.unwrap()
+    val mp_len = entry.mount_point.len()
+    var rel_raw: text = ""
+    var ci: i64 = mp_len
+    while ci < abs.raw.len():
+        rel_raw = rel_raw + str_char_at(abs.raw, ci)
+        ci = ci + 1
+    if rel_raw == "":
+        rel_raw = abs.raw
+    val relpath = Path(raw: rel_raw)
+    val driver_r = g_mount_table.unwrap().resolve_driver(abs.raw)
+    if driver_r.is_err():
+        return nil
+    val final_size = g_vfs_dispatch_file_size(driver_r.unwrap(), relpath)
+    if final_size >= 0:
+        return Some(VfsFileSize(bytes: final_size))
+    nil

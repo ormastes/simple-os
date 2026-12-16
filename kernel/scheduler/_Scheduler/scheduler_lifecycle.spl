@@ -1,0 +1,667 @@
+#![allow(REQC004)]
+# Scheduler task lifecycle & dispatch — task creation/exit, block/unblock,
+# yield, schedule, timer tick, topology, and green-carrier scheduling methods.
+use os.kernel.scheduler.scheduler.*
+use os.kernel.scheduler.process_execution_observation.{
+    scheduler_execution_observe_exit_v1,
+    scheduler_execution_observe_reap_v1
+}
+# Preemptive Scheduler — Computation Dimension
+#
+# Priority-based preemptive scheduler with round-robin within same priority.
+# Fixed-size task table (MAX_TASKS slots). Timer interrupt drives preemption.
+#
+# Hub file: imports types from scheduler_types.spl; algorithm bodies live in
+# scheduler_task_mgmt.spl, scheduler_algorithm.spl, and scheduler_exec.spl.
+#
+# Consumes: SchedulerInputPort (interrupts, memory)
+# Produces: SchedulerOutputPort (task lifecycle, blocking)
+
+use os.kernel.types.task_types.{
+    TaskId, TaskState, TaskPriority, TaskContext, BlockReason,
+    UserProcessImage, AddressSpace,
+    SchedulerPolicy, TaskScheduleConfig, TaskIsolationProfile,
+    SchedulerTopology, SchedulerDomain,
+    scheduler_flat_topology,
+    scheduler_detect_platform_topology, default_task_schedule, default_task_isolation,
+    user_process_image_entry, user_process_image_stack_top,
+    user_process_image_stack_size, user_process_image_segments,
+    user_process_image_file_bytes, user_process_image_initial_sp,
+    user_process_image_initial_stack_bytes
+}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.loader.executable_source.{resolve_executable_bytes}
+use os.kernel.loader.process_image.{build_user_process_image}
+use os.kernel.fd_io.{posix_close_task_fds_with_backends}
+use os.kernel.ipc.notif_global.{notification_clear_waiter_global}
+use os.kernel.replay.hooks.{replay_hook_schedule}
+use os.kernel.replay.divergence.{DivergenceKind, report_divergence}
+
+# Forward declaration: implemented by IpcManager wiring in kernel main.
+use os.kernel.scheduler.capability_bridge.{cap_init_task_record}
+extern fn serial_println(msg: text)
+use os.kernel.log.klog_api.{log_raw_println}
+
+# Types from scheduler_types.spl
+use os.kernel.scheduler.scheduler_types.{
+    TaskControlBlock, WaitCollectResult,
+    SchedulerPreemptionReason, SchedulerPreemptionDecision,
+    SchedulerTraceKind, SchedulerTraceEvent, PiMutex,
+    ReadyQueue, CpuRunQueue,
+    MAX_TASKS, PRIORITY_LEVELS, TIME_SLICE_TICKS, SCHED_TICK_NS,
+    DEADLINE_BANDWIDTH_SCALE, DEADLINE_CPU_BANDWIDTH_CAP,
+    DEFAULT_SCHED_CPUS, SCHED_TRACE_CAPACITY, SCHED_RT_BASE_PRIORITY_UNSET,
+    sched_exec_arch,
+    task_control_pid, task_control_parent_pid, task_control_memory_pages,
+    task_control_name, task_control_state_code, task_control_priority_code,
+    task_control_ticks_remaining,
+    wait_collect_result_pid, wait_collect_result_status, wait_collect_result_error,
+    _priority_to_index, _affinity_allows_cpu, _deadline_util,
+    _account_task_tick, _account_fair_tick,
+    Scheduler, SchedulerBootstrapUserTaskResult
+}
+
+# Task management free functions
+use os.kernel.scheduler.scheduler_task_mgmt.{
+    sched_create_task_impl,
+    sched_prepare_exit_task_by_id_impl,
+    sched_finalize_exit_task_by_id_with_code_impl,
+    sched_block_task_impl, sched_unblock_task_impl,
+    sched_wake_expired_sleepers_impl,
+    sched_set_task_name_impl,
+    sched_restrict_isolation_impl,
+    sched_wait_for_collect_impl,
+    sched_release_task_address_space,
+    _find_slot_in, _find_empty_slot_in
+}
+
+# Algorithm free functions
+use os.kernel.scheduler.scheduler_algorithm.{
+    sched_class_rank, sched_wakeup_preemption_decision,
+    sched_replenish_rt, sched_rt_budget_available,
+    sched_replenish_deadline_slot, sched_deadline_cpu_util,
+    sched_normalize_cpu, sched_select_wake_cpu, sched_least_loaded_allowed_cpu,
+    sched_load_spread, sched_select_cpu_for_config,
+    sched_scan_migration_queue, sched_pick_migration_candidate,
+    sched_select_deadline_cpu,
+    sched_pick_rt_best, sched_pick_deadline_best, sched_pick_fair_best
+}
+
+# Exec / user-task creation free functions
+use os.kernel.scheduler.scheduler_exec.{
+    sched_new_with_topology_impl,
+    sched_create_user_task_pid_impl,
+    sched_create_user_task_from_bytes_pid_impl,
+    sched_create_bootstrap_user_task_pid_impl,
+    sched_adopt_mapped_user_task_and_run_impl,
+    sched_prepare_reap_adopted_user_task_v1,
+    sched_reap_adopted_task_slot_v1,
+    sched_clone_task_impl,
+    sched_exec_image_impl
+}
+use os.kernel.scheduler.green_carrier.{
+    GreenCarrierSchedulerIntent, GreenCarrierExecutionResult, GreenCarrierParallelismState,
+    GreenCarrierRunQueueState, GreenCarrierRebalanceResult, GreenCarrierRebalancePassResult,
+    GreenCarrierRunStepResult, GreenCarrierRunPassResult, GreenCarrierRunLoopResult,
+    GreenCarrierYieldResult, GreenCarrierTimerTickResult, GreenCarrierTimerSweepResult,
+    GreenCarrierPreemptionSweepResult, GreenCarrierTimerInterruptResult,
+    GreenCarrierWakeRunResult,
+    green_carrier_apply_scheduler_intent,
+    green_carrier_extend_execution_state,
+    green_carrier_current_task_on_cpu,
+    green_carrier_context_switches_on_cpu,
+    green_carrier_ticks_remaining_on_cpu,
+    green_carrier_decrement_ticks_on_cpu,
+    green_carrier_clear_current_on_cpu,
+    green_carrier_set_parallelism,
+    green_carrier_parallelism_for_topology,
+    green_carrier_reject_scheduler_intent,
+    green_carrier_apply_rebalance_decision,
+    green_carrier_apply_enqueue,
+    green_carrier_channel_wake_task,
+    green_carrier_queue_depth,
+    green_carrier_rebalance_one,
+    green_carrier_dispatch_next_with_limit,
+    green_carrier_yield_running_task,
+    green_carrier_scheduler_intent
+}
+use os.kernel.scheduler.green_task.{GreenTaskRecord}
+use os.kernel.scheduler.green_worker.{GreenWorkerRebalanceDecision, green_worker_rebalance_decision}
+
+val SCHEDULER_TIMER_VECTOR: u32 = 32u32
+
+
+# Module-level task-id counter shared across all task-creation paths.
+impl Scheduler:
+    static fn new() -> Scheduler:
+        Scheduler.new_with_cpu_count(DEFAULT_SCHED_CPUS)
+
+    static fn new_with_cpu_count(cpu_count: u32) -> Scheduler:
+        val detected_topology = scheduler_detect_platform_topology(cpu_count)
+        Scheduler.new_with_topology(detected_topology)
+
+    static fn new_bootstrap() -> Scheduler:
+        Scheduler.new_with_topology(scheduler_flat_topology(1u32))
+
+    static fn ensure_bootstrap_v1(sched: Scheduler) -> Scheduler:
+        var unready = false
+        unsafe:
+            if sched == nil or sched.tasks == nil:
+                unready = true
+        if unready or sched.tasks.len() == 0:
+            return Scheduler.new_bootstrap()
+        sched
+
+    static fn new_with_topology(detected_topology: SchedulerTopology) -> Scheduler:
+        sched_new_with_topology_impl(detected_topology)
+
+    # -- Task Lifecycle -------------------------------------------------------
+
+    me create_task(entry: u64, priority: TaskPriority, caps: CapabilitySet) -> TaskId:
+        val (id, new_tasks) = sched_create_task_impl(self.tasks, self.current, entry, priority, caps)
+        self.tasks = new_tasks
+        if id.id != 0:
+            self._enqueue_ready(id)
+        id
+
+    me create_user_task_pid(image: UserProcessImage, priority: TaskPriority, caps: CapabilitySet) -> u64:
+        val (pid, new_tasks, slot) = sched_create_user_task_pid_impl(self.tasks, self.current, image, priority, caps)
+        self.tasks = new_tasks
+        if pid != 0 and slot >= 0:
+            self._enqueue_ready_at_slot(TaskId(id: pid), slot)
+        pid
+
+    me create_user_task_from_bytes_pid(path: text, bytes: [u8], arch: Architecture, priority: TaskPriority, caps: CapabilitySet) -> u64:
+        val (pid, new_tasks, slot) = sched_create_user_task_from_bytes_pid_impl(self.tasks, self.current, path, bytes, arch, priority, caps)
+        self.tasks = new_tasks
+        if pid != 0 and slot >= 0:
+            self._enqueue_ready_at_slot(TaskId(id: pid), slot)
+        pid
+
+    me create_user_task(image: UserProcessImage, priority: TaskPriority, caps: CapabilitySet) -> TaskId:
+        TaskId(id: self.create_user_task_pid(image, priority, caps))
+
+    me create_bootstrap_user_task_pid(image: UserProcessImage, priority: TaskPriority, caps: CapabilitySet) -> u64:
+        val (pid, new_tasks) = sched_create_bootstrap_user_task_pid_impl(self.tasks, image, priority, caps)
+        self.tasks = new_tasks
+        if pid != 0:
+            self._enqueue_ready_at_slot(TaskId(id: pid), 0)
+        pid
+
+    @allow(primitive_api) # raw ELF entry/stack addresses for pre-mapped FS-exec ring-3 adoption
+    me adopt_mapped_user_task_and_run_v1(
+        name: text,
+        entry: u64,
+        user_stack_top: u64,
+        space: AddressSpace,
+        user_ctx: TaskContext,
+        caps: CapabilitySet
+    ) -> TaskId:
+        var tasks_nil = false
+        unsafe:
+            tasks_nil = (self.tasks == nil)
+        if tasks_nil or self.tasks.len() < MAX_TASKS:
+            return TaskId(id: 0u64)
+        val (pid, new_tasks, slot) = sched_adopt_mapped_user_task_and_run_impl(
+            self.tasks, self.current, name, entry, user_stack_top, space, user_ctx, caps)
+        if pid == 0u64 or slot < 0:
+            return TaskId(id: 0u64)
+        val id = TaskId(id: pid)
+        self.tasks = new_tasks
+        self.current = id
+        self.current_slot = slot
+        var cpus_ready = false
+        unsafe:
+            if self.current_by_cpu != nil and self.current_by_cpu.len() > 0:
+                cpus_ready = true
+        if cpus_ready:
+            self.current_by_cpu[0] = id
+        id
+
+    @allow(primitive_api) # matches exit_task_by_id i32 status code contract
+    me finish_adopted_user_task_v1(id: TaskId, prev_current: TaskId, exit_code: i32):
+        self.current = prev_current
+        val prev_slot = self._find_slot(prev_current)
+        self.current_slot = if prev_slot >= 0: prev_slot else: 0
+        var cpus_ready = false
+        unsafe:
+            if self.current_by_cpu != nil and self.current_by_cpu.len() > 0:
+                cpus_ready = true
+        if cpus_ready:
+            self.current_by_cpu[0] = prev_current
+        if id.id != 0u64:
+            self.exit_task_by_id(id, exit_code)
+            # Detach caller-owned space.phys_root before reaping so wait_for_collect
+            # frees the TCB slot without double-freeing space in destroy_user_address_space.
+            self.tasks = sched_prepare_reap_adopted_user_task_v1(self.tasks, id)
+            val collected = self.wait_for_collect(prev_current, id, false)
+            if collected.error != 0:
+                self.tasks = sched_reap_adopted_task_slot_v1(self.tasks, id)
+                _ = scheduler_execution_observe_reap_v1(id.id)
+
+    me _enqueue_ready_at_slot(id: TaskId, slot: i32):
+        if slot < 0:
+            return
+        val tcb = self.tasks[slot]
+        if tcb == nil:
+            return
+        val task = tcb
+        val queue_idx = _priority_to_index(task.priority)
+        self.ready_queues[queue_idx].enqueue(id)
+        val cpu = self._normalize_cpu(task.assigned_cpu)
+        var rq = self.cpu_runqueues[cpu as i64]
+        rq.enqueue(id, task.schedule)
+        self.cpu_runqueues[cpu as i64] = rq
+
+    fn get_user_context(self, task_id: TaskId) -> TaskContext?:
+        val slot = self._find_slot(task_id)
+        if slot < 0:
+            return nil
+        val tcb = self.tasks[slot]
+        if tcb == nil:
+            return nil
+        tcb.user_context
+
+    me set_user_task_address_space_for_probe(pid: u64, cr3_phys: u64) -> bool:
+        """Diagnostic hook: replace a user handoff task's CR3 for live QEMU probes.
+
+        This does not allocate or map memory. It exists so freestanding probe
+        entries can provide their own minimal page-table root without changing
+        the production `create_user_task_pid` API. The probe context gets IOPL
+        and clears IF because the minimal probe CR3 does not install a user
+        interrupt IDT mapping before the ring-3 marker payload runs.
+        """
+        if pid == 0 or cr3_phys == 0 or cr3_phys == 1:
+            return false
+        val slot = self._find_slot(TaskId(id: pid))
+        if slot < 0:
+            return false
+        val tcb = self.tasks[slot]
+        if tcb == nil:
+            return false
+        var task = tcb
+        if not task.is_user or task.user_context.is_none():
+            return false
+        task.address_space = cr3_phys
+        var ctx = task.context
+        ctx.rflags = (ctx.rflags | 0x3000) & ~0x200
+        task.context = ctx
+        var uctx = task.user_context.unwrap()
+        uctx.rflags = (uctx.rflags | 0x3000) & ~0x200
+        task.user_context = Some(uctx)
+        var isolation = task.isolation
+        isolation.address_space_id = cr3_phys
+        task.isolation = isolation
+        self.tasks[slot] = task
+        true
+    me exit_task(code: i32):
+        self.exit_task_by_id(self.current, code)
+
+    pub me quarantine_failed_user_handoff_v2(id: TaskId) -> bool:
+        """Retain failed launch resources without claiming a guest exit.
+
+        This is a serialized owner operation, not reclamation. The returned
+        Scheduler must remain owned for later recovery; no wait evidence is
+        issued and no address space is destroyed while entry is uncertain.
+        """
+        val slot = self._find_slot(id)
+        if slot < 0: return false
+        val maybe_task = self.tasks[slot]
+        if maybe_task == nil: return false
+        var task = maybe_task.unwrap()
+        if not task.is_user: return false
+        val eligible = match task.state:
+            case TaskState.Ready: true
+            case TaskState.Running: true
+            case TaskState.Blocked(reason): true
+            case TaskState.PreparingExit: true
+            case _: false
+        if not eligible: return false
+        task.state = TaskState.PreparingExit
+        self.tasks[slot] = task
+        self._remove_ready(id)
+        true
+
+    me exit_task_by_id(id: TaskId, code: i32):
+        scheduler_execution_observe_exit_v1(id.id, code)
+        # The scheduler is the canonical TCB/ready-queue owner. Publish the
+        # non-runnable admission fence before any external cleanup owner runs.
+        self.tasks = sched_prepare_exit_task_by_id_impl(self.tasks, id)
+        self._remove_ready(id)
+        self.tasks = sched_finalize_exit_task_by_id_with_code_impl(
+            self.tasks, id, code)
+        self._wake_exit_waiters(id)
+
+    me yield_current():
+        val current_slot = self._find_slot(self.current)
+        if current_slot < 0:
+            return
+        val tcb = self.tasks[current_slot]
+        if tcb == nil:
+            return
+        var task = tcb
+        task.state = TaskState.Ready
+        task.ticks_remaining = TIME_SLICE_TICKS
+        self.tasks[current_slot] = task
+        self._enqueue_ready(self.current)
+
+    me block_task(id: TaskId, reason: BlockReason):
+        val new_tasks = sched_block_task_impl(self.tasks, id, reason)
+        self.tasks = new_tasks
+        self._remove_ready(id)
+
+    me unblock_task(id: TaskId):
+        self.unblock_task_on_cpu(id, self._current_cpu_hint())
+
+    me unblock_task_on_cpu(id: TaskId, waker_cpu: u32) -> SchedulerPreemptionDecision:
+        val new_tasks = sched_unblock_task_impl(self.tasks, id)
+        val slot = _find_slot_in(new_tasks, id)
+        if slot < 0:
+            return SchedulerPreemptionDecision(
+                should_preempt: false, cpu: self._normalize_cpu(waker_cpu),
+                task: id, reason: SchedulerPreemptionReason.None
+            )
+        self.tasks = new_tasks
+        val wake_cpu = self._normalize_cpu(waker_cpu)
+        self._enqueue_woken_ready(id, wake_cpu)
+        self._maybe_rebalance_after_wake(wake_cpu)
+        var selected_cpu = wake_cpu
+        val updated = self.get_task(id)
+        if updated != nil:
+            selected_cpu = updated.unwrap().assigned_cpu
+        val decision = sched_wakeup_preemption_decision(self.tasks, self.current_by_cpu, id, selected_cpu)
+        if decision.should_preempt:
+            self.preempt_pending_by_cpu[selected_cpu as i64] = Some(id)
+            self._trace(SchedulerTraceKind.WakePreempt, id, selected_cpu, 1)
+        decision
+
+    me wake_expired_sleepers(now_ns: u64) -> u32:
+        val (new_tasks, to_unblock, woken) = sched_wake_expired_sleepers_impl(self.tasks, now_ns)
+        self.tasks = new_tasks
+        for tid in to_unblock:
+            self.unblock_task(tid)
+        woken
+
+    # -- Scheduling -----------------------------------------------------------
+
+    me schedule() -> TaskContext:
+        self.schedule_on_cpu(0u32)
+
+    me schedule_on_cpu(cpu_id: u32) -> TaskContext:
+        val cpu = self._normalize_cpu(cpu_id)
+        val next_id = self._pick_next_on_cpu(cpu)
+        if next_id != nil:
+            var task_id = next_id
+            var slot = -1
+            val chosen = replay_hook_schedule(self.current.id as i64, task_id.id as i64, self.tick_count as i64)
+            if chosen == task_id.id as i64:
+                self._remove_ready(task_id)
+                slot = self._find_slot(task_id)
+            else:
+                # Replay follows the logged tid, never the live pick (which stays
+                # runnable). An exhausted log (chosen < 0, already reported) or a
+                # non-runnable logged tid fails closed: nothing is dispatched.
+                self._remove_ready(task_id)
+                self._enqueue_ready(task_id)
+                if chosen >= 0:
+                    val live_tid = task_id.id as i64
+                    task_id = TaskId(id: chosen as u64)
+                    val logged_slot = self._find_slot(task_id)
+                    var ready = false
+                    if logged_slot >= 0:
+                        val logged = self.tasks[logged_slot]
+                        if logged.is_some():
+                            ready = match logged.unwrap().state:
+                                case TaskState.Ready: true
+                                case _: false
+                    if ready:
+                        self._remove_ready(task_id)
+                        slot = logged_slot
+                    else:
+                        report_divergence(DivergenceKind.ScheduleMismatch, -1, chosen, live_tid)
+            if slot >= 0:
+                val tcb = self.tasks[slot]
+                if tcb != nil:
+                    var task = tcb
+                    task.state = TaskState.Running
+                    task.ticks_remaining = TIME_SLICE_TICKS
+                    self.tasks[slot] = task
+                    self.current = task_id
+                    self.current_slot = slot
+                    self.current_by_cpu[cpu as i64] = task_id
+                    self.preempt_pending_by_cpu[cpu as i64] = nil
+                    return task.context
+        val idle_tcb = self.tasks[0]
+        if idle_tcb != nil:
+            return idle_tcb.context
+        TaskContext(
+            rax: 0, rbx: 0, rcx: 0, rdx: 0, rsi: 0, rdi: 0, rbp: 0, rsp: 0,
+            r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0,
+            rip: 0, rflags: 0x202, cs: 0x08, ss: 0x10, fpu_state: 0
+        )
+
+    me timer_tick(ctx: TaskContext) -> TaskContext:
+        self.tick_count = self.tick_count + 1
+        self.wake_expired_sleepers(self.tick_count * SCHED_TICK_NS)
+        val current_slot = self._find_slot(self.current)
+        if current_slot < 0:
+            return self.schedule()
+        val tcb = self.tasks[current_slot]
+        if tcb == nil:
+            return self.schedule()
+        var task = tcb
+        task.context = ctx
+        task = _account_task_tick(task)
+        task = self._account_realtime_tick(task, 0u32)
+        task = self._account_deadline_tick(task, current_slot, 0u32)
+        val still_running = match task.state:
+            case TaskState.Running: true
+            case _: false
+        if not still_running:
+            self.tasks[current_slot] = task
+            return self.schedule()
+        if task.ticks_remaining > 0:
+            task.ticks_remaining = task.ticks_remaining - 1
+        if task.ticks_remaining == 0:
+            task.state = TaskState.Ready
+            task.ticks_remaining = TIME_SLICE_TICKS
+            self.tasks[current_slot] = task
+            self._enqueue_ready(self.current)
+            self._maybe_rebalance_after_wake(task.assigned_cpu)
+            return self.schedule()
+        self.tasks[current_slot] = task
+        ctx
+
+    # -- Queries --------------------------------------------------------------
+
+    fn get_current() -> TaskId:
+        self.current
+
+    fn get_task(id: TaskId) -> TaskControlBlock?:
+        val slot = self._find_slot(id)
+        if slot < 0:
+            return nil
+        self.tasks[slot]
+
+    fn get_user_handoff_task(pid_hint: u64) -> TaskControlBlock?:
+        var best: TaskControlBlock? = nil
+        var best_pid: u64 = 0
+        var i = 0
+        while i < MAX_TASKS:
+            val tcb = self.tasks[i]
+            if tcb != nil:
+                val task = tcb
+                val wanted = if pid_hint == 0: true else: task.id.id == pid_hint
+                if wanted and task.is_user and task.user_context.is_some():
+                    if pid_hint != 0:
+                        return task
+                    if task.id.id > best_pid:
+                        best_pid = task.id.id
+                        best = task
+            i = i + 1
+        best
+
+    fn active_task_count() -> i32:
+        var count = 0
+        var i = 0
+        while i < MAX_TASKS:
+            if self.tasks[i] != nil:
+                count = count + 1
+            i = i + 1
+        count
+
+    fn task_id_at_active_index(index: i32) -> u64:
+        if index < 0:
+            return 0
+        var seen = 0
+        var i = 0
+        while i < MAX_TASKS:
+            val tcb = self.tasks[i]
+            if tcb != nil:
+                if seen == index:
+                    return tcb.id.id
+                seen = seen + 1
+            i = i + 1
+        0
+
+    me set_task_name(id: TaskId, name: text) -> bool:
+        val (new_tasks, ok) = sched_set_task_name_impl(self.tasks, id, name)
+        self.tasks = new_tasks
+        ok
+
+    fn get_tick_count() -> u64:
+        self.tick_count
+
+    fn tick_count() -> u64:
+        self.tick_count
+
+    me set_priority(id: TaskId, priority: TaskPriority) -> bool:
+        val slot = self._find_slot(id)
+        if slot < 0:
+            return false
+        val tcb = self.tasks[slot]
+        if tcb == nil:
+            return false
+        val was_ready = match tcb.state:
+            case TaskState.Ready: true
+            case _: false
+        if was_ready:
+            self._remove_ready(id)
+        var task = tcb
+        task.priority = priority
+        task.schedule = default_task_schedule(priority)
+        self.tasks[slot] = task
+        if was_ready:
+            self._enqueue_ready(id)
+        true
+
+    me set_schedule_config(id: TaskId, config: TaskScheduleConfig) -> bool:
+        val slot = self._find_slot(id)
+        if slot < 0:
+            return false
+        val tcb = self.tasks[slot]
+        if tcb == nil:
+            return false
+        val was_ready = match tcb.state:
+            case TaskState.Ready: true
+            case _: false
+        if was_ready:
+            self._remove_ready(id)
+        var new_config = config
+        val selected_cpu = sched_select_cpu_for_config(self.cpu_runqueues, new_config)
+        new_config.home_cpu = selected_cpu
+        var task = tcb
+        task.schedule = new_config
+        task.assigned_cpu = selected_cpu
+        self.tasks[slot] = task
+        if was_ready:
+            self._enqueue_ready(id)
+        true
+
+    me admit_deadline(id: TaskId, runtime_ns: u64, period_ns: u64, deadline_ns: u64, affinity_mask: u64) -> i32:
+        if runtime_ns == 0 or period_ns == 0 or deadline_ns == 0:
+            return -22
+        if runtime_ns > deadline_ns or deadline_ns > period_ns:
+            return -22
+        val slot = self._find_slot(id)
+        if slot < 0:
+            return -3
+        val tcb = self.tasks[slot]
+        if tcb == nil:
+            return -3
+        val selected_cpu = sched_select_deadline_cpu(
+            self.tasks, self.cpu_runqueues,
+            self.deadline_remaining_ns_by_slot,
+            runtime_ns, period_ns, affinity_mask, id)
+        if selected_cpu < 0:
+            return -28
+        val was_ready = match tcb.state:
+            case TaskState.Ready: true
+            case _: false
+        if was_ready:
+            self._remove_ready(id)
+        var task = tcb
+        var config = task.schedule
+        config.policy = SchedulerPolicy.Deadline
+        config.weight = 4096
+        config.priority = -1
+        config.requested_slice_ns = runtime_ns
+        config.runtime_ns = runtime_ns
+        config.period_ns = period_ns
+        config.deadline_ns = deadline_ns
+        config.lag = 0
+        config.affinity_mask = if affinity_mask > 0: affinity_mask else: 0xFFFFFFFFFFFFFFFF
+        config.home_cpu = selected_cpu.to_u32()
+        config.virtual_deadline = ((self.tick_count * SCHED_TICK_NS) + deadline_ns).to_i64()
+        task.schedule = config
+        task.assigned_cpu = selected_cpu.to_u32()
+        self.tasks[slot] = task
+        self.deadline_remaining_ns_by_slot[slot] = runtime_ns
+        self.deadline_period_start_ns_by_slot[slot] = self.tick_count * SCHED_TICK_NS
+        self.deadline_miss_count_by_slot[slot] = 0
+        self.deadline_overrun_count_by_slot[slot] = 0
+        self._trace(SchedulerTraceKind.DeadlineAdmit, id, selected_cpu.to_u32(), runtime_ns)
+        if was_ready:
+            self._enqueue_ready(id)
+        0
+
+    fn cpu_runnable_count(cpu_id: u32) -> i32:
+        val cpu = self._normalize_cpu(cpu_id)
+        self.cpu_runqueues[cpu as i64].runnable_count
+
+    fn topology_cpu_count() -> u32:
+        self.topology.cpu_count
+
+    fn topology_domain_count() -> i32:
+        self.topology.domains.len()
+
+    fn topology_domain(index: i32) -> SchedulerDomain?:
+        if index < 0 or index >= self.topology.domains.len():
+            return nil
+        Some(self.topology.domains[index])
+
+    me set_topology(topology: SchedulerTopology) -> bool:
+        if topology.cpu_count == 0u32:
+            return false
+        self.topology = topology
+        var cpu = self.cpu_runqueues.len() as u32
+        while cpu < self.topology.cpu_count:
+            self.cpu_runqueues.push(CpuRunQueue.new(cpu))
+            self.current_by_cpu.push(TaskId(id: 0))
+            self.preempt_pending_by_cpu.push(nil)
+            self.rt_runtime_ns_by_cpu.push(0)
+            self.rt_period_ns_by_cpu.push(0)
+            self.rt_consumed_ns_by_cpu.push(0)
+            self.rt_replenish_ns_by_cpu.push(0)
+            self.rt_throttled_by_cpu.push(false)
+            cpu = cpu + 1u32
+        self.green_execution_state = green_carrier_extend_execution_state(
+            self.green_execution_state,
+            self.topology.cpu_count as i64
+        )
+        self.green_parallelism_state = green_carrier_parallelism_for_topology(
+            self.green_parallelism_state,
+            self.topology.cpu_count as i64
+        )
+        true

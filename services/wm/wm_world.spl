@@ -1,0 +1,366 @@
+# WmAction, WindowOwner, ECS component types, and WmWorld
+#
+# MDSOC: feature dimension, wm layer
+# Extracted from wm_service.spl to keep file sizes under 800 lines.
+
+use os.kernel.log.klog_api.{log_raw_println}
+use std.ecs.entity.{Entity, EntityAllocator}
+use std.ecs.component_store.{ComponentStore}
+use std.ecs.change_detection.{ChangeTracker}
+use std.ecs.system.{Scheduler}
+use std.ecs.world.{WorldBase}
+use std.mem.gen_arena.{GenArena, GenHandle}
+
+# Maximum windows the WM will track
+pub(package) val WM_MAX_WINDOWS: i32 = 256
+
+# Window state constants
+pub(package) val WIN_STATE_NORMAL: i32 = 0
+pub(package) val WIN_STATE_MINIMIZED: i32 = 1
+pub(package) val WIN_STATE_MAXIMIZED: i32 = 2
+
+use os.services.wm.wm_action.{WmAction, wm_action_none}
+
+# ============================================================================
+# Window Owner Entry — maps window_id to the owning app's reply port
+# and records launch/process metadata for shell queries.
+# ============================================================================
+
+pub(package) struct WindowOwner:
+    """Tracks which IPC port owns a given window."""
+    window_id: u64
+    owner_port: u64
+    process_id: u64
+    app_id: text
+
+# ============================================================================
+# ECS component types
+# ============================================================================
+
+pub(package) struct WinId:
+    """ECS component: the u64 window identifier."""
+    value: u64
+
+pub(package) struct OwnerPort:
+    """ECS component: the IPC reply port of the owning app."""
+    value: u64
+
+pub(package) struct OwnerProcess:
+    """ECS component: the process (PID) that owns this window."""
+    value: u64
+
+pub(package) struct WinAppId:
+    """ECS component: the stable app-group identifier string."""
+    value: text
+
+pub(package) struct Title:
+    """ECS component: the window title string."""
+    value: text
+
+pub(package) struct Geometry:
+    """ECS component: the window rectangle."""
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+
+pub(package) struct WindowState:
+    """ECS component: current window state (normal/minimized/maximized)."""
+    value: i32
+
+# ============================================================================
+# WmWorld — ECS container for window manager state
+# ============================================================================
+
+pub class WmWorld:
+    """ECS-based world owning all window component stores.
+
+    `win_handles` is the window registry (M6 `std.mem.gen_arena` migration).
+    Every spawned window takes a `GenArena` slot holding its `window_id`; the
+    slot is freed on despawn, which bumps the slot generation. A `GenHandle`
+    is therefore the only window reference that survives being held across a
+    despawn safely: after the slot is recycled by the NEXT window, the old
+    handle is rejected (`window_id_for_handle` -> 0) instead of silently
+    resolving to the new occupant. A bare index or a raw `window_id` cannot
+    do this — a recycled `window_id` or slot index aliases, generations do not.
+    """
+    base: WorldBase
+    win_handles: GenArena<u64>
+    win_ids: ComponentStore<WinId>
+    owner_ports: ComponentStore<OwnerPort>
+    owner_processes: ComponentStore<OwnerProcess>
+    app_ids: ComponentStore<WinAppId>
+    titles: ComponentStore<Title>
+    geometries: ComponentStore<Geometry>
+    states: ComponentStore<WindowState>
+
+impl WmWorld:
+    static fn new() -> WmWorld:
+        WmWorld(
+            # The desktop E2E lane materializes several launcher-backed windows
+            # in quick succession. Preallocate entity ids up front so the WM
+            # does not have to grow its allocator during that hot path.
+            base: WorldBase.with_capacity(WM_MAX_WINDOWS),
+            win_handles: GenArena<u64>.new(),
+            win_ids: ComponentStore.new(),
+            owner_ports: ComponentStore.new(),
+            owner_processes: ComponentStore.new(),
+            app_ids: ComponentStore.new(),
+            titles: ComponentStore.new(),
+            geometries: ComponentStore.new(),
+            states: ComponentStore.new()
+        )
+
+    fn entity_at_id(self, ent_id: i32) -> Entity:
+        """Rebuild the live Entity for a raw ECS id with its REAL generation.
+
+        Component stores are keyed by id alone, so recovering an Entity from a
+        dense-column scan used to fabricate `generation: 0`. Generation 0 is
+        reserved for `Entity.null()` and is never handed out, so every such
+        Entity failed `EntityAllocator.free`'s generation check: `despawn`
+        silently returned false and the id was never recycled. Reading the
+        allocator's current generation makes the handle real.
+        """
+        Entity(id: ent_id, generation: self.base.alloc.generation_of(ent_id))
+
+    fn handle_for_window(self, window_id: u64) -> GenHandle:
+        """Generational handle for `window_id`, or idx -1 when unknown.
+
+        Callers that stash a window reference across event dispatch should
+        hold this, not the raw `window_id` (window ids are assigned by the
+        client and may be reused) and not a dense slot index (swap-remove
+        moves slots under you).
+        """
+        var i: i64 = 0
+        while i < self.win_handles.slots.len():
+            if self.win_handles.live[i]:
+                if val wid = self.win_handles.slots[i]:
+                    if wid == window_id:
+                        return GenHandle(idx: i, generation: self.win_handles.gens[i])
+            i = i + 1
+        GenHandle(idx: -1, generation: 0)
+
+    me window_id_for_handle(h: GenHandle) -> u64:
+        """Resolve a window handle to its window id, or 0 when stale.
+
+        This is the whole point of the GenArena migration: a handle minted for
+        a window that has since been despawned is REJECTED even after another
+        window recycles the same arena slot.
+        """
+        self.win_handles.get(h) ?? 0
+
+    me entity_for_handle(h: GenHandle) -> Entity:
+        """Live Entity for a window handle, or `Entity.null()` when stale."""
+        val wid = self.window_id_for_handle(h)
+        if wid == 0:
+            return Entity.null()
+        self.find_entity_for_window(wid)
+
+    fn live_window_count(self) -> i64:
+        """Number of live window slots in the generational registry."""
+        self.win_handles.len()
+
+    fn stale_handle_rejections(self) -> i64:
+        """Count of stale/dead handle accesses the registry has refused."""
+        self.win_handles.stale_count
+
+    fn registry_report() -> text:
+        """TSV registry line for `simple mem` (GEN_ARENA row shape)."""
+        self.win_handles.report("wm.windows")
+
+    fn find_owner_port(self, window_id: u64) -> u64:
+        """Find owner port for a window_id. Returns 0 if not found."""
+        var i: i32 = 0
+        while i < self.win_ids.len():
+            val wid: WinId = self.win_ids.dense[i]
+            if wid.value == window_id:
+                val ent_id = self.win_ids.entity_at(i)
+                val e = self.entity_at_id(ent_id)
+                val slot = self.owner_ports.get_slot(e)
+                if slot >= 0:
+                    val op: OwnerPort = self.owner_ports.dense[slot]
+                    return op.value
+                return 0
+            i = i + 1
+        0
+
+    fn find_entity_for_window(self, window_id: u64) -> Entity:
+        """Find the Entity for a window_id. Returns Entity.null() if not found."""
+        var i: i32 = 0
+        while i < self.win_ids.len():
+            val wid: WinId = self.win_ids.dense[i]
+            if wid.value == window_id:
+                val ent_id = self.win_ids.entity_at(i)
+                return self.entity_at_id(ent_id)
+            i = i + 1
+        Entity.null()
+
+    me spawn_window(window_id: u64, owner_port: u64, process_id: u64, app_id: text):
+        """Spawn a new entity and insert all window components."""
+        log_raw_println("[wm-service] spawn-window:start wid={window_id} pid={process_id} app_id={app_id}")
+        val e = self.base.spawn()
+        # Take a generational registry slot for this window. Freed (and its
+        # generation bumped) by despawn_window, so handles minted here go
+        # stale rather than aliasing the window that recycles the slot.
+        self.win_handles.alloc(window_id)
+        # The WM uses these stores as current-state metadata, not as a
+        # change-detection stream, so a stable tick is sufficient here.
+        val tick: i64 = 0
+        self.win_ids.insert(e, WinId(value: window_id), tick)
+        log_raw_println("[wm-service] spawn-window:win-id wid={window_id}")
+        self.owner_ports.insert(e, OwnerPort(value: owner_port), tick)
+        log_raw_println("[wm-service] spawn-window:owner-port wid={window_id}")
+        self.owner_processes.insert(e, OwnerProcess(value: process_id), tick)
+        log_raw_println("[wm-service] spawn-window:owner-process wid={window_id}")
+        self.app_ids.insert(e, WinAppId(value: app_id), tick)
+        log_raw_println("[wm-service] spawn-window:app-id wid={window_id}")
+        self.titles.insert(e, Title(value: ""), tick)
+        log_raw_println("[wm-service] spawn-window:title wid={window_id}")
+        self.geometries.insert(e, Geometry(x: 0, y: 0, w: 0, h: 0), tick)
+        log_raw_println("[wm-service] spawn-window:geometry wid={window_id}")
+        self.states.insert(e, WindowState(value: WIN_STATE_NORMAL), tick)
+        log_raw_println("[wm-service] spawn-window:end wid={window_id}")
+
+    me despawn_window(window_id: u64) -> bool:
+        """Despawn the entity for window_id. Returns false if not found."""
+        val e = self.find_entity_for_window(window_id)
+        if e.is_null():
+            return false
+        val h = self.handle_for_window(window_id)
+        if h.idx >= 0:
+            self.win_handles.free(h)
+        self.win_ids.remove(e)
+        self.owner_ports.remove(e)
+        self.owner_processes.remove(e)
+        self.app_ids.remove(e)
+        self.titles.remove(e)
+        self.geometries.remove(e)
+        self.states.remove(e)
+        self.base.despawn(e)
+        true
+
+    me despawn_windows_for_port(port: u64) -> [u64]:
+        """Despawn all windows owned by port, returning their window_ids."""
+        var to_destroy: [u64] = []
+        var i: i32 = 0
+        while i < self.owner_ports.len():
+            val op: OwnerPort = self.owner_ports.dense[i]
+            if op.value == port:
+                val ent_id = self.owner_ports.entity_at(i)
+                val e = self.entity_at_id(ent_id)
+                val wid_slot = self.win_ids.get_slot(e)
+                if wid_slot >= 0:
+                    val wid: WinId = self.win_ids.dense[wid_slot]
+                    to_destroy = to_destroy.push(wid.value)
+            i = i + 1
+        var j: i32 = 0
+        while j < to_destroy.len():
+            self.despawn_window(to_destroy[j])
+            j = j + 1
+        to_destroy
+
+    fn window_ids_for_port(self, port: u64) -> [u64]:
+        var ids: [u64] = []
+        var i: i32 = 0
+        while i < self.owner_ports.len():
+            val op: OwnerPort = self.owner_ports.dense[i]
+            if op.value == port:
+                val ent_id = self.owner_ports.entity_at(i)
+                val e = self.entity_at_id(ent_id)
+                val wid_slot = self.win_ids.get_slot(e)
+                if wid_slot >= 0:
+                    val wid: WinId = self.win_ids.dense[wid_slot]
+                    ids = ids.push(wid.value)
+            i = i + 1
+        ids
+
+    fn window_ids_for_process(self, process_id: u64) -> [u64]:
+        var ids: [u64] = []
+        var i: i32 = 0
+        while i < self.owner_processes.len():
+            val owner: OwnerProcess = self.owner_processes.dense[i]
+            if owner.value == process_id:
+                val ent_id = self.owner_processes.entity_at(i)
+                val e = self.entity_at_id(ent_id)
+                val wid_slot = self.win_ids.get_slot(e)
+                if wid_slot >= 0:
+                    val wid: WinId = self.win_ids.dense[wid_slot]
+                    ids = ids.push(wid.value)
+            i = i + 1
+        ids
+
+    fn window_ids_for_app(self, app_id: text) -> [u64]:
+        var ids: [u64] = []
+        var i: i32 = 0
+        while i < self.app_ids.len():
+            val app: WinAppId = self.app_ids.dense[i]
+            if app.value == app_id:
+                val ent_id = self.app_ids.entity_at(i)
+                val e = self.entity_at_id(ent_id)
+                val wid_slot = self.win_ids.get_slot(e)
+                if wid_slot >= 0:
+                    val wid: WinId = self.win_ids.dense[wid_slot]
+                    ids = ids.push(wid.value)
+            i = i + 1
+        ids
+
+    fn process_id_for_window(self, window_id: u64) -> u64:
+        val e = self.find_entity_for_window(window_id)
+        if e.is_null():
+            return 0
+        val slot = self.owner_processes.get_slot(e)
+        if slot < 0:
+            return 0
+        val owner: OwnerProcess = self.owner_processes.dense[slot]
+        owner.value
+
+    fn app_id_for_window(self, window_id: u64) -> text:
+        val e = self.find_entity_for_window(window_id)
+        if e.is_null():
+            return ""
+        val slot = self.app_ids.get_slot(e)
+        if slot < 0:
+            return ""
+        val app: WinAppId = self.app_ids.dense[slot]
+        app.value
+
+    fn count_for_port(self, port: u64) -> i32:
+        var count: i32 = 0
+        var i: i32 = 0
+        while i < self.owner_ports.len():
+            val op: OwnerPort = self.owner_ports.dense[i]
+            if op.value == port:
+                count = count + 1
+            i = i + 1
+        count
+
+    fn count_for_process(self, process_id: u64) -> i32:
+        var count: i32 = 0
+        var i: i32 = 0
+        while i < self.owner_processes.len():
+            val owner: OwnerProcess = self.owner_processes.dense[i]
+            if owner.value == process_id:
+                count = count + 1
+            i = i + 1
+        count
+
+    fn count_for_app(self, app_id: text) -> i32:
+        var count: i32 = 0
+        var i: i32 = 0
+        while i < self.app_ids.len():
+            val app: WinAppId = self.app_ids.dense[i]
+            if app.value == app_id:
+                count = count + 1
+            i = i + 1
+        count
+
+    me set_identity(window_id: u64, process_id: u64, app_id: text):
+        """Update process/app identity for an existing window."""
+        val e = self.find_entity_for_window(window_id)
+        if e.is_null():
+            return
+        val tick: i64 = 0
+        self.owner_processes.insert(e, OwnerProcess(value: process_id), tick)
+        self.app_ids.insert(e, WinAppId(value: app_id), tick)
+
+export WmAction, wm_action_none

@@ -1,0 +1,740 @@
+# service.spl — Authoritative session/window/pane state for the smux service.
+#
+# Explicit value-owned registry; API/server composition publishes these values.
+
+use os.apps.smux.contract.{
+    MuxSession, MuxWindow, MuxPane, MuxCapture, MuxClientAttachment,
+    SmuxMetrics, MuxBackendKind
+}
+use os.apps.smux.vt_screen.{VtScreen, vt_new, vt_feed, vt_resize, vt_text,
+    vt_styled_text, vt_replies, vt_clear_replies, vt_bracketed_paste,
+    vt_history_text, vt_history_text_joined}
+
+# Lines of child output a pane keeps. Large enough for a full agent screen
+# (the caret workbench's right-hand region), small enough to stay cheap to
+# re-split on every capture.
+use os.apps.smux.input_queue.{PaneInput, pane_input_new}
+use os.apps.smux.vt_capture_state.{vt_view_equal}
+use std.common.text_bytes.{text_to_bytes}
+use std.sosix.process.{PipedProcessRefV1, sosix_process_piped_ref_equal_v1,
+    PipedProcessOwnedTransferV2}
+use os.apps.smux.vt_retention.{vt_tail_retain}
+use std.nogc_async_mut.container.terminal_session_v1.{ContainerOwnedTerminalSessionV1,
+    container_terminal_reference_v1, container_terminal_output_matches_v1}
+use std.nogc_async_mut.container.terminal_session_v2.{ContainerOwnedTerminalSessionV2,
+    container_terminal_identity_equal_v2, container_terminal_legacy_v2}
+use std.common.contracts.container.terminal_text_v2.ContainerTerminalTextStateV2
+
+# =========================================================================
+# Pane record — pane state + its output tail
+# =========================================================================
+
+struct PaneRecord:
+    pane: MuxPane
+    focus: bool
+    # child_pid — pid of the piped child process backing this pane, or -1 when
+    # the pane has no process attached; a direct Windows connection uses 0 and
+    # is retained in owned_terminal_session. Panes are NEVER auto-spawned: creating a
+    # session or splitting a pane must not fork a shell (that would leak one
+    # process per pane in every test), so smux_pane_spawn attaches one
+    # explicitly and smux_send_text fails typed on a pane with no child.
+    child_pid: i64
+    # pty_fd — master fd of the PTY backing this pane, or -1 when the pane is
+    # backed by plain pipes. A pane with pty_fd > 0 has a CONTROLLING TERMINAL:
+    # its child sees isatty(0) true and `stty size` reports the pane geometry.
+    pty_fd: i64
+    # tail — the child's output, ANSI-stripped and newline-normalized, bounded
+    # to the last 200 lines and 1 MiB, with observable UTF-8-safe eviction.
+    tail: text
+    tail_truncated: bool
+    # screen — what a PTY child currently shows (a full-screen program redraws
+    # in place, so its output is applied to a grid, not appended to `tail`).
+    screen: VtScreen
+    input: PaneInput
+    content_revision: u64
+    ingestion_sequence: u64
+    child_incarnation: u64
+    # Process-local registry-lifetime authority only. Never serialize or restore
+    # this value after process restart; a new owner must obtain a fresh ref.
+    terminal_ref: PipedProcessRefV1? = nil
+    terminal_pipe: bool = false
+    terminal_eof: bool = false
+    terminal_read_error: text = ""
+    owned_terminal_session: ContainerOwnedTerminalSessionV2? = nil
+    terminal_text_state: ContainerTerminalTextStateV2 = ContainerTerminalTextStateV2()
+    helper_cleaned_awaiting_release: bool = false
+    # Paced Windows PTY input: ingestion_sequence at the last paced write, and
+    # the wall-clock deadline (unix us) after which the next chunk goes even
+    # without echo. 0 = no write is awaiting its echo.
+    input_gate_sequence: u64 = 0
+    input_gate_until_us: i64 = 0
+
+    fn with_input(input: PaneInput) -> PaneRecord:
+        var out = self
+        out.input = input
+        return out
+
+    fn feed_screen(raw: text) -> PaneRecord:
+        var out = self
+        out.screen = vt_feed(self.screen, raw)
+        out.ingestion_sequence = self.ingestion_sequence + (text_to_bytes(raw).len() as u64)
+        if out.screen.capture_dirty:
+            out.content_revision = self.content_revision + 1
+        return out
+
+    # Pipe output uses the same terminal model for shared capture; legacy tail
+    # remains available. Count UTF-8 bytes delivered by the text-read provider.
+    fn ingest_pipe(raw: text, cleaned: text) -> PaneRecord:
+        # Terminal relay text already contains its terminal CR/LF semantics.
+        # This rendering distinction follows the inspected main-tree work.
+        if self.terminal_pipe: return self.feed_screen(raw)
+        var out = self
+        # A pipe's LF starts a new text line (there is no terminal OPOST).
+        # Account delivered text bytes, not native syscall bytes or inserted CR.
+        out.screen = vt_feed(self.screen, raw.replace("\n", "\r\n"))
+        out.ingestion_sequence = self.ingestion_sequence + (text_to_bytes(raw).len() as u64)
+        if out.screen.capture_dirty: out.content_revision = self.content_revision + 1
+        val retained = vt_tail_retain(self.tail, cleaned)
+        out.tail = retained.content
+        out.tail_truncated = self.tail_truncated or retained.truncated
+        if retained.content != self.tail: out.content_revision = self.content_revision + 1
+        return out
+
+    fn feed(output: text) -> PaneRecord:
+        return self.ingest_pipe(output, output)
+
+    fn resize(c: int, r: int) -> PaneRecord:
+        if self.pane.cols == c and self.pane.rows == r: return self
+        val p = self.pane
+        val np = MuxPane(
+            id: p.id,
+            window_id: p.window_id,
+            session_id: p.session_id,
+            backend_kind: p.backend_kind,
+            state: p.state,
+            cols: c,
+            rows: r
+        )
+        var out = self
+        out.pane = np
+        out.screen = vt_resize(self.screen, r, c)
+        if out.screen.capture_dirty: out.content_revision = self.content_revision + 1
+        return out
+
+    fn with_focus(f: bool) -> PaneRecord:
+        var out = self
+        out.focus = f
+        return out
+
+    fn with_child(pid: i64) -> PaneRecord:
+        if self.owned_terminal_session.is_some() or self.helper_cleaned_awaiting_release: return self
+        var out = self
+        out.input = pane_input_new()
+        out.child_pid = pid
+        out.terminal_ref = nil
+        if pid > 0: out.terminal_pipe = false
+        out.terminal_eof = false
+        out.terminal_read_error = ""
+        if pid > 0 and pid != self.child_pid:
+            out.child_incarnation = self.child_incarnation + 1
+        return out
+
+    fn same_terminal_ref(reference: PipedProcessRefV1?) -> bool:
+        if self.terminal_ref.is_none(): return reference == nil
+        if reference == nil: return false
+        val left = self.terminal_ref.unwrap()
+        val right = reference.unwrap()
+        return sosix_process_piped_ref_equal_v1(left, right)
+
+    fn same_owned_terminal_transfer(transfer: PipedProcessOwnedTransferV2?) -> bool:
+        if self.owned_terminal_session.is_none(): return transfer == nil
+        if transfer == nil: return false
+        val legacy = container_terminal_legacy_v2(self.owned_terminal_session.unwrap())
+        if legacy.is_err(): return false
+        return container_terminal_output_matches_v1(legacy.unwrap(), transfer.unwrap())
+
+    fn output_terminal_transfer() -> PipedProcessOwnedTransferV2?:
+        if self.owned_terminal_session.is_none(): return nil
+        match self.owned_terminal_session.unwrap():
+            case ContainerOwnedTerminalSessionV2.Legacy(ContainerOwnedTerminalSessionV1.OutputFollow(transfer)): Some(transfer)
+            case _: nil
+
+    fn same_owned_terminal_session(session: ContainerOwnedTerminalSessionV2?) -> bool:
+        if self.owned_terminal_session.is_none(): return session == nil
+        if session == nil: return false
+        container_terminal_identity_equal_v2(self.owned_terminal_session.unwrap(), session.unwrap())
+
+    fn with_owned_terminal_transfer(transfer: PipedProcessOwnedTransferV2) -> PaneRecord:
+        self.with_owned_terminal_session(ContainerOwnedTerminalSessionV1.OutputFollow(transfer), transfer.reference)
+
+    # Legacy constructors preserve their V1 interface and use the same tagged
+    # canonical registry as direct connections.
+    fn with_owned_terminal_session(session: ContainerOwnedTerminalSessionV1, reference: PipedProcessRefV1) -> PaneRecord:
+        self.with_owned_terminal_v2(ContainerOwnedTerminalSessionV2.Legacy(session), Some(reference))
+
+    # The effect-boundary adopter validates actual native ownership first.
+    # This pure registry projection preserves legacy fixture/storage behavior
+    # and checks the optional reference without doing native IO.
+    fn with_owned_terminal_v2(session: ContainerOwnedTerminalSessionV2, reference: PipedProcessRefV1?) -> PaneRecord:
+        # Existing owned authority can be released only by a future verified
+        # host acknowledgement, never by a generic pane replacement helper.
+        if self.owned_terminal_session.is_some() or self.helper_cleaned_awaiting_release: return self
+        var out = self
+        match session:
+            case ContainerOwnedTerminalSessionV2.Legacy(_):
+                if reference == nil: return self
+                val legacy = container_terminal_legacy_v2(session)
+                if legacy.is_err(): return self
+                val actual = container_terminal_reference_v1(legacy.unwrap())
+                if actual.is_err(): return self
+                if not sosix_process_piped_ref_equal_v1(actual.unwrap(), reference.unwrap()): return self
+                out = self.with_terminal_ref(reference.unwrap())
+                if self.same_terminal_ref(reference):
+                    out.child_incarnation = self.child_incarnation + 1
+            case ContainerOwnedTerminalSessionV2.WindowsConnection(_):
+                if reference != nil: return self
+                out.input = pane_input_new()
+                out.child_pid = 0
+                out.pty_fd = -1
+                out.terminal_ref = nil
+                out.terminal_pipe = true
+                out.terminal_eof = false
+                out.terminal_read_error = ""
+                out.child_incarnation = self.child_incarnation + 1
+                out.screen = vt_new(self.pane.rows, self.pane.cols)
+                out.tail = ""
+                out.tail_truncated = false
+                if self.tail != "" or not vt_view_equal(self.screen, out.screen):
+                    out.content_revision = self.content_revision + 1
+        out.owned_terminal_session = Some(session)
+        out.terminal_text_state = ContainerTerminalTextStateV2()
+        out.helper_cleaned_awaiting_release = false
+        return out
+
+    fn with_terminal_ref(reference: PipedProcessRefV1) -> PaneRecord:
+        if self.owned_terminal_session.is_some() or self.helper_cleaned_awaiting_release: return self
+        # Re-projecting one identity must not erase EOF/failure or queued state.
+        if self.same_terminal_ref(reference): return self
+        var out = self
+        out.input = pane_input_new()
+        out.child_pid = reference.pid
+        out.pty_fd = -1
+        out.terminal_ref = reference
+        out.terminal_pipe = true
+        out.terminal_eof = false
+        out.terminal_read_error = ""
+        if not self.same_terminal_ref(reference):
+            out.child_incarnation = self.child_incarnation + 1
+            out.screen = vt_new(self.pane.rows, self.pane.cols)
+            out.tail = ""
+            out.tail_truncated = false
+            if self.tail != "" or not vt_view_equal(self.screen, out.screen):
+                out.content_revision = self.content_revision + 1
+        return out
+
+    fn has_terminal_stream() -> bool:
+        return self.owned_terminal_session.is_some() or self.pty_fd >= 0 or self.terminal_pipe
+
+    fn with_pty(pid: i64, fd: i64) -> PaneRecord:
+        if self.owned_terminal_session.is_some() or self.helper_cleaned_awaiting_release: return self
+        var out = self
+        out.input = pane_input_new()
+        out.child_pid = pid
+        out.pty_fd = fd
+        out.terminal_ref = nil
+        out.terminal_eof = false
+        out.terminal_read_error = ""
+        if pid > 0: out.terminal_pipe = false
+        if fd >= 0 and fd != self.pty_fd:
+            out.child_incarnation = self.child_incarnation + 1
+            # A failed spawn may still own a deferred-close native handle.
+            # Retain the last screen until a real child was attached.
+            if pid > 0:
+                out.screen = vt_new(self.pane.rows, self.pane.cols)
+                out.tail = ""
+                out.tail_truncated = false
+                if self.tail != "" or not vt_view_equal(self.screen, out.screen):
+                    out.content_revision = self.content_revision + 1
+        return out
+
+    fn can_attach() -> bool:
+        if self.owned_terminal_session.is_some() or self.helper_cleaned_awaiting_release: return false
+        return self.child_incarnation != 18446744073709551615u64 and self.content_revision != 18446744073709551615u64
+
+    fn can_ingest() -> bool:
+        # The top 44 bits are all set in the final 1 MiB of the counter range.
+        # Use bitmask equality rather than `<` so unsigned u64 comparisons stay
+        # exact across both self-hosted and Phase-1 Rust seed producers.
+        val reserved_mask: u64 = 18446744073708503040u64
+        return (self.ingestion_sequence & reserved_mask) != reserved_mask and self.content_revision != 18446744073709551615u64
+
+    fn uses_tail_capture() -> bool:
+        return not self.has_terminal_stream() and (self.child_pid > 0 or self.tail != "")
+
+    fn capture(max_lines: int) -> MuxCapture:
+        # A PTY child's output lives on its screen (only a PTY feeds it); a
+        # piped child's in the tail. Trailing blank lines (the newline that
+        # ended the last output line, an idle prompt's padding) are not content.
+        val shown = vt_text(self.screen)
+        var lines = if self.uses_tail_capture(): self.tail.split("\n") else: shown.split("\n")
+        while lines.len() > 0 and lines[lines.len() - 1].trim() == "":
+            lines = lines[0:lines.len() - 1]
+        if max_lines > 0 and lines.len() > max_lines:
+            lines = lines[lines.len() - max_lines:]
+        return MuxCapture.create(self.pane.id, lines.join("\n"), lines.len())
+
+    # A PTY history capture uses one frozen history+grid snapshot. Never fall
+    # back to the live output tail when that complete snapshot happens empty.
+    fn capture_history(max_lines: int) -> MuxCapture:
+        if max_lines <= 0:
+            return MuxCapture.create(self.pane.id, "", 0)
+        if self.uses_tail_capture():
+            return self.capture(max_lines)
+        var content = vt_history_text(self.screen, max_lines as i64)
+        if not self.has_terminal_stream() and self.child_pid > 0 and not self.screen.alt.on and self.screen.frozen.len() == 0 and content == "":
+            content = self.capture(max_lines).content
+        val rows = if content == "": 0 else: content.split("\n").len()
+        return MuxCapture.create(self.pane.id, content, rows)
+
+    # capture_history with soft-wrapped rows rejoined (tmux capture-pane -J): a
+    # line wider than the pane is one logical line. Tail captures are unchanged.
+    fn capture_history_joined(max_lines: int) -> MuxCapture:
+        if max_lines <= 0 or self.uses_tail_capture():
+            return self.capture_history(max_lines)
+        val content = vt_history_text_joined(self.screen, max_lines as i64)
+        if not self.has_terminal_stream() and self.child_pid > 0 and not self.screen.alt.on and self.screen.frozen.len() == 0 and content == "":
+            return self.capture_history(max_lines)
+        val rows = if content == "": 0 else: content.split("\n").len()
+        return MuxCapture.create(self.pane.id, content, rows)
+
+    # Rows of the PTY screen with styling as ANSI SGR runs (the piped tail has
+    # no styling, so it is returned plain).
+    fn styled_capture(max_lines: int) -> text:
+        var lines = if self.uses_tail_capture(): self.tail.split("\n") else: vt_styled_text(self.screen).split("\n")
+        while lines.len() > 0 and lines[lines.len() - 1].trim() == "":
+            lines = lines[0:lines.len() - 1]
+        if max_lines > 0 and lines.len() > max_lines:
+            lines = lines[lines.len() - max_lines:]
+        return lines.join("\n")
+
+    # Query replies the screen owes the child (DSR, DA, colours, ...).
+    fn replies() -> text:
+        return vt_replies(self.screen)
+
+    fn without_replies() -> PaneRecord:
+        var out = self
+        out.screen = vt_clear_replies(self.screen)
+        return out
+
+    fn bracketed_paste() -> bool:
+        return self.has_terminal_stream() and vt_bracketed_paste(self.screen)
+
+    static fn create(p: MuxPane) -> PaneRecord:
+        return PaneRecord(content_revision: 0, ingestion_sequence: 0, child_incarnation: 0, input: pane_input_new(), pane: p, focus: false, child_pid: -1, pty_fd: -1, tail: "", tail_truncated: false, screen: vt_new(p.rows, p.cols))
+
+
+# =========================================================================
+# Service registry — flat fixed-capacity tables (up to 8 sessions)
+# =========================================================================
+
+class ServiceState:
+    # sessions: up to 8
+    s0: MuxSession
+    s1: MuxSession
+    s2: MuxSession
+    s3: MuxSession
+    s4: MuxSession
+    s5: MuxSession
+    s6: MuxSession
+    s7: MuxSession
+    session_count: int
+
+    # windows: up to 8
+    w0: MuxWindow
+    w1: MuxWindow
+    w2: MuxWindow
+    w3: MuxWindow
+    w4: MuxWindow
+    w5: MuxWindow
+    w6: MuxWindow
+    w7: MuxWindow
+    window_count: int
+
+    # panes: up to 8
+    p0: PaneRecord
+    p1: PaneRecord
+    p2: PaneRecord
+    p3: PaneRecord
+    p4: PaneRecord
+    p5: PaneRecord
+    p6: PaneRecord
+    p7: PaneRecord
+    pane_count: int
+
+    # attach table: up to 4 clients
+    c0: MuxClientAttachment
+    c1: MuxClientAttachment
+    c2: MuxClientAttachment
+    c3: MuxClientAttachment
+    client_count: int
+
+    # counters
+    next_id: int
+    metrics: SmuxMetrics
+
+    # --- session helpers ---
+
+    fn find_session_idx(sid: text) -> int:
+        if self.session_count > 0:
+            if self.s0.id == sid:
+                return 0
+        if self.session_count > 1:
+            if self.s1.id == sid:
+                return 1
+        if self.session_count > 2:
+            if self.s2.id == sid:
+                return 2
+        if self.session_count > 3:
+            if self.s3.id == sid:
+                return 3
+        if self.session_count > 4:
+            if self.s4.id == sid:
+                return 4
+        if self.session_count > 5:
+            if self.s5.id == sid:
+                return 5
+        if self.session_count > 6:
+            if self.s6.id == sid:
+                return 6
+        if self.session_count > 7:
+            if self.s7.id == sid:
+                return 7
+        return -1
+
+    fn get_session(idx: int) -> MuxSession:
+        if idx == 0:
+            return self.s0
+        if idx == 1:
+            return self.s1
+        if idx == 2:
+            return self.s2
+        if idx == 3:
+            return self.s3
+        if idx == 4:
+            return self.s4
+        if idx == 5:
+            return self.s5
+        if idx == 6:
+            return self.s6
+        if idx == 7:
+            return self.s7
+        return self.s0
+
+    fn add_session(s: MuxSession) -> ServiceState:
+        var st = self
+        val n = self.session_count
+        if n == 0:
+            st = ServiceState(s0: s, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 1:
+            st = ServiceState(s0: self.s0, s1: s, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 2:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: s, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 3:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: s, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 4:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: s, s5: self.s5, s6: self.s6, s7: self.s7, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 5:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: s, s6: self.s6, s7: self.s7, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 6:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: s, s7: self.s7, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 7:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: s, session_count: n + 1, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        return st
+
+    # --- window helpers ---
+
+    fn find_window_idx(wid: text) -> int:
+        if self.window_count > 0:
+            if self.w0.id == wid:
+                return 0
+        if self.window_count > 1:
+            if self.w1.id == wid:
+                return 1
+        if self.window_count > 2:
+            if self.w2.id == wid:
+                return 2
+        if self.window_count > 3:
+            if self.w3.id == wid:
+                return 3
+        if self.window_count > 4:
+            if self.w4.id == wid:
+                return 4
+        if self.window_count > 5:
+            if self.w5.id == wid:
+                return 5
+        if self.window_count > 6:
+            if self.w6.id == wid:
+                return 6
+        if self.window_count > 7:
+            if self.w7.id == wid:
+                return 7
+        return -1
+
+    fn get_window(idx: int) -> MuxWindow:
+        if idx == 0:
+            return self.w0
+        if idx == 1:
+            return self.w1
+        if idx == 2:
+            return self.w2
+        if idx == 3:
+            return self.w3
+        if idx == 4:
+            return self.w4
+        if idx == 5:
+            return self.w5
+        if idx == 6:
+            return self.w6
+        if idx == 7:
+            return self.w7
+        return self.w0
+
+    fn add_window(w: MuxWindow) -> ServiceState:
+        var st = self
+        val n = self.window_count
+        if n == 0:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: w, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 1:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: w, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 2:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: w, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 3:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: w, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 4:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: w, w5: self.w5, w6: self.w6, w7: self.w7, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 5:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: w, w6: self.w6, w7: self.w7, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 6:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: w, w7: self.w7, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if n == 7:
+            st = ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: w, window_count: n + 1, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        return st
+
+    fn replace_window(idx: int, w: MuxWindow) -> ServiceState:
+        if idx == 0:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: w, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 1:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: w, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 2:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: w, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 3:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: w, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 4:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: w, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 5:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: w, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 6:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: w, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 7:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: w, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        return self
+
+    # --- pane helpers ---
+
+    fn find_pane_idx(pid: text) -> int:
+        if self.pane_count > 0:
+            if self.p0.pane.id == pid:
+                return 0
+        if self.pane_count > 1:
+            if self.p1.pane.id == pid:
+                return 1
+        if self.pane_count > 2:
+            if self.p2.pane.id == pid:
+                return 2
+        if self.pane_count > 3:
+            if self.p3.pane.id == pid:
+                return 3
+        if self.pane_count > 4:
+            if self.p4.pane.id == pid:
+                return 4
+        if self.pane_count > 5:
+            if self.p5.pane.id == pid:
+                return 5
+        if self.pane_count > 6:
+            if self.p6.pane.id == pid:
+                return 6
+        if self.pane_count > 7:
+            if self.p7.pane.id == pid:
+                return 7
+        return -1
+
+    fn get_pane(idx: int) -> PaneRecord:
+        if idx == 0:
+            return self.p0
+        if idx == 1:
+            return self.p1
+        if idx == 2:
+            return self.p2
+        if idx == 3:
+            return self.p3
+        if idx == 4:
+            return self.p4
+        if idx == 5:
+            return self.p5
+        if idx == 6:
+            return self.p6
+        if idx == 7:
+            return self.p7
+        return self.p0
+
+    fn replace_pane(idx: int, pr: PaneRecord) -> ServiceState:
+        if idx == 0:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: pr, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 1:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: pr, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 2:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: pr, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 3:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: pr, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 4:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: pr, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 5:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: pr, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 6:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: pr, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        if idx == 7:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: pr, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+        return self
+
+    fn add_pane(pr: PaneRecord) -> ServiceState:
+        val n = self.pane_count
+        if n == 0:
+            val stp0: ServiceState = self.replace_pane(0, pr)
+            return stp0.with_pane_count(n + 1)
+        if n == 1:
+            val stp1: ServiceState = self.replace_pane(1, pr)
+            return stp1.with_pane_count(n + 1)
+        if n == 2:
+            val stp2: ServiceState = self.replace_pane(2, pr)
+            return stp2.with_pane_count(n + 1)
+        if n == 3:
+            val stp3: ServiceState = self.replace_pane(3, pr)
+            return stp3.with_pane_count(n + 1)
+        if n == 4:
+            val stp4: ServiceState = self.replace_pane(4, pr)
+            return stp4.with_pane_count(n + 1)
+        if n == 5:
+            val stp5: ServiceState = self.replace_pane(5, pr)
+            return stp5.with_pane_count(n + 1)
+        if n == 6:
+            val stp6: ServiceState = self.replace_pane(6, pr)
+            return stp6.with_pane_count(n + 1)
+        if n == 7:
+            val stp7: ServiceState = self.replace_pane(7, pr)
+            return stp7.with_pane_count(n + 1)
+        return self
+
+    # remove_pane — compact on removal.
+    #
+    # find_pane_idx / get_pane only scan the first pane_count slots, so blanking
+    # a slot in place and decrementing the count (the old smux_close_pane) left
+    # every LATER pane above the new count and therefore undiscoverable and
+    # unwritable. Shift survivors down, blank the vacated tail, then decrement.
+    fn remove_pane(idx: int) -> ServiceState:
+        if idx < 0 or idx >= self.pane_count:
+            return self
+        val blank = PaneRecord.create(MuxPane.create("", "", ""))
+        var st = self
+        val removed = self.get_pane(idx).pane
+        val wi = st.find_window_idx(removed.window_id)
+        if wi >= 0:
+            st = st.replace_window(wi, st.get_window(wi).without_pane_presentation(removed.id))
+        var i = idx
+        while i < self.pane_count - 1:
+            st = st.replace_pane(i, st.get_pane(i + 1))
+            i = i + 1
+        st = st.replace_pane(self.pane_count - 1, blank)
+        return st.with_pane_count(self.pane_count - 1)
+
+    fn with_pane_count(n: int) -> ServiceState:
+        return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: n, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: self.metrics)
+
+    fn with_metrics(m: SmuxMetrics) -> ServiceState:
+        return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: self.next_id, metrics: m)
+
+    fn with_next_id(n: int) -> ServiceState:
+        return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: self.c3, client_count: self.client_count, next_id: n, metrics: self.metrics)
+
+    # --- client helpers ---
+
+    fn find_client_idx(cid: text) -> int:
+        if self.client_count > 0:
+            if self.c0.client_id == cid:
+                return 0
+        if self.client_count > 1:
+            if self.c1.client_id == cid:
+                return 1
+        if self.client_count > 2:
+            if self.c2.client_id == cid:
+                return 2
+        if self.client_count > 3:
+            if self.c3.client_id == cid:
+                return 3
+        return -1
+
+    fn get_client(idx: int) -> MuxClientAttachment:
+        if idx == 0:
+            return self.c0
+        if idx == 1:
+            return self.c1
+        if idx == 2:
+            return self.c2
+        return self.c3
+
+    fn add_client(c: MuxClientAttachment) -> ServiceState:
+        val n = self.client_count
+        if n == 0:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: c, c1: self.c1, c2: self.c2, c3: self.c3, client_count: n + 1, next_id: self.next_id, metrics: self.metrics)
+        if n == 1:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: c, c2: self.c2, c3: self.c3, client_count: n + 1, next_id: self.next_id, metrics: self.metrics)
+        if n == 2:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: c, c3: self.c3, client_count: n + 1, next_id: self.next_id, metrics: self.metrics)
+        if n == 3:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: c, client_count: n + 1, next_id: self.next_id, metrics: self.metrics)
+        return self
+
+    fn remove_client(idx: int) -> ServiceState:
+        val detached = MuxClientAttachment(client_id: "", session_id: "", attached: false, cols: 0, rows: 0)
+        # Compact on removal: find_client_idx only scans the first
+        # client_count slots, so leaving a hole would orphan live clients.
+        if idx == 0:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c1, c1: self.c2, c2: self.c3, c3: detached, client_count: self.client_count - 1, next_id: self.next_id, metrics: self.metrics)
+        if idx == 1:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c2, c2: self.c3, c3: detached, client_count: self.client_count - 1, next_id: self.next_id, metrics: self.metrics)
+        if idx == 2:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c3, c3: detached, client_count: self.client_count - 1, next_id: self.next_id, metrics: self.metrics)
+        if idx == 3:
+            return ServiceState(s0: self.s0, s1: self.s1, s2: self.s2, s3: self.s3, s4: self.s4, s5: self.s5, s6: self.s6, s7: self.s7, session_count: self.session_count, w0: self.w0, w1: self.w1, w2: self.w2, w3: self.w3, w4: self.w4, w5: self.w5, w6: self.w6, w7: self.w7, window_count: self.window_count, p0: self.p0, p1: self.p1, p2: self.p2, p3: self.p3, p4: self.p4, p5: self.p5, p6: self.p6, p7: self.p7, pane_count: self.pane_count, c0: self.c0, c1: self.c1, c2: self.c2, c3: detached, client_count: self.client_count - 1, next_id: self.next_id, metrics: self.metrics)
+        return self
+
+    static fn empty() -> ServiceState:
+        val dummy_session = MuxSession.create("", "")
+        val dummy_window = MuxWindow.create("", "", "")
+        val dummy_pane = MuxPane.create("", "", "")
+        val dummy_pr = PaneRecord.create(dummy_pane)
+        val dummy_client = MuxClientAttachment(client_id: "", session_id: "", attached: false, cols: 0, rows: 0)
+        return ServiceState(
+            s0: dummy_session, s1: dummy_session, s2: dummy_session, s3: dummy_session,
+            s4: dummy_session, s5: dummy_session, s6: dummy_session, s7: dummy_session,
+            session_count: 0,
+            w0: dummy_window, w1: dummy_window, w2: dummy_window, w3: dummy_window,
+            w4: dummy_window, w5: dummy_window, w6: dummy_window, w7: dummy_window,
+            window_count: 0,
+            p0: dummy_pr, p1: dummy_pr, p2: dummy_pr, p3: dummy_pr,
+            p4: dummy_pr, p5: dummy_pr, p6: dummy_pr, p7: dummy_pr,
+            pane_count: 0,
+            c0: dummy_client, c1: dummy_client, c2: dummy_client, c3: dummy_client,
+            client_count: 0,
+            next_id: 1,
+            metrics: SmuxMetrics.zero()
+        )

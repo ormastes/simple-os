@@ -1,0 +1,773 @@
+# Handshake driver: tls13_connect_io_with_config runs the full RFC 8446 client flow (ClientHello through client Finished) over a Tls13Io transport.
+use os.tls13.tls13.*
+use os.tls13.tls13_connect_hrr_p256.*
+use os.tls13.transcript.*
+use os.tls13.key_schedule.*
+use os.tls13.hkdf.*
+use os.tls13.record13.*
+use os.tls13.handshake13.*
+use os.tls13.psk.*
+use os.tls13.cert_verify.*
+use os.tls13.new_session_ticket.{stored_psk_from_new_session_ticket}
+use os.crypto.curve25519.*
+use os.crypto.ecdh_p256.*
+use os.crypto.random.*
+use std.nogc_sync_mut.io.signature_sffi.*
+use std.nogc_sync_mut.io.tcp.*
+fn tls13_connect_io_with_config(io: Tls13Io, hostname: text, config: Tls13ClientConfig) -> Tls13ConnectResult:
+    """Perform a full TLS 1.3 client handshake over an existing TCP connection.
+
+    Steps:
+      1. Generate X25519 ephemeral keypair.
+      2. Build and send ClientHello plaintext record. Add to transcript.
+      3. Read and parse ServerHello. Add to transcript.
+      4. Compute X25519 shared secret + handshake secrets.
+      5. Read encrypted records, accumulate handshake bytes.
+      6. Process: EncryptedExtensions, Certificate, CertificateVerify, Finished.
+      7. Verify CertificateVerify + server Finished.
+      8. Compute app secrets. Optionally send client auth. Send client Finished.
+      9. Return Tls13Context with app traffic keys.
+    """
+    # The current C-backed guest networking profile completes connect()
+    # asynchronously. Give the TCP state machine one short tick so the
+    # SYN/SYN-ACK/ACK path settles before we send the first TLS record.
+    _tls_debug("connect start host={hostname} kind={io.kind}")
+    rt_thread_sleep(10)
+
+    # ------------------------------------------------------------------
+    # Step 1: Generate X25519 ephemeral keypair
+    # ------------------------------------------------------------------
+    val priv_key: [u8] = [
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30
+    ]
+    # priv_key is fixed in this bootstrap client, so its public share can be
+    # precomputed once and reused to avoid an expensive baremetal basepoint multiply.
+    val pub_key: [u8] = [
+        0x4d, 0x27, 0xbc, 0xee, 0x31, 0x35, 0xc4, 0x94,
+        0x4b, 0x28, 0xd2, 0x7d, 0xd8, 0x09, 0xb0, 0x7b,
+        0xe1, 0x0c, 0x35, 0x16, 0x0d, 0x20, 0x13, 0x1c,
+        0xaa, 0x7e, 0x85, 0x57, 0x54, 0x98, 0xd0, 0x7c
+    ]
+
+    # ------------------------------------------------------------------
+    # Step 2: Build and send ClientHello
+    # ------------------------------------------------------------------
+    val ch_random: [u8] = [
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+        0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+        0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf
+    ]
+    _tls_debug("before build_client_hello")
+    val fd_mode = io.kind == "fd"
+    val ch_bytes_base = if fd_mode { [] } else { build_client_hello_bytes(ch_random, pub_key, hostname) }
+    # PSK + 0-RTT splice (RFC 8446 §4.1.4 + §4.2.11). Only applies to the
+    # non-fd_mode software path; the runtime CH builder doesn't yet know about
+    # PSK (see W14 follow-up). When offered_psk_count == 0 the bytes are
+    # unchanged from build_client_hello_bytes.
+    val want_psk = (not fd_mode) and (config.offered_psk_count > 0u32)
+    val ch_bytes = if want_psk { _build_psk_client_hello(ch_bytes_base, config) } else { ch_bytes_base }
+    _tls_debug("after build_client_hello len={ch_bytes.len()}")
+    val ch_record = if fd_mode { rt_tls13_build_client_hello_record(hostname) } else { _build_plaintext_record(0x16, ch_bytes) }
+    _tls_debug("after build_plaintext_record len={ch_record.len()}")
+    if not _io_send(io, ch_record):
+        return Tls13ConnectResult.Failed(reason: "ClientHello send failed")
+
+    var transcript = transcript_new()
+    var fd_transcript: [u8] = []
+    var fd_transcript_before_cv: [u8] = []
+    var fd_transcript_before_fin: [u8] = []
+    val ch_transcript_bytes = if fd_mode {
+        _copy_range(ch_record, 5, ch_record.len() - 5)
+    } else {
+        ch_bytes
+    }
+    transcript = transcript_add(transcript, ch_transcript_bytes)
+    if fd_mode:
+        fd_transcript = _rec13_append_bytes(fd_transcript, ch_transcript_bytes)
+    _tls_debug("after transcript_add clienthello")
+
+    # ------------------------------------------------------------------
+    # Step 3: Read and parse ServerHello (with HelloRetryRequest handling
+    # per RFC 8446 §4.1.4 + §4.4.1)
+    # ------------------------------------------------------------------
+    var seen_hrr: bool = false
+    var sh_raw: [u8] = _io_recv_record(io)
+    if sh_raw.len() < 5:
+        return Tls13ConnectResult.Failed(reason: "ServerHello: short read")
+
+    var sh_pay_len_i = rt_tls13_record_payload_len(sh_raw)
+    if sh_pay_len_i <= 0:
+        return Tls13ConnectResult.Failed(reason: "ServerHello: invalid record length")
+    var sh_pay_len = sh_pay_len_i.to_u64()
+    var sh_hs_bytes: [u8] = _copy_range(sh_raw, 5, sh_pay_len)
+    var sh_parsed = parse_handshake_header(sh_hs_bytes)
+    var sh_body_bytes: [u8] = _copy_range(sh_hs_bytes, 4, sh_pay_len - 4)
+    var sh: ServerHello13 = parse_server_hello(sh_body_bytes)
+
+    # HRR detection. The current connect flow advertises X25519 in CH1 only
+    # (no P-256 ephemeral generated up front), so the only valid HRR pick
+    # the server can make is GROUP_SECP256R1. fd_mode short-circuits because
+    # the rt_tls13_build_client_hello_record runtime path doesn't know
+    # about HRR — that's a separate runtime change.
+    if fd_mode and is_hello_retry_request(sh):
+        return Tls13ConnectResult.Failed(reason: "HRR not supported in fd_mode runtime path")
+    if (not fd_mode) and is_hello_retry_request(sh):
+        seen_hrr = true
+        # CH1 hash for the §4.4.1 synthetic message_hash. The transcript at
+        # this point already contains exactly the CH1 handshake bytes.
+        val ch1_hash: [u8] = transcript_hash(transcript)
+        # Fresh P-256 ephemeral so CH2's key_share extension is wire-valid
+        # if the server picked GROUP_SECP256R1. The 32-byte scalar is the
+        # same fixed-bootstrap pattern used for X25519 above (Step 1) until
+        # `random_bytes` is wired into the connect path; constant-time
+        # P-256 hardening must precede any production exposure (see
+        # `doc/08_tracking/crypto_recovery_status.md`).
+        val p256_scalar: [u8] = [
+            0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+            0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+            0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50
+        ]
+        val new_p256_pub: [u8] = p256_keypair_pub(p256_scalar)
+        val flow = process_hrr_after_serverhello(
+            sh_hs_bytes,
+            sh_body_bytes,
+            ch_random,
+            pub_key,
+            ch1_hash,
+            pub_key,           # new_x25519_pub — unchanged (X25519 path is
+                               # rejected here as same-group anyway)
+            new_p256_pub,
+            hostname,
+            false,             # seen_hrr — first HRR
+            true,              # ch1_offered_x25519 — CH1 used build_client_hello_bytes
+            false,             # ch1_offered_p256 — CH1 has no P-256 share yet
+        )
+        if val HrrFlowResult.Reject(reason) = flow:
+            return Tls13ConnectResult.Failed(reason: reason)
+        if val HrrFlowResult.Ok(value) = flow:
+            # W5-A AC-7 closure: P-256 ECDHE → handshake_secret integration.
+            # On the GROUP_SECP256R1 branch we send CH2, receive SH2, run
+            # P-256 ECDHE on the server's key_share, derive the
+            # handshake_secret + handshake-traffic secrets + traffic keys,
+            # then return Failed at the Finished-MAC-verify boundary
+            # (deferred per AC-5). Constant-time hardening of P-256 scalar
+            # mult is tracked in
+            # `doc/08_tracking/feature/p256_scalar_mult_constant_time_2026-05-01.md`
+            # — the fixed-bootstrap scalar above keeps no real key on the
+            # wire until that lands.
+            if value.selected_group == GROUP_SECP256R1:
+                return _hrr_p256_connect(io, value, p256_scalar)
+            # GROUP_X25519 path is unreachable from live connect today
+            # (CH1 already offers X25519 → rejected as same-group above).
+            # Retained so that, when CH1 starts advertising P-256-only
+            # variants, the X25519 fallback is here.
+            val ch2_record = _build_plaintext_record(0x16, value.client_hello2_bytes)
+            if not _io_send(io, ch2_record):
+                return Tls13ConnectResult.Failed(reason: "ClientHello2 send failed")
+            transcript = transcript_new()
+            transcript = transcript_add(transcript, value.transcript_seed)
+            transcript = transcript_add(transcript, value.client_hello2_bytes)
+            sh_raw = _io_recv_record(io)
+            if sh_raw.len() < 5:
+                return Tls13ConnectResult.Failed(reason: "ServerHello2: short read")
+            sh_pay_len_i = rt_tls13_record_payload_len(sh_raw)
+            if sh_pay_len_i <= 0:
+                return Tls13ConnectResult.Failed(reason: "ServerHello2: invalid record length")
+            sh_pay_len = sh_pay_len_i.to_u64()
+            sh_hs_bytes = _copy_range(sh_raw, 5, sh_pay_len)
+            sh_parsed = parse_handshake_header(sh_hs_bytes)
+            sh_body_bytes = _copy_range(sh_hs_bytes, 4, sh_pay_len - 4)
+            sh = parse_server_hello(sh_body_bytes)
+            # §4.1.4: a second HRR is illegal.
+            if is_hello_retry_request(sh):
+                return Tls13ConnectResult.Failed(reason: "unexpected_message: second HRR in connection")
+
+    val server_x25519_pub = if fd_mode {
+        _clone_bytes(rt_tls13_record_serverhello_x25519_pub(sh_raw))
+    } else {
+        sh.x25519_pub
+    }
+    _tls_debug("after parse_server_hello cipher={sh.cipher_suite} key_len={server_x25519_pub.len()} hrr={seen_hrr}")
+    if fd_mode:
+        _debug_bytes32("server_x25519_pub", server_x25519_pub)
+
+    # Add full ServerHello handshake bytes (including 4-byte header) to transcript
+    transcript = transcript_add_with_len(transcript, sh_hs_bytes, sh_pay_len)
+    if fd_mode:
+        fd_transcript = _rec13_append_bytes(fd_transcript, _copy_range(sh_hs_bytes, 0, sh_pay_len))
+    _tls_debug("after transcript_add serverhello")
+
+    # ------------------------------------------------------------------
+    # Step 4: X25519 DH + handshake secrets
+    # ------------------------------------------------------------------
+    val dhe_shared = if fd_mode { [] } else { x25519(priv_key, server_x25519_pub) }
+    _tls_debug("after x25519 shared_len={dhe_shared.len()}")
+    if fd_mode:
+        _debug_bytes32("dhe_shared", dhe_shared)
+    _tls_debug("before tls13_early_secret transcript_len={transcript.buf_len}")
+    # RFC 8446 §4.2.11: if the server selected a PSK identity (pre_shared_key
+    # extension in ServerHello), derive early_secret from the chosen PSK.
+    # Otherwise fall back to the all-zero PSK (empty PSK case).
+    val sh_selected_psk = if fd_mode { -1i64 } else { _parse_sh_selected_identity(sh_body_bytes) }
+    val early_secret = if fd_mode {
+        [
+            0x33, 0xad, 0x0a, 0x1c, 0x60, 0x7e, 0xc0, 0x3b,
+            0x09, 0xe6, 0xcd, 0x98, 0x93, 0x68, 0x0c, 0xe2,
+            0x10, 0xad, 0xf3, 0x00, 0xaa, 0x1f, 0x26, 0x60,
+            0xe1, 0xb2, 0x2e, 0x10, 0xf1, 0x70, 0xf9, 0x2a
+        ]
+    } else {
+        if (sh_selected_psk == 0i64) and (config.offered_psk_count > 0u32) {
+            tls13_early_secret_from_psk(config.offered_psk_secret, config.offered_psk_hash_id)
+        } else {
+            tls13_early_secret()
+        }
+    }
+    _tls_debug("after tls13_early_secret len={early_secret.len()}")
+    if fd_mode:
+        _debug_bytes32("early_secret", early_secret)
+    val empty_thash = if fd_mode { _clone_bytes(rt_tls13_sha256([])) } else { transcript_empty_hash() }
+    _tls_debug("after transcript_empty_hash len={empty_thash.len()}")
+    if fd_mode:
+        _debug_bytes32("empty_thash", empty_thash)
+    val hs_derived = if fd_mode {
+        _clone_bytes(rt_tls13_hkdf_expand_label_derived(early_secret, empty_thash))
+    } else {
+        hkdf_expand_label(early_secret, "derived", empty_thash, 32)
+    }
+    _tls_debug("after hs_derived len={hs_derived.len()}")
+    if fd_mode:
+        _debug_bytes32("hs_derived", hs_derived)
+    val handshake_secret = if fd_mode {
+        _clone_bytes(rt_tls13_handshake_secret_from_record(hs_derived, priv_key, sh_raw))
+    } else {
+        hkdf_extract(hs_derived, dhe_shared)
+    }
+    _tls_debug("after tls13_handshake_secret len={handshake_secret.len()}")
+    if fd_mode:
+        _debug_bytes32("handshake_secret", handshake_secret)
+    val transcript_sh_hash = if fd_mode {
+        _clone_bytes(rt_tls13_transcript_hash_record_payloads(ch_record, sh_raw))
+    } else {
+        transcript_hash(transcript)
+    }
+    _tls_debug("after transcript_hash len={transcript_sh_hash.len()}")
+    if fd_mode:
+        _debug_bytes32("transcript_sh_hash", transcript_sh_hash)
+    val client_hs_secret = if fd_mode {
+        _clone_bytes(rt_tls13_hkdf_expand_label_client_hs(handshake_secret, transcript_sh_hash))
+    } else {
+        derive_secret(handshake_secret, "c hs traffic", transcript)
+    }
+    _tls_debug("after client_hs_derive len={client_hs_secret.len()}")
+    if fd_mode:
+        _debug_bytes32("client_hs_secret", client_hs_secret)
+    val server_hs_secret = if fd_mode {
+        _clone_bytes(rt_tls13_hkdf_expand_label_server_hs(handshake_secret, transcript_sh_hash))
+    } else {
+        derive_secret(handshake_secret, "s hs traffic", transcript)
+    }
+    _tls_debug("after server_hs_derive len={server_hs_secret.len()}")
+    if fd_mode:
+        _debug_bytes32("server_hs_secret", server_hs_secret)
+    val empty_secret: [u8] = []
+    val secrets = Tls13Secrets(
+        early_secret: early_secret,
+        handshake_secret: handshake_secret,
+        master_secret: empty_secret,
+        client_hs_traffic: client_hs_secret,
+        server_hs_traffic: server_hs_secret,
+        client_app_traffic: empty_secret,
+        server_app_traffic: empty_secret,
+    )
+    _tls_debug("after tls13_compute_handshake_secrets")
+
+    # Derive traffic keys
+    val server_hs_tk = if fd_mode {
+        _tls13_traffic_keys_fd(secrets.server_hs_traffic)
+    } else {
+        tls13_traffic_keys(secrets.server_hs_traffic)
+    }
+    _tls_debug("after server_hs_tk key_len={server_hs_tk.key.len()} iv_len={server_hs_tk.iv.len()}")
+    val client_hs_tk = if fd_mode {
+        _tls13_traffic_keys_fd(secrets.client_hs_traffic)
+    } else {
+        tls13_traffic_keys(secrets.client_hs_traffic)
+    }
+    _tls_debug("after client_hs_tk key_len={client_hs_tk.key.len()} iv_len={client_hs_tk.iv.len()}")
+    if fd_mode:
+        _debug_bytes4("server_hs_key", server_hs_tk.key)
+        _debug_bytes4("server_hs_iv", server_hs_tk.iv)
+        _debug_bytes4("client_hs_key", client_hs_tk.key)
+        _debug_bytes4("client_hs_iv", client_hs_tk.iv)
+    val server_hs_rk = RecordKey(key: server_hs_tk.key, iv: server_hs_tk.iv)
+    val client_hs_rk = RecordKey(key: client_hs_tk.key, iv: client_hs_tk.iv)
+
+    # ------------------------------------------------------------------
+    # Step 5-8: Read and process encrypted handshake records
+    # ------------------------------------------------------------------
+    # We accumulate all inner handshake bytes from decrypted records,
+    # then walk them parsing message-by-message.
+
+    var server_seq: u64 = 0
+
+    # Accumulate all decrypted handshake bytes across records
+    var hs_buf: [u8] = []
+
+    # We need to see 4 messages: EE, Cert, CertVerify, Finished
+    # Read records until we have all 4 in hs_buf
+    var have_ee: bool = false
+    var have_cert: bool = false
+    var have_cv: bool = false
+    var have_fin: bool = false
+
+    var cert_der: [u8] = []
+    var cert_chain: [[u8]] = []
+    var cert_verify_sig: [u8] = []
+    var cert_verify_algo: u16 = 0
+    var server_verify_data: [u8] = []
+    var pubkey_for_verify: [u8] = []
+    var cert_request = CertificateRequest13(request_context: [], sig_algs: [])
+    var server_requested_client_auth: bool = false
+
+    # Saved transcript snapshots for verification
+    var transcript_before_cv: Transcript = transcript_new()
+    var transcript_before_fin: Transcript = transcript_new()
+    var fd_msg_ee: [u8] = []
+    var fd_msg_cr: [u8] = []
+    var fd_msg_cert: [u8] = []
+    var fd_msg_cv: [u8] = []
+    var fd_msg_fin: [u8] = []
+
+    while (not have_ee) or (not have_cert) or (not have_cv) or (not have_fin):
+        # Read one TLS record (may be plaintext CCS or encrypted handshake)
+        val raw = _io_recv_record(io)
+        if raw.len() < 5:
+            return Tls13ConnectResult.Failed(reason: "encrypted record: short read")
+
+        # Skip plaintext ChangeCipherSpec (0x14) — middlebox compat per RFC 8446 §D.4
+        val raw_ct = rt_tls13_record_content_type(raw)
+        if raw_ct == 0x14:
+            pass_dn
+
+        if raw_ct != 0x14:
+            var ct: u8 = 0
+            var dec_data: [u8] = []
+
+            if fd_mode:
+                val raw_seq = server_seq.to_i64()
+                server_seq = server_seq + 1
+                var found_fd_msg = false
+                if not have_ee:
+                    val ee_msg = rt_tls13_record_find_handshake_message_fd(ch_record, sh_raw, raw, priv_key, raw_seq, _HS_ENCRYPTED_EXTENSIONS.to_i64())
+                    if ee_msg.len() > 0:
+                        fd_msg_ee = ee_msg
+                        have_ee = true
+                        found_fd_msg = true
+                if not have_cert:
+                    val cert_msg = rt_tls13_record_find_handshake_message_fd(ch_record, sh_raw, raw, priv_key, raw_seq, _HS_CERTIFICATE.to_i64())
+                    if cert_msg.len() > 0:
+                        fd_msg_cert = cert_msg
+                        val cert_body = _copy_range(cert_msg, 4, cert_msg.len() - 4)
+                        pubkey_for_verify = _clone_bytes(rt_tls13_certificate_body_ed25519_pubkey(cert_body))
+                        have_cert = true
+                        found_fd_msg = true
+                if not have_cv:
+                    val cv_msg = rt_tls13_record_find_handshake_message_fd(ch_record, sh_raw, raw, priv_key, raw_seq, _HS_CERTIFICATE_VERIFY.to_i64())
+                    if cv_msg.len() > 0:
+                        fd_msg_cv = cv_msg
+                        cert_verify_algo = rt_tls13_certificate_verify_msg_algorithm(cv_msg).to_u16()
+                        cert_verify_sig = rt_tls13_certificate_verify_msg_signature(cv_msg)
+                        have_cv = true
+                        found_fd_msg = true
+                if not have_fin:
+                    val fin_msg = rt_tls13_record_find_handshake_message_fd(ch_record, sh_raw, raw, priv_key, raw_seq, _HS_FINISHED.to_i64())
+                    if fin_msg.len() > 0:
+                        fd_msg_fin = fin_msg
+                        server_verify_data = rt_tls13_finished_msg_verify_data(fin_msg)
+                        have_fin = true
+                        found_fd_msg = true
+                if not found_fd_msg:
+                    return Tls13ConnectResult.Failed(reason: "encrypted handshake messages not found")
+            else:
+                val dec_result = record13_decrypt(server_hs_rk, server_seq, raw)
+                server_seq = server_seq + 1
+                if val RecordResult.Err(err_msg) = dec_result:
+                    return Tls13ConnectResult.Failed(reason: err_msg)
+                if val RecordResult.Ok(res_ct, res_data) = dec_result:
+                    ct = res_ct
+                    dec_data = res_data
+
+            _tls_debug("record ok ct={ct} dec_len={dec_data.len()}")
+            # Only process handshake content (0x16); skip others (alerts, etc.)
+            if ct == 0x16:
+                # Append decrypted handshake bytes to buffer
+                var di: u64 = 0
+                while di < dec_data.len():
+                    hs_buf = _push_byte(hs_buf, _u8_at(dec_data, di).to_u64().to_i64())
+                    di = di + 1
+                _tls_debug("hs_buf len after append={hs_buf.len()}")
+
+                if fd_mode:
+                    val scan_buf = dec_data
+                    val raw_seq = (server_seq - 1).to_i64()
+                    if not have_ee:
+                        var ee_msg = _clone_bytes(rt_tls13_record_find_handshake_message(raw, server_hs_rk.key, server_hs_rk.iv, raw_seq, _HS_ENCRYPTED_EXTENSIONS.to_i64()))
+                        _tls_debug("fd helper ee len={ee_msg.len()}")
+                        if ee_msg.len() == 0:
+                            ee_msg = _clone_bytes(rt_tls13_find_handshake_message(scan_buf, _HS_ENCRYPTED_EXTENSIONS.to_i64()))
+                        if ee_msg.len() == 0:
+                            ee_msg = _clone_bytes(rt_tls13_find_handshake_message(hs_buf, _HS_ENCRYPTED_EXTENSIONS.to_i64()))
+                        if ee_msg.len() > 0:
+                            fd_msg_ee = ee_msg
+                            have_ee = true
+                    if not have_cert:
+                        var cert_msg = _clone_bytes(rt_tls13_record_find_handshake_message(raw, server_hs_rk.key, server_hs_rk.iv, raw_seq, _HS_CERTIFICATE.to_i64()))
+                        _tls_debug("fd helper cert len={cert_msg.len()}")
+                        if cert_msg.len() == 0:
+                            cert_msg = _clone_bytes(rt_tls13_find_handshake_message(scan_buf, _HS_CERTIFICATE.to_i64()))
+                        if cert_msg.len() == 0:
+                            cert_msg = _clone_bytes(rt_tls13_find_handshake_message(hs_buf, _HS_CERTIFICATE.to_i64()))
+                        if cert_msg.len() > 0:
+                            fd_msg_cert = cert_msg
+                            val cert_body = _copy_range(cert_msg, 4, cert_msg.len() - 4)
+                            pubkey_for_verify = _clone_bytes(rt_tls13_certificate_body_ed25519_pubkey(cert_body))
+                            have_cert = true
+                    if not have_cv:
+                        var cv_msg = _clone_bytes(rt_tls13_record_find_handshake_message(raw, server_hs_rk.key, server_hs_rk.iv, raw_seq, _HS_CERTIFICATE_VERIFY.to_i64()))
+                        _tls_debug("fd helper cv len={cv_msg.len()}")
+                        if cv_msg.len() == 0:
+                            cv_msg = _clone_bytes(rt_tls13_find_handshake_message(scan_buf, _HS_CERTIFICATE_VERIFY.to_i64()))
+                        if cv_msg.len() == 0:
+                            cv_msg = _clone_bytes(rt_tls13_find_handshake_message(hs_buf, _HS_CERTIFICATE_VERIFY.to_i64()))
+                        if cv_msg.len() > 0:
+                            fd_msg_cv = cv_msg
+                            val cv_body = _copy_range(cv_msg, 4, cv_msg.len() - 4)
+                            cert_verify_sig = _clone_bytes(rt_tls13_certificate_verify_signature(cv_body))
+                            cert_verify_algo = rt_tls13_certificate_verify_algorithm(cv_body).to_u16()
+                            have_cv = true
+                    if not have_fin:
+                        var fin_msg = _clone_bytes(rt_tls13_record_find_handshake_message(raw, server_hs_rk.key, server_hs_rk.iv, raw_seq, _HS_FINISHED.to_i64()))
+                        _tls_debug("fd helper fin len={fin_msg.len()}")
+                        if fin_msg.len() == 0:
+                            fin_msg = _clone_bytes(rt_tls13_find_handshake_message(scan_buf, _HS_FINISHED.to_i64()))
+                        if fin_msg.len() == 0:
+                            fin_msg = _clone_bytes(rt_tls13_find_handshake_message(hs_buf, _HS_FINISHED.to_i64()))
+                        if fin_msg.len() > 0:
+                            val fin_body = _copy_range(fin_msg, 4, fin_msg.len() - 4)
+                            server_verify_data = parse_finished_body(fin_body)
+                            have_fin = true
+                else:
+
+                    # Walk hs_buf parsing complete messages.
+                    # Track consumed separately to avoid re-processing on incomplete read.
+                    var consumed: u64 = 0
+                    var buf_offset: u64 = 0
+                    var keep_walking: bool = true
+
+                    while (keep_walking) and (buf_offset + 4 <= hs_buf.len()):
+                        _tls_debug("hs hdr b0={_u8_at(hs_buf, buf_offset)} b1={_u8_at(hs_buf, buf_offset + 1)} b2={_u8_at(hs_buf, buf_offset + 2)} b3={_u8_at(hs_buf, buf_offset + 3)}")
+                        # Peek at the 3-byte length
+                        val msg_body_len: u64 = ((_u8_at(hs_buf, buf_offset + 1).to_u64() << 16) |
+                                                 (_u8_at(hs_buf, buf_offset + 2).to_u64() << 8) |
+                                                 _u8_at(hs_buf, buf_offset + 3).to_u64())
+                        var msg_total: u64 = msg_body_len
+                        msg_total = msg_total + 1
+                        msg_total = msg_total + 1
+                        msg_total = msg_total + 1
+                        msg_total = msg_total + 1
+                        _tls_debug("hs msg_body_len={msg_body_len} msg_total={msg_total} hs_len={hs_buf.len()}")
+
+                        if buf_offset + msg_total > hs_buf.len():
+                            # Incomplete message — stop walking, preserve hs_buf tail
+                            keep_walking = false
+                        else:
+                            # Extract full message bytes (including 4-byte header)
+                            var msg_bytes: [u8] = []
+                            var mi: u64 = 0
+                            while mi < msg_total:
+                                msg_bytes = _push_byte(msg_bytes, _u8_at(hs_buf, buf_offset + mi).to_u64().to_i64())
+                                mi = mi + 1
+
+                            val ph = parse_handshake_header(msg_bytes)
+                            _tls_debug("hs msg type={ph.msg_type} total={msg_total} body_len={ph.body.len()}")
+
+                            if ph.msg_type == _HS_ENCRYPTED_EXTENSIONS:
+                                transcript = transcript_add_with_len(transcript, msg_bytes, msg_total)
+                                have_ee = true
+
+                            elif ph.msg_type == _HS_CERTIFICATE_REQUEST:
+                                transcript = transcript_add(transcript, msg_bytes)
+                                cert_request = parse_certificate_request(ph.body)
+                                server_requested_client_auth = true
+
+                            elif ph.msg_type == _HS_CERTIFICATE:
+                                transcript = transcript_add(transcript, msg_bytes)
+                                cert_chain = parse_certificate_chain_body(ph.body)
+                                cert_der = parse_certificate_body(ph.body)
+                                have_cert = true
+
+                            elif ph.msg_type == _HS_CERTIFICATE_VERIFY:
+                                # Snapshot transcript BEFORE adding CertVerify
+                                transcript_before_cv = transcript
+                                transcript = transcript_add_with_len(transcript, msg_bytes, msg_total)
+                                val cv_fields = parse_certificate_verify(ph.body)
+                                cert_verify_sig = cv_fields.signature
+                                cert_verify_algo = cv_fields.algorithm
+                                have_cv = true
+
+                            elif ph.msg_type == _HS_FINISHED:
+                                # Snapshot transcript BEFORE adding server Finished
+                                transcript_before_fin = transcript
+                                transcript = transcript_add_with_len(transcript, msg_bytes, msg_total)
+                                server_verify_data = parse_finished_body(ph.body)
+                                have_fin = true
+
+                            buf_offset = buf_offset + msg_total
+                            consumed = buf_offset
+
+                    # Trim only successfully consumed bytes from hs_buf
+                    var new_buf: [u8] = []
+                    var ti: u64 = consumed
+                    while ti < hs_buf.len():
+                        new_buf = _push_byte(new_buf, _u8_at(hs_buf, ti).to_u64().to_i64())
+                        ti = ti + 1
+                    hs_buf = new_buf
+
+    # ------------------------------------------------------------------
+    # Step 9: Verify CertificateVerify
+    # ------------------------------------------------------------------
+    val cv_hash = if fd_mode {
+        _clone_bytes(rt_tls13_transcript_hash_6(
+            ch_transcript_bytes,
+            _copy_range(sh_hs_bytes, 0, sh_pay_len),
+            fd_msg_cr,
+            fd_msg_ee,
+            fd_msg_cert,
+            []
+        ))
+    } else { transcript_hash(transcript_before_cv) }
+    val sig_scheme = cert_verify_algo
+    if pubkey_for_verify.len() == 0 and sig_scheme == 0x0807:
+        pubkey_for_verify = extract_ed25519_pubkey_from_cert(cert_der)
+    elif pubkey_for_verify.len() == 0 and ((sig_scheme == 0x0804) or (sig_scheme == 0x0805) or (sig_scheme == 0x0806)):
+        pubkey_for_verify = extract_rsa_pubkey_spki_from_cert(cert_der)
+    if sig_scheme == 0x0807:
+        val cv_content_dbg = _build_server_cert_verify_content(cv_hash)
+        _debug_bytes32("cv_hash", cv_hash)
+        _debug_bytes32("cv_pubkey", pubkey_for_verify)
+        if cert_verify_sig.len() >= 64:
+            _debug_bytes32("cv_sig_lo", _copy_range(cert_verify_sig, 0, 32))
+            _debug_bytes32("cv_sig_hi", _copy_range(cert_verify_sig, 32, 32))
+        val raw_cv_rc = match ed25519_verify_native_checked(pubkey_for_verify, cv_content_dbg, cert_verify_sig):
+            case Ok(valid): if valid: "valid" else: "mismatch"
+            case Err(e): e
+        val tls_cv_rc = rt_tls13_ed25519_verify(cv_content_dbg, pubkey_for_verify, cert_verify_sig)
+        _tls_debug("cv verify raw_rc={raw_cv_rc} tls_rc={tls_cv_rc} pk_len={pubkey_for_verify.len()} sig_len={cert_verify_sig.len()}")
+    val cv_result =
+        if fd_mode and sig_scheme == 0x0807:
+            val cv_fd_rc = rt_tls13_cert_verify_ed25519(cv_hash, pubkey_for_verify, cert_verify_sig)
+            _tls_debug("cv verify fd_rc={cv_fd_rc}")
+            if cv_fd_rc == 0:
+                CertVerifyResult.Ok
+            else:
+                CertVerifyResult.Err(msg: "CertificateVerify signature invalid (fd-cv-rc={cv_fd_rc})")
+        else:
+            verify_certificate_verify_msg_scheme(pubkey_for_verify, sig_scheme, cv_hash, cert_verify_sig)
+
+    if val CertVerifyResult.Err(cv_err) = cv_result:
+        return Tls13ConnectResult.Failed(reason: cv_err)
+
+    if config.root_store.len() > 0:
+        if cert_chain.len() == 0:
+            return Tls13ConnectResult.Failed(reason: "server certificate chain is empty")
+        val chain_result = verify_cert_chain(cert_chain, config.root_store)
+        if val CertChainResult.Err(chain_err) = chain_result:
+            return Tls13ConnectResult.Failed(reason: chain_err)
+    _tls_debug("after cert-verify root_store_len={config.root_store.len()}")
+
+    # ------------------------------------------------------------------
+    # Step 10: Verify server Finished
+    # ------------------------------------------------------------------
+    val server_fin_key = if io.kind == "fd" {
+        rt_tls13_hkdf_expand_label_finished(secrets.server_hs_traffic)
+    } else {
+        tls13_finished_key(secrets.server_hs_traffic)
+    }
+    _tls_debug("after server_fin_key len={server_fin_key.len()}")
+    val expected_fin = if io.kind == "fd" {
+        rt_tls13_server_finished_verify_data_fd(
+            ch_record,
+            sh_raw,
+            priv_key,
+            fd_msg_cr,
+            fd_msg_ee,
+            fd_msg_cert,
+            fd_msg_cv
+        )
+    } else {
+        tls13_verify_data(server_fin_key, transcript_before_fin)
+    }
+    _tls_debug("after expected_fin len={expected_fin.len()} server_verify_len={server_verify_data.len()}")
+
+    # Compare verify_data bytes
+    if expected_fin.len() != server_verify_data.len():
+        return Tls13ConnectResult.Failed(reason: "server Finished: length mismatch")
+
+    if io.kind == "fd":
+        # Runtime-side compare — rt_tls13_bytes_equal is constant-time in C.
+        if rt_tls13_bytes_equal(expected_fin, server_verify_data) != 1:
+            return Tls13ConnectResult.Failed(reason: "server Finished: verify_data mismatch")
+    else:
+        # Pure-Simple constant-time compare per RFC 8446 §4.4.4 / B6 — no early
+        # exit on first differing byte. See _tls13_ct_bytes_equal above.
+        if not _tls13_ct_bytes_equal(expected_fin, server_verify_data):
+            return Tls13ConnectResult.Failed(reason: "server Finished: verify_data mismatch")
+    _tls_debug("after server finished verify")
+
+    # ------------------------------------------------------------------
+    # Step 11: Compute application secrets (transcript after server Finished)
+    # ------------------------------------------------------------------
+    var app_secrets = Tls13Secrets(
+        early_secret: secrets.early_secret,
+        handshake_secret: secrets.handshake_secret,
+        master_secret: [],
+        client_hs_traffic: secrets.client_hs_traffic,
+        server_hs_traffic: secrets.server_hs_traffic,
+        client_app_traffic: [],
+        server_app_traffic: [],
+    )
+    if io.kind == "fd":
+        val app_ok = rt_tls13_prepare_app_secrets_7(
+            secrets.handshake_secret,
+            ch_transcript_bytes,
+            _copy_range(sh_hs_bytes, 0, sh_pay_len),
+            fd_msg_cr,
+            fd_msg_ee,
+            fd_msg_cert,
+            fd_msg_cv,
+            fd_msg_fin
+        )
+        if app_ok != 0x200020:
+            return Tls13ConnectResult.Failed(reason: "application secret derivation failed")
+        app_secrets = Tls13Secrets(
+            early_secret: secrets.early_secret,
+            handshake_secret: secrets.handshake_secret,
+            master_secret: [],
+            client_hs_traffic: secrets.client_hs_traffic,
+            server_hs_traffic: secrets.server_hs_traffic,
+            client_app_traffic: rt_tls13_take_cached_client_app_secret(),
+            server_app_traffic: rt_tls13_take_cached_server_app_secret(),
+        )
+    else:
+        app_secrets = tls13_compute_app_secrets(secrets, transcript)
+    _tls_debug("after app_secrets server_len={app_secrets.server_app_traffic.len()} client_len={app_secrets.client_app_traffic.len()}")
+
+    # ------------------------------------------------------------------
+    # Step 12: Derive application traffic RecordKeys
+    # ------------------------------------------------------------------
+    val server_app_tk = if io.kind == "fd" {
+        TrafficKeys(
+            key: rt_tls13_hkdf_expand_label_key(app_secrets.server_app_traffic),
+            iv: rt_tls13_hkdf_expand_label_iv(app_secrets.server_app_traffic),
+        )
+    } else { tls13_traffic_keys(app_secrets.server_app_traffic) }
+    val client_app_tk = if io.kind == "fd" {
+        TrafficKeys(
+            key: rt_tls13_hkdf_expand_label_key(app_secrets.client_app_traffic),
+            iv: rt_tls13_hkdf_expand_label_iv(app_secrets.client_app_traffic),
+        )
+    } else { tls13_traffic_keys(app_secrets.client_app_traffic) }
+    _tls_debug("after app traffic keys")
+    val server_app_rk = RecordKey(key: server_app_tk.key, iv: server_app_tk.iv)
+    val client_app_rk = RecordKey(key: client_app_tk.key, iv: client_app_tk.iv)
+
+    # ------------------------------------------------------------------
+    # Step 13: Optional client auth, then client Finished
+    # ------------------------------------------------------------------
+    var client_hs_seq: u64 = 0
+    if server_requested_client_auth:
+        var client_cert_msg = build_certificate_bytes(cert_request.request_context, [])
+        var should_send_cert_verify: bool = false
+
+        if (config.client_cert_chain.len() > 0) and
+           (config.client_pkcs8.len() > 0) and
+           _sig_algs_contains(cert_request.sig_algs, config.client_sig_scheme):
+            client_cert_msg = build_certificate_bytes(cert_request.request_context, config.client_cert_chain)
+            if config.client_sig_scheme == 0x0807:
+                should_send_cert_verify = true
+
+        transcript = transcript_add(transcript, client_cert_msg)
+        val client_cert_record = record13_encrypt(client_hs_rk, client_hs_seq, 0x16, client_cert_msg)
+        _io_send(io, client_cert_record)
+        client_hs_seq = client_hs_seq + 1
+
+        if should_send_cert_verify:
+            val client_cv_hash = transcript_hash(transcript)
+            val client_cv_content = _build_client_cert_verify_content(client_cv_hash)
+            val client_cv_sig = ed25519_sign_pkcs8(config.client_pkcs8, client_cv_content)
+            if client_cv_sig.len() == 0:
+                return Tls13ConnectResult.Failed(reason: "client CertificateVerify signing failed")
+            val client_cv_msg = build_certificate_verify_bytes(config.client_sig_scheme, client_cv_sig)
+            transcript = transcript_add(transcript, client_cv_msg)
+            val client_cv_record = record13_encrypt(client_hs_rk, client_hs_seq, 0x16, client_cv_msg)
+            _io_send(io, client_cv_record)
+            client_hs_seq = client_hs_seq + 1
+
+    val client_fin_key = if io.kind == "fd" {
+        rt_tls13_hkdf_expand_label_finished(secrets.client_hs_traffic)
+    } else {
+        tls13_finished_key(secrets.client_hs_traffic)
+    }
+    val client_fin_data = if io.kind == "fd" {
+        rt_tls13_verify_data_hmac(client_fin_key, _transcript_hash_fd(transcript))
+    } else {
+        tls13_verify_data(client_fin_key, transcript)
+    }
+    val client_fin_bytes = build_finished_bytes(client_fin_data)
+
+    # Encrypt with handshake key at the next client handshake sequence number.
+    val client_fin_record = record13_encrypt(client_hs_rk, client_hs_seq, 0x16, client_fin_bytes)
+    if not _io_send(io, client_fin_record):
+        return Tls13ConnectResult.Failed(reason: "client Finished send failed")
+
+    # ------------------------------------------------------------------
+    # Step 14: Derive resumption_master_secret (RFC 8446 §7.1)
+    #
+    # RMS = HKDF-Expand-Label(master_secret, "res master",
+    #                          Hash(ClientHello..ClientFinished), HashLen)
+    #
+    # The transcript now includes client Finished, which is the correct
+    # endpoint per RFC 8446 §7.1.  hash_id 1 = SHA-256, 2 = SHA-384.
+    # The client encodes the selected cipher in sh.cipher_suite; 0x1302
+    # is TLS_AES_256_GCM_SHA384 which uses SHA-384 (hash_id=2).
+    # ------------------------------------------------------------------
+    val nst_hash_id: u8 = if sh.cipher_suite == 0x1302u16 { 2u8 } else { 1u8 }
+    val rms_thash = if io.kind == "fd" {
+        _clone_bytes(rt_tls13_sha256(transcript.buf))
+    } else {
+        transcript_hash(transcript)
+    }
+    val rms = tls13_resumption_master_secret(app_secrets.master_secret, rms_thash, nst_hash_id)
+
+    # ------------------------------------------------------------------
+    # Step 15: Reset seq numbers, return context with app keys + RMS
+    # ------------------------------------------------------------------
+    val ctx = Tls13Context(
+        io: io,
+        server_key: server_app_rk,
+        client_key: client_app_rk,
+        server_seq: 0,
+        client_seq: 0,
+        resumption_master_secret: rms,
+        hash_id: nst_hash_id,
+        cipher_suite: sh.cipher_suite,
+        tickets: [],
+    )
+    Tls13ConnectResult.Connected(ctx: ctx)
+

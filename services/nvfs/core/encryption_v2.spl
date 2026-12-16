@@ -1,0 +1,895 @@
+# NVFS v2 Hardened Encryption (M4 Pure-Simple Cryptography, release/1.0.0)
+#
+# Replaces the quarantined legacy AES-128-GCM / XOR-mixing path with:
+# - Explicit 32-byte non-zero CSPRNG entropy (`NvfsEntropy32`, fail-closed)
+# - Pure-Simple HKDF-SHA-512 (`std.common.crypto.hkdf`) with domain separation
+#   ("nvfs-v2-wrap", "nvfs-v2-master", "nvfs-v2-dek" || arena_id || generation)
+# - AES-256-GCM via `NonceCounterSealer` (`std.common.crypto.purpose`)
+# - Partitioned writer IDs + atomic monotonic nonce-counter reservations
+#   (`NvfsNonceAllocatorV2`)
+# - Snapshot-rollback and concurrent-writer counter defense (`NvfsStoreStateV2`)
+# - Resumable journaled migration (`NvfsMigrationJournalV2`:
+#   Pending -> Copying -> Verified -> Cutover)
+
+use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
+use std.common.crypto.hkdf.{hkdf_sha512}
+use std.common.crypto.purpose.{
+    NonceCounterSealer, SealedRecordV1, SealResult, OpenRecordResult,
+    sealer_new, sealer_seal, sealer_open
+}
+
+# ============================================================================
+# Encoding & Validation Helpers
+# ============================================================================
+
+fn _v2_push_u32_be(dst: [u8], value: i64) -> [u8]:
+    var out = dst
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+    out
+
+fn _v2_push_u64_be(dst: [u8], value: i64) -> [u8]:
+    var out = dst
+    out.push(((value >> 56) & 0xFF).to_u8())
+    out.push(((value >> 48) & 0xFF).to_u8())
+    out.push(((value >> 40) & 0xFF).to_u8())
+    out.push(((value >> 32) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+    out
+
+fn _v2_push_lp_text(dst: [u8], label: text) -> [u8]:
+    val raw = crypto_text_to_bytes(label)
+    var out = _v2_push_u32_be(dst, raw.len() as i64)
+    var i = 0
+    val n = raw.len() as i64
+    while i < n:
+        out.push(raw[i])
+        i = i + 1
+    out
+
+fn _v2_is_all_zero(bytes: [u8]) -> bool:
+    var acc: i64 = 0
+    var i = 0
+    val n = bytes.len() as i64
+    while i < n:
+        acc = acc | (bytes[i] as i64)
+        i = i + 1
+    acc == 0
+
+fn _v2_copy_bytes(bytes: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    val n = bytes.len() as i64
+    while i < n:
+        out.push(bytes[i])
+        i = i + 1
+    out
+
+# ============================================================================
+# 1. Explicit 32-Byte Non-Zero CSPRNG Entropy Admission
+# ============================================================================
+
+pub struct NvfsEntropy32:
+    bytes: [u8]
+    valid: bool
+
+pub enum NvfsEntropyResult:
+    Ok(entropy: NvfsEntropy32)
+    Err(reason: text)
+
+pub fn nvfs_v2_accept_entropy(bytes: [u8]) -> NvfsEntropyResult:
+    """Validate explicit 32-byte non-zero CSPRNG entropy. Fails closed on bad length or all-zero input."""
+    if (bytes.len() as i64) != 32:
+        return NvfsEntropyResult.Err(reason: "entropy must be exactly 32 bytes")
+    if _v2_is_all_zero(bytes):
+        return NvfsEntropyResult.Err(reason: "entropy must not be all-zero")
+    NvfsEntropyResult.Ok(
+        entropy: NvfsEntropy32(bytes: _v2_copy_bytes(bytes), valid: true)
+    )
+
+pub fn nvfs_v2_entropy_is_valid(entropy: NvfsEntropy32) -> bool:
+    """Verify an NvfsEntropy32 holds 32 non-zero bytes."""
+    if not entropy.valid:
+        return false
+    if (entropy.bytes.len() as i64) != 32:
+        return false
+    not _v2_is_all_zero(entropy.bytes)
+
+# ============================================================================
+# 2. HKDF-SHA-512 Key Hierarchy (Wrapping -> Master -> Per-(Arena, Gen) DEK)
+# ============================================================================
+
+pub enum NvfsKeyResult:
+    Ok(key: [u8], key_id: text)
+    Err(reason: text)
+
+pub enum NvfsWrappedMasterResult:
+    Ok(record: SealedRecordV1, next_sealer: NonceCounterSealer)
+    Err(reason: text)
+
+pub enum NvfsUnwrappedMasterResult:
+    Ok(master_key: [u8])
+    Err(reason: text)
+
+pub fn nvfs_v2_dek_key_id(arena_id: i64, generation: i64) -> text:
+    """Canonical key_id binding arena_id and key generation."""
+    "nvfs-v2-dek-a{arena_id}-g{generation}"
+
+pub fn nvfs_v2_derive_wrapping_key(entropy: NvfsEntropy32, salt: [u8], key_id: text) -> NvfsKeyResult:
+    """Derive a 256-bit wrapping KEK using HKDF-SHA-512 with domain label 'nvfs-v2-wrap'."""
+    if not nvfs_v2_entropy_is_valid(entropy):
+        return NvfsKeyResult.Err(reason: "invalid or zero entropy for wrapping key")
+    if key_id == "":
+        return NvfsKeyResult.Err(reason: "wrapping key_id must be non-empty")
+    var info: [u8] = []
+    info = _v2_push_lp_text(info, "nvfs-v2-wrap")
+    info = _v2_push_lp_text(info, key_id)
+    val key = hkdf_sha512(salt, entropy.bytes, info, 32)
+    if (key.len() as i64) != 32:
+        return NvfsKeyResult.Err(reason: "hkdf_sha512 wrapping key derivation failed")
+    NvfsKeyResult.Ok(key: key, key_id: key_id)
+
+pub fn nvfs_v2_derive_master_key(entropy: NvfsEntropy32, salt: [u8], key_id: text) -> NvfsKeyResult:
+    """Derive a 256-bit master key using HKDF-SHA-512 with domain label 'nvfs-v2-master'."""
+    if not nvfs_v2_entropy_is_valid(entropy):
+        return NvfsKeyResult.Err(reason: "invalid or zero entropy for master key")
+    if key_id == "":
+        return NvfsKeyResult.Err(reason: "master key_id must be non-empty")
+    var info: [u8] = []
+    info = _v2_push_lp_text(info, "nvfs-v2-master")
+    info = _v2_push_lp_text(info, key_id)
+    val key = hkdf_sha512(salt, entropy.bytes, info, 32)
+    if (key.len() as i64) != 32:
+        return NvfsKeyResult.Err(reason: "hkdf_sha512 master key derivation failed")
+    NvfsKeyResult.Ok(key: key, key_id: key_id)
+
+pub fn nvfs_v2_derive_dek(master_key: [u8], arena_id: i64, generation: i64) -> NvfsKeyResult:
+    """Derive a 256-bit per-(arena_id, generation) DEK via HKDF-SHA-512 with label 'nvfs-v2-dek'."""
+    if (master_key.len() as i64) != 32:
+        return NvfsKeyResult.Err(reason: "master_key must be 32 bytes")
+    if _v2_is_all_zero(master_key):
+        return NvfsKeyResult.Err(reason: "master_key must not be all-zero")
+    if arena_id < 0 or generation < 0:
+        return NvfsKeyResult.Err(reason: "arena_id and generation must be non-negative")
+    var info: [u8] = []
+    info = _v2_push_lp_text(info, "nvfs-v2-dek")
+    info = _v2_push_u64_be(info, arena_id)
+    info = _v2_push_u64_be(info, generation)
+    val dek = hkdf_sha512([], master_key, info, 32)
+    if (dek.len() as i64) != 32:
+        return NvfsKeyResult.Err(reason: "hkdf_sha512 dek derivation failed")
+    NvfsKeyResult.Ok(key: dek, key_id: nvfs_v2_dek_key_id(arena_id, generation))
+
+pub fn nvfs_v2_wrap_master_key(
+    wrapping_sealer: NonceCounterSealer,
+    master_key: [u8],
+    master_key_id: text
+) -> NvfsWrappedMasterResult:
+    """Wrap a 32-byte master key under the wrapping KEK using AES-256-GCM."""
+    if (master_key.len() as i64) != 32:
+        return NvfsWrappedMasterResult.Err(reason: "master_key must be 32 bytes")
+    if master_key_id == "":
+        return NvfsWrappedMasterResult.Err(reason: "master_key_id must be non-empty")
+    var aad: [u8] = []
+    aad = _v2_push_lp_text(aad, "nvfs-v2-wrap-master")
+    aad = _v2_push_lp_text(aad, master_key_id)
+    match sealer_seal(wrapping_sealer, master_key, aad):
+        case SealResult.Ok(rec, next_s):
+            NvfsWrappedMasterResult.Ok(record: rec, next_sealer: next_s)
+        case SealResult.Err(msg):
+            NvfsWrappedMasterResult.Err(reason: msg)
+
+pub fn nvfs_v2_unwrap_master_key(
+    wrapping_key: [u8],
+    wrapping_key_id: text,
+    wrapped_record: SealedRecordV1,
+    master_key_id: text
+) -> NvfsUnwrappedMasterResult:
+    """Unwrap a wrapped master key using AES-256-GCM; fails closed on any tamper or mismatch."""
+    if (wrapping_key.len() as i64) != 32:
+        return NvfsUnwrappedMasterResult.Err(reason: "wrapping_key must be 32 bytes")
+    if master_key_id == "":
+        return NvfsUnwrappedMasterResult.Err(reason: "master_key_id must be non-empty")
+    var aad: [u8] = []
+    aad = _v2_push_lp_text(aad, "nvfs-v2-wrap-master")
+    aad = _v2_push_lp_text(aad, master_key_id)
+    match sealer_open(wrapping_key, wrapping_key_id, wrapped_record, aad):
+        case OpenRecordResult.Ok(pt):
+            if (pt.len() as i64) != 32:
+                return NvfsUnwrappedMasterResult.Err(reason: "unwrapped master key has invalid length")
+            NvfsUnwrappedMasterResult.Ok(master_key: pt)
+        case OpenRecordResult.Err(msg):
+            NvfsUnwrappedMasterResult.Err(reason: msg)
+
+# ============================================================================
+# 3. Partitioned Writer IDs & Atomic Monotonic Nonce-Counter Allocator
+# ============================================================================
+
+pub struct NvfsWriterSlotV2:
+    writer_id: i64
+    epoch: i64
+    next_counter: i64
+    max_counter: i64
+    generation: i64
+    key_id: text
+    active: bool
+
+pub struct NvfsNonceAllocatorV2:
+    arena_id: i64
+    generation: i64
+    max_messages_per_writer: i64
+    writers: [NvfsWriterSlotV2]
+
+pub enum NvfsAllocatorResult:
+    Ok(allocator: NvfsNonceAllocatorV2)
+    Err(reason: text)
+
+pub enum NvfsReserveResult:
+    Ok(sealer: NonceCounterSealer, start_counter: i64, next_allocator: NvfsNonceAllocatorV2)
+    Err(reason: text)
+
+fn _find_writer_slot(writers: [NvfsWriterSlotV2], writer_id: i64) -> i64:
+    var i = 0
+    val n = writers.len() as i64
+    while i < n:
+        if writers[i].writer_id == writer_id:
+            return i
+        i = i + 1
+    -1
+
+pub fn nvfs_v2_allocator_new(
+    arena_id: i64,
+    generation: i64,
+    max_messages_per_writer: i64
+) -> NvfsNonceAllocatorV2:
+    """Create a partitioned writer nonce allocator for (arena_id, generation)."""
+    NvfsNonceAllocatorV2(
+        arena_id: arena_id,
+        generation: generation,
+        max_messages_per_writer: max_messages_per_writer,
+        writers: []
+    )
+
+pub fn nvfs_v2_allocator_register_writer(
+    alloc: NvfsNonceAllocatorV2,
+    writer_id: i64,
+    epoch: i64
+) -> NvfsAllocatorResult:
+    """Register a unique writer_id partition. Fails closed on duplicate or invalid writer_id."""
+    if alloc.arena_id < 0 or alloc.generation < 0:
+        return NvfsAllocatorResult.Err(reason: "invalid allocator arena_id or generation")
+    if alloc.max_messages_per_writer <= 0:
+        return NvfsAllocatorResult.Err(reason: "max_messages_per_writer must be positive")
+    if writer_id < 0:
+        return NvfsAllocatorResult.Err(reason: "writer_id must be non-negative")
+    if epoch <= 0:
+        return NvfsAllocatorResult.Err(reason: "epoch must be positive")
+    if _find_writer_slot(alloc.writers, writer_id) >= 0:
+        return NvfsAllocatorResult.Err(reason: "duplicate writer_id partition")
+
+    var updated: [NvfsWriterSlotV2] = []
+    var i = 0
+    val n = alloc.writers.len() as i64
+    while i < n:
+        updated.push(alloc.writers[i])
+        i = i + 1
+    updated.push(NvfsWriterSlotV2(
+        writer_id: writer_id,
+        epoch: epoch,
+        next_counter: 0,
+        max_counter: alloc.max_messages_per_writer,
+        generation: alloc.generation,
+        key_id: nvfs_v2_dek_key_id(alloc.arena_id, alloc.generation),
+        active: true
+    ))
+    NvfsAllocatorResult.Ok(
+        allocator: NvfsNonceAllocatorV2(
+            arena_id: alloc.arena_id,
+            generation: alloc.generation,
+            max_messages_per_writer: alloc.max_messages_per_writer,
+            writers: updated
+        )
+    )
+
+pub fn nvfs_v2_allocator_reserve(
+    alloc: NvfsNonceAllocatorV2,
+    writer_id: i64,
+    count: i64,
+    dek: [u8]
+) -> NvfsReserveResult:
+    """Atomically reserve `count` monotonic nonces for `writer_id` and return a NonceCounterSealer."""
+    if (dek.len() as i64) != 32:
+        return NvfsReserveResult.Err(reason: "dek must be 32 bytes")
+    if count <= 0:
+        return NvfsReserveResult.Err(reason: "reservation count must be positive")
+    val idx = _find_writer_slot(alloc.writers, writer_id)
+    if idx < 0:
+        return NvfsReserveResult.Err(reason: "unknown writer_id")
+    val slot = alloc.writers[idx]
+    if not slot.active:
+        return NvfsReserveResult.Err(reason: "writer partition is inactive")
+    if slot.generation != alloc.generation:
+        return NvfsReserveResult.Err(reason: "writer generation mismatch")
+    if slot.next_counter < 0 or slot.next_counter + count > slot.max_counter:
+        return NvfsReserveResult.Err(reason: "writer nonce range exhausted; rotate key generation")
+
+    val start = slot.next_counter
+    val sealer = sealer_new(dek, slot.key_id, writer_id, start, start + count)
+    if not sealer.valid:
+        return NvfsReserveResult.Err(reason: "failed to construct NonceCounterSealer")
+
+    var updated: [NvfsWriterSlotV2] = []
+    var i = 0
+    val n = alloc.writers.len() as i64
+    while i < n:
+        if i == idx:
+            updated.push(NvfsWriterSlotV2(
+                writer_id: slot.writer_id,
+                epoch: slot.epoch,
+                next_counter: start + count,
+                max_counter: slot.max_counter,
+                generation: slot.generation,
+                key_id: slot.key_id,
+                active: slot.active
+            ))
+        else:
+            updated.push(alloc.writers[i])
+        i = i + 1
+
+    NvfsReserveResult.Ok(
+        sealer: sealer,
+        start_counter: start,
+        next_allocator: NvfsNonceAllocatorV2(
+            arena_id: alloc.arena_id,
+            generation: alloc.generation,
+            max_messages_per_writer: alloc.max_messages_per_writer,
+            writers: updated
+        )
+    )
+
+pub fn nvfs_v2_allocator_rotate_generation(
+    alloc: NvfsNonceAllocatorV2,
+    new_generation: i64,
+    new_epoch: i64
+) -> NvfsAllocatorResult:
+    """Rotate all writer partitions to `new_generation` and `new_epoch`, resetting counters to 0."""
+    if new_generation <= alloc.generation:
+        return NvfsAllocatorResult.Err(reason: "new_generation must strictly increase")
+    if new_epoch <= 0:
+        return NvfsAllocatorResult.Err(reason: "new_epoch must be positive")
+    val new_key_id = nvfs_v2_dek_key_id(alloc.arena_id, new_generation)
+    var updated: [NvfsWriterSlotV2] = []
+    var i = 0
+    val n = alloc.writers.len() as i64
+    while i < n:
+        val s = alloc.writers[i]
+        updated.push(NvfsWriterSlotV2(
+            writer_id: s.writer_id,
+            epoch: new_epoch,
+            next_counter: 0,
+            max_counter: alloc.max_messages_per_writer,
+            generation: new_generation,
+            key_id: new_key_id,
+            active: s.active
+        ))
+        i = i + 1
+    NvfsAllocatorResult.Ok(
+        allocator: NvfsNonceAllocatorV2(
+            arena_id: alloc.arena_id,
+            generation: new_generation,
+            max_messages_per_writer: alloc.max_messages_per_writer,
+            writers: updated
+        )
+    )
+
+# ============================================================================
+# 4. Snapshot-Rollback & Concurrent-Writer Defense (NvfsStoreStateV2)
+# ============================================================================
+
+pub struct NvfsWriterFloorV2:
+    writer_id: i64
+    persisted_epoch: i64
+    persisted_min_counter: i64
+    key_generation: i64
+
+pub struct NvfsStoreStateV2:
+    arena_id: i64
+    active_generation: i64
+    persisted_epoch: i64
+    rollback_detected: bool
+    writer_floors: [NvfsWriterFloorV2]
+
+pub enum NvfsStoreResult:
+    Ok(store: NvfsStoreStateV2)
+    Err(reason: text)
+
+pub enum NvfsSealStateResult:
+    Ok(record: SealedRecordV1, next_store: NvfsStoreStateV2, next_allocator: NvfsNonceAllocatorV2)
+    Err(reason: text)
+
+pub enum NvfsRotateResult:
+    Ok(new_generation: i64, new_key_id: text, new_dek: [u8], next_store: NvfsStoreStateV2, next_allocator: NvfsNonceAllocatorV2)
+    Err(reason: text)
+
+fn _find_writer_floor(floors: [NvfsWriterFloorV2], writer_id: i64) -> i64:
+    var i = 0
+    val n = floors.len() as i64
+    while i < n:
+        if floors[i].writer_id == writer_id:
+            return i
+        i = i + 1
+    -1
+
+pub fn nvfs_v2_store_new(
+    arena_id: i64,
+    initial_epoch: i64,
+    initial_generation: i64
+) -> NvfsStoreStateV2:
+    """Initialize durable store security state for snapshot-rollback enforcement."""
+    NvfsStoreStateV2(
+        arena_id: arena_id,
+        active_generation: initial_generation,
+        persisted_epoch: initial_epoch,
+        rollback_detected: false,
+        writer_floors: []
+    )
+
+pub fn nvfs_v2_store_register_writer(
+    store: NvfsStoreStateV2,
+    writer_id: i64,
+    persisted_epoch: i64,
+    persisted_min_counter: i64,
+    key_generation: i64
+) -> NvfsStoreResult:
+    """Register durable per-writer floor state."""
+    if writer_id < 0:
+        return NvfsStoreResult.Err(reason: "writer_id must be non-negative")
+    if persisted_epoch < store.persisted_epoch:
+        return NvfsStoreResult.Err(reason: "writer persisted_epoch cannot trail store persisted_epoch")
+    if _find_writer_floor(store.writer_floors, writer_id) >= 0:
+        return NvfsStoreResult.Err(reason: "writer floor already registered")
+
+    var updated: [NvfsWriterFloorV2] = []
+    var i = 0
+    val n = store.writer_floors.len() as i64
+    while i < n:
+        updated.push(store.writer_floors[i])
+        i = i + 1
+    updated.push(NvfsWriterFloorV2(
+        writer_id: writer_id,
+        persisted_epoch: persisted_epoch,
+        persisted_min_counter: persisted_min_counter,
+        key_generation: key_generation
+    ))
+    NvfsStoreResult.Ok(
+        store: NvfsStoreStateV2(
+            arena_id: store.arena_id,
+            active_generation: store.active_generation,
+            persisted_epoch: store.persisted_epoch,
+            rollback_detected: store.rollback_detected,
+            writer_floors: updated
+        )
+    )
+
+pub fn nvfs_v2_store_mark_snapshot_restore(
+    store: NvfsStoreStateV2,
+    restored_epoch: i64
+) -> NvfsStoreStateV2:
+    """Mark snapshot restore on `store`; blocks all writes until key-generation rotation + epoch advance."""
+    val bumped_epoch = if restored_epoch > store.persisted_epoch: restored_epoch else: store.persisted_epoch
+    NvfsStoreStateV2(
+        arena_id: store.arena_id,
+        active_generation: store.active_generation,
+        persisted_epoch: bumped_epoch,
+        rollback_detected: true,
+        writer_floors: store.writer_floors
+    )
+
+pub fn nvfs_v2_seal_record(
+    store: NvfsStoreStateV2,
+    alloc: NvfsNonceAllocatorV2,
+    writer_id: i64,
+    writer_epoch: i64,
+    dek: [u8],
+    plaintext: [u8],
+    aad: [u8]
+) -> NvfsSealStateResult:
+    """Fail-closed AES-256-GCM seal enforcing snapshot-rollback and per-writer monotonic counters."""
+    if store.rollback_detected:
+        return NvfsSealStateResult.Err(reason: "snapshot rollback detected; rotate key generation before writing")
+    if store.arena_id != alloc.arena_id:
+        return NvfsSealStateResult.Err(reason: "store and allocator arena_id mismatch")
+    if writer_epoch < store.persisted_epoch:
+        return NvfsSealStateResult.Err(reason: "writer epoch below persisted_epoch (rollback rejected)")
+
+    val slot_idx = _find_writer_slot(alloc.writers, writer_id)
+    if slot_idx < 0:
+        return NvfsSealStateResult.Err(reason: "writer not registered in allocator")
+    val slot = alloc.writers[slot_idx]
+    if slot.generation != store.active_generation:
+        return NvfsSealStateResult.Err(reason: "writer generation does not match active_generation")
+
+    val floor_idx = _find_writer_floor(store.writer_floors, writer_id)
+    if floor_idx < 0:
+        return NvfsSealStateResult.Err(reason: "writer floor missing in store state")
+    val floor = store.writer_floors[floor_idx]
+    if floor.key_generation != store.active_generation:
+        return NvfsSealStateResult.Err(reason: "writer floor key_generation mismatch; rotate key generation")
+    if writer_epoch < floor.persisted_epoch:
+        return NvfsSealStateResult.Err(reason: "writer epoch below writer persisted_epoch")
+    if writer_epoch == floor.persisted_epoch and slot.next_counter <= floor.persisted_min_counter:
+        return NvfsSealStateResult.Err(reason: "counter cannot be proven strictly greater than persisted_min_counter; rotate key generation")
+
+    match nvfs_v2_allocator_reserve(alloc, writer_id, 1, dek):
+        case NvfsReserveResult.Err(msg):
+            NvfsSealStateResult.Err(reason: msg)
+        case NvfsReserveResult.Ok(sealer, used_counter, next_alloc):
+            match sealer_seal(sealer, plaintext, aad):
+                case SealResult.Err(msg):
+                    NvfsSealStateResult.Err(reason: msg)
+                case SealResult.Ok(record, _):
+                    var next_floors: [NvfsWriterFloorV2] = []
+                    var i = 0
+                    val n = store.writer_floors.len() as i64
+                    while i < n:
+                        if i == floor_idx:
+                            next_floors.push(NvfsWriterFloorV2(
+                                writer_id: floor.writer_id,
+                                persisted_epoch: writer_epoch,
+                                persisted_min_counter: used_counter,
+                                key_generation: floor.key_generation
+                            ))
+                        else:
+                            next_floors.push(store.writer_floors[i])
+                        i = i + 1
+                    val next_persisted_epoch = if writer_epoch > store.persisted_epoch: writer_epoch else: store.persisted_epoch
+                    val next_store = NvfsStoreStateV2(
+                        arena_id: store.arena_id,
+                        active_generation: store.active_generation,
+                        persisted_epoch: next_persisted_epoch,
+                        rollback_detected: false,
+                        writer_floors: next_floors
+                    )
+                    NvfsSealStateResult.Ok(
+                        record: record,
+                        next_store: next_store,
+                        next_allocator: next_alloc
+                    )
+
+pub fn nvfs_v2_rotate_generation(
+    store: NvfsStoreStateV2,
+    alloc: NvfsNonceAllocatorV2,
+    master_key: [u8],
+    new_epoch: i64
+) -> NvfsRotateResult:
+    """Force key-generation rotation and epoch advance (clears snapshot-restore lock safely)."""
+    if store.arena_id != alloc.arena_id:
+        return NvfsRotateResult.Err(reason: "store and allocator arena_id mismatch")
+    if new_epoch <= store.persisted_epoch:
+        return NvfsRotateResult.Err(reason: "new_epoch must strictly exceed persisted_epoch")
+
+    val new_gen = store.active_generation + 1
+    match nvfs_v2_derive_dek(master_key, store.arena_id, new_gen):
+        case NvfsKeyResult.Err(msg):
+            NvfsRotateResult.Err(reason: msg)
+        case NvfsKeyResult.Ok(new_dek, new_key_id):
+            match nvfs_v2_allocator_rotate_generation(alloc, new_gen, new_epoch):
+                case NvfsAllocatorResult.Err(msg):
+                    NvfsRotateResult.Err(reason: msg)
+                case NvfsAllocatorResult.Ok(next_alloc):
+                    var next_floors: [NvfsWriterFloorV2] = []
+                    var i = 0
+                    val n = store.writer_floors.len() as i64
+                    while i < n:
+                        val f = store.writer_floors[i]
+                        next_floors.push(NvfsWriterFloorV2(
+                            writer_id: f.writer_id,
+                            persisted_epoch: new_epoch,
+                            persisted_min_counter: -1,
+                            key_generation: new_gen
+                        ))
+                        i = i + 1
+                    val next_store = NvfsStoreStateV2(
+                        arena_id: store.arena_id,
+                        active_generation: new_gen,
+                        persisted_epoch: new_epoch,
+                        rollback_detected: false,
+                        writer_floors: next_floors
+                    )
+                    NvfsRotateResult.Ok(
+                        new_generation: new_gen,
+                        new_key_id: new_key_id,
+                        new_dek: new_dek,
+                        next_store: next_store,
+                        next_allocator: next_alloc
+                    )
+
+pub fn nvfs_v2_open_record(
+    dek: [u8],
+    expected_key_id: text,
+    record: SealedRecordV1,
+    aad: [u8]
+) -> OpenRecordResult:
+    """Authenticate and decrypt a SealedRecordV1. Fails closed releasing zero plaintext on tamper."""
+    sealer_open(dek, expected_key_id, record, aad)
+
+# ============================================================================
+# 5. Resumable Journaled Migration (Pending -> Copying -> Verified -> Cutover)
+# ============================================================================
+
+pub enum NvfsMigrationStateV2:
+    Pending
+    Copying
+    Verified
+    Cutover
+
+pub struct NvfsMigratedBlockV2:
+    block_index: i64
+    record: SealedRecordV1
+    aad: [u8]
+
+pub struct NvfsMigrationJournalV2:
+    arena_id: i64
+    source_generation: i64
+    target_generation: i64
+    legacy_key_id: text
+    target_key_id: text
+    total_blocks: i64
+    next_block_to_copy: i64
+    verified_count: i64
+    state: NvfsMigrationStateV2
+    old_keys_readable: bool
+    active_generation: i64
+    migrated_blocks: [NvfsMigratedBlockV2]
+
+pub enum NvfsMigrationResult:
+    Ok(journal: NvfsMigrationJournalV2)
+    Err(reason: text)
+
+pub enum NvfsMigrationCopyResult:
+    Ok(journal: NvfsMigrationJournalV2, next_store: NvfsStoreStateV2, next_allocator: NvfsNonceAllocatorV2)
+    Err(reason: text)
+
+pub enum NvfsMigrationCutoverResult:
+    Ok(journal: NvfsMigrationJournalV2, next_store: NvfsStoreStateV2)
+    Err(reason: text)
+
+fn _mig_is_pending(s: NvfsMigrationStateV2) -> bool:
+    match s:
+        case NvfsMigrationStateV2.Pending: true
+        case _: false
+
+fn _mig_is_copying(s: NvfsMigrationStateV2) -> bool:
+    match s:
+        case NvfsMigrationStateV2.Copying: true
+        case _: false
+
+fn _mig_is_verified(s: NvfsMigrationStateV2) -> bool:
+    match s:
+        case NvfsMigrationStateV2.Verified: true
+        case _: false
+
+pub fn nvfs_v2_migration_state_name(s: NvfsMigrationStateV2) -> text:
+    match s:
+        case NvfsMigrationStateV2.Pending: "Pending"
+        case NvfsMigrationStateV2.Copying: "Copying"
+        case NvfsMigrationStateV2.Verified: "Verified"
+        case NvfsMigrationStateV2.Cutover: "Cutover"
+
+pub fn nvfs_v2_migration_new(
+    arena_id: i64,
+    source_generation: i64,
+    target_generation: i64,
+    legacy_key_id: text,
+    total_blocks: i64
+) -> NvfsMigrationResult:
+    """Create a new migration journal in Pending state with old keys readable."""
+    if arena_id < 0:
+        return NvfsMigrationResult.Err(reason: "arena_id must be non-negative")
+    if target_generation <= source_generation:
+        return NvfsMigrationResult.Err(reason: "target_generation must exceed source_generation")
+    if legacy_key_id == "":
+        return NvfsMigrationResult.Err(reason: "legacy_key_id must be non-empty")
+    if total_blocks <= 0:
+        return NvfsMigrationResult.Err(reason: "total_blocks must be positive")
+    NvfsMigrationResult.Ok(
+        journal: NvfsMigrationJournalV2(
+            arena_id: arena_id,
+            source_generation: source_generation,
+            target_generation: target_generation,
+            legacy_key_id: legacy_key_id,
+            target_key_id: nvfs_v2_dek_key_id(arena_id, target_generation),
+            total_blocks: total_blocks,
+            next_block_to_copy: 0,
+            verified_count: 0,
+            state: NvfsMigrationStateV2.Pending,
+            old_keys_readable: true,
+            active_generation: source_generation,
+            migrated_blocks: []
+        )
+    )
+
+pub fn nvfs_v2_migration_begin(journal: NvfsMigrationJournalV2) -> NvfsMigrationResult:
+    """Transition Pending -> Copying. Keeps old keys readable and source_generation active."""
+    if not _mig_is_pending(journal.state):
+        return NvfsMigrationResult.Err(reason: "migration must be Pending to begin")
+    NvfsMigrationResult.Ok(
+        journal: NvfsMigrationJournalV2(
+            arena_id: journal.arena_id,
+            source_generation: journal.source_generation,
+            target_generation: journal.target_generation,
+            legacy_key_id: journal.legacy_key_id,
+            target_key_id: journal.target_key_id,
+            total_blocks: journal.total_blocks,
+            next_block_to_copy: journal.next_block_to_copy,
+            verified_count: 0,
+            state: NvfsMigrationStateV2.Copying,
+            old_keys_readable: true,
+            active_generation: journal.source_generation,
+            migrated_blocks: journal.migrated_blocks
+        )
+    )
+
+pub fn nvfs_v2_migration_copy_block(
+    journal: NvfsMigrationJournalV2,
+    store: NvfsStoreStateV2,
+    alloc: NvfsNonceAllocatorV2,
+    writer_id: i64,
+    writer_epoch: i64,
+    target_dek: [u8],
+    block_index: i64,
+    plaintext: [u8],
+    aad: [u8]
+) -> NvfsMigrationCopyResult:
+    """Copy one legacy block into an AES-256-GCM v2 record. Resumes idempotently for already-copied indices."""
+    if not _mig_is_copying(journal.state):
+        return NvfsMigrationCopyResult.Err(reason: "migration must be in Copying state")
+    if store.active_generation != journal.target_generation:
+        return NvfsMigrationCopyResult.Err(reason: "store active_generation must hold target_generation sealer key")
+    if block_index < 0 or block_index >= journal.total_blocks:
+        return NvfsMigrationCopyResult.Err(reason: "block_index out of migration bounds")
+    if block_index < journal.next_block_to_copy:
+        # Safe crash-resume: block already durably copied and journaled; do not re-encrypt.
+        return NvfsMigrationCopyResult.Ok(journal: journal, next_store: store, next_allocator: alloc)
+    if block_index != journal.next_block_to_copy:
+        return NvfsMigrationCopyResult.Err(reason: "out-of-order block_index during migration copy")
+
+    match nvfs_v2_seal_record(store, alloc, writer_id, writer_epoch, target_dek, plaintext, aad):
+        case NvfsSealStateResult.Err(msg):
+            NvfsMigrationCopyResult.Err(reason: msg)
+        case NvfsSealStateResult.Ok(record, next_store, next_alloc):
+            var next_blocks: [NvfsMigratedBlockV2] = []
+            var i = 0
+            val n = journal.migrated_blocks.len() as i64
+            while i < n:
+                next_blocks.push(journal.migrated_blocks[i])
+                i = i + 1
+            next_blocks.push(NvfsMigratedBlockV2(
+                block_index: block_index,
+                record: record,
+                aad: _v2_copy_bytes(aad)
+            ))
+            val next_journal = NvfsMigrationJournalV2(
+                arena_id: journal.arena_id,
+                source_generation: journal.source_generation,
+                target_generation: journal.target_generation,
+                legacy_key_id: journal.legacy_key_id,
+                target_key_id: journal.target_key_id,
+                total_blocks: journal.total_blocks,
+                next_block_to_copy: block_index + 1,
+                verified_count: journal.verified_count,
+                state: NvfsMigrationStateV2.Copying,
+                old_keys_readable: true,
+                active_generation: journal.source_generation,
+                migrated_blocks: next_blocks
+            )
+            NvfsMigrationCopyResult.Ok(
+                journal: next_journal,
+                next_store: next_store,
+                next_allocator: next_alloc
+            )
+
+pub fn nvfs_v2_migration_verify(
+    journal: NvfsMigrationJournalV2,
+    target_dek: [u8]
+) -> NvfsMigrationResult:
+    """Authenticate every migrated AES-256-GCM block before transitioning Copying -> Verified."""
+    if not _mig_is_copying(journal.state):
+        return NvfsMigrationResult.Err(reason: "migration must be in Copying state to verify")
+    if journal.next_block_to_copy != journal.total_blocks:
+        return NvfsMigrationResult.Err(reason: "cannot verify before all blocks are copied")
+    if (journal.migrated_blocks.len() as i64) != journal.total_blocks:
+        return NvfsMigrationResult.Err(reason: "migrated_blocks count mismatch")
+
+    var i = 0
+    while i < journal.total_blocks:
+        val blk = journal.migrated_blocks[i]
+        if blk.block_index != i:
+            return NvfsMigrationResult.Err(reason: "migrated block index sequence gap")
+        match nvfs_v2_open_record(target_dek, journal.target_key_id, blk.record, blk.aad):
+            case OpenRecordResult.Err(msg):
+                return NvfsMigrationResult.Err(reason: "migrated block authentication failed: {msg}")
+            case OpenRecordResult.Ok(_):
+                pass_do_nothing
+        i = i + 1
+
+    NvfsMigrationResult.Ok(
+        journal: NvfsMigrationJournalV2(
+            arena_id: journal.arena_id,
+            source_generation: journal.source_generation,
+            target_generation: journal.target_generation,
+            legacy_key_id: journal.legacy_key_id,
+            target_key_id: journal.target_key_id,
+            total_blocks: journal.total_blocks,
+            next_block_to_copy: journal.next_block_to_copy,
+            verified_count: journal.total_blocks,
+            state: NvfsMigrationStateV2.Verified,
+            old_keys_readable: true,
+            active_generation: journal.source_generation,
+            migrated_blocks: journal.migrated_blocks
+        )
+    )
+
+pub fn nvfs_v2_migration_cutover(
+    journal: NvfsMigrationJournalV2,
+    store: NvfsStoreStateV2
+) -> NvfsMigrationCutoverResult:
+    """Atomically switch active generation to target_generation and retire old keys on Verified -> Cutover."""
+    if not _mig_is_verified(journal.state):
+        return NvfsMigrationCutoverResult.Err(reason: "migration must be Verified before Cutover")
+    if journal.verified_count != journal.total_blocks:
+        return NvfsMigrationCutoverResult.Err(reason: "verified_count does not cover all blocks")
+    if store.arena_id != journal.arena_id:
+        return NvfsMigrationCutoverResult.Err(reason: "store arena_id mismatch")
+
+    val next_journal = NvfsMigrationJournalV2(
+        arena_id: journal.arena_id,
+        source_generation: journal.source_generation,
+        target_generation: journal.target_generation,
+        legacy_key_id: journal.legacy_key_id,
+        target_key_id: journal.target_key_id,
+        total_blocks: journal.total_blocks,
+        next_block_to_copy: journal.next_block_to_copy,
+        verified_count: journal.verified_count,
+        state: NvfsMigrationStateV2.Cutover,
+        old_keys_readable: false,
+        active_generation: journal.target_generation,
+        migrated_blocks: journal.migrated_blocks
+    )
+    val next_store = NvfsStoreStateV2(
+        arena_id: store.arena_id,
+        active_generation: journal.target_generation,
+        persisted_epoch: store.persisted_epoch,
+        rollback_detected: store.rollback_detected,
+        writer_floors: store.writer_floors
+    )
+    NvfsMigrationCutoverResult.Ok(journal: next_journal, next_store: next_store)
+
+pub fn nvfs_v2_migration_old_key_readable(journal: NvfsMigrationJournalV2, key_id: text) -> bool:
+    """Return true while legacy_key_id remains readable (until Cutover after Verified)."""
+    journal.old_keys_readable and key_id == journal.legacy_key_id
+
+pub fn nvfs_v2_production_writes_admitted() -> bool:
+    """V2 hardened AES-256-GCM + HKDF-SHA-512 + monotonic nonce path admits production writes."""
+    true
+
+export NvfsEntropy32, NvfsEntropyResult
+export NvfsKeyResult, NvfsWrappedMasterResult, NvfsUnwrappedMasterResult
+export NvfsWriterSlotV2, NvfsNonceAllocatorV2, NvfsAllocatorResult, NvfsReserveResult
+export NvfsWriterFloorV2, NvfsStoreStateV2, NvfsStoreResult, NvfsSealStateResult, NvfsRotateResult
+export NvfsMigrationStateV2, NvfsMigratedBlockV2, NvfsMigrationJournalV2
+export NvfsMigrationResult, NvfsMigrationCopyResult, NvfsMigrationCutoverResult
+export nvfs_v2_accept_entropy, nvfs_v2_entropy_is_valid
+export nvfs_v2_dek_key_id, nvfs_v2_derive_wrapping_key, nvfs_v2_derive_master_key, nvfs_v2_derive_dek
+export nvfs_v2_wrap_master_key, nvfs_v2_unwrap_master_key
+export nvfs_v2_allocator_new, nvfs_v2_allocator_register_writer, nvfs_v2_allocator_reserve, nvfs_v2_allocator_rotate_generation
+export nvfs_v2_store_new, nvfs_v2_store_register_writer, nvfs_v2_store_mark_snapshot_restore
+export nvfs_v2_seal_record, nvfs_v2_rotate_generation, nvfs_v2_open_record
+export nvfs_v2_migration_state_name, nvfs_v2_migration_new, nvfs_v2_migration_begin
+export nvfs_v2_migration_copy_block, nvfs_v2_migration_verify, nvfs_v2_migration_cutover
+export nvfs_v2_migration_old_key_readable, nvfs_v2_production_writes_admitted

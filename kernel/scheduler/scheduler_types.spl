@@ -1,0 +1,884 @@
+#![allow(REQC004)]
+# Scheduler Supporting Types — structs, ready queues, CPU run queues,
+# and architecture-specific context helpers.
+#
+# Split from scheduler.spl to keep the hub file under 800 lines.
+
+use os.kernel.types.task_types.{
+    TaskId, TaskState, TaskPriority, TaskContext, BlockReason,
+    UserProcessImage, AddressSpace,
+    SchedulerPolicy, TaskScheduleConfig, TaskIsolationProfile,
+    SchedulerTopology,
+    scheduler_flat_topology,
+    scheduler_detect_platform_topology, default_task_schedule, default_task_isolation,
+    user_process_image_entry, user_process_image_stack_top,
+    user_process_image_stack_size, user_process_image_segments,
+    user_process_image_file_bytes, user_process_image_initial_sp,
+    user_process_image_initial_stack_bytes
+}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.memory.user_address_space.{create_user_address_space, destroy_user_address_space}
+use os.kernel.loader.segment_mapper.{map_all, map_stack, stage_raw_image, stage_elf64_load_image, direct_load_entry_point, verify_direct_load_entry}
+use os.kernel.log.klog_api.{log_raw_println}
+use os.kernel.scheduler.green_carrier.{GreenCarrierExecutionState, GreenCarrierParallelismState}
+use os.kernel.types.arm32_mapping_handle_v1.{
+    SchedulerArm32MappingHandleV1
+}
+use os.kernel.types.riscv32_mapping_handle_v1.{
+    SchedulerRiscv32MappingHandleV1
+}
+use os.kernel.types.x86_32_mapping_handle_v1.{
+    SchedulerX8632MappingHandleV1
+}
+use std.thread_sffi.{mutex_raw_create, mutex_raw_lock, mutex_raw_unlock}
+use os.kernel.scheduler.scheduler_capability_snapshot_lease_v1.{
+    SchedulerCurrentExecutionSnapshotV1,
+    scheduler_capability_snapshot_issue_v1
+}
+use os.kernel.types.arm32_mapping_handle_v1.{SchedulerArm32MappingHandleV1}
+use os.kernel.types.riscv32_mapping_handle_v1.{SchedulerRiscv32MappingHandleV1}
+use os.kernel.types.x86_32_mapping_handle_v1.{SchedulerX8632MappingHandleV1}
+export use os.kernel.scheduler.scheduler_security_types.{
+    TaskSecurity, TaskSecurityBinding, default_task_security,
+    task_security_fork, task_security_binding_managed_child
+}
+export use os.kernel.scheduler.scheduler_executable_adoption_state.{
+    SchedulerExecutableAdoptionOwnerStateV1
+}
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+pub val MAX_TASKS: i32 = 256
+pub val PRIORITY_LEVELS: i32 = 5      # Realtime, High, Normal, Low, Idle
+pub val TIME_SLICE_TICKS: u64 = 10    # Ticks per time slice before preemption
+pub val SCHED_TICK_NS: u64 = 10000000 # Accounting tick used by fair scheduling
+pub val DEADLINE_BANDWIDTH_SCALE: u64 = 1000000
+pub val DEADLINE_CPU_BANDWIDTH_CAP: u64 = 800000
+pub val DEFAULT_SCHED_CPUS: u32 = 32u32
+pub val SCHED_TRACE_CAPACITY: i32 = 128
+pub val SCHED_RT_BASE_PRIORITY_UNSET: i64 = 9223372036854775807
+# Revision 2 appended lifecycle_generation and the opaque ARM32 mapping locator.
+# Revision 3 appends the opaque RV32 mapping locator.
+# Revision 4 appends the opaque x86-32 mapping locator.
+# Revision 5 appends the scheduler-owned executable-image generation.
+# Earlier field offsets remain stable; consumers must not assume revision-1 size.
+pub val TASK_CONTROL_BLOCK_ABI_REVISION_V1: u32 = 5u32
+
+# Stable external state codes. PreparingExit is appended rather than inserted
+# into the legacy 0..3 range consumed by ps/top and syscall TaskInfoBuf.
+pub val TASK_STATE_CODE_PREPARING_EXIT_V1: u8 = 4u8
+
+# The existing Ready/Running/Blocked/Zombie process ABI retains codes 0..3.
+pub val TASK_STATE_CODE_PREPARING_EXIT_V1: u8 = 4u8
+
+# Module-level task-id counter shared across all task-creation paths.
+var g_scheduler_next_task_id: u64 = 1
+var g_scheduler_next_lifecycle_generation: u64 = 1u64
+val g_scheduler_identity_allocator_mutex: i64 = mutex_raw_create()
+var g_scheduler_identity_allocator_quarantined: bool = false
+
+fn _scheduler_identity_allocator_lock_v1() -> bool:
+    g_scheduler_identity_allocator_mutex > 0 and
+        not g_scheduler_identity_allocator_quarantined and
+        mutex_raw_lock(g_scheduler_identity_allocator_mutex)
+
+fn _scheduler_identity_allocator_unlock_v1() -> bool:
+    if mutex_raw_unlock(g_scheduler_identity_allocator_mutex): return true
+    g_scheduler_identity_allocator_quarantined = true
+    false
+
+pub struct TaskLifecycleIdentityV1:
+    """Opaque authority identity for exactly one published TCB lifetime."""
+    task_id: u64
+    lifecycle_generation: u64
+
+pub(package) struct SchedulerCurrentTaskAdmissionV1:
+    """Immutable identity receipt issued from the scheduler's current slot."""
+    _task_id: u64
+    _lifecycle_generation: u64
+
+pub(package) fn scheduler_current_task_admission_matches_v1(
+    admission: SchedulerCurrentTaskAdmissionV1,
+    task_id: u64,
+    lifecycle_generation: u64
+) -> bool:
+    task_id != 0u64 and lifecycle_generation != 0u64 and
+        admission._task_id == task_id and
+        admission._lifecycle_generation == lifecycle_generation
+
+pub fn task_lifecycle_identity_valid_v1(identity: TaskLifecycleIdentityV1) -> bool:
+    identity.task_id != 0u64 and identity.lifecycle_generation != 0u64
+
+pub fn scheduler_next_task_lifecycle_identity_take_v1() -> TaskLifecycleIdentityV1?:
+    """Atomically take a never-reused PID/generation pair; exhaustion is terminal."""
+    if not _scheduler_identity_allocator_lock_v1(): return nil
+    if g_scheduler_next_task_id == 0u64 or
+        g_scheduler_next_task_id >= 0x40000000u64 or
+        g_scheduler_next_lifecycle_generation == 0u64 or
+        g_scheduler_next_lifecycle_generation == 0xFFFFFFFFFFFFFFFFu64:
+        log_raw_println("[scheduler] task lifecycle identity space exhausted")
+        _ = _scheduler_identity_allocator_unlock_v1()
+        return nil
+    val task_id = g_scheduler_next_task_id
+    val generation = g_scheduler_next_lifecycle_generation
+    g_scheduler_next_task_id = task_id + 1u64
+    g_scheduler_next_lifecycle_generation = generation + 1u64
+    # A failed unlock quarantines the owner. This already-taken pair is burned,
+    # never published, and can therefore never be reused by a later caller.
+    if not _scheduler_identity_allocator_unlock_v1(): return nil
+    Some(TaskLifecycleIdentityV1(
+        task_id: task_id, lifecycle_generation: generation))
+
+pub fn scheduler_next_task_id_take() -> u64:
+    # TaskId is the scheduler's current-task lookup key. Reuse would make a
+    # `{task_id,lifecycle_generation}` authority impossible to derive safely
+    # from `Scheduler.current`, which intentionally carries only TaskId.
+    if not _scheduler_identity_allocator_lock_v1(): return 0u64
+    if g_scheduler_next_task_id == 0u64 or
+        g_scheduler_next_task_id >= 0x40000000u64:
+        log_raw_println("[scheduler] create_task: task id space exhausted")
+        _ = _scheduler_identity_allocator_unlock_v1()
+        return 0u64
+    val next_id = g_scheduler_next_task_id
+    g_scheduler_next_task_id = next_id + 1u64
+    if not _scheduler_identity_allocator_unlock_v1(): return 0u64
+    next_id
+
+@cfg(x86_64)
+pub fn sched_exec_arch() -> Architecture:
+    Architecture.X86_64
+
+@cfg(x86)
+pub fn sched_exec_arch() -> Architecture:
+    Architecture.X86
+
+@cfg(arm64)
+pub fn sched_exec_arch() -> Architecture:
+    Architecture.Arm64
+
+@cfg(arm32)
+pub fn sched_exec_arch() -> Architecture:
+    Architecture.Arm32
+
+@cfg(riscv64)
+pub fn sched_exec_arch() -> Architecture:
+    Architecture.Riscv64
+
+@cfg(riscv32)
+pub fn sched_exec_arch() -> Architecture:
+    Architecture.Riscv32
+
+# ============================================================================
+# Task Control Block
+# ============================================================================
+
+@repr(C)
+pub struct TaskControlBlock:
+    """Full task state held by the scheduler."""
+    id: TaskId
+    name: text
+    state: TaskState
+    priority: TaskPriority
+    is_user: bool
+    entry_point: u64
+    context: TaskContext
+    user_context: TaskContext?
+    address_space: u64
+    kernel_stack: u64
+    user_stack: u64
+    capabilities: CapabilitySet
+    parent: TaskId?
+    schedule: TaskScheduleConfig
+    isolation: TaskIsolationProfile
+    assigned_cpu: u32
+    exit_code: i32
+    ticks_remaining: u64
+    # Appended to preserve every pre-existing @repr("C") field offset.
+    lifecycle_generation: u64
+    # Copyable opaque locator only.  The ARM32 destruction receipt remains in
+    # the bounded scheduler owner table and is generation checked on every use.
+    arm32_mapping_handle: SchedulerArm32MappingHandleV1
+    # Copyable, non-authorizing locator only. The RV32 mapper and executable
+    # authority registry retain the root lease, pin, and destruction receipt.
+    riscv32_mapping_handle: SchedulerRiscv32MappingHandleV1
+    # Copyable, non-authorizing locator only. The authenticated x86-32 mapper
+    # retains its page-directory lease and terminal destruction receipt.
+    x86_32_mapping_handle: SchedulerX8632MappingHandleV1
+    # Exact image lifetime within this TCB lifetime. Starts at one and rotates
+    # only when the scheduler atomically publishes a successful in-place exec.
+    exec_generation: u64
+    # Flat root lifetime identity; preserved from creation through reaping.
+    x86_root_generation: u64
+    # Append owned policy/identity state without changing prior field offsets.
+    security: TaskSecurity
+
+pub struct WaitCollectResult:
+    """Result of collecting child exit state for waitpid-compatible syscalls."""
+    pid: u64
+    status: i32
+    error: i32
+
+pub fn wait_collect_result_pid(result: WaitCollectResult) -> u64:
+    result.pid
+
+pub fn wait_collect_result_status(result: WaitCollectResult) -> i32:
+    result.status
+
+pub fn wait_collect_result_error(result: WaitCollectResult) -> i32:
+    result.error
+
+pub fn task_control_pid(task: TaskControlBlock) -> u64:
+    task.id.id
+
+pub fn task_control_lifecycle_generation_v1(task: TaskControlBlock) -> u64:
+    task.lifecycle_generation
+
+pub(package) fn task_control_arm32_mapping_handle_v1(
+    task: TaskControlBlock
+) -> SchedulerArm32MappingHandleV1:
+    task.arm32_mapping_handle
+
+pub(package) fn task_control_riscv32_mapping_handle_v1(
+    task: TaskControlBlock
+) -> SchedulerRiscv32MappingHandleV1:
+    task.riscv32_mapping_handle
+
+pub(package) fn task_control_x86_32_mapping_handle_v1(
+    task: TaskControlBlock
+) -> SchedulerX8632MappingHandleV1:
+    task.x86_32_mapping_handle
+
+pub fn task_control_lifecycle_identity_v1(task: TaskControlBlock) -> TaskLifecycleIdentityV1?:
+    val identity = TaskLifecycleIdentityV1(
+        task_id: task.id.id,
+        lifecycle_generation: task.lifecycle_generation)
+    if not task_lifecycle_identity_valid_v1(identity): return nil
+    Some(identity)
+
+pub fn task_control_parent_pid(task: TaskControlBlock) -> u64:
+    if task.parent.is_none():
+        return 0
+    task.parent.unwrap().id
+
+pub fn task_control_memory_pages(task: TaskControlBlock) -> u64:
+    if task.address_space == 0:
+        return 0
+    1
+
+pub fn task_control_name(task: TaskControlBlock) -> text:
+    task.name
+
+pub fn task_control_state_code(task: TaskControlBlock) -> u8:
+    match task.state:
+        case TaskState.Ready: 0u8
+        case TaskState.Running: 1u8
+        case TaskState.Blocked(reason): 2u8
+        case TaskState.PreparingExit: TASK_STATE_CODE_PREPARING_EXIT_V1
+        case TaskState.Zombie: 3u8
+        case TaskState.PreparingExit: TASK_STATE_CODE_PREPARING_EXIT_V1
+
+pub fn task_control_priority_code(task: TaskControlBlock) -> u8:
+    match task.priority:
+        case TaskPriority.Realtime: 0u8
+        case TaskPriority.High: 1u8
+        case TaskPriority.Normal: 2u8
+        case TaskPriority.Low: 3u8
+        case TaskPriority.Idle: 4u8
+
+pub fn task_control_ticks_remaining(task: TaskControlBlock) -> u64:
+    task.ticks_remaining
+
+pub enum SchedulerPreemptionReason:
+    """Reason a wakeup requests cross-task preemption."""
+    None
+    EarlierVirtualDeadline
+    HigherSchedulerClass
+    IdlePull
+
+pub struct SchedulerPreemptionDecision:
+    """Result returned by CPU-aware unblock paths."""
+    should_preempt: bool
+    cpu: u32
+    task: TaskId
+    reason: SchedulerPreemptionReason
+
+pub enum SchedulerTraceKind:
+    """Bounded scheduler trace event classes."""
+    DeadlineAdmit
+    DeadlineReplenish
+    DeadlineOverrun
+    DeadlineMiss
+    RtThrottle
+    WakePreempt
+    IdlePull
+
+pub struct SchedulerTraceEvent:
+    """One compact scheduler diagnostic event."""
+    tick: u64
+    task: TaskId
+    cpu: u32
+    kind: SchedulerTraceKind
+    value: u64
+
+pub struct PiMutex:
+    """Small scheduler-owned priority-inheritance mutex used by RT tests."""
+    owner: TaskId?
+    waiters: [TaskId]
+
+impl PiMutex:
+    static fn new() -> PiMutex:
+        PiMutex(owner: nil, waiters: [])
+
+# ============================================================================
+# Arch helpers
+# ============================================================================
+
+pub fn _address_space_can_map(space: AddressSpace) -> bool:
+    """Return true when the VMM handed us a real page-table root."""
+    space.phys_root != 0 and space.phys_root != 1
+
+@cfg(arm64)
+pub fn _scheduler_uses_direct_load_arena() -> bool:
+    true
+
+@cfg(arm32)
+pub fn _scheduler_uses_direct_load_arena() -> bool:
+    false
+
+@cfg(riscv64)
+pub fn _scheduler_uses_direct_load_arena() -> bool:
+    false
+
+@cfg(riscv32)
+pub fn _scheduler_uses_direct_load_arena() -> bool:
+    false
+
+@cfg(x86_64)
+pub fn _scheduler_uses_direct_load_arena() -> bool:
+    false
+
+@cfg(x86)
+pub fn _scheduler_uses_direct_load_arena() -> bool:
+    false
+
+@cfg(arm64)
+pub fn _scheduler_mapped_entry(user_as: AddressSpace, file_bytes: [u8], entry: u64) -> u64:
+    direct_load_entry_point(user_as, file_bytes, entry)
+
+@cfg(arm32)
+pub fn _scheduler_mapped_entry(user_as: AddressSpace, file_bytes: [u8], entry: u64) -> u64:
+    val _user_as = user_as
+    val _file_bytes = file_bytes
+    entry
+
+@cfg(riscv64)
+pub fn _scheduler_mapped_entry(user_as: AddressSpace, file_bytes: [u8], entry: u64) -> u64:
+    val _user_as = user_as
+    val _file_bytes = file_bytes
+    entry
+
+@cfg(riscv32)
+pub fn _scheduler_mapped_entry(user_as: AddressSpace, file_bytes: [u8], entry: u64) -> u64:
+    val _user_as = user_as
+    val _file_bytes = file_bytes
+    entry
+
+@cfg(x86_64)
+pub fn _scheduler_mapped_entry(user_as: AddressSpace, file_bytes: [u8], entry: u64) -> u64:
+    val _user_as = user_as
+    val _file_bytes = file_bytes
+    entry
+
+@cfg(x86)
+pub fn _scheduler_mapped_entry(user_as: AddressSpace, file_bytes: [u8], entry: u64) -> u64:
+    val _user_as = user_as
+    val _file_bytes = file_bytes
+    entry
+
+pub fn _map_user_process_image(
+    space: AddressSpace,
+    segments: [UserLoadSegment],
+    file_bytes: [u8],
+    stack_top: u64,
+    stack_size: u64,
+    initial_stack_bytes: [u8]
+) -> i32:
+    """Map PT_LOAD segments and the initial stack for a user process image."""
+    if not _address_space_can_map(space):
+        log_raw_println("[scheduler] map_user_process_image: synthetic address space root={space.phys_root} id={space.id}")
+        return 0
+    if stack_top == 0 or stack_size == 0:
+        log_raw_println("[scheduler] map_user_process_image: invalid stack shape")
+        return -22
+    if (initial_stack_bytes.len() as u64) > stack_size:
+        log_raw_println("[scheduler] map_user_process_image: initial stack too large")
+        return -22
+    if _scheduler_uses_direct_load_arena():
+        var staged = stage_elf64_load_image(space, file_bytes)
+        if staged <= 0:
+            staged = stage_raw_image(space, file_bytes)
+        if staged <= 0:
+            log_raw_println("[scheduler] map_user_process_image: arm64 direct-load stage failed root={space.phys_root}")
+            return -12
+        # The direct-load runtime owns AArch64 PT_LOAD placement, but it does
+        # not own the ABI stack.  Map the authenticated argv/envp/auxv frame
+        # through the canonical page-table owner before publishing the task;
+        # otherwise EL0 receives a valid SP that names an unmapped page.
+        val stack_result = map_stack(
+            space, stack_top, stack_size, initial_stack_bytes)
+        if stack_result.is_err():
+            log_raw_println("[scheduler] map_user_process_image: arm64 initial stack map failed")
+            return -12
+        log_raw_println("[scheduler] map_user_process_image: arm64 direct-load ok root={space.phys_root} staged={staged} id={space.id}")
+        return 0
+
+    val seg_result = map_all(space, segments, file_bytes)
+    if seg_result.is_err():
+        log_raw_println("[scheduler] map_user_process_image: segment map failed root={space.phys_root}")
+        return -12
+    val stack_result = map_stack(space, stack_top, stack_size, initial_stack_bytes)
+    if stack_result.is_err():
+        log_raw_println("[scheduler] map_user_process_image: stack map failed")
+        return -12
+    0
+
+pub fn scheduler_user_context_for_arch(arch: Architecture, entry: u64, user_sp: u64) -> TaskContext:
+    """Create the scheduler's portable user-context record for an architecture."""
+    val x86_stack = user_sp & 0xFFFFFFFFFFFFFFF0
+    val arm32_stack = user_sp & 0xFFFFFFF8
+    match arch:
+        case Architecture.Arm64:
+            TaskContext(
+                rax: 0, rbx: 0,
+                rcx: 0, rdx: 0,
+                rsi: 0, rdi: 0,
+                rbp: 0, rsp: user_sp,
+                r8: 0, r9: 0,
+                r10: 0, r11: 0,
+                r12: 0, r13: 0,
+                r14: 0, r15: 0,
+                rip: entry,
+                rflags: 0,
+                cs: 0,
+                ss: 0,
+                fpu_state: 0
+            )
+        case Architecture.Arm32:
+            TaskContext(
+                rax: 0, rbx: 0,
+                rcx: 0, rdx: 0,
+                rsi: 0, rdi: 0,
+                rbp: 0, rsp: arm32_stack,
+                r8: 0, r9: 0,
+                r10: 0, r11: 0,
+                r12: 0, r13: arm32_stack,
+                r14: entry, r15: entry,
+                rip: entry,
+                rflags: 0x10,
+                cs: 0,
+                ss: 0,
+                fpu_state: 0
+            )
+        case Architecture.Riscv64:
+            TaskContext(
+                rax: 0, rbx: 0,
+                rcx: 0, rdx: 0,
+                rsi: 0, rdi: 0,
+                rbp: 0, rsp: user_sp,
+                r8: 0, r9: 0,
+                r10: 0, r11: 0,
+                r12: 0, r13: 0,
+                r14: 0, r15: 0,
+                rip: entry,
+                rflags: 0,
+                cs: 0,
+                ss: 0,
+                fpu_state: 0
+            )
+        case Architecture.Riscv32:
+            TaskContext(
+                rax: 0, rbx: 0,
+                rcx: 0, rdx: 0,
+                rsi: 0, rdi: 0,
+                rbp: 0, rsp: user_sp,
+                r8: 0, r9: 0,
+                r10: 0, r11: 0,
+                r12: 0, r13: 0,
+                r14: 0, r15: 0,
+                rip: entry,
+                rflags: 0,
+                cs: 0,
+                ss: 0,
+                fpu_state: 0
+            )
+        case Architecture.X86_64:
+            TaskContext(
+                rax: 0, rbx: 0,
+                rcx: 0, rdx: 0,
+                rsi: 0, rdi: 0,
+                rbp: x86_stack, rsp: x86_stack,
+                r8: 0, r9: 0,
+                r10: 0, r11: 0,
+                r12: 0, r13: 0,
+                r14: 0, r15: 0,
+                rip: entry,
+                rflags: 0x202,
+                cs: 0x2B,
+                ss: 0x23,
+                fpu_state: 0
+            )
+        case Architecture.X86:
+            TaskContext(
+                rax: 0, rbx: 0,
+                rcx: 0, rdx: 0,
+                rsi: 0, rdi: 0,
+                rbp: x86_stack, rsp: x86_stack,
+                r8: 0, r9: 0,
+                r10: 0, r11: 0,
+                r12: 0, r13: 0,
+                r14: 0, r15: 0,
+                rip: entry,
+                rflags: 0x202,
+                cs: 0x1B,
+                ss: 0x23,
+                fpu_state: 0
+            )
+
+pub fn _initial_user_task_context(entry: u64, user_sp: u64) -> TaskContext:
+    scheduler_user_context_for_arch(sched_exec_arch(), entry: entry, user_sp: user_sp)
+
+# ============================================================================
+# Ready Queue — Per-Priority FIFO
+# ============================================================================
+
+pub struct ReadyQueue:
+    """Per-priority FIFO queue of task IDs."""
+    entries: [u64]
+    head: i32
+    tail: i32
+    count: i32
+    capacity: i32
+
+impl ReadyQueue:
+    static fn new() -> ReadyQueue:
+        """Create an empty ready queue."""
+        var entries: [u64] = []
+        var i = 0
+        while i < MAX_TASKS:
+            entries.push(0)
+            i = i + 1
+        ReadyQueue(
+            entries: entries,
+            head: 0,
+            tail: 0,
+            count: 0,
+            capacity: MAX_TASKS
+        )
+
+    me enqueue(task_id: TaskId):
+        if self.count >= self.capacity:
+            return
+        self.entries[self.tail] = task_id.id
+        self.tail = (self.tail + 1) % self.capacity
+        self.count = self.count + 1
+
+    me dequeue() -> TaskId?:
+        if self.count == 0:
+            return nil
+        val id_val = self.entries[self.head]
+        self.head = (self.head + 1) % self.capacity
+        self.count = self.count - 1
+        TaskId(id: id_val)
+
+    me remove(task_id: TaskId):
+        var new_entries: [u64] = []
+        var i = 0
+        while i < MAX_TASKS:
+            new_entries.push(0)
+            i = i + 1
+        var new_tail = 0
+        var scan = self.head
+        var scanned = 0
+        while scanned < self.count:
+            val idx = scan % self.capacity
+            val entry_id = self.entries[idx]
+            if entry_id != task_id.id:
+                new_entries[new_tail] = entry_id
+                new_tail = new_tail + 1
+            scan = scan + 1
+            scanned = scanned + 1
+        self.entries = new_entries
+        self.head = 0
+        self.tail = new_tail
+        self.count = new_tail
+
+    fn is_empty() -> bool:
+        self.count == 0
+
+    fn len() -> i32:
+        self.count
+
+# ============================================================================
+# Per-CPU Run Queue
+# ============================================================================
+
+pub struct CpuRunQueue:
+    """Per-CPU run queues separated by scheduler class."""
+    cpu_id: u32
+    deadline_queue: ReadyQueue
+    rt_queue: ReadyQueue
+    fair_queue: ReadyQueue
+    background_queue: ReadyQueue
+    idle_queue: ReadyQueue
+    runnable_count: i32
+    weighted_load: i64
+    latency_debt: i64
+    migration_pressure: i64
+    cache_hot_wakeups: u64
+
+impl CpuRunQueue:
+    static fn new(cpu_id: u32) -> CpuRunQueue:
+        CpuRunQueue(
+            cpu_id: cpu_id,
+            deadline_queue: ReadyQueue.new(),
+            rt_queue: ReadyQueue.new(),
+            fair_queue: ReadyQueue.new(),
+            background_queue: ReadyQueue.new(),
+            idle_queue: ReadyQueue.new(),
+            runnable_count: 0,
+            weighted_load: 0,
+            latency_debt: 0,
+            migration_pressure: 0,
+            cache_hot_wakeups: 0
+        )
+
+    me enqueue(task_id: TaskId, config: TaskScheduleConfig):
+        match config.policy:
+            case Deadline:
+                self.deadline_queue.enqueue(task_id)
+            case RtFifo:
+                self.rt_queue.enqueue(task_id)
+            case RtRoundRobin:
+                self.rt_queue.enqueue(task_id)
+            case Background:
+                self.background_queue.enqueue(task_id)
+            case Idle:
+                self.idle_queue.enqueue(task_id)
+            case Internal:
+                self.rt_queue.enqueue(task_id)
+            case Fair:
+                self.fair_queue.enqueue(task_id)
+        self.runnable_count = self.runnable_count + 1
+        self.weighted_load = self.weighted_load + config.weight
+
+    me remove(task_id: TaskId, config: TaskScheduleConfig):
+        val before = (
+            self.deadline_queue.count + self.rt_queue.count +
+            self.fair_queue.count + self.background_queue.count +
+            self.idle_queue.count
+        )
+        self.deadline_queue.remove(task_id)
+        self.rt_queue.remove(task_id)
+        self.fair_queue.remove(task_id)
+        self.background_queue.remove(task_id)
+        self.idle_queue.remove(task_id)
+        val after = (
+            self.deadline_queue.count + self.rt_queue.count +
+            self.fair_queue.count + self.background_queue.count +
+            self.idle_queue.count
+        )
+        if after < before and self.runnable_count > 0:
+            self.runnable_count = self.runnable_count - 1
+            if self.weighted_load >= config.weight:
+                self.weighted_load = self.weighted_load - config.weight
+            else:
+                self.weighted_load = 0
+
+# ============================================================================
+# Priority Mapping helpers
+# ============================================================================
+
+pub fn _priority_to_index(priority: TaskPriority) -> i32:
+    """Map TaskPriority enum to ready queue index (0 = highest)."""
+    match priority:
+        case Realtime: 0
+        case High: 1
+        case Normal: 2
+        case Low: 3
+        case Idle: 4
+
+pub fn _affinity_allows_cpu(mask: u64, cpu: u32) -> bool:
+    """Return true when an affinity mask permits a CPU id."""
+    if mask == 0:
+        return true
+    if cpu >= 64u32:
+        return false
+    val bit = 1u64 << cpu
+    (mask & bit) != 0
+
+pub fn _deadline_util(runtime_ns: u64, period_ns: u64) -> u64:
+    """Convert runtime/period into fixed-point deadline bandwidth."""
+    if period_ns == 0:
+        return 0
+    (runtime_ns * DEADLINE_BANDWIDTH_SCALE) / period_ns
+
+pub fn _account_task_tick(task: TaskControlBlock) -> TaskControlBlock:
+    """Advance fair/background virtual runtime for one scheduler tick."""
+    match task.schedule.policy:
+        case Fair:
+            _account_fair_tick(task)
+        case Background:
+            _account_fair_tick(task)
+        case _:
+            task
+
+pub fn _account_fair_tick(task: TaskControlBlock) -> TaskControlBlock:
+    """Apply simple weighted vruntime accounting for a fair-class tick."""
+    var updated = task
+    var config = updated.schedule
+    val weight = if config.weight > 0: config.weight else: 1
+    val scaled_delta = ((SCHED_TICK_NS as i64) * 1024) / weight
+    config.vruntime = config.vruntime + scaled_delta
+    config.virtual_deadline = config.vruntime + config.requested_slice_ns.to_i64()
+    if config.lag > 0:
+        if config.lag > scaled_delta:
+            config.lag = config.lag - scaled_delta
+        else:
+            config.lag = 0
+    updated.schedule = config
+    updated
+
+# ============================================================================
+# Scheduler struct and bootstrap result
+# (Defined here so scheduler_exec.spl and scheduler_arm_bootstrap.spl can
+#  import Scheduler without a circular dependency on scheduler.spl.)
+# ============================================================================
+
+pub class Scheduler:
+    """Priority-based preemptive scheduler."""
+    tasks: [TaskControlBlock?]
+    current: TaskId
+    # Exact cache for `current`; scheduler-owned updates make current-task
+    # admission O(1) without copying or scanning the TCB array.
+    current_slot: i32
+    current_by_cpu: [TaskId]
+    preempt_pending_by_cpu: [TaskId?]
+    ready_queues: [ReadyQueue]
+    cpu_runqueues: [CpuRunQueue]
+    topology: SchedulerTopology
+    rt_runtime_ns_by_cpu: [u64]
+    rt_period_ns_by_cpu: [u64]
+    rt_consumed_ns_by_cpu: [u64]
+    rt_replenish_ns_by_cpu: [u64]
+    rt_throttled_by_cpu: [bool]
+    deadline_remaining_ns_by_slot: [u64]
+    deadline_period_start_ns_by_slot: [u64]
+    deadline_miss_count_by_slot: [u64]
+    deadline_overrun_count_by_slot: [u64]
+    rt_base_priority_by_slot: [i64]
+    trace_events: [SchedulerTraceEvent]
+    trace_head: i32
+    trace_count: i32
+    tick_count: u64
+    next_task_id: u64
+    executable_adoption_state: SchedulerExecutableAdoptionOwnerStateV1
+    executable_adoption_pid: u64
+    executable_adoption_token_slot: i64
+    executable_adoption_token_generation: u64
+    executable_adoption_token_nonce: u64
+    green_execution_state: GreenCarrierExecutionState
+    green_parallelism_state: GreenCarrierParallelismState
+
+impl Scheduler:
+    pub fn current_execution_snapshot_v1(
+    ) -> SchedulerCurrentExecutionSnapshotV1?:
+        """Snapshot the exact current execution while the Scheduler owns its TCB.
+
+        Lock order: caller holds the exclusive Scheduler/TCB owner first; this
+        method then enters the snapshot registry. Registry consumers never
+        enter Scheduler, so the reverse order is forbidden by construction.
+        """
+        val slot = self.current_slot
+        if slot < 0 or slot >= self.tasks.len(): return nil
+        val maybe_task = self.tasks[slot]
+        if maybe_task == nil: return nil
+        val task = maybe_task.unwrap()
+        if (task.id.id != self.current.id or
+            task.lifecycle_generation == 0u64 or
+            task.exec_generation == 0u64):
+            return nil
+        val admitted = match task.state:
+            case TaskState.Ready: true
+            case TaskState.Running: true
+            case TaskState.Blocked(reason): true
+            case TaskState.PreparingExit: false
+            case TaskState.Zombie: false
+        if not admitted: return nil
+        val lease = scheduler_capability_snapshot_issue_v1(
+            task.id.id, task.lifecycle_generation, task.exec_generation,
+            task.capabilities)
+        if not lease.?: return nil
+        Some(SchedulerCurrentExecutionSnapshotV1(
+            task_id: task.id.id,
+            lifecycle_generation: task.lifecycle_generation,
+            exec_generation: task.exec_generation,
+            admitted: true,
+            lease: lease.unwrap()))
+
+    pub(package) fn current_task_admission_v1() -> SchedulerCurrentTaskAdmissionV1?:
+        val slot = self.current_slot
+        if slot < 0 or slot >= self.tasks.len(): return nil
+        val maybe_task = self.tasks[slot]
+        if maybe_task == nil: return nil
+        val task = maybe_task.unwrap()
+        if task.id.id != self.current.id or task.lifecycle_generation == 0u64:
+            return nil
+        val admitted = match task.state:
+            case TaskState.Ready: true
+            case TaskState.Running: true
+            case TaskState.Blocked(reason): true
+            case TaskState.PreparingExit: false
+            case TaskState.Zombie: false
+        if not admitted: return nil
+        Some(SchedulerCurrentTaskAdmissionV1(
+            _task_id: task.id.id,
+            _lifecycle_generation: task.lifecycle_generation))
+
+    fn task_lifecycle_identity_v1(id: TaskId) -> TaskLifecycleIdentityV1?:
+        if id.id == 0u64: return nil
+        var slot = 0
+        while slot < self.tasks.len():
+            val maybe_task = self.tasks[slot]
+            if maybe_task != nil:
+                val task = maybe_task.unwrap()
+                if task.id.id == id.id:
+                    return task_control_lifecycle_identity_v1(task)
+            slot = slot + 1
+        nil
+
+    fn current_task_lifecycle_identity_v1() -> TaskLifecycleIdentityV1?:
+        self.task_lifecycle_identity_v1(self.current)
+
+pub struct SchedulerBootstrapUserTaskResult:
+    scheduler: Scheduler
+    pid: u64
+
+pub(package) struct SchedulerBootCurrentStageV1:
+    """Unpublished boot-context reservation owned by one Scheduler."""
+    _task_id: u64
+    _lifecycle_generation: u64
+    _slot: i32
+
+pub fn scheduler_boot_current_stage_task_id_v1(
+    stage: SchedulerBootCurrentStageV1
+) -> u64:
+    """Return only the task identity needed to mirror its pouch into IPC."""
+    stage._task_id
+
+# Mapping stays scheduler-owned. The legacy loader consumer may retain only a
+# non-adopting map/release lease; canonical execution consumes the opaque
+# registry token through the scheduler adoption capsule.
+export _map_user_process_image

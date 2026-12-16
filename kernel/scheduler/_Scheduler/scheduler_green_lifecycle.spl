@@ -1,0 +1,626 @@
+# Scheduler task lifecycle & dispatch — task creation/exit, block/unblock,
+# yield, schedule, timer tick, topology, and green-carrier scheduling methods.
+use os.kernel.scheduler.scheduler.*
+use os.kernel.scheduler.process_execution_observation.{scheduler_execution_observe_exit_v1}
+# Preemptive Scheduler — Computation Dimension
+#
+# Priority-based preemptive scheduler with round-robin within same priority.
+# Fixed-size task table (MAX_TASKS slots). Timer interrupt drives preemption.
+#
+# Hub file: imports types from scheduler_types.spl; algorithm bodies live in
+# scheduler_task_mgmt.spl, scheduler_algorithm.spl, and scheduler_exec.spl.
+#
+# Consumes: SchedulerInputPort (interrupts, memory)
+# Produces: SchedulerOutputPort (task lifecycle, blocking)
+
+use os.kernel.types.task_types.{
+    TaskId, TaskState, TaskPriority, TaskContext, BlockReason,
+    UserProcessImage, AddressSpace,
+    SchedulerPolicy, TaskScheduleConfig, TaskIsolationProfile,
+    SchedulerTopology, SchedulerDomain,
+    scheduler_flat_topology,
+    scheduler_detect_platform_topology, default_task_schedule, default_task_isolation,
+    user_process_image_entry, user_process_image_stack_top,
+    user_process_image_stack_size, user_process_image_segments,
+    user_process_image_file_bytes, user_process_image_initial_sp,
+    user_process_image_initial_stack_bytes
+}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.loader.executable_source.{resolve_executable_bytes}
+use os.kernel.loader.process_image.{build_user_process_image}
+use os.kernel.fd_io.{posix_close_task_fds_with_backends}
+use os.kernel.ipc.notif_global.{notification_clear_waiter_global}
+use os.kernel.replay.hooks.{replay_hook_schedule}
+
+# Forward declaration: implemented by IpcManager wiring in kernel main.
+use os.kernel.scheduler.capability_bridge.{cap_init_task_record}
+extern fn serial_println(msg: text)
+use os.kernel.log.klog_api.{log_raw_println}
+
+# Types from scheduler_types.spl
+use os.kernel.scheduler.scheduler_types.{
+    TaskControlBlock, WaitCollectResult,
+    SchedulerPreemptionReason, SchedulerPreemptionDecision,
+    SchedulerTraceKind, SchedulerTraceEvent, PiMutex,
+    ReadyQueue, CpuRunQueue,
+    MAX_TASKS, PRIORITY_LEVELS, TIME_SLICE_TICKS, SCHED_TICK_NS,
+    DEADLINE_BANDWIDTH_SCALE, DEADLINE_CPU_BANDWIDTH_CAP,
+    DEFAULT_SCHED_CPUS, SCHED_TRACE_CAPACITY, SCHED_RT_BASE_PRIORITY_UNSET,
+    sched_exec_arch,
+    task_control_pid, task_control_parent_pid, task_control_memory_pages,
+    task_control_name, task_control_state_code, task_control_priority_code,
+    task_control_ticks_remaining,
+    wait_collect_result_pid, wait_collect_result_status, wait_collect_result_error,
+    _priority_to_index, _affinity_allows_cpu, _deadline_util,
+    _account_task_tick, _account_fair_tick,
+    Scheduler, SchedulerBootstrapUserTaskResult
+}
+
+# Task management free functions
+use os.kernel.scheduler.scheduler_task_mgmt.{
+    sched_create_task_impl,
+    sched_exit_task_by_id_with_code_impl,
+    sched_block_task_impl, sched_unblock_task_impl,
+    sched_wake_expired_sleepers_impl,
+    sched_set_task_name_impl,
+    sched_restrict_isolation_impl,
+    sched_wait_for_collect_impl,
+    sched_release_task_address_space,
+    _find_slot_in, _find_empty_slot_in
+}
+
+# Algorithm free functions
+use os.kernel.scheduler.scheduler_algorithm.{
+    sched_class_rank, sched_wakeup_preemption_decision,
+    sched_replenish_rt, sched_rt_budget_available,
+    sched_replenish_deadline_slot, sched_deadline_cpu_util,
+    sched_normalize_cpu, sched_select_wake_cpu, sched_least_loaded_allowed_cpu,
+    sched_load_spread, sched_select_cpu_for_config,
+    sched_scan_migration_queue, sched_pick_migration_candidate,
+    sched_select_deadline_cpu,
+    sched_pick_rt_best, sched_pick_deadline_best, sched_pick_fair_best
+}
+
+# Exec / user-task creation free functions
+use os.kernel.scheduler.scheduler_exec.{
+    sched_new_with_topology_impl,
+    sched_create_user_task_pid_impl,
+    sched_create_user_task_from_bytes_pid_impl,
+    sched_create_bootstrap_user_task_pid_impl,
+    sched_clone_task_impl,
+    sched_exec_image_impl
+}
+use os.kernel.scheduler.green_carrier.{
+    GreenCarrierSchedulerIntent, GreenCarrierExecutionResult, GreenCarrierParallelismState,
+    GreenCarrierRunQueueState, GreenCarrierRebalanceResult, GreenCarrierRebalancePassResult,
+    GreenCarrierRunStepResult, GreenCarrierRunPassResult, GreenCarrierRunLoopResult,
+    GreenCarrierYieldResult, GreenCarrierTimerTickResult, GreenCarrierTimerSweepResult,
+    GreenCarrierPreemptionSweepResult, GreenCarrierTimerInterruptResult,
+    GreenCarrierWakeRunResult,
+    green_carrier_apply_scheduler_intent,
+    green_carrier_extend_execution_state,
+    green_carrier_current_task_on_cpu,
+    green_carrier_context_switches_on_cpu,
+    green_carrier_ticks_remaining_on_cpu,
+    green_carrier_decrement_ticks_on_cpu,
+    green_carrier_clear_current_on_cpu,
+    green_carrier_set_parallelism,
+    green_carrier_parallelism_for_topology,
+    green_carrier_reject_scheduler_intent,
+    green_carrier_apply_rebalance_decision,
+    green_carrier_apply_enqueue,
+    green_carrier_channel_wake_task,
+    green_carrier_queue_depth,
+    green_carrier_rebalance_one,
+    green_carrier_dispatch_next_with_limit,
+    green_carrier_yield_running_task,
+    green_carrier_scheduler_intent
+}
+use os.kernel.scheduler.green_task.{GreenTaskRecord}
+use os.kernel.scheduler.green_worker.{GreenWorkerRebalanceDecision, green_worker_rebalance_decision}
+
+impl Scheduler:
+    fn get_current_on_cpu(cpu_id: u32) -> TaskId:
+        val cpu = self._normalize_cpu(cpu_id)
+        self.current_by_cpu[cpu as i64]
+
+    me apply_green_scheduler_intent(intent: GreenCarrierSchedulerIntent) -> GreenCarrierExecutionResult:
+        if intent.should_run and intent.should_context_switch and (intent.cpu as i64) >= self.green_parallelism_state.active_limit:
+            val rejected = green_carrier_reject_scheduler_intent(
+                self.green_execution_state,
+                intent,
+                "inactive_green_carrier"
+            )
+            self.green_execution_state = rejected.state
+            return rejected
+        val result = green_carrier_apply_scheduler_intent(self.green_execution_state, intent)
+        self.green_execution_state = result.state
+        result
+
+    fn green_current_task_on_cpu(cpu_id: u32) -> u64:
+        val cpu = self._normalize_cpu(cpu_id)
+        green_carrier_current_task_on_cpu(self.green_execution_state, cpu as i64)
+
+    fn green_context_switches_on_cpu(cpu_id: u32) -> i64:
+        val cpu = self._normalize_cpu(cpu_id)
+        green_carrier_context_switches_on_cpu(self.green_execution_state, cpu as i64)
+
+    fn green_ticks_remaining_on_cpu(cpu_id: u32) -> i64:
+        val cpu = self._normalize_cpu(cpu_id)
+        green_carrier_ticks_remaining_on_cpu(self.green_execution_state, cpu as i64)
+
+    fn green_rejected_intents() -> i64:
+        self.green_execution_state.rejected_intents
+
+    me yield_green_current_on_cpu(queues: GreenCarrierRunQueueState, cpu_id: u32) -> GreenCarrierYieldResult:
+        val cpu = self._normalize_cpu(cpu_id)
+        val current_task = green_carrier_current_task_on_cpu(self.green_execution_state, cpu as i64)
+        val yielded = green_carrier_yield_running_task(
+            queues,
+            current_task as i64,
+            cpu as i64,
+            self.green_parallelism_state.active_limit
+        )
+        if yielded.yielded:
+            self.green_execution_state = green_carrier_clear_current_on_cpu(
+                self.green_execution_state,
+                cpu as i64
+            )
+        yielded
+
+    me green_timer_tick_on_cpu(queues: GreenCarrierRunQueueState, cpu_id: u32) -> GreenCarrierTimerTickResult:
+        val cpu = self._normalize_cpu(cpu_id)
+        val current_task = green_carrier_current_task_on_cpu(self.green_execution_state, cpu as i64)
+        val ticks_remaining = green_carrier_ticks_remaining_on_cpu(self.green_execution_state, cpu as i64)
+        if current_task < 1:
+            val yielded = GreenCarrierYieldResult(
+                queues: queues,
+                task_id: 0,
+                cpu: cpu as i64,
+                yielded: false,
+                reason: "no_current_green_task"
+            )
+            return GreenCarrierTimerTickResult(
+                queues: queues,
+                yield_result: yielded,
+                cpu: cpu as i64,
+                task_id: 0,
+                ticks_remaining: ticks_remaining,
+                yielded: false,
+                reason: "no_current_green_task"
+            )
+        if ticks_remaining > 1:
+            self.green_execution_state = green_carrier_decrement_ticks_on_cpu(
+                self.green_execution_state,
+                cpu as i64
+            )
+            return GreenCarrierTimerTickResult(
+                queues: queues,
+                yield_result: GreenCarrierYieldResult(
+                    queues: queues,
+                    task_id: current_task as i64,
+                    cpu: cpu as i64,
+                    yielded: false,
+                    reason: "time_slice_running"
+                ),
+                cpu: cpu as i64,
+                task_id: current_task as i64,
+                ticks_remaining: ticks_remaining - 1,
+                yielded: false,
+                reason: "time_slice_running"
+            )
+        val yielded = self.yield_green_current_on_cpu(queues, cpu_id)
+        GreenCarrierTimerTickResult(
+            queues: yielded.queues,
+            yield_result: yielded,
+            cpu: cpu as i64,
+            task_id: current_task as i64,
+            ticks_remaining: 0,
+            yielded: yielded.yielded,
+            reason: if yielded.yielded: "green_time_slice_expired" else: yielded.reason
+        )
+
+    me green_timer_tick_active_carriers(queues: GreenCarrierRunQueueState) -> GreenCarrierTimerSweepResult:
+        var current = queues
+        var ticked_carriers = 0
+        var yielded_workers = 0
+        var last_cpu = -1
+        var last_task_id = -1
+        var carrier_limit = self.green_parallelism_state.active_limit
+        if carrier_limit > current.queue_depth_by_cpu.len():
+            carrier_limit = current.queue_depth_by_cpu.len()
+        if carrier_limit < 1:
+            return GreenCarrierTimerSweepResult(
+                queues: current,
+                ticked_carriers: 0,
+                yielded_workers: 0,
+                last_cpu: -1,
+                last_task_id: -1,
+                reason: "no_active_carrier"
+            )
+        var cpu = 0
+        while cpu < carrier_limit:
+            val tick = self.green_timer_tick_on_cpu(current, cpu as u32)
+            current = tick.queues
+            ticked_carriers = ticked_carriers + 1
+            if tick.yielded:
+                yielded_workers = yielded_workers + 1
+                last_cpu = cpu
+                last_task_id = tick.task_id
+            cpu = cpu + 1
+        GreenCarrierTimerSweepResult(
+            queues: current,
+            ticked_carriers: ticked_carriers,
+            yielded_workers: yielded_workers,
+            last_cpu: last_cpu,
+            last_task_id: last_task_id,
+            reason: if yielded_workers > 0: "green_time_slice_expired" else: "time_slice_running"
+        )
+
+    fn _green_preemption_source_is_valid(source: text) -> bool:
+        source == "timer_interrupt" or source == "runtime_safepoint" or source == "compiler_safepoint"
+
+    me green_preemption_safepoint_active_carriers(queues: GreenCarrierRunQueueState, source: text) -> GreenCarrierPreemptionSweepResult:
+        if not self._green_preemption_source_is_valid(source):
+            val empty_sweep = GreenCarrierTimerSweepResult(
+                queues: queues,
+                ticked_carriers: 0,
+                yielded_workers: 0,
+                last_cpu: -1,
+                last_task_id: -1,
+                reason: "invalid_preemption_source"
+            )
+            return GreenCarrierPreemptionSweepResult(
+                queues: queues,
+                sweep: empty_sweep,
+                source: source,
+                accepted: false,
+                preemption_requested: false,
+                ticked_carriers: 0,
+                yielded_workers: 0,
+                reason: "invalid_preemption_source"
+            )
+        val sweep = self.green_timer_tick_active_carriers(queues)
+        GreenCarrierPreemptionSweepResult(
+            queues: sweep.queues,
+            sweep: sweep,
+            source: source,
+            accepted: true,
+            preemption_requested: sweep.yielded_workers > 0,
+            ticked_carriers: sweep.ticked_carriers,
+            yielded_workers: sweep.yielded_workers,
+            reason: sweep.reason
+        )
+
+    me green_timer_interrupt_active_carriers(queues: GreenCarrierRunQueueState) -> GreenCarrierTimerInterruptResult:
+        val preemption = self.green_preemption_safepoint_active_carriers(queues, "timer_interrupt")
+        GreenCarrierTimerInterruptResult(
+            queues: preemption.queues,
+            preemption: preemption,
+            vector: SCHEDULER_TIMER_VECTOR,
+            source: "timer_interrupt",
+            accepted: preemption.accepted,
+            eoi_required: true,
+            ticked_carriers: preemption.ticked_carriers,
+            yielded_workers: preemption.yielded_workers,
+            reason: preemption.reason
+        )
+
+    me green_runtime_safepoint_active_carriers(queues: GreenCarrierRunQueueState) -> GreenCarrierPreemptionSweepResult:
+        self.green_preemption_safepoint_active_carriers(queues, "runtime_safepoint")
+
+    me green_compiler_safepoint_active_carriers(queues: GreenCarrierRunQueueState) -> GreenCarrierPreemptionSweepResult:
+        self.green_preemption_safepoint_active_carriers(queues, "compiler_safepoint")
+
+    me set_green_carrier_parallelism(requested_limit: i64) -> GreenCarrierParallelismState:
+        val next_state = green_carrier_set_parallelism(self.green_parallelism_state, requested_limit)
+        self.green_parallelism_state = next_state
+        next_state
+
+    fn green_carrier_parallelism_requested() -> i64:
+        self.green_parallelism_state.requested_limit
+
+    fn green_carrier_parallelism_limit() -> i64:
+        self.green_parallelism_state.active_limit
+
+    fn green_carrier_parallelism_reason() -> text:
+        self.green_parallelism_state.reason
+
+    fn rebalance_green_carrier_queues(queues: GreenCarrierRunQueueState, decision: GreenWorkerRebalanceDecision) -> GreenCarrierRebalanceResult:
+        green_carrier_apply_rebalance_decision(queues, decision, self.green_parallelism_state.active_limit)
+
+    fn rebalance_green_carrier_queues_from_depth(queues: GreenCarrierRunQueueState, rebalance_threshold: i64) -> GreenCarrierRebalanceResult:
+        val decision = green_worker_rebalance_decision(
+            self.topology.cpu_count as i64,
+            green_carrier_queue_depth(queues, 0),
+            green_carrier_queue_depth(queues, 1),
+            green_carrier_queue_depth(queues, 2),
+            green_carrier_queue_depth(queues, 3),
+            rebalance_threshold
+        )
+        self.rebalance_green_carrier_queues(queues, decision)
+
+    fn _green_rebalance_active_target_cpu(queues: GreenCarrierRunQueueState) -> i64:
+        val active_limit = self.green_parallelism_state.active_limit
+        if active_limit < 1:
+            return -1
+        var target_cpu = 0
+        var target_depth = green_carrier_queue_depth(queues, 0)
+        var cpu = 1
+        while cpu < active_limit:
+            val depth = green_carrier_queue_depth(queues, cpu)
+            if depth < target_depth:
+                target_depth = depth
+                target_cpu = cpu
+            cpu = cpu + 1
+        target_cpu
+
+    fn _green_rebalance_inactive_source_cpu(queues: GreenCarrierRunQueueState) -> i64:
+        var cpu = self.green_parallelism_state.active_limit
+        val cpu_count = self.topology.cpu_count as i64
+        while cpu < cpu_count:
+            if green_carrier_queue_depth(queues, cpu) > 0:
+                return cpu
+            cpu = cpu + 1
+        -1
+
+    fn rebalance_green_carrier_queues_until_stable(queues: GreenCarrierRunQueueState, max_moves: i64) -> GreenCarrierRebalancePassResult:
+        if max_moves < 1:
+            return GreenCarrierRebalancePassResult(
+                queues: queues,
+                moved_workers: 0,
+                last_task_id: -1,
+                last_from_cpu: -1,
+                last_to_cpu: -1,
+                reason: "move_budget_empty"
+            )
+        var current = queues
+        var moved_workers = 0
+        var last_task_id = -1
+        var last_from_cpu = -1
+        var last_to_cpu = -1
+        while moved_workers < max_moves:
+            val source_cpu = self._green_rebalance_inactive_source_cpu(current)
+            if source_cpu < 0:
+                return GreenCarrierRebalancePassResult(
+                    queues: current,
+                    moved_workers: moved_workers,
+                    last_task_id: last_task_id,
+                    last_from_cpu: last_from_cpu,
+                    last_to_cpu: last_to_cpu,
+                    reason: if moved_workers > 0: "inactive_sources_drained" else: "no_inactive_work"
+                )
+            val target_cpu = self._green_rebalance_active_target_cpu(current)
+            if target_cpu < 0:
+                return GreenCarrierRebalancePassResult(
+                    queues: current,
+                    moved_workers: moved_workers,
+                    last_task_id: last_task_id,
+                    last_from_cpu: last_from_cpu,
+                    last_to_cpu: last_to_cpu,
+                    reason: "no_active_carrier"
+                )
+            val moved = green_carrier_rebalance_one(current, source_cpu, target_cpu, self.green_parallelism_state.active_limit)
+            if not moved.moved:
+                return GreenCarrierRebalancePassResult(
+                    queues: moved.queues,
+                    moved_workers: moved_workers,
+                    last_task_id: last_task_id,
+                    last_from_cpu: last_from_cpu,
+                    last_to_cpu: last_to_cpu,
+                    reason: moved.reason
+                )
+            current = moved.queues
+            moved_workers = moved_workers + 1
+            last_task_id = moved.task_id
+            last_from_cpu = moved.from_cpu
+            last_to_cpu = moved.to_cpu
+        GreenCarrierRebalancePassResult(
+            queues: current,
+            moved_workers: moved_workers,
+            last_task_id: last_task_id,
+            last_from_cpu: last_from_cpu,
+            last_to_cpu: last_to_cpu,
+            reason: "move_budget_exhausted"
+        )
+
+    me run_green_carrier_once(queues: GreenCarrierRunQueueState, cpu: i64) -> GreenCarrierRunStepResult:
+        val dispatch = green_carrier_dispatch_next_with_limit(
+            queues,
+            cpu,
+            self.green_parallelism_state.active_limit
+        )
+        val execution = self.apply_green_scheduler_intent(green_carrier_scheduler_intent(dispatch))
+        GreenCarrierRunStepResult(
+            queues: dispatch.queues,
+            dispatch: dispatch,
+            execution: execution,
+            ran: execution.applied,
+            reason: execution.reason
+        )
+
+    me run_green_carrier_active_pass(queues: GreenCarrierRunQueueState, rebalance_move_budget: i64) -> GreenCarrierRunPassResult:
+        val rebalance = self.rebalance_green_carrier_queues_until_stable(queues, rebalance_move_budget)
+        var current = rebalance.queues
+        var attempted_carriers = 0
+        var ran_workers = 0
+        var last_cpu = -1
+        var last_task_id = -1
+        var carrier_limit = self.green_parallelism_state.active_limit
+        if carrier_limit > current.queue_depth_by_cpu.len():
+            carrier_limit = current.queue_depth_by_cpu.len()
+        if carrier_limit < 1:
+            return GreenCarrierRunPassResult(
+                queues: current,
+                rebalance: rebalance,
+                ran_workers: 0,
+                attempted_carriers: 0,
+                last_cpu: -1,
+                last_task_id: -1,
+                reason: "no_active_carrier"
+            )
+        var cpu = 0
+        while cpu < carrier_limit:
+            val step = self.run_green_carrier_once(current, cpu)
+            current = step.queues
+            attempted_carriers = attempted_carriers + 1
+            if step.ran:
+                ran_workers = ran_workers + 1
+                last_cpu = cpu
+                last_task_id = step.dispatch.task_id
+            cpu = cpu + 1
+        GreenCarrierRunPassResult(
+            queues: current,
+            rebalance: rebalance,
+            ran_workers: ran_workers,
+            attempted_carriers: attempted_carriers,
+            last_cpu: last_cpu,
+            last_task_id: last_task_id,
+            reason: if ran_workers > 0: "active_pass_ran" else: "no_active_work"
+        )
+
+    me run_green_carrier_until_blocked_or_budget(queues: GreenCarrierRunQueueState, rebalance_move_budget: i64, max_passes: i64) -> GreenCarrierRunLoopResult:
+        if max_passes < 1:
+            return GreenCarrierRunLoopResult(
+                queues: queues,
+                attempted_passes: 0,
+                ran_passes: 0,
+                ran_workers: 0,
+                attempted_carriers: 0,
+                last_task_id: -1,
+                reason: "pass_budget_empty"
+            )
+        var current = queues
+        var attempted_passes = 0
+        var ran_passes = 0
+        var ran_workers = 0
+        var attempted_carriers = 0
+        var last_task_id = -1
+        while attempted_passes < max_passes:
+            val pass_result = self.run_green_carrier_active_pass(current, rebalance_move_budget)
+            current = pass_result.queues
+            attempted_passes = attempted_passes + 1
+            attempted_carriers = attempted_carriers + pass_result.attempted_carriers
+            if pass_result.ran_workers < 1:
+                return GreenCarrierRunLoopResult(
+                    queues: current,
+                    attempted_passes: attempted_passes,
+                    ran_passes: ran_passes,
+                    ran_workers: ran_workers,
+                    attempted_carriers: attempted_carriers,
+                    last_task_id: last_task_id,
+                    reason: "no_active_work"
+                )
+            ran_passes = ran_passes + 1
+            ran_workers = ran_workers + pass_result.ran_workers
+            last_task_id = pass_result.last_task_id
+        GreenCarrierRunLoopResult(
+            queues: current,
+            attempted_passes: attempted_passes,
+            ran_passes: ran_passes,
+            ran_workers: ran_workers,
+            attempted_carriers: attempted_carriers,
+            last_task_id: last_task_id,
+            reason: "run_budget_exhausted"
+        )
+
+    me run_green_channel_wake_pass(queues: GreenCarrierRunQueueState, task: GreenTaskRecord, receiver_task_id: i64, unparked: bool, waker_cpu: i64, home_load: i64, waker_load: i64, wake_affine_threshold: i64, current_cpu: i64, rebalance_move_budget: i64) -> GreenCarrierWakeRunResult:
+        val decision = green_carrier_channel_wake_task(
+            task,
+            receiver_task_id,
+            unparked,
+            waker_cpu,
+            home_load,
+            waker_load,
+            wake_affine_threshold,
+            current_cpu
+        )
+        val applied = green_carrier_apply_enqueue(queues, decision)
+        if not applied.enqueued:
+            val rebalance = GreenCarrierRebalancePassResult(
+                queues: applied.queues,
+                moved_workers: 0,
+                last_task_id: -1,
+                last_from_cpu: -1,
+                last_to_cpu: -1,
+                reason: "wake_not_enqueued"
+            )
+            val pass_result = GreenCarrierRunPassResult(
+                queues: applied.queues,
+                rebalance: rebalance,
+                ran_workers: 0,
+                attempted_carriers: 0,
+                last_cpu: -1,
+                last_task_id: -1,
+                reason: applied.reason
+            )
+            return GreenCarrierWakeRunResult(
+                queues: applied.queues,
+                apply: applied,
+                pass_result: pass_result,
+                enqueued: false,
+                ran: false,
+                reason: applied.reason
+            )
+        val pass_result = self.run_green_carrier_active_pass(applied.queues, rebalance_move_budget)
+        GreenCarrierWakeRunResult(
+            queues: pass_result.queues,
+            apply: applied,
+            pass_result: pass_result,
+            enqueued: true,
+            ran: pass_result.ran_workers > 0,
+            reason: pass_result.reason
+        )
+
+    fn preempt_pending_on_cpu(cpu_id: u32) -> TaskId?:
+        val cpu = self._normalize_cpu(cpu_id)
+        self.preempt_pending_by_cpu[cpu as i64]
+
+    me idle_balance_once(cpu_id: u32) -> bool:
+        val target = self._normalize_cpu(cpu_id)
+        if self.cpu_runqueues[target as i64].runnable_count > 0:
+            return false
+        var busiest = target
+        var max_load = 0
+        var cpu = 0u32
+        while (cpu as i64) < self.cpu_runqueues.len():
+            val load = self.cpu_runqueues[cpu as i64].runnable_count
+            if load > max_load:
+                max_load = load
+                busiest = cpu
+            cpu = cpu + 1u32
+        if max_load <= 0:
+            return false
+        val candidate = sched_pick_migration_candidate(self.tasks, self.cpu_runqueues, busiest, target)
+        if candidate == nil:
+            return false
+        val task_id = candidate.unwrap()
+        self._remove_ready(task_id)
+        val slot = self._find_slot(task_id)
+        if slot < 0:
+            return false
+        val tcb = self.tasks[slot]
+        if tcb == nil:
+            return false
+        var task = tcb
+        var config = task.schedule
+        config.home_cpu = target
+        task.schedule = config
+        task.assigned_cpu = target
+        self.tasks[slot] = task
+        self._enqueue_ready(task_id)
+        self.preempt_pending_by_cpu[target as i64] = Some(task_id)
+        self._trace(SchedulerTraceKind.IdlePull, task_id, target, max_load as u64)
+        true
+
+    me configure_rt_bandwidth(cpu_id: u32, runtime_ns: u64, period_ns: u64) -> i32:
+        if runtime_ns == 0 or period_ns == 0 or runtime_ns > period_ns:
+            return -22
+        val cpu = self._normalize_cpu(cpu_id)
+        self.rt_runtime_ns_by_cpu[cpu as i64] = runtime_ns
+        self.rt_period_ns_by_cpu[cpu as i64] = period_ns
+        self.rt_consumed_ns_by_cpu[cpu as i64] = 0
+        self.rt_replenish_ns_by_cpu[cpu as i64] = (self.tick_count * SCHED_TICK_NS) + period_ns
+        self.rt_throttled_by_cpu[cpu as i64] = false
+        0

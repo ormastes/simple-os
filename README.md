@@ -44,3 +44,9 @@ qemu-system-x86_64 -machine q35 -m 128M -serial stdio \
 - `port/` — Porting infrastructure (LLVM, Rust, GUI apps)
 - `sdk/` — SimpleOS SDK for app development
 - `tools/` — Build and test tools
+
+## Phase 1 Reconciliation & Verification (`2026-12-16`)
+
+- Reconciled `src/os/` (2,656 files -> repo root) and `examples/09_embedded/simple_os/` (324 files -> `examples/simple_os/`) from `ormastes/simple` `release/1.0.0` at `e4b3a8fa0fbc2dae61c081ce1db44860a0d17571`, preserving existing root scripts (`build.spl`, `run.spl`, `run_tests.spl`).
+- Package manifest: `package.sdn` (`id: simple-os`, `name: simple-os`).
+- Standalone SDK check (`rc-1.0.0-rc.74` `linux-aarch64`): `compile apps/archive_manager/archive_model.spl --format=smf` PASS (`exit 0`, `sha256: cfad49fafce06d795bdbfe8e0ab1acb26aa30bd91dfd72768d0bb36d3efb4056`); deliberate arity error -> `exit 1`.

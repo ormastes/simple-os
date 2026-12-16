@@ -1,67 +1,26 @@
 # Kernel Heap — Memory Layer (Layer 1)
 #
-# Free-list heap allocator for the kernel.
-# Follows the FreeListAllocator pattern from baremetal/allocator.spl
-# but uses 64-bit addresses for x86_64 virtual memory.
-#
-# The heap sits in a dedicated virtual memory region. Pages are
-# demand-allocated from the VMM/PMM as the heap grows.
+# mimalloc-backed kernel heap. heap_alloc/heap_free delegate to
+# mi_malloc_raw/mi_free_raw. The OS page provider (_kernel_pmm_page_alloc)
+# is a bump allocator inside the pre-mapped heap region. mi_malloc_raw uses
+# MiPage sub-page bucketing so small allocs share 4 KiB pages.
 
 use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
-use os.kernel.boot.mmio.{mmio_read64, mmio_write64}
-
-# ============================================================================
-# Constants
-# ============================================================================
-
-val HEAP_BLOCK_HEADER_SIZE: u64 = 24    # size(8) + is_free(8) + next(8)
-val HEAP_MIN_ALLOC: u64 = 16            # Minimum payload size
-val HEAP_ALIGNMENT: u64 = 16            # 16-byte alignment (SSE requirement)
-
-# ============================================================================
-# Block Header (64-bit version)
-# ============================================================================
-
-struct HeapBlockHeader:
-    """Free-list block header for kernel heap.
-
-    Stored at the start of each block (both free and allocated).
-    Size includes the header itself.
-    """
-    size: u64           # Total block size including header
-    is_free: u64        # 1 = free, 0 = allocated (u64 for alignment)
-    next: u64           # Virtual address of next block (0 = last)
-
-impl HeapBlockHeader:
-    static fn read_from(addr: u64) -> HeapBlockHeader:
-        """Read block header from virtual address."""
-        HeapBlockHeader(
-            size: mmio_read64(addr),
-            is_free: mmio_read64(addr + 8),
-            next: mmio_read64(addr + 16)
-        )
-
-    fn write_to(addr: u64):
-        """Write block header to virtual address."""
-        mmio_write64(addr, self.size)
-        mmio_write64(addr + 8, self.is_free)
-        mmio_write64(addr + 16, self.next)
+use nogc_sync_mut.mimalloc.{MiHeap, mimalloc_init, mimalloc_set_os_page_alloc, mi_malloc_raw, mi_free_raw}
+use os.kernel.memory.pmm.{pmm_alloc_page}
 
 # ============================================================================
 # Kernel Heap
 # ============================================================================
 
 struct KernelHeap:
-    """Kernel heap allocator using free-list with first-fit.
-
-    Manages a contiguous virtual address region. Blocks are
-    linked in address order for coalescing.
+    """Kernel heap state tracking. Allocation is handled by mimalloc via
+    mi_malloc_raw; this struct records bookkeeping totals only.
     """
     base: u64           # Virtual start of heap region
     size: u64           # Total heap size
-    first_block: u64    # Address of first block
-    total_allocated: u64    # Bytes currently allocated
-    total_free: u64         # Bytes currently free
+    total_allocated: u64    # Bytes currently allocated (approximate)
+    total_free: u64         # Bytes currently free (approximate)
     alloc_count: u64        # Number of active allocations
 
 # ============================================================================
@@ -71,26 +30,150 @@ struct KernelHeap:
 var g_heap: KernelHeap = KernelHeap(
     base: 0,
     size: 0,
-    first_block: 0,
     total_allocated: 0,
     total_free: 0,
     alloc_count: 0
 )
 
+# Bump pointer within the pre-mapped heap region (used by _kernel_pmm_page_alloc)
+var _g_bump_ptr: u64 = 0
+var _g_bump_end: u64 = 0
+var _g_alloc_addrs: [u64] = []
+var _g_alloc_sizes: [u64] = []
+var _g_alloc_meta_ready: bool = false
+var _g_reclaimed_bases: [u64] = []
+var _g_reclaimed_sizes: [u64] = []
+var _g_reclaimed_ready: bool = false
+
+val _HEAP_LARGE_DIRECT_THRESHOLD: u64 = 65536
+
+fn _ensure_heap_meta():
+    if not _g_alloc_meta_ready:
+        _g_alloc_addrs = []
+        _g_alloc_sizes = []
+        _g_alloc_meta_ready = true
+    if not _g_reclaimed_ready:
+        _g_reclaimed_bases = []
+        _g_reclaimed_sizes = []
+        _g_reclaimed_ready = true
+
+fn _reset_heap_meta():
+    _g_alloc_addrs = []
+    _g_alloc_sizes = []
+    _g_alloc_meta_ready = true
+    _g_reclaimed_bases = []
+    _g_reclaimed_sizes = []
+    _g_reclaimed_ready = true
+
+fn _track_heap_alloc(addr: u64, size: u64):
+    _ensure_heap_meta()
+    var i: u64 = 0
+    while i < _g_alloc_addrs.len():
+        if _g_alloc_addrs[i] == 0:
+            _g_alloc_addrs[i] = addr
+            _g_alloc_sizes[i] = size
+            return
+        i = i + 1
+    _g_alloc_addrs.push(addr)
+    _g_alloc_sizes.push(size)
+
+fn _take_tracked_heap_size(addr: u64) -> u64:
+    _ensure_heap_meta()
+    var i: u64 = 0
+    while i < _g_alloc_addrs.len():
+        if _g_alloc_addrs[i] == addr:
+            val size = _g_alloc_sizes[i]
+            _g_alloc_addrs[i] = 0
+            _g_alloc_sizes[i] = 0
+            return size
+        i = i + 1
+    0
+
+fn heap_tracked_alloc_size(addr: VirtAddr) -> u64:
+    """Return tracked allocation byte size for a live kernel heap pointer, or 0."""
+    _ensure_heap_meta()
+    var i: u64 = 0
+    while i < _g_alloc_addrs.len():
+        if _g_alloc_addrs[i] == addr.addr:
+            return _g_alloc_sizes[i]
+        i = i + 1
+    0
+
+fn _reclaim_heap_pages(base: u64, alloc_bytes: u64):
+    _ensure_heap_meta()
+    if alloc_bytes == 0:
+        return
+    val end = base + alloc_bytes
+    var free_slot: i64 = -1
+    var i: u64 = 0
+    while i < _g_reclaimed_bases.len():
+        val avail = _g_reclaimed_sizes[i]
+        if avail == 0:
+            if free_slot < 0:
+                free_slot = i as i64
+        else:
+            val existing_base = _g_reclaimed_bases[i]
+            val existing_end = existing_base + avail
+            if base < existing_end and end > existing_base:
+                log_raw_println("[HEAP] WARNING: ignoring duplicate reclaimed page span")
+                return
+        i = i + 1
+    if free_slot >= 0:
+        val slot = free_slot as u64
+        _g_reclaimed_bases[slot] = base
+        _g_reclaimed_sizes[slot] = alloc_bytes
+        return
+    _g_reclaimed_bases.push(base)
+    _g_reclaimed_sizes.push(alloc_bytes)
+
+fn _alloc_reclaimed_pages(alloc_bytes: u64) -> u64:
+    _ensure_heap_meta()
+    var i: u64 = 0
+    while i < _g_reclaimed_bases.len():
+        val avail = _g_reclaimed_sizes[i]
+        if avail >= alloc_bytes:
+            val base = _g_reclaimed_bases[i]
+            val rem = avail - alloc_bytes
+            if rem == 0:
+                _g_reclaimed_bases[i] = 0
+                _g_reclaimed_sizes[i] = 0
+            else:
+                _g_reclaimed_bases[i] = base + alloc_bytes
+                _g_reclaimed_sizes[i] = rem
+            return base
+        i = i + 1
+    0
+
 # Forward declarations
-extern fn serial_println(msg: text)
+use os.kernel.log.klog_api.{log_raw_println}
 extern fn vmm_map_page(virt: VirtAddr, phys: PhysAddr, flags: VmFlags) -> bool
-extern fn pmm_alloc_page() -> PageFrame?
 
 use os.kernel.types.memory_types.{PageFrame}
 
 # ============================================================================
-# Alignment Helper
+# OS page provider for mimalloc — bump allocator inside pre-mapped heap region
 # ============================================================================
 
-fn _align_up_64(value: u64, alignment: u64) -> u64:
-    """Align value up to alignment boundary (alignment must be power of 2)."""
-    (value + alignment - 1) & ~(alignment - 1)
+val _HEAP_PAGE_SIZE: u64 = 4096
+
+fn _kernel_pmm_page_alloc(size: usize) -> usize:
+    """Page-aligned allocator within the pre-mapped heap virtual region.
+
+    Reuses reclaimed large-page spans before bumping _g_bump_ptr. Returns 0 on
+    exhaustion or in uninitialized interpreter mode (_g_bump_end == 0).
+    """
+    if _g_bump_ptr == 0 or _g_bump_end == 0:
+        return 0
+    val pages_needed = (size as u64 + _HEAP_PAGE_SIZE - 1) / _HEAP_PAGE_SIZE
+    val alloc_bytes = pages_needed * _HEAP_PAGE_SIZE
+    val reused = _alloc_reclaimed_pages(alloc_bytes)
+    if reused != 0:
+        return reused as usize
+    if _g_bump_ptr + alloc_bytes > _g_bump_end:
+        return 0
+    val addr = _g_bump_ptr
+    _g_bump_ptr = _g_bump_ptr + alloc_bytes
+    addr as usize
 
 # ============================================================================
 # Heap Initialization
@@ -99,19 +182,20 @@ fn _align_up_64(value: u64, alignment: u64) -> u64:
 fn heap_init(start: VirtAddr, size: u64):
     """Initialize the kernel heap.
 
-    Sets up a single large free block spanning the entire heap region.
-    The caller must ensure the virtual address range is already mapped
-    to physical memory (or will be demand-paged).
+    Maps the heap virtual region to physical pages, sets up the bump
+    allocator, initialises mimalloc, and injects the OS page provider.
+    The caller must ensure the virtual address range is available.
 
     Args:
         start: Virtual address of heap start (must be page-aligned)
-        size:  Heap size in bytes (must be >= HEAP_BLOCK_HEADER_SIZE + HEAP_MIN_ALLOC)
+        size:  Heap size in bytes (must be >= 4096)
     """
-    serial_println("[HEAP] Initializing kernel heap...")
-    serial_println("[HEAP] Base: 0x{start.addr} Size: {size} bytes ({size / 1024}KB)")
+    log_raw_println("[HEAP] Initializing kernel heap...")
+    log_raw_println("[HEAP] Base: 0x{start.addr} Size: {size} bytes ({size / 1024}KB)")
 
-    if size < HEAP_BLOCK_HEADER_SIZE + HEAP_MIN_ALLOC:
-        serial_println("[HEAP] FATAL: Heap too small")
+    val heap_min: u64 = 4096
+    if size < heap_min:
+        log_raw_println("[HEAP] FATAL: Heap too small")
         return
 
     val base = start.addr
@@ -119,24 +203,53 @@ fn heap_init(start: VirtAddr, size: u64):
     # Map heap pages to physical memory
     _map_heap_region(base, size)
 
-    # Create initial free block covering entire heap
-    val initial_block = HeapBlockHeader(
-        size: size,
-        is_free: 1,
-        next: 0
-    )
-    initial_block.write_to(base)
-
+    # Initialize global heap tracking
     g_heap = KernelHeap(
         base: base,
         size: size,
-        first_block: base,
         total_allocated: 0,
-        total_free: size - HEAP_BLOCK_HEADER_SIZE,
+        total_free: size,
         alloc_count: 0
     )
 
-    serial_println("[HEAP] Initialization complete, {g_heap.total_free} bytes available")
+    # Set up bump region for the mimalloc OS page provider
+    _g_bump_ptr = base
+    _g_bump_end = base + size
+    _reset_heap_meta()
+
+    # Wire mimalloc as the backing allocator
+    mimalloc_init(MiHeap(size_classes: [], pages_by_class: []))
+    mimalloc_set_os_page_alloc(_kernel_pmm_page_alloc)
+
+    log_raw_println("[HEAP] Initialization complete (mimalloc), {size} bytes available")
+
+fn heap_init_identity(start: VirtAddr, size: u64):
+    """Initialize the kernel heap for identity-mapped direct boot lanes."""
+    log_raw_println("[HEAP] Initializing identity-mapped kernel heap...")
+    log_raw_println("[HEAP] Base: 0x{start.addr} Size: {size} bytes ({size / 1024}KB)")
+
+    val heap_min: u64 = 4096
+    if size < heap_min:
+        log_raw_println("[HEAP] FATAL: Heap too small")
+        return
+
+    val base = start.addr
+    g_heap = KernelHeap(
+        base: base,
+        size: size,
+        total_allocated: 0,
+        total_free: size,
+        alloc_count: 0
+    )
+
+    _g_bump_ptr = base
+    _g_bump_end = base + size
+    _reset_heap_meta()
+
+    mimalloc_init(MiHeap(size_classes: [], pages_by_class: []))
+    mimalloc_set_os_page_alloc(_kernel_pmm_page_alloc)
+
+    log_raw_println("[HEAP] Identity initialization complete (mimalloc), {size} bytes available")
 
 fn _map_heap_region(base: u64, size: u64):
     """Map heap virtual pages to physical frames."""
@@ -152,18 +265,18 @@ fn _map_heap_region(base: u64, size: u64):
             val phys = f.to_phys_addr()
             vmm_map_page(virt, phys, flags)
         else:
-            serial_println("[HEAP] WARNING: Could not allocate page for heap")
+            log_raw_println("[HEAP] WARNING: Could not allocate page for heap")
         i = i + 1
 
 # ============================================================================
 # Heap Allocation
 # ============================================================================
 
-fn heap_alloc(size: u64) -> VirtAddr?:
-    """Allocate memory from the kernel heap.
+fn heap_alloc(size: usize) -> VirtAddr?:
+    """Allocate memory from the kernel heap via mimalloc.
 
-    Uses first-fit algorithm. Returns 16-byte aligned pointer.
-    Returns nil if allocation fails.
+    Delegates to mi_malloc_raw which uses the pre-mapped bump region.
+    Returns nil if allocation fails (exhausted or not yet initialized).
 
     Args:
         size: Requested allocation size in bytes
@@ -171,63 +284,18 @@ fn heap_alloc(size: u64) -> VirtAddr?:
     if size == 0:
         return nil
 
-    # Align requested size up
-    val aligned_size = _align_up_64(size, HEAP_ALIGNMENT)
-    val total_needed = HEAP_BLOCK_HEADER_SIZE + aligned_size
+    val addr = mi_malloc_raw(size)
+    if addr == 0:
+        return nil
 
-    # First-fit search through block list
-    var current_addr = g_heap.first_block
-    var prev_addr: u64 = 0
+    val tracked_size = size as u64
+    _track_heap_alloc(addr as u64, tracked_size)
+    g_heap.total_allocated = g_heap.total_allocated + tracked_size
+    if g_heap.total_free >= tracked_size:
+        g_heap.total_free = g_heap.total_free - tracked_size
+    g_heap.alloc_count = g_heap.alloc_count + 1
 
-    while current_addr != 0:
-        val header = HeapBlockHeader.read_from(current_addr)
-
-        if header.is_free == 1 and header.size >= total_needed:
-            # Found suitable block — try to split
-            val remainder = header.size - total_needed
-
-            if remainder >= HEAP_BLOCK_HEADER_SIZE + HEAP_MIN_ALLOC:
-                # Split: create new free block after this one
-                val new_block_addr = current_addr + total_needed
-                val new_block = HeapBlockHeader(
-                    size: remainder,
-                    is_free: 1,
-                    next: header.next
-                )
-                new_block.write_to(new_block_addr)
-
-                # Update current block (now allocated, smaller)
-                val alloc_block = HeapBlockHeader(
-                    size: total_needed,
-                    is_free: 0,
-                    next: new_block_addr
-                )
-                alloc_block.write_to(current_addr)
-
-                g_heap.total_allocated = g_heap.total_allocated + total_needed
-                g_heap.total_free = g_heap.total_free - total_needed
-            else:
-                # Use entire block (no split — remainder too small)
-                val alloc_block = HeapBlockHeader(
-                    size: header.size,
-                    is_free: 0,
-                    next: header.next
-                )
-                alloc_block.write_to(current_addr)
-
-                g_heap.total_allocated = g_heap.total_allocated + header.size
-                g_heap.total_free = g_heap.total_free - header.size
-
-            g_heap.alloc_count = g_heap.alloc_count + 1
-
-            # Return pointer past the header
-            return VirtAddr(addr: current_addr + HEAP_BLOCK_HEADER_SIZE)
-
-        prev_addr = current_addr
-        current_addr = header.next
-
-    # No suitable block found
-    nil
+    Some(VirtAddr(addr: addr as u64))
 
 # ============================================================================
 # Heap Deallocation
@@ -236,84 +304,52 @@ fn heap_alloc(size: u64) -> VirtAddr?:
 fn heap_free(addr: VirtAddr):
     """Free a heap allocation.
 
-    Marks the block as free and coalesces with adjacent free blocks
-    to reduce fragmentation.
+    Recovers the allocation size recorded by heap_alloc so mimalloc returns the
+    block to its owning size-class freelist (or reclaimed page pool for large
+    allocations) and keeps byte counters accurate.
 
     Args:
         addr: Virtual address previously returned by heap_alloc
     """
+    heap_free_size(addr, 0)
+
+fn heap_free_size(addr: VirtAddr, size: usize):
+    """Free a heap allocation with explicit or recorded allocation size."""
     if addr.addr == 0:
         return
 
-    val block_addr = addr.addr - HEAP_BLOCK_HEADER_SIZE
-
-    # Validate: block must be within heap range
-    if block_addr < g_heap.base:
-        serial_println("[HEAP] WARNING: free() on address below heap")
+    # Validate: address must be within heap range
+    if addr.addr < g_heap.base:
+        log_raw_println("[HEAP] WARNING: free() on address below heap")
         return
-    if block_addr >= g_heap.base + g_heap.size:
-        serial_println("[HEAP] WARNING: free() on address above heap")
+    if addr.addr >= g_heap.base + g_heap.size:
+        log_raw_println("[HEAP] WARNING: free() on address above heap")
         return
 
-    # Mark block as free
-    var header = HeapBlockHeader.read_from(block_addr)
-    if header.is_free == 1:
-        serial_println("[HEAP] WARNING: double free detected at 0x{addr.addr}")
+    val recorded_size = _take_tracked_heap_size(addr.addr)
+    if recorded_size == 0:
+        log_raw_println("[HEAP] WARNING: free() on untracked or already-freed address")
         return
+    if size > 0 and (size as u64) != recorded_size:
+        log_raw_println("[HEAP] WARNING: free_size() mismatch; using tracked size")
+    val effective_size_u64 = recorded_size
 
-    header.is_free = 1
-    header.write_to(block_addr)
+    mi_free_raw(addr.addr as usize, effective_size_u64 as usize)
+    if effective_size_u64 > _HEAP_LARGE_DIRECT_THRESHOLD:
+        val pages_freed = (effective_size_u64 + _HEAP_PAGE_SIZE - 1) / _HEAP_PAGE_SIZE
+        _reclaim_heap_pages(addr.addr, pages_freed * _HEAP_PAGE_SIZE)
 
-    g_heap.total_allocated = g_heap.total_allocated - header.size
-    g_heap.total_free = g_heap.total_free + header.size
-    g_heap.alloc_count = g_heap.alloc_count - 1
-
-    # Coalesce with next block if free
-    _coalesce_forward(block_addr)
-
-    # Coalesce with previous block if free
-    _coalesce_backward(block_addr)
-
-fn _coalesce_forward(block_addr: u64):
-    """Merge block with next block if both are free."""
-    val header = HeapBlockHeader.read_from(block_addr)
-    if header.next == 0:
-        return
-
-    val next_header = HeapBlockHeader.read_from(header.next)
-    if next_header.is_free == 1:
-        # Merge: absorb next block into current
-        val merged = HeapBlockHeader(
-            size: header.size + next_header.size,
-            is_free: 1,
-            next: next_header.next
-        )
-        merged.write_to(block_addr)
-
-fn _coalesce_backward(block_addr: u64):
-    """Merge block with previous block if both are free.
-
-    Walks from the first block to find the predecessor.
-    """
-    if block_addr == g_heap.first_block:
-        return  # No previous block
-
-    # Walk the list to find the block before this one
-    var current = g_heap.first_block
-    while current != 0:
-        val header = HeapBlockHeader.read_from(current)
-        if header.next == block_addr:
-            # Found the previous block
-            if header.is_free == 1:
-                val target = HeapBlockHeader.read_from(block_addr)
-                val merged = HeapBlockHeader(
-                    size: header.size + target.size,
-                    is_free: 1,
-                    next: target.next
-                )
-                merged.write_to(current)
-            return
-        current = header.next
+    if g_heap.alloc_count > 0:
+        g_heap.alloc_count = g_heap.alloc_count - 1
+    if g_heap.total_allocated >= effective_size_u64:
+        g_heap.total_allocated = g_heap.total_allocated - effective_size_u64
+    else:
+        g_heap.total_allocated = 0
+    val new_free = g_heap.total_free + effective_size_u64
+    if new_free <= g_heap.size:
+        g_heap.total_free = new_free
+    else:
+        g_heap.total_free = g_heap.size
 
 # ============================================================================
 # Heap Query Interface
@@ -332,43 +368,5 @@ fn heap_alloc_count() -> u64:
     g_heap.alloc_count
 
 fn heap_integrity_check() -> bool:
-    """Walk the block list and verify invariants.
-
-    Checks:
-    - All blocks are within heap bounds
-    - Block sizes sum to total heap size
-    - No overlapping blocks
-    """
-    var current = g_heap.first_block
-    var total_size: u64 = 0
-    var block_count: u64 = 0
-    val max_blocks: u64 = 1000000   # Safety limit
-
-    while current != 0:
-        if current < g_heap.base:
-            serial_println("[HEAP] Integrity: block below heap at 0x{current}")
-            return false
-        if current >= g_heap.base + g_heap.size:
-            serial_println("[HEAP] Integrity: block above heap at 0x{current}")
-            return false
-
-        val header = HeapBlockHeader.read_from(current)
-
-        if header.size < HEAP_BLOCK_HEADER_SIZE:
-            serial_println("[HEAP] Integrity: invalid block size {header.size}")
-            return false
-
-        total_size = total_size + header.size
-        block_count = block_count + 1
-
-        if block_count > max_blocks:
-            serial_println("[HEAP] Integrity: too many blocks (cycle?)")
-            return false
-
-        current = header.next
-
-    if total_size != g_heap.size:
-        serial_println("[HEAP] Integrity: size mismatch {total_size} vs {g_heap.size}")
-        return false
-
-    true
+    """Basic sanity check: allocated <= total heap size."""
+    g_heap.total_allocated <= g_heap.size

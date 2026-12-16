@@ -1,13 +1,53 @@
+#![allow(REQC004)]
 # Capability Types — Entity Dimension
 #
 # Capability-based security types. Inspired by Capsicum + OpenBSD pledge/unveil.
 # Maps to MDSOC visibility (Public/Internal/Private) and bypass grants.
 
+# Common rights bitmask for file, block, storage, mount, and queue caps.
+val CAP_RIGHT_READ: u32 = 1
+val CAP_RIGHT_WRITE: u32 = 2
+val CAP_RIGHT_EXEC: u32 = 4
+val CAP_RIGHT_ADMIN: u32 = 8
+val CAP_RIGHT_MOUNT: u32 = 16
+val CAP_RIGHT_QUEUE_SUBMIT: u32 = 32
+val CAP_RIGHT_MAP: u32 = 64
+val CAP_RIGHT_DATASET_BUILD: u32 = 128
+val CAP_RIGHT_QUEUE_RECV: u32 = 256
+
+# NVMe queue policy constants shared by capability-aware storage services.
+val SIMPLEOS_NVME_ADMIN_QUEUE_ID: u16 = 0
+val SIMPLEOS_NVME_SYSTEM_QUEUE_ID: u16 = 1
+val SIMPLEOS_NVME_FIRST_DATA_QUEUE_ID: u16 = 2
+
+fn capability_ipv4_address(a: u8, b: u8, c: u8, d: u8) -> u32:
+    """Pack IPv4 octets in the repository's canonical SockaddrIn layout.
+
+    SockaddrIn.addr stores the first dotted-decimal octet in the low byte:
+    `a | b<<8 | c<<16 | d<<24`.  NetBindIpv4 uses exactly that representation,
+    so callers can compare a copied sockaddr address without byte swapping.
+    """
+    (a as u32) |
+        ((b as u32) << 8) |
+        ((c as u32) << 16) |
+        ((d as u32) << 24)
+
 struct CapabilityToken:
-    """Typed capability token with generation counter for revocation."""
+    """Typed capability token with generation counter for revocation.
+
+    E3/E4 additions (2026-06-11):
+      token_id        — unique monotone id assigned at grant time (root grants start at 1).
+      parent_token_id — token_id of the token this was derived/delegated from; 0 for root grants.
+      depth           — remaining delegation budget; 0 means no further delegation allowed.
+                        Fresh explicit grants default to 2. Delegation requires depth > 0 and
+                        produces a child token with depth = parent.depth - 1.
+    """
     kind: CapabilityKind
     generation: u64         # Revocation counter (matches SurfaceHandle pattern)
     owner: u64              # TaskId of owning process
+    token_id: u64           # Unique provenance id (E3)
+    parent_token_id: u64    # Parent's token_id; 0 = root grant (E3)
+    depth: i64              # Remaining delegation budget (E4); default 2 for root grants
 
 enum CapabilityKind:
     """What a capability permits."""
@@ -31,15 +71,41 @@ enum CapabilityKind:
     PortIO(base: u16, count: u16)   # x86 I/O port range
     Mmio(base: u64, size: u64)      # Memory-mapped I/O region
     Irq(irq_num: u32)              # Handle specific interrupt
+    DeviceEnumerate(class_code: u8, subclass: u8)
+    DeviceGrant(bdf_bus: u8, bdf_device: u8, bdf_func: u8)
+    DeviceBarMap(bdf_bus: u8, bdf_device: u8, bdf_func: u8, bar_index: u8)
+    DeviceDma(bdf_bus: u8, bdf_device: u8, bdf_func: u8, max_bytes: u64)
+    IommuDomain(domain_id: u32)
+
+    # Storage and mount authorities. These are higher-level than raw MMIO/DMA
+    # caps; normal apps should receive these instead of device caps.
+    BlockDevice(path: text, rights: u32)
+    StorageNamespace(controller_id: u32, nsid: u32, rights: u32)
+    StoragePartition(path: text, rights: u32)
+    StorageExtent(object_id: u64, offset_lba: u64, lba_count: u64, rights: u32, generation: u64)
+    Mount(path_prefix: text, rights: u32)
+    IoQueue(queue_id: u16, rights: u32)
+    SharedDataset(object_id: u64, generation: u64, rights: u32)
+    ProcessQueue(queue_id: u64, generation: u64, rights: u32)
 
     # IPC
     IpcConnect(port_name: text)
     IpcListen(port_name: text)
 
+    # Memory
+    VmMap                   # Gate for mmap/munmap VM operations
+
     # System
     SystemReboot
     SystemMount
     SystemTime
+    SystemPrivilege         # Gate for sys_privctl — only SYSTEM tasks may call
+
+    # Append-only network authority foundation. Keep these after all existing
+    # variants so established enum ordering remains stable. They deliberately
+    # do not imply NetConnect, NetListen, or each other.
+    NetSocketCreate
+    NetBindIpv4(address: u32, port: u16)
 
 struct CapabilitySet:
     """Set of capabilities held by a task.
@@ -54,13 +120,28 @@ struct CapabilitySet:
 
 impl CapabilitySet:
     static fn full() -> CapabilitySet:
-        """All capabilities (init process only)."""
+        """All capabilities (init process only).
+
+        SECURITY: full() is the god-mode set — only the init task (pid 1) and
+        explicit privileged boot tasks may hold it. All other tasks must start
+        with empty() and receive explicit capability grants via cap_grant().
+        """
         CapabilitySet(caps: [], is_pledged: false)
+
+    static fn empty() -> CapabilitySet:
+        """Deny-all pledged capability set (default for unknown/new tasks).
+
+        A pledged set with zero tokens denies every capability check.
+        This is the safe default: tasks escalate via explicit cap_grant().
+        """
+        CapabilitySet(caps: [], is_pledged: true)
 
     fn has(kind: CapabilityKind) -> bool:
         """Check if this set contains a matching capability."""
+        if not self.is_pledged and self.caps.len() == 0:
+            return true
         for cap in self.caps:
-            if cap.kind == kind:
+            if capability_kind_allows(cap.kind, kind):
                 return true
         false
 
@@ -76,3 +157,195 @@ impl CapabilitySet:
                     new_caps.push(cap)
         self.caps = new_caps
         self.is_pledged = true
+
+pub fn capability_set_bind_owner(caps: CapabilitySet, owner: u64) -> CapabilitySet:
+    """Bind a freshly minted pouch to its scheduler-issued task identity.
+
+    Kinds, provenance, generations, and delegation depths are preserved.  The
+    operation is linear in the small pouch and occurs once before publication;
+    no token remains callable under the spawning task's identity.
+    """
+    var bound: [CapabilityToken] = []
+    for cap in caps.caps:
+        bound.push(CapabilityToken(
+            kind: cap.kind, generation: cap.generation, owner: owner,
+            token_id: cap.token_id, parent_token_id: cap.parent_token_id,
+            depth: cap.depth))
+    CapabilitySet(caps: bound, is_pledged: caps.is_pledged)
+
+fn capability_kind_allows(held: CapabilityKind, required: CapabilityKind) -> bool:
+    """Return true when `held` authorizes `required`.
+
+    This keeps exact-match behavior for most caps and adds containment for the
+    path, rights, queue, and DMA caps needed by storage/device policy.
+    """
+    if held == required:
+        return true
+
+    match held:
+        case CapabilityKind.FileRead(held_prefix):
+            match required:
+                case CapabilityKind.FileRead(req_prefix): _path_prefix_allows(held_prefix: held_prefix, required_path: req_prefix)
+                case _: false
+        case CapabilityKind.FileWrite(held_prefix):
+            match required:
+                case CapabilityKind.FileWrite(req_prefix): _path_prefix_allows(held_prefix: held_prefix, required_path: req_prefix)
+                case _: false
+        case CapabilityKind.FileCreate(held_prefix):
+            match required:
+                case CapabilityKind.FileCreate(req_prefix): _path_prefix_allows(held_prefix: held_prefix, required_path: req_prefix)
+                case _: false
+        case CapabilityKind.FileExec(held_prefix):
+            match required:
+                case CapabilityKind.FileExec(req_prefix): _path_prefix_allows(held_prefix: held_prefix, required_path: req_prefix)
+                case _: false
+        case CapabilityKind.DeviceEnumerate(held_class, held_subclass):
+            match required:
+                case CapabilityKind.DeviceEnumerate(req_class, req_subclass):
+                    (held_class == 0 and held_subclass == 0) or
+                    (held_class == req_class and (held_subclass == 0 or held_subclass == req_subclass))
+                case _: false
+        case CapabilityKind.DeviceDma(held_bus, held_device, held_func, held_max):
+            match required:
+                case CapabilityKind.DeviceDma(req_bus, req_device, req_func, req_max):
+                    held_bus == req_bus and held_device == req_device and held_func == req_func and held_max >= req_max
+                case _: false
+        case CapabilityKind.BlockDevice(held_path, held_rights):
+            match required:
+                case CapabilityKind.BlockDevice(req_path, req_rights):
+                    _path_prefix_allows(held_prefix: held_path, required_path: req_path) and capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case CapabilityKind.StorageNamespace(held_controller, held_nsid, held_rights):
+            match required:
+                case CapabilityKind.StorageNamespace(req_controller, req_nsid, req_rights):
+                    held_controller == req_controller and held_nsid == req_nsid and capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case CapabilityKind.StoragePartition(held_path, held_rights):
+            match required:
+                case CapabilityKind.StoragePartition(req_path, req_rights):
+                    _path_prefix_allows(held_prefix: held_path, required_path: req_path) and capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case CapabilityKind.StorageExtent(held_object, held_offset, held_count, held_rights, held_generation):
+            match required:
+                case CapabilityKind.StorageExtent(req_object, req_offset, req_count, req_rights, req_generation):
+                    held_object == req_object and
+                    held_generation == req_generation and
+                    req_offset >= held_offset and
+                    (req_offset + req_count) <= (held_offset + held_count) and
+                    capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case CapabilityKind.Mount(held_prefix, held_rights):
+            match required:
+                case CapabilityKind.Mount(req_prefix, req_rights):
+                    _path_prefix_allows(held_prefix: held_prefix, required_path: req_prefix) and capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case CapabilityKind.IoQueue(held_queue, held_rights):
+            match required:
+                case CapabilityKind.IoQueue(req_queue, req_rights):
+                    held_queue == req_queue and capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case CapabilityKind.SharedDataset(held_object, held_generation, held_rights):
+            match required:
+                case CapabilityKind.SharedDataset(req_object, req_generation, req_rights):
+                    held_object == req_object and
+                    held_generation == req_generation and
+                    capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case CapabilityKind.ProcessQueue(held_queue, held_generation, held_rights):
+            match required:
+                case CapabilityKind.ProcessQueue(req_queue, req_generation, req_rights):
+                    held_queue == req_queue and
+                    held_generation == req_generation and
+                    capability_rights_allow(held_rights: held_rights, required_rights: req_rights)
+                case _: false
+        case _: false
+
+fn _path_prefix_allows(held_prefix: text, required_path: text) -> bool:
+    if held_prefix == "" or held_prefix == "/":
+        return true
+    if required_path == "":
+        return false
+    if required_path == held_prefix:
+        return true
+    if required_path.len() < held_prefix.len():
+        return false
+    if required_path[0:held_prefix.len()] != held_prefix:
+        return false
+    if required_path.len() == held_prefix.len():
+        return true
+    # A directory prefix ("/sys/apps/") already ends on a component boundary.
+    if held_prefix.ends_with("/"):
+        return true
+    # `text[i]` yields `char` (ADR-005), so compare against the char literal.
+    required_path[held_prefix.len()] == '/'
+
+# Keep the u32 mask interface shared by kernel checks and the refinement model.
+# @allow(primitive_api)
+pub fn capability_rights_allow(held_rights: u32, required_rights: u32) -> bool:
+    # Deny zero-zero wildcard: a request with no rights specified is always denied.
+    # A held_rights of 0 (no rights) must also never satisfy any requirement.
+    if required_rights == 0:
+        return false
+    if held_rights == 0:
+        return false
+    (held_rights & required_rights) == required_rights
+
+# ============================================================================
+# G11 — Privilege Mask (per-task kernel privilege table)
+# ============================================================================
+
+# Op codes for sys_privctl
+val PRIVCTL_SET_MASK: u32         = 0
+val PRIVCTL_GET_MASK: u32         = 1
+val PRIVCTL_ADD_PEER: u32         = 2
+val PRIVCTL_REMOVE_PEER: u32      = 3
+val PRIVCTL_SET_MASK_FULL: u32    = 4
+
+struct PrivilegeMask:
+    """Per-task kernel privilege record.
+
+    Holds bitmaps for allowed kernel calls and IRQs, an I/O port range,
+    and the set of endpoint IDs this task may send IPC to.
+    """
+    kernel_calls: u64           # Bitmask: bit N set => task may invoke kernel call N
+    irqs: u64                   # Bitmask: bit N set => task may handle IRQ N
+    io_port_base: u16           # Base of allowed I/O port range
+    io_port_len: u16            # Length of allowed I/O port range (0 = none)
+    allowed_peers: [u32]        # Endpoint IDs this task may IPC-send to
+
+fn priv_allows_kernel_call(mask: PrivilegeMask, call_id: u32) -> bool:
+    """Return true if `mask` permits kernel call `call_id` (bit-test)."""
+    if call_id >= 64:
+        return false
+    (mask.kernel_calls >> call_id) & 1 != 0
+
+fn priv_allows_send_to(mask: PrivilegeMask, peer: u32) -> bool:
+    """Return true if `mask` permits sending IPC to `peer` endpoint."""
+    for p in mask.allowed_peers:
+        if p == peer:
+            return true
+    false
+
+# ============================================================================
+# G12 — Memory Grant (temporary cross-task memory region sharing)
+# ============================================================================
+
+# Grant flags
+val GRANT_R: u32  = 1   # Read access
+val GRANT_W: u32  = 2   # Write access
+val GRANT_RW: u32 = 3   # Read+Write access
+
+struct Grant:
+    """Temporary cross-task memory region share.
+
+    A grantor task creates a Grant to let a grantee task access a virtual
+    address range. Unlike capability transfer, the grant does not move
+    the underlying memory — it is a scoped permission, revocable at any time.
+    """
+    id: u32
+    grantor: u32        # Task ID of the granting task
+    grantee: u32        # Task ID of the receiving task
+    vaddr: u64          # Base virtual address in grantor's address space
+    len: u64            # Length of the region in bytes
+    flags: u32          # GRANT_R / GRANT_W / GRANT_RW
+    valid: bool         # false after cap_revoke()

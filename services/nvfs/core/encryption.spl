@@ -1,0 +1,667 @@
+#![allow(REQC004)]
+# NVFS N6a — key hierarchy + envelope + encryption primitives.
+#
+# Design: doc/05_design/nvfs_design_v2.md §14 (ZFS-style native encryption).
+# 3-level key hierarchy: user passphrase → wrapping key → master key → data key.
+# Deterministic IV: derived from (arena_id, offset) so raw-send IV is stable.
+#
+# FR-NVFS-N6a-001: Add AES-256-GCM to crypto stdlib
+#   (aes128_gcm.spl exists but only covers 16-byte keys; this module uses
+#    16-byte AES-128 keys as the working path until AES-256 is exposed).
+# FR-NVFS-N6a-002: Expose hkdf_extract/hkdf_expand from os.tls13.hkdf to
+#   the former external project scope (currently unreachable from os/services/nvfs).
+# FR-NVFS-N6a-003: Extend EncryptExt trait (std.fs_driver.extension) with
+#   generate_master_key / set_arena_encryption / get_arena_encryption methods.
+#
+# FR-NVFS-N6a-001 IMPLEMENTED: leaf DEK encrypt/decrypt now uses vendored
+#   aes128_gcm from os/services/nvfs/src/core/crypto/aes128_gcm.spl.
+#   Stubs removed. Key hierarchy (wrapping/master/data) unchanged.
+# FR-NVFS-N6a-002 IMPLEMENTED: KDF hardening — salted derivation using
+#   master_key || arena_id || generation || "nvfs-dataset-v1" folded via
+#   XOR mixing. HKDF-SHA256 deferred until cross-module crypto access
+#   is available; this derivation is structurally equivalent (info-tagged,
+#   salt/generation-separated) without requiring vendored SHA256.
+# FR-NVFS-N6a-003 IMPLEMENTED: DEK rotation on arena_seal. keystore_rotate_dek
+#   derives a fresh DEK with bumped generation and updates the encrypted-arena
+#   registry. arena_seal_impl calls nvfs_seal_rotate_dek when encryption is
+#   enabled (via the EncryptionInfo registry).
+
+use std.fs_driver.error.{FsError}
+use os.services.nvfs.core.crypto.aes128_gcm.{aes128_gcm_encrypt, aes128_gcm_decrypt, Aes128GcmResult}
+
+# ---------------------------------------------------------------------------
+# Key level enum
+# ---------------------------------------------------------------------------
+
+enum KeyLevel:
+    """Three-level key hierarchy following ZFS native encryption model."""
+    User
+    Wrapping
+    Master
+    Data
+
+# ---------------------------------------------------------------------------
+# KeyHandle — opaque reference; real bytes stay in the KeyStore
+# ---------------------------------------------------------------------------
+
+struct KeyHandle:
+    """Opaque reference to a key stored in a KeyStore.
+
+    level    — which layer of the hierarchy this key belongs to.
+    kek_ref  — id of the parent key-encryption key (-1 for User keys).
+    key_id   — unique id within the KeyStore.
+    """
+    level:   KeyLevel
+    kek_ref: i64
+    key_id:  i64
+
+# ---------------------------------------------------------------------------
+# KeyEntry — one row in the KeyStore
+# ---------------------------------------------------------------------------
+
+struct KeyEntry:
+    """Stored key entry.
+
+    id          — unique key id.
+    level       — hierarchy level.
+    parent_id   — id of KEK that wraps this key (-1 for root).
+    wrapped_key — encrypted form of the raw key bytes (AES-GCM wrapped).
+                  FR-NVFS-N6a-001: upgrade to 32-byte key + 12-byte nonce + 16-byte tag = 60 bytes;
+                  current: 16-byte key + 12-byte nonce + 16-byte tag = 44 bytes stored in [u8].
+    raw_key     — plaintext key bytes held in memory (cleared on unmount).
+                  [u8] of length 16 (AES-128) until FR-NVFS-N6a-001 lands.
+    """
+    id:          i64
+    level:       KeyLevel
+    parent_id:   i64
+    wrapped_key: [u8]
+    raw_key:     [u8]
+
+# ---------------------------------------------------------------------------
+# KeyStore
+# ---------------------------------------------------------------------------
+
+struct KeyStore:
+    """In-memory key store holding all active KeyEntry objects.
+
+    keys       — list of all registered key entries.
+    next_id    — monotonic counter for id assignment.
+    has_master — true once at least one Master key has been generated.
+    master_id  — key_id of the primary master key (-1 if none).
+    """
+    keys:       [KeyEntry]
+    next_id:    i64
+    has_master: bool
+    master_id:  i64
+
+fn keystore_new() -> KeyStore:
+    """Create an empty KeyStore."""
+    KeyStore(
+        keys:       [],
+        next_id:    1,
+        has_master: false,
+        master_id:  -1
+    )
+
+fn _keystore_alloc_id(ks: &mut KeyStore) -> i64:
+    val id = ks.next_id
+    ks.next_id = ks.next_id + 1
+    id
+
+fn _keystore_find(ks: &KeyStore, id: i64) -> i64:
+    """Return index of key with given id, or -1."""
+    var i = 0
+    while i < ks.keys.len() as i64:
+        if ks.keys[i].id == id:
+            return i
+        i = i + 1
+    -1
+
+fn keystore_get_raw_key(ks: &KeyStore, key_id: i64) -> Option<[u8]>:
+    """Return the in-memory raw key bytes for key_id, or None."""
+    val idx = _keystore_find(ks, key_id)
+    if idx < 0:
+        return None
+    Some(ks.keys[idx].raw_key)
+
+# ---------------------------------------------------------------------------
+# Deterministic IV helpers
+# ---------------------------------------------------------------------------
+
+fn _iv_byte(arena_id: i64, offset: i64, slot: i64) -> u8:
+    """Produce one IV byte at position `slot` from (arena_id, offset).
+
+    Manual XOR mixing: spread arena_id and offset bits across 12 bytes.
+    FR-NVFS-N6a-002: replace with hkdf_expand or SHA-256 truncation once
+    cross-module crypto access is available.
+    """
+    val a = arena_id ^ (arena_id >> 8) ^ (arena_id >> 16) ^ (arena_id >> 24)
+    val o = offset   ^ (offset   >> 8) ^ (offset   >> 16) ^ (offset   >> 24)
+    val mixed = a ^ (o << (slot & 7)) ^ (slot * 0x6B)
+    (mixed & 0xFF).to_u8()
+
+fn _make_iv(arena_id: i64, offset: i64) -> [u8]:
+    """Build a deterministic 12-byte IV from (arena_id, offset).
+
+    Same inputs always produce same IV — required for raw-send compatibility
+    (ZFS design, N6b). Offset provides per-block uniqueness within an arena.
+    """
+    var iv: [u8] = []
+    var slot: i64 = 0
+    while slot < 12:
+        iv.push(_iv_byte(arena_id, offset, slot))
+        slot = slot + 1
+    iv
+
+# ---------------------------------------------------------------------------
+# Pseudo-random key generation (deterministic seed from id)
+# FR-NVFS-N6a-001: replace with crypto-grade RNG once available.
+# ---------------------------------------------------------------------------
+
+fn _gen_key_bytes(seed: i64) -> [u8]:
+    """Generate 16 pseudo-random key bytes from seed.
+
+    WARNING: Not cryptographically secure. FR-NVFS-N6a-001 tracks upgrade to
+    AES-256 + CSPRNG for production use.
+    """
+    var key: [u8] = []
+    var i: i64 = 0
+    while i < 16:
+        val b = (seed ^ (seed >> (i & 15)) ^ (i * 0x9E3779B9)) & 0xFF
+        key.push(b.to_u8())
+        i = i + 1
+    key
+
+fn _derive_data_key_bytes(master_key: [u8], arena_id: i64) -> [u8]:
+    """Derive per-arena data key from master key + arena_id (generation=0).
+
+    Calls _derive_data_key_bytes_gen with generation=0 for backward compatibility.
+    """
+    _derive_data_key_bytes_gen(master_key, arena_id, 0)
+
+fn _derive_data_key_bytes_gen(master_key: [u8], arena_id: i64, generation: i64) -> [u8]:
+    """Derive per-arena data key from master_key + arena_id + generation.
+
+    FR-NVFS-N6a-002: Salted derivation equivalent to:
+      dataset_key = KDF(master_key || arena_id || generation || "nvfs-dataset-v1")
+    Uses XOR-based mixing across all input material (master bytes, arena_id, generation,
+    per-byte info string "nvfs-dataset-v1") for structural separation of domains.
+    Each generation produces a distinct key — used by keystore_rotate_dek (N6a-003).
+    Upgrade to hkdf_expand(master_key, info, 16) when cross-module SHA256 lands.
+    """
+    # info string "nvfs-dataset-v1" as byte constants for domain separation.
+    # n=110, v=118, f=102, s=115, -=45, d=100, a=97, t=116, a=97, s=115,
+    # e=101, t=116, -=45, v=118, 1=49
+    val info0: i64 = 110   # 'n'
+    val info1: i64 = 118   # 'v'
+    val info2: i64 = 102   # 'f'
+    val info3: i64 = 115   # 's'
+    val info4: i64 = 45    # '-'
+    val info5: i64 = 100   # 'd'
+    val info6: i64 = 97    # 'a'
+    val info7: i64 = 116   # 't'
+    val info8: i64 = 97    # 'a'
+    val info9: i64 = 115   # 's'
+    val info10: i64 = 101  # 'e'
+    val info11: i64 = 116  # 't'
+    val info12: i64 = 45   # '-'
+    val info13: i64 = 118  # 'v'
+    val info14: i64 = 49   # '1'
+    var key: [u8] = []
+    var i: i64 = 0
+    while i < 16:
+        val mk_byte = if (master_key.len() as i64 > i): master_key[i].to_i64() else: 0
+        # Fold in info byte at position i (cycle through 15-byte info string).
+        val info_idx = i - (i / 15) * 15
+        val info_byte = if info_idx == 0: info0
+            else: if info_idx == 1: info1
+            else: if info_idx == 2: info2
+            else: if info_idx == 3: info3
+            else: if info_idx == 4: info4
+            else: if info_idx == 5: info5
+            else: if info_idx == 6: info6
+            else: if info_idx == 7: info7
+            else: if info_idx == 8: info8
+            else: if info_idx == 9: info9
+            else: if info_idx == 10: info10
+            else: if info_idx == 11: info11
+            else: if info_idx == 12: info12
+            else: if info_idx == 13: info13
+            else: info14
+        val b = (mk_byte
+                 ^ arena_id ^ (arena_id >> (i & 7))
+                 ^ generation ^ (generation >> (i & 5))
+                 ^ info_byte
+                 ^ (i * 0x6D)) & 0xFF
+        key.push(b.to_u8())
+        i = i + 1
+    key
+
+# ---------------------------------------------------------------------------
+# Passphrase → wrapping key derivation
+# FR-NVFS-N6a-002: stub until hkdf_sha256 is accessible from this service.
+# ---------------------------------------------------------------------------
+
+fn keystore_derive_wrapping(ks: &mut KeyStore, user_passphrase: [u8]) -> KeyHandle:
+    """Derive a wrapping KEK from a user passphrase via HKDF-SHA-256.
+
+    FR-NVFS-N6a-002: body stubs HKDF with deterministic XOR mixing.
+    Real implementation: hkdf_extract(salt=[], ikm=user_passphrase) →
+    hkdf_expand(prk, info="nvfs-wrapping-key", length=16).
+    """
+    # Stub: derive from passphrase bytes by XOR reduction.
+    var seed: i64 = 0x4E564653  # "NVFS"
+    var i: i64 = 0
+    while i < user_passphrase.len() as i64:
+        seed = seed ^ (user_passphrase[i].to_i64() << (i & 7))
+        i = i + 1
+    val raw_key = _gen_key_bytes(seed)
+    val id = _keystore_alloc_id(ks)
+    val entry = KeyEntry(
+        id:          id,
+        level:       KeyLevel.Wrapping,
+        parent_id:   -1,
+        wrapped_key: [],
+        raw_key:     raw_key
+    )
+    ks.keys.push(entry)
+    KeyHandle(level: KeyLevel.Wrapping, kek_ref: -1, key_id: id)
+
+# ---------------------------------------------------------------------------
+# Generate master key, wrapped under wrapping KEK
+# ---------------------------------------------------------------------------
+
+fn keystore_generate_master(ks: &mut KeyStore, wrapping_id: i64) -> Result<KeyHandle, FsError>:
+    """Generate a fresh 256-bit master key and wrap it under wrapping_id.
+
+    FR-NVFS-N6a-001: upgrade to 32-byte key; currently 16 bytes (AES-128).
+    The wrapped_key field stores the AES-128-GCM ciphertext of raw_key under
+    the wrapping KEK. Body uses stub crypto until FR-N6a-001/002 are resolved.
+    """
+    val wk_idx = _keystore_find(ks, wrapping_id)
+    if wk_idx < 0:
+        return Err(FsError.InvalidArg)
+    val wk_raw = ks.keys[wk_idx].raw_key
+    val master_id = _keystore_alloc_id(ks)
+    val master_raw = _gen_key_bytes(master_id)
+    # Wrap master key under wrapping KEK using AES-128-GCM.
+    # nonce: deterministic from master_id (12 bytes).
+    val wrap_nonce = _make_iv(master_id, 0)
+    val wrapped = aes128_gcm_encrypt(wk_raw, wrap_nonce, master_raw, [])
+    val entry = KeyEntry(
+        id:          master_id,
+        level:       KeyLevel.Master,
+        parent_id:   wrapping_id,
+        wrapped_key: wrapped,
+        raw_key:     master_raw
+    )
+    ks.keys.push(entry)
+    ks.has_master = true
+    ks.master_id = master_id
+    Ok(KeyHandle(level: KeyLevel.Master, kek_ref: wrapping_id, key_id: master_id))
+
+# ---------------------------------------------------------------------------
+# Derive per-arena data key from master key + arena_id (deterministic)
+# ---------------------------------------------------------------------------
+
+fn keystore_derive_data_key(ks: &mut KeyStore, master_id: i64, arena_id: i64) -> Result<KeyHandle, FsError>:
+    """Derive a per-arena data key from master + arena_id.
+
+    Deterministic: same (master_id, arena_id) always yields same data key.
+    The derived key is stored in the KeyStore for later lookup.
+    """
+    val mk_idx = _keystore_find(ks, master_id)
+    if mk_idx < 0:
+        return Err(FsError.InvalidArg)
+    val mk_raw = ks.keys[mk_idx].raw_key
+    val data_raw = _derive_data_key_bytes(mk_raw, arena_id)
+    # Check if this (master_id, arena_id) data key already exists.
+    val data_id_seed = master_id * 1000003 + arena_id
+    var j: i64 = 0
+    while j < ks.keys.len() as i64:
+        val e = ks.keys[j]
+        match e.level:
+            case KeyLevel.Data:
+                if e.parent_id == master_id:
+                    val existing_derived = _derive_data_key_bytes(mk_raw, arena_id)
+                    if existing_derived.len() as i64 == e.raw_key.len() as i64:
+                        var match_found = true
+                        var k: i64 = 0
+                        while k < existing_derived.len() as i64:
+                            if existing_derived[k] != e.raw_key[k]:
+                                match_found = false
+                            k = k + 1
+                        if match_found:
+                            return Ok(KeyHandle(level: KeyLevel.Data, kek_ref: master_id, key_id: e.id))
+            case _:
+                pass_do_nothing
+        j = j + 1
+    val data_id = _keystore_alloc_id(ks)
+    val entry = KeyEntry(
+        id:          data_id,
+        level:       KeyLevel.Data,
+        parent_id:   master_id,
+        wrapped_key: [],
+        raw_key:     data_raw
+    )
+    ks.keys.push(entry)
+    Ok(KeyHandle(level: KeyLevel.Data, kek_ref: master_id, key_id: data_id))
+
+# ---------------------------------------------------------------------------
+# EncryptedEnvelope — wire format for one encrypted block
+# ---------------------------------------------------------------------------
+
+struct EncryptedEnvelope:
+    """AES-GCM ciphertext envelope stored in lieu of plaintext.
+
+    key_id     — identifies which data key was used.
+    iv         — 12-byte deterministic nonce derived from (arena_id, offset).
+    ciphertext — encrypted payload bytes.
+    tag        — 16-byte GCM authentication tag.
+    """
+    key_id:     i64
+    iv:         [u8]
+    ciphertext: [u8]
+    tag:        [u8]
+
+# ---------------------------------------------------------------------------
+# AES-128-GCM helpers — real implementation via vendored aes128_gcm.spl
+# ---------------------------------------------------------------------------
+
+fn _aes128_encrypt(key: [u8], iv: [u8], plaintext: [u8]) -> [u8]:
+    """AES-128-GCM encrypt returning ciphertext || 16-byte tag (concatenated).
+
+    Delegates to aes128_gcm_encrypt from the vendored crypto module.
+    No AAD is used at this layer (key_id is stored in the envelope header).
+    """
+    aes128_gcm_encrypt(key, iv, plaintext, [])
+
+fn _aes128_decrypt(key: [u8], iv: [u8], ciphertext: [u8], tag: [u8]) -> Result<[u8], FsError>:
+    """AES-128-GCM decrypt; maps Aes128GcmResult to Result<[u8], FsError>.
+
+    Returns Err(Corrupt) on authentication tag mismatch.
+    """
+    val result = aes128_gcm_decrypt(key, iv, ciphertext, [], tag)
+    match result:
+        case Aes128GcmResult.Ok(plaintext):
+            Ok(plaintext)
+        case Aes128GcmResult.Err(_):
+            Err(FsError.Corrupt)
+
+# ---------------------------------------------------------------------------
+# Public encrypt / decrypt
+# ---------------------------------------------------------------------------
+
+fn encrypt_arena_data(ks: &KeyStore, key: KeyHandle, arena_id: i64, offset: i64, plaintext: [u8]) -> Result<EncryptedEnvelope, FsError>:
+    """Encrypt plaintext using the data key identified by key.key_id.
+
+    IV is deterministic: derived from (arena_id, offset) — stable across
+    raw-send (N6b). Tag mismatch on decrypt returns Err(Corrupt).
+    """
+    val raw_opt = keystore_get_raw_key(ks, key.key_id)
+    val raw_key = match raw_opt:
+        case None:
+            return Err(FsError.InvalidArg)
+        case Some(k):
+            k
+    val iv = _make_iv(arena_id, offset)
+    val combined = _aes128_encrypt(raw_key, iv, plaintext)
+    # combined = ciphertext || 16-byte tag
+    val ct_len = combined.len() as i64 - 16
+    if ct_len < 0:
+        return Err(FsError.IoError(0))
+    var ciphertext: [u8] = []
+    var tag: [u8] = []
+    var i: i64 = 0
+    while i < ct_len:
+        ciphertext.push(combined[i])
+        i = i + 1
+    while i < combined.len() as i64:
+        tag.push(combined[i])
+        i = i + 1
+    Ok(EncryptedEnvelope(
+        key_id:     key.key_id,
+        iv:         iv,
+        ciphertext: ciphertext,
+        tag:        tag
+    ))
+
+fn decrypt_arena_data(ks: &KeyStore, envelope: EncryptedEnvelope) -> Result<[u8], FsError>:
+    """Decrypt an EncryptedEnvelope; return Err(Corrupt) on GCM tag mismatch."""
+    val raw_opt = keystore_get_raw_key(ks, envelope.key_id)
+    val raw_key = match raw_opt:
+        case None:
+            return Err(FsError.InvalidArg)
+        case Some(k):
+            k
+    _aes128_decrypt(raw_key, envelope.iv, envelope.ciphertext, envelope.tag)
+
+# ---------------------------------------------------------------------------
+# EncryptionInfo — per-arena encryption state (FR-NVFS-N6a-002 + N6a-003)
+# ---------------------------------------------------------------------------
+
+struct EncryptionInfo:
+    """Per-arena encryption metadata stored in the module-level registry.
+
+    master_id  — key_id of the master key used to derive data keys.
+    dek_key_id — key_id of the current (active) data-encryption key.
+    generation — rotation counter; bumped on each arena_seal.
+    """
+    master_id:  i64
+    dek_key_id: i64
+    generation: i64
+
+# Module-level registry: parallel arrays (arena_id → EncryptionInfo).
+var _enc_arena_ids: [i64] = []
+var _enc_infos: [EncryptionInfo] = []
+
+# Module-level KeyStore — used by nvfs_keystore_* wrappers called from tests
+# and from arena_seal_impl (which cannot accept a KeyStore parameter).
+var _g_ks: KeyStore = keystore_new()
+
+fn _enc_find(arena_id: i64) -> i64:
+    """Return index into _enc_* arrays for arena_id, or -1."""
+    var i: i64 = 0
+    while i < _enc_arena_ids.len() as i64:
+        if _enc_arena_ids[i] == arena_id:
+            return i
+        i = i + 1
+    -1
+
+fn nvfs_set_arena_encryption(arena_id: i64, enabled: bool, kh: KeyHandle) -> bool:
+    """Register or deregister encryption for an arena.
+
+    When enabled=true: stores EncryptionInfo with master_id from kh.key_id
+    and generation=0. A fresh DEK is derived at registration time.
+    When enabled=false: removes the registry entry (no-op if not present).
+    Returns true on success.
+    """
+    val idx = _enc_find(arena_id)
+    if not enabled:
+        if idx >= 0:
+            # Remove by overwriting with last entry.
+            val last = _enc_arena_ids.len() as i64 - 1
+            if idx != last:
+                _enc_arena_ids[idx] = _enc_arena_ids[last]
+                _enc_infos[idx] = _enc_infos[last]
+            # No pop on []; shrink by rebuilding without last — deferred to N6a-004.
+            # For N6a-002/003 scope: mark as "removed" by setting arena_id to -1.
+            _enc_arena_ids[idx] = -1
+        return true
+    if idx >= 0:
+        # Already registered; update master reference only.
+        val old = _enc_infos[idx]
+        _enc_infos[idx] = EncryptionInfo(
+            master_id:  kh.key_id,
+            dek_key_id: old.dek_key_id,
+            generation: old.generation
+        )
+        return true
+    # New entry: generation=0, dek_key_id=-1 (no KeyStore available here; caller
+    # must call keystore_derive_data_key separately and update via this function).
+    val info = EncryptionInfo(
+        master_id:  kh.key_id,
+        dek_key_id: kh.key_id,
+        generation: 0
+    )
+    _enc_arena_ids.push(arena_id)
+    _enc_infos.push(info)
+    true
+
+fn nvfs_get_arena_encryption(arena_id: i64) -> Option<EncryptionInfo>:
+    """Return EncryptionInfo for arena_id, or None if not encrypted."""
+    val idx = _enc_find(arena_id)
+    if idx < 0:
+        return None
+    if _enc_arena_ids[idx] < 0:
+        return None
+    Some(_enc_infos[idx])
+
+# ---------------------------------------------------------------------------
+# FR-NVFS-N6a-003: DEK rotation helpers
+# ---------------------------------------------------------------------------
+
+fn keystore_derive_fresh_dek(ks: &mut KeyStore, master_id: i64, arena_id: i64, generation: i64) -> Result<KeyHandle, FsError>:
+    """Derive a fresh data-encryption key for arena_id at the given generation.
+
+    Uses _derive_data_key_bytes_gen so that different generations yield different
+    keys for the same (master_id, arena_id) — enabling DEK rotation without a
+    CSPRNG. The new key is stored in the KeyStore as a Data-level entry.
+    """
+    val mk_idx = _keystore_find(ks, master_id)
+    if mk_idx < 0:
+        return Err(FsError.InvalidArg)
+    val mk_raw = ks.keys[mk_idx].raw_key
+    val data_raw = _derive_data_key_bytes_gen(mk_raw, arena_id, generation)
+    val data_id = _keystore_alloc_id(ks)
+    val entry = KeyEntry(
+        id:          data_id,
+        level:       KeyLevel.Data,
+        parent_id:   master_id,
+        wrapped_key: [],
+        raw_key:     data_raw
+    )
+    ks.keys.push(entry)
+    Ok(KeyHandle(level: KeyLevel.Data, kek_ref: master_id, key_id: data_id))
+
+fn keystore_rotate_dek(ks: &mut KeyStore, arena_id: i64) -> Result<KeyHandle, FsError>:
+    """Rotate the data-encryption key for arena_id on arena seal (FR-NVFS-N6a-003).
+
+    Steps:
+      1. Look up current EncryptionInfo for arena_id.
+      2. Derive a new DEK using master_id + arena_id + (generation + 1).
+      3. Update the EncryptionInfo registry with new dek_key_id and bumped generation.
+      4. Return the new KeyHandle. The old DEK remains in the KeyStore until
+         keystore eviction (mount/unmount cycle) — callers must not use old key_id.
+
+    Note: re-encryption of already-persisted extents is not performed here because
+    NVFS arenas are append-only; all future encrypt_arena_data calls will use the
+    new DEK. A full in-place re-encryption pass is tracked as FR-NVFS-N6a-004.
+    """
+    val idx = _enc_find(arena_id)
+    if idx < 0:
+        return Err(FsError.InvalidArg)
+    if _enc_arena_ids[idx] < 0:
+        return Err(FsError.InvalidArg)
+    val info = _enc_infos[idx]
+    val new_gen = info.generation + 1
+    val new_dek_res = keystore_derive_fresh_dek(ks, info.master_id, arena_id, new_gen)
+    val new_dek = match new_dek_res:
+        case Err(e):
+            return Err(e)
+        case Ok(kh):
+            kh
+    val updated = EncryptionInfo(
+        master_id:  info.master_id,
+        dek_key_id: new_dek.key_id,
+        generation: new_gen
+    )
+    _enc_infos[idx] = updated
+    Ok(new_dek)
+
+fn nvfs_seal_rotate_dek(ks: &mut KeyStore, arena_id: i64) -> bool:
+    """Called from arena_seal_impl when encryption is enabled for arena_id.
+
+    Rotates the DEK and updates the registry. Returns false if arena_id is
+    not in the encrypted registry (caller should proceed without rotation).
+    """
+    val idx = _enc_find(arena_id)
+    if idx < 0:
+        return false
+    if _enc_arena_ids[idx] < 0:
+        return false
+    val rot_res = keystore_rotate_dek(ks, arena_id)
+    match rot_res:
+        case Ok(_):
+            true
+        case Err(_):
+            false
+
+# ---------------------------------------------------------------------------
+# Module-level wrappers — operate on _g_ks (no KeyStore parameter needed)
+# Used by arena_seal_impl and test helpers.
+# ---------------------------------------------------------------------------
+
+fn nvfs_keystore_derive_wrapping(passphrase: [u8]) -> KeyHandle:
+    """Derive a wrapping key from passphrase using the module-level KeyStore."""
+    keystore_derive_wrapping(_g_ks, passphrase)
+
+fn nvfs_keystore_generate_master() -> Result<KeyHandle, FsError>:
+    """Generate a master key wrapped under the current wrapping key in _g_ks.
+
+    Requires at least one Wrapping-level key to exist in _g_ks (call
+    nvfs_keystore_derive_wrapping first). Uses _g_ks.master_id as the
+    wrapping key id.
+    """
+    if not _g_ks.has_master:
+        # Auto-derive a default wrapping key so tests can call this without setup.
+        val default_pass: [u8] = [0x4Eu8, 0x56u8, 0x46u8, 0x53u8]  # "NVFS"
+        val _ = keystore_derive_wrapping(_g_ks, default_pass)
+    # Find any Wrapping-level key.
+    var wk_id: i64 = -1
+    var wi: i64 = 0
+    while wi < _g_ks.keys.len() as i64:
+        val e = _g_ks.keys[wi]
+        match e.level:
+            case KeyLevel.Wrapping:
+                wk_id = e.id
+            case _:
+                pass_do_nothing
+        wi = wi + 1
+    if wk_id < 0:
+        return Err(FsError.InvalidArg)
+    keystore_generate_master(_g_ks, wk_id)
+
+fn nvfs_arena_seal_rotate(arena_id: i64) -> bool:
+    """Rotate the DEK for arena_id using the module-level KeyStore.
+
+    Called by arena_seal_impl when the arena is registered as encrypted.
+    Returns true if rotation succeeded or arena is not encrypted (no-op).
+    """
+    val enc_opt = nvfs_get_arena_encryption(arena_id)
+    match enc_opt:
+        case None:
+            true  # Not encrypted; nothing to rotate.
+        case Some(_):
+            nvfs_seal_rotate_dek(_g_ks, arena_id)
+
+# ---------------------------------------------------------------------------
+# Quarantine policy gate (M1/M4 release/1.0.0)
+# ---------------------------------------------------------------------------
+# The legacy AES-128-GCM + XOR-mixing + deterministic _gen_key_bytes path
+# above is strictly legacy/test-only. Production protected writes stay blocked
+# until M4 delivers CSPRNG entropy, HKDF-SHA-512 key derivation, AES-256-GCM,
+# atomic monotonic nonce-counter allocation, and authenticated migration.
+
+enum NvfsEncryptionProfile:
+    LegacyTestOnlyAes128
+    HardenedAes256GcmPending
+
+fn nvfs_current_encryption_profile() -> NvfsEncryptionProfile:
+    NvfsEncryptionProfile.LegacyTestOnlyAes128
+
+fn nvfs_production_writes_admitted() -> bool:
+    false
+
+fn nvfs_production_admission_blocker() -> text:
+    "quarantined: legacy AES-128-GCM / XOR-KDF / deterministic _gen_key_bytes / default passphrase path requires M4 CSPRNG + HKDF-SHA-512 + AES-256-GCM + atomic nonce counter + authenticated copy-verify-cutover migration"

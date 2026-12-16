@@ -1,0 +1,638 @@
+# DER decoding & signature-scheme detection: X.509 TLV helpers, OID matching (Ed25519/RSA-PSS/ECDSA), ECDSA DER↔fixed signature conversion, and certificate-chain parsing internals.
+use os.tls13.cert_verify.*
+# TLS 1.3 Certificate Verification — DER parse + Ed25519 + RSA-PSS + ECDSA-P256/P-384/P-521 signature verify
+#
+# Implements:
+#   - DER TLV helpers (tag, length, TLV, skip)
+#   - extract_ed25519_pubkey_from_cert: navigate X.509 DER to extract Ed25519 public key
+#   - extract_rsa_pubkey_spki_from_cert: navigate X.509 DER to extract RSA/ECDSA SPKI TLV bytes
+#   - verify_certificate_verify_msg: RFC 8446 §4.4.3 CertificateVerify verify (Ed25519 shim)
+#   - verify_certificate_verify_msg_scheme: dispatch on SignatureScheme (Ed25519 + RSA-PSS + ECDSA-P256/P-384/P-521)
+#   - verify_cert_signature_ed25519: verify a certificate's self/issuer signature
+#
+# Signature schemes (RFC 8446 §4.2.3):
+#   ed25519:                    0x0807
+#   rsa_pss_rsae_sha256:        0x0804
+#   rsa_pss_rsae_sha384:        0x0805
+#   rsa_pss_rsae_sha512:        0x0806
+#   ecdsa_secp256r1_sha256:     0x0403
+#   ecdsa_secp384r1_sha384:     0x0503
+#   ecdsa_secp521r1_sha512:     0x0603
+#
+# Reference: RFC 8446 §4.4.3 (CertificateVerify)
+# Reference: RFC 5280 (X.509 DER encoding)
+# Reference: RFC 8410 (Ed25519 in X.509, OID 1.3.101.112)
+# Reference: RFC 8017 (RSA-PSS)
+# Reference: RFC 5480 (ECDSA in X.509, OID 1.2.840.10045.4.3.2)
+
+use os.crypto.ed25519.{ed25519_verify}
+use os.crypto.ecdsa_p256.{ecdsa_p256_verify_fixed_checked}
+use os.crypto.ecdsa_p384.{ecdsa_p384_verify_fixed}
+use os.crypto.ecdsa_p521.{ecdsa_p521_verify_fixed}
+use std.nogc_sync_mut.io.signature_sffi.{rsa_pss_sha256_verify_checked, rsa_pss_sha384_verify_checked, rsa_pss_sha512_verify_checked}
+
+# ============================================================================
+# Result Type
+# ============================================================================
+
+enum CertVerifyResult:
+    Ok
+    Err(msg: text)
+
+enum CertChainResult:
+    Ok
+    Err(msg: text)
+
+# ============================================================================
+# DER Helper Classes
+# ============================================================================
+
+class DerLength:
+    length: u64
+    header_size: u64
+
+class DerTlv:
+    tag: u8
+    value_offset: u64
+    value_length: u64
+    total_length: u64
+
+class ParsedCert:
+    tbs_bytes: [u8]
+    issuer_tlv: [u8]
+    subject_tlv: [u8]
+    spki_tlv: [u8]
+    signature: [u8]
+    sig_scheme: u16
+    is_ca: bool
+
+# ============================================================================
+# Private DER Helpers
+# ============================================================================
+
+fn _der_read_tag(data: [u8], offset: u64) -> u8:
+    """Read the DER tag byte at the given offset."""
+    data[offset]
+
+fn _verify_certverify_ed25519(pubkey: [u8], message: [u8], signature: [u8]) -> (bool, text):
+    """Verify TLS CertificateVerify Ed25519 signatures via pure Simple Ed25519."""
+    if ed25519_verify(pubkey, message, signature):
+        return (true, "primary")
+    (false, "primary=false")
+
+fn _der_read_length(data: [u8], offset_after_tag: u64) -> DerLength:
+    """Read a DER length field starting at offset_after_tag.
+
+    Short form: byte < 0x80 — the byte itself is the length, header_size = 1.
+    Long form 0x81: next 1 byte is the length, header_size = 2.
+    Long form 0x82: next 2 bytes are the length (big-endian), header_size = 3.
+    """
+    val first = data[offset_after_tag]
+    if first < 0x80:
+        DerLength(length: first.to_u64(), header_size: 1)
+    elif first == 0x81:
+        val len_val = data[offset_after_tag + 1].to_u64()
+        DerLength(length: len_val, header_size: 2)
+    else:
+        # 0x82: two length bytes (big-endian)
+        val hi = data[offset_after_tag + 1].to_u64()
+        val lo = data[offset_after_tag + 2].to_u64()
+        val len_val = (hi << 8) | lo
+        DerLength(length: len_val, header_size: 3)
+
+fn _der_read_tlv(data: [u8], offset: u64) -> DerTlv:
+    """Read a DER TLV at offset.
+
+    Returns DerTlv with:
+      tag           = the tag byte
+      value_offset  = offset of first byte of value
+      value_length  = number of bytes in value
+      total_length  = tag + length-header + value bytes
+    """
+    val tag = _der_read_tag(data, offset)
+    val dl = _der_read_length(data, offset + 1)
+    val value_offset = offset + 1 + dl.header_size
+    val total_length = 1 + dl.header_size + dl.length
+    DerTlv(
+        tag: tag,
+        value_offset: value_offset,
+        value_length: dl.length,
+        total_length: total_length
+    )
+
+fn _der_skip(data: [u8], offset: u64) -> u64:
+    """Skip one TLV at offset, returning the offset immediately after it."""
+    val tlv = _der_read_tlv(data, offset)
+    offset + tlv.total_length
+
+fn _copy_slice(data: [u8], offset: u64, length: u64) -> [u8]:
+    """Copy a contiguous byte slice into a new array."""
+    var out: [u8] = []
+    var i: u64 = 0
+    while i < length:
+        out.push(data[offset + i])
+        i = i + 1
+    out
+
+fn _bytes_eq(a: [u8], b: [u8]) -> bool:
+    """Compare two byte arrays for exact equality."""
+    if a.len() != b.len():
+        return false
+    var i: u64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+# ============================================================================
+# Ed25519 OID check: 1.3.101.112 = 06 03 2B 65 70
+# ============================================================================
+
+fn _is_ed25519_oid(data: [u8], offset: u64) -> bool:
+    """Check that 5 bytes at offset match the Ed25519 OID tag+value: 06 03 2B 65 70."""
+    if data[offset] != 0x06:
+        return false
+    if data[offset + 1] != 0x03:
+        return false
+    if data[offset + 2] != 0x2B:
+        return false
+    if data[offset + 3] != 0x65:
+        return false
+    if data[offset + 4] != 0x70:
+        return false
+    true
+
+fn _is_rsa_pss_oid(data: [u8], offset: u64) -> bool:
+    """Check for the RSASSA-PSS OID tag+value: 06 09 2A 86 48 86 F7 0D 01 01 0A."""
+    if data[offset] != 0x06:
+        return false
+    if data[offset + 1] != 0x09:
+        return false
+    if data[offset + 2] != 0x2A:
+        return false
+    if data[offset + 3] != 0x86:
+        return false
+    if data[offset + 4] != 0x48:
+        return false
+    if data[offset + 5] != 0x86:
+        return false
+    if data[offset + 6] != 0xF7:
+        return false
+    if data[offset + 7] != 0x0D:
+        return false
+    if data[offset + 8] != 0x01:
+        return false
+    if data[offset + 9] != 0x01:
+        return false
+    if data[offset + 10] != 0x0A:
+        return false
+    true
+
+fn _is_ecdsa_p256_oid(data: [u8], offset: u64) -> bool:
+    """Check for the ecdsa-with-SHA256 OID tag+value: 06 08 2A 86 48 CE 3D 04 03 02.
+
+    OID 1.2.840.10045.4.3.2 (RFC 5480 / ANSI X9.62).
+    """
+    if data[offset] != 0x06:
+        return false
+    if data[offset + 1] != 0x08:
+        return false
+    if data[offset + 2] != 0x2A:
+        return false
+    if data[offset + 3] != 0x86:
+        return false
+    if data[offset + 4] != 0x48:
+        return false
+    if data[offset + 5] != 0xCE:
+        return false
+    if data[offset + 6] != 0x3D:
+        return false
+    if data[offset + 7] != 0x04:
+        return false
+    if data[offset + 8] != 0x03:
+        return false
+    if data[offset + 9] != 0x02:
+        return false
+    true
+
+fn _ecdsa_p256_der_sig_to_fixed64(der_sig: [u8]) -> [u8]:
+    """Decode a DER-encoded ECDSA-Sig-Value SEQUENCE { r INTEGER, s INTEGER } to 64-byte r||s.
+
+    The DER blob is: 30 <len> 02 <rlen> <r bytes> 02 <slen> <s bytes>.
+    Each INTEGER may have a leading 0x00 padding byte (high-bit safety per DER).
+    Each component is stripped of the padding byte then left-padded to 32 bytes.
+    Returns empty [] on any malformed input.
+    """
+    if der_sig.len() < 8:
+        return []
+    # Outer SEQUENCE tag 0x30
+    if der_sig[0u64] != 0x30:
+        return []
+    val seq_tlv = _der_read_tlv(der_sig, 0)
+    if seq_tlv.tag != 0x30:
+        return []
+    # First INTEGER: r
+    val r_tlv = _der_read_tlv(der_sig, seq_tlv.value_offset)
+    if r_tlv.tag != 0x02:
+        return []
+    # Second INTEGER: s
+    val s_offset = seq_tlv.value_offset + r_tlv.total_length
+    val s_tlv = _der_read_tlv(der_sig, s_offset)
+    if s_tlv.tag != 0x02:
+        return []
+
+    # Extract r: strip optional leading 0x00 sign byte, left-pad to 32
+    var r_start = r_tlv.value_offset
+    var r_len = r_tlv.value_length
+    if r_len > 1 and der_sig[r_start] == 0x00:
+        r_start = r_start + 1
+        r_len = r_len - 1
+    if r_len > 32:
+        return []
+
+    # Extract s: strip optional leading 0x00 sign byte, left-pad to 32
+    var s_start = s_tlv.value_offset
+    var s_len = s_tlv.value_length
+    if s_len > 1 and der_sig[s_start] == 0x00:
+        s_start = s_start + 1
+        s_len = s_len - 1
+    if s_len > 32:
+        return []
+
+    var result: [u8] = []
+    # Left-pad r to 32 bytes
+    var pad: u64 = 32 - r_len
+    var p: u64 = 0
+    while p < pad:
+        result.push(0u8)
+        p = p + 1
+    var i: u64 = 0
+    while i < r_len:
+        result.push(der_sig[r_start + i])
+        i = i + 1
+    # Left-pad s to 32 bytes
+    pad = 32 - s_len
+    p = 0
+    while p < pad:
+        result.push(0u8)
+        p = p + 1
+    i = 0
+    while i < s_len:
+        result.push(der_sig[s_start + i])
+        i = i + 1
+    result
+
+fn _ecdsa_p256_der_sig_encode_fixed64(r32: [u8], s32: [u8]) -> [u8]:
+    """Encode a 64-byte r||s pair (32 bytes each) into DER SEQUENCE { INTEGER r, INTEGER s }.
+
+    Used in tests to produce a DER-encoded signature from a fixed64 form.
+    Prepends 0x00 if the high bit of r or s is set (DER positive integer).
+    """
+    # Build r DER INTEGER value (strip leading zeros, add 0x00 if high bit set)
+    var r_mag: [u8] = []
+    var i: u64 = 0
+    while i < 32 and r32[i] == 0:
+        i = i + 1
+    while i < 32:
+        r_mag.push(r32[i])
+        i = i + 1
+    if r_mag.len() == 0:
+        r_mag.push(0u8)
+    elif (r_mag[0u64] & 0x80) != 0:
+        var padded_r: [u8] = [0x00u8]
+        var j: u64 = 0
+        while j < r_mag.len():
+            padded_r.push(r_mag[j])
+            j = j + 1
+        r_mag = padded_r
+
+    # Build s DER INTEGER value
+    var s_mag: [u8] = []
+    i = 0
+    while i < 32 and s32[i] == 0:
+        i = i + 1
+    while i < 32:
+        s_mag.push(s32[i])
+        i = i + 1
+    if s_mag.len() == 0:
+        s_mag.push(0u8)
+    elif (s_mag[0u64] & 0x80) != 0:
+        var padded_s: [u8] = [0x00u8]
+        var j: u64 = 0
+        while j < s_mag.len():
+            padded_s.push(s_mag[j])
+            j = j + 1
+        s_mag = padded_s
+
+    # Build r INTEGER TLV: 02 <len> <mag>
+    var r_tlv_bytes: [u8] = [0x02u8]
+    r_tlv_bytes.push(r_mag.len().to_u8())
+    var j: u64 = 0
+    while j < r_mag.len():
+        r_tlv_bytes.push(r_mag[j])
+        j = j + 1
+
+    # Build s INTEGER TLV: 02 <len> <mag>
+    var s_tlv_bytes: [u8] = [0x02u8]
+    s_tlv_bytes.push(s_mag.len().to_u8())
+    j = 0
+    while j < s_mag.len():
+        s_tlv_bytes.push(s_mag[j])
+        j = j + 1
+
+    # Wrap in SEQUENCE: 30 <len> <r_tlv><s_tlv>
+    val seq_content_len = r_tlv_bytes.len() + s_tlv_bytes.len()
+    var result: [u8] = [0x30u8]
+    result.push(seq_content_len.to_u8())
+    j = 0
+    while j < r_tlv_bytes.len():
+        result.push(r_tlv_bytes[j])
+        j = j + 1
+    j = 0
+    while j < s_tlv_bytes.len():
+        result.push(s_tlv_bytes[j])
+        j = j + 1
+    result
+
+fn _ecdsa_p384_der_sig_to_fixed96(der_sig: [u8]) -> [u8]:
+    """Decode a DER-encoded ECDSA-Sig-Value SEQUENCE { r INTEGER, s INTEGER } to 96-byte r||s.
+
+    The DER blob is: 30 <len> 02 <rlen> <r bytes> 02 <slen> <s bytes>.
+    Each INTEGER may have a leading 0x00 padding byte (high-bit safety per DER).
+    Each component is stripped of the padding byte then left-padded to 48 bytes.
+    Returns empty [] on any malformed input.
+    """
+    if der_sig.len() < 8:
+        return []
+    if der_sig[0u64] != 0x30:
+        return []
+    val seq_tlv = _der_read_tlv(der_sig, 0)
+    if seq_tlv.tag != 0x30:
+        return []
+    val r_tlv = _der_read_tlv(der_sig, seq_tlv.value_offset)
+    if r_tlv.tag != 0x02:
+        return []
+    val s_offset = seq_tlv.value_offset + r_tlv.total_length
+    val s_tlv = _der_read_tlv(der_sig, s_offset)
+    if s_tlv.tag != 0x02:
+        return []
+
+    var r_start = r_tlv.value_offset
+    var r_len = r_tlv.value_length
+    if r_len > 1 and der_sig[r_start] == 0x00:
+        r_start = r_start + 1
+        r_len = r_len - 1
+    if r_len > 48:
+        return []
+
+    var s_start = s_tlv.value_offset
+    var s_len = s_tlv.value_length
+    if s_len > 1 and der_sig[s_start] == 0x00:
+        s_start = s_start + 1
+        s_len = s_len - 1
+    if s_len > 48:
+        return []
+
+    var result: [u8] = []
+    var pad: u64 = 48 - r_len
+    var p: u64 = 0
+    while p < pad:
+        result.push(0u8)
+        p = p + 1
+    var i: u64 = 0
+    while i < r_len:
+        result.push(der_sig[r_start + i])
+        i = i + 1
+    pad = 48 - s_len
+    p = 0
+    while p < pad:
+        result.push(0u8)
+        p = p + 1
+    i = 0
+    while i < s_len:
+        result.push(der_sig[s_start + i])
+        i = i + 1
+    result
+
+fn _ecdsa_p521_der_sig_to_fixed132(der_sig: [u8]) -> [u8]:
+    """Decode a DER-encoded ECDSA-Sig-Value SEQUENCE { r INTEGER, s INTEGER } to 132-byte r||s.
+
+    The DER blob is: 30 <len> 02 <rlen> <r bytes> 02 <slen> <s bytes>.
+    Each INTEGER may have a leading 0x00 padding byte (high-bit safety per DER).
+    Each component is stripped of the padding byte then left-padded to 66 bytes.
+    Returns empty [] on any malformed input.
+
+    P-521 uses 66-byte components (521 bits left-padded into 528-bit/66-byte buffers,
+    big-endian, per RFC 8446 §4.2.3).
+    """
+    if der_sig.len() < 8:
+        return []
+    if der_sig[0u64] != 0x30:
+        return []
+    val seq_tlv = _der_read_tlv(der_sig, 0)
+    if seq_tlv.tag != 0x30:
+        return []
+    val r_tlv = _der_read_tlv(der_sig, seq_tlv.value_offset)
+    if r_tlv.tag != 0x02:
+        return []
+    val s_offset = seq_tlv.value_offset + r_tlv.total_length
+    val s_tlv = _der_read_tlv(der_sig, s_offset)
+    if s_tlv.tag != 0x02:
+        return []
+
+    var r_start = r_tlv.value_offset
+    var r_len = r_tlv.value_length
+    if r_len > 1 and der_sig[r_start] == 0x00:
+        r_start = r_start + 1
+        r_len = r_len - 1
+    if r_len > 66:
+        return []
+
+    var s_start = s_tlv.value_offset
+    var s_len = s_tlv.value_length
+    if s_len > 1 and der_sig[s_start] == 0x00:
+        s_start = s_start + 1
+        s_len = s_len - 1
+    if s_len > 66:
+        return []
+
+    var result: [u8] = []
+    var pad: u64 = 66 - r_len
+    var p: u64 = 0
+    while p < pad:
+        result.push(0u8)
+        p = p + 1
+    var i: u64 = 0
+    while i < r_len:
+        result.push(der_sig[r_start + i])
+        i = i + 1
+    pad = 66 - s_len
+    p = 0
+    while p < pad:
+        result.push(0u8)
+        p = p + 1
+    i = 0
+    while i < s_len:
+        result.push(der_sig[s_start + i])
+        i = i + 1
+    result
+
+fn _oid_present_in_range(data: [u8], start: u64, end: u64, oid: [u8]) -> bool:
+    """Return true when the exact tag+value OID bytes occur anywhere in [start, end)."""
+    if oid.len() == 0:
+        return false
+    if end < start:
+        return false
+    var i: u64 = start
+    while i + oid.len() <= end:
+        var matched: bool = true
+        var j: u64 = 0
+        while j < oid.len():
+            if data[i + j] != oid[j]:
+                matched = false
+            j = j + 1
+        if matched:
+            return true
+        i = i + 1
+    false
+
+fn _sig_scheme_from_algorithm_tlv(data: [u8], alg_tlv: DerTlv) -> u16:
+    """Map a certificate signatureAlgorithm TLV to a TLS SignatureScheme."""
+    val start = alg_tlv.value_offset
+    val end = alg_tlv.value_offset + alg_tlv.value_length
+    if _is_ed25519_oid(data, start):
+        return 0x0807
+    if _is_ecdsa_p256_oid(data, start):
+        return 0x0403
+    if _is_rsa_pss_oid(data, start):
+        val sha256_oid = [0x06u8, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+        val sha384_oid = [0x06u8, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+        val sha512_oid = [0x06u8, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+        if _oid_present_in_range(data, start, end, sha256_oid):
+            return 0x0804
+        if _oid_present_in_range(data, start, end, sha384_oid):
+            return 0x0805
+        if _oid_present_in_range(data, start, end, sha512_oid):
+            return 0x0806
+    0
+
+fn _extract_is_ca(cert_der: [u8], tbs_value_offset: u64, tbs_value_length: u64) -> bool:
+    """Extract BasicConstraints.cA from TBSCertificate extensions. Missing => false."""
+    val end = tbs_value_offset + tbs_value_length
+    val bc_oid = [0x06u8, 0x03, 0x55, 0x1D, 0x13]
+    var pos: u64 = tbs_value_offset
+
+    while pos + bc_oid.len() <= end:
+        if _bytes_eq(_copy_slice(cert_der, pos, bc_oid.len()), bc_oid):
+            var field_pos = pos + bc_oid.len()
+            if field_pos < end and cert_der[field_pos] == 0x01:
+                field_pos = _der_skip(cert_der, field_pos)
+            if field_pos >= end:
+                return false
+            val extn_value = _der_read_tlv(cert_der, field_pos)
+            if extn_value.tag != 0x04 or extn_value.value_length == 0:
+                return false
+            val inner = _der_read_tlv(cert_der, extn_value.value_offset)
+            if inner.tag != 0x30:
+                return false
+            if inner.value_length == 0:
+                return false
+            val inner_pos = inner.value_offset
+            if cert_der[inner_pos] != 0x01:
+                return false
+            val bool_tlv = _der_read_tlv(cert_der, inner_pos)
+            if bool_tlv.value_length == 0:
+                return false
+            return cert_der[bool_tlv.value_offset] != 0x00
+        pos = pos + 1
+    false
+
+fn _parse_cert_for_chain(cert_der: [u8]) -> ParsedCert:
+    """Parse the certificate fields needed for issuer-chain verification."""
+    val cert_tlv = _der_read_tlv(cert_der, 0)
+    val cert_body_start = cert_tlv.value_offset
+
+    val tbs_tlv = _der_read_tlv(cert_der, cert_body_start)
+    val tbs_bytes = _copy_slice(cert_der, cert_body_start, tbs_tlv.total_length)
+
+    var pos = tbs_tlv.value_offset
+    if cert_der[pos] == 0xA0:
+        pos = _der_skip(cert_der, pos)
+    pos = _der_skip(cert_der, pos)
+    pos = _der_skip(cert_der, pos)
+
+    val issuer_tlv = _der_read_tlv(cert_der, pos)
+    val issuer_bytes = _copy_slice(cert_der, pos, issuer_tlv.total_length)
+    pos = pos + issuer_tlv.total_length
+
+    pos = _der_skip(cert_der, pos)
+
+    val subject_tlv = _der_read_tlv(cert_der, pos)
+    val subject_bytes = _copy_slice(cert_der, pos, subject_tlv.total_length)
+    pos = pos + subject_tlv.total_length
+
+    val spki_tlv = _der_read_tlv(cert_der, pos)
+    val spki_bytes = _copy_slice(cert_der, pos, spki_tlv.total_length)
+
+    val sig_alg_offset = cert_body_start + tbs_tlv.total_length
+    val sig_alg_tlv = _der_read_tlv(cert_der, sig_alg_offset)
+    val sig_scheme = _sig_scheme_from_algorithm_tlv(cert_der, sig_alg_tlv)
+
+    val sig_tlv = _der_read_tlv(cert_der, sig_alg_offset + sig_alg_tlv.total_length)
+    val signature = _copy_slice(cert_der, sig_tlv.value_offset + 1, sig_tlv.value_length - 1)
+
+    ParsedCert(
+        tbs_bytes: tbs_bytes,
+        issuer_tlv: issuer_bytes,
+        subject_tlv: subject_bytes,
+        spki_tlv: spki_bytes,
+        signature: signature,
+        sig_scheme: sig_scheme,
+        is_ca: _extract_is_ca(cert_der, tbs_tlv.value_offset, tbs_tlv.value_length)
+    )
+
+fn _verify_cert_signature_with_issuer(parsed: ParsedCert, issuer_cert_der: [u8]) -> CertVerifyResult:
+    """Verify one certificate's signature against its issuer certificate."""
+    if parsed.sig_scheme == 0x0807:
+        val issuer_pubkey = extract_ed25519_pubkey_from_cert(issuer_cert_der)
+        if issuer_pubkey.len() != 32:
+            return CertVerifyResult.Err(msg: "issuer Ed25519 public key extraction failed")
+        val ok = ed25519_verify(issuer_pubkey, parsed.tbs_bytes, parsed.signature)
+        if ok:
+            return CertVerifyResult.Ok
+        return CertVerifyResult.Err(msg: "certificate signature invalid (ed25519)")
+    elif parsed.sig_scheme == 0x0804:
+        val issuer_spki = extract_rsa_pubkey_spki_from_cert(issuer_cert_der)
+        match rsa_pss_sha256_verify_checked(issuer_spki, parsed.tbs_bytes, parsed.signature):
+            case Ok(true): return CertVerifyResult.Ok
+            case Ok(false): return CertVerifyResult.Err(msg: "certificate signature invalid (rsa_pss_sha256)")
+            case Err(error): return CertVerifyResult.Err(msg: "certificate RSA-PSS SHA-256 provider error: {error}")
+    elif parsed.sig_scheme == 0x0805:
+        val issuer_spki = extract_rsa_pubkey_spki_from_cert(issuer_cert_der)
+        match rsa_pss_sha384_verify_checked(issuer_spki, parsed.tbs_bytes, parsed.signature):
+            case Ok(true): return CertVerifyResult.Ok
+            case Ok(false): return CertVerifyResult.Err(msg: "certificate signature invalid (rsa_pss_sha384)")
+            case Err(error): return CertVerifyResult.Err(msg: "certificate RSA-PSS SHA-384 provider error: {error}")
+    elif parsed.sig_scheme == 0x0806:
+        val issuer_spki = extract_rsa_pubkey_spki_from_cert(issuer_cert_der)
+        match rsa_pss_sha512_verify_checked(issuer_spki, parsed.tbs_bytes, parsed.signature):
+            case Ok(true): return CertVerifyResult.Ok
+            case Ok(false): return CertVerifyResult.Err(msg: "certificate signature invalid (rsa_pss_sha512)")
+            case Err(error): return CertVerifyResult.Err(msg: "certificate RSA-PSS SHA-512 provider error: {error}")
+    elif parsed.sig_scheme == 0x0403:
+        # ecdsa_secp256r1_sha256: cert chain ECDSA-P256 signature verify
+        # Cert chain signatures are DER-encoded SEQUENCE { INTEGER r, INTEGER s }
+        val issuer_spki = extract_rsa_pubkey_spki_from_cert(issuer_cert_der)
+        val fixed64 = _ecdsa_p256_der_sig_to_fixed64(parsed.signature)
+        if fixed64.len() != 64:
+            return CertVerifyResult.Err(msg: "certificate signature invalid (ecdsa_p256: DER decode failed)")
+        match ecdsa_p256_verify_fixed_checked(issuer_spki, parsed.tbs_bytes, fixed64):
+            case Ok(true): return CertVerifyResult.Ok
+            case Ok(false): return CertVerifyResult.Err(msg: "certificate signature invalid (ecdsa_p256_sha256)")
+            case Err(error): return CertVerifyResult.Err(msg: "certificate ECDSA P-256 provider error: {error}")
+    CertVerifyResult.Err(msg: "unsupported certificate signature algorithm")
+
+# ============================================================================
+# Public API
+# ============================================================================

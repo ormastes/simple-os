@@ -1,0 +1,274 @@
+use os.services.vfs.vfs_boot_state.{vfs_is_ready, vfs_boot_storage_provider, vfs_boot_storage_is_pure_simple, vfs_boot_storage_acceptance_reason, vfs_boot_mounted_root_read_file_bytes_once, _vfs_bytes_to_text}
+# Q35 NVMe lease performance evidence. Measurement is isolated from boot lifecycle ownership.
+# VFS Boot Initialization — module state and boot init functions
+#
+# MDSOC: feature dimension, vfs layer
+#
+# Owns the module-level globals (g_vfs, g_nvme, g_adapter, etc.) and
+# the boot init functions that bring up the storage stack.
+
+use os.services.vfs.vfs.{VfsManager, Filesystem}
+use os.kernel.loader.container_namespace.{ContainerNamespaceView}
+use os.services.vfs.vfs_service.{VfsService}
+use os.services.vfs.q35_pure_nvme_perf_boot.{_elapsed_us, _iops}
+use common.string_core.{char_from_code}
+use os.services.vfs.nvme_filesystem_mounts.{vfs_nvme_driver_instance_for_lease, vfs_nvme_buffered_driver_instance_for_lease, vfs_nvme_driver_instance_for_adapter_lease}
+use os.services.vfs.vfs_block_adapters.{
+    NvmeBlockAdapter
+}
+use os.services.vfs.riscv64_virtio_blk_adapter.{Riscv64VirtioBlkAdapter}
+use os.services.vfs.c_nvme_block_adapter.{
+    CNvmeBlockAdapter,
+    c_fat32_path_read_buffer_addr, c_fat32_read_path,
+    c_fat32_read_path_size, c_fat32_read_path_array,
+    FAT32_PATH_READ_BUFFER_MAX
+}
+use os.services.fat32.shared_fat32_driver.{SharedFat32Driver as Fat32Core}
+use os.services.block_device.{BlockDevice}
+use os.drivers.virtio.virtio_blk.{VirtioBlkDriver}
+use os.drivers.nvme.nvme_driver.{NvmeDriver, DmaAddrs}
+use os.drivers.nvme.nvme_namespace_assignment.{nvme_user_assigned_filesystem_lease_from_grant_checked}
+use os.drivers.nvme.nvme_storage_model.{
+    NvmeQueueRole, NvmeNamespaceMode, NvmeFilesystemConsumer,
+    NvmeNamespaceIdentity, NvmeQueueAssignment, NvmeFilesystemLease,
+    NvmeTransferEvidence,
+    nvme_filesystem_lease, nvme_filesystem_lease_from_transfer_evidence,
+    nvme_filesystem_lease_reason,
+    nvme_filesystem_lease_set_acceptance_reason,
+    nvme_filesystem_lease_same_identity
+}
+use os.drivers.real_device_readiness.{
+    real_device_q35_pure_simple_access_marker,
+    real_device_q35_pure_simple_perf_marker_from_measurements
+}
+use os.services.pcimgr.pcimgr.{pcimgr_init, pcimgr_find_by_class, pcimgr_find_by_class_i64, pcimgr_find_nvme_storage, pcimgr_find_qemu_nvme, pcimgr_grant_device}
+use os.services.pcimgr.driver_match.{PCI_CLASS_STORAGE, PCI_SUBCLASS_NVME}
+use os.kernel.types.capability_types.{CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_QUEUE_SUBMIT, SIMPLEOS_NVME_SYSTEM_QUEUE_ID}
+use os.kernel.types.device_mem_types.{DeviceGrant, device_grant_resource_set_label, device_grant_is_isolated}
+use os.kernel.boot.boot_nvme_production_handoff.{boot_nvme_production_handoff_provision}
+use os.kernel.boot.mmio.{mmio_read32, mmio_write32, mmio_read64, mmio_read16, mmio_read8, mmio_write8}
+use os.kernel.memory.memory_swap_runtime.{memory_swap_runtime_install_block_device}
+use std.io.dma.{DmaDir, DmaOwner, DmaCachePolicy, SharedDmaBuffer, dma_alloc}
+use std.fs_driver.mount_table.{MountTable}
+use std.fs_driver.fat32_stub.{FsFat32Driver}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.capability.{Capability}
+use std.fs_driver.extension.{Extension, DirectIoExt}
+use std.fs_driver.direct_io.{DirectIoRequest, DirectIoBatchRequest, DirectIoResult, DirectIoExtent, direct_io_read_request, direct_io_write_request, direct_io_read_batch_request, direct_io_write_batch_request, direct_io_validate_batch}
+use std.io.dma.{DmaDir, DmaOwner, DmaCachePolicy, dma_alloc, dma_free, dma_buffer_to_shared}
+use std.fs_driver.types.{Path, MountOptions, OpenFlags, FileHandle}
+use std.fs_driver.ops.{FsDriver}
+use os.kernel.types.fs_types.{FileFlags, DirEntry, FsNodeKind}
+use os.kernel.log.klog_api.{log_raw_println}
+use os.kernel.loader.app_registry.{app_registry_load, app_registry_load_hardcoded_fallback, app_registry_fat32_alias, app_registry_root_alias, app_registry_cached_bytes, app_registry_cache_bytes, app_registry_cache_boot_app_id, app_registry_boot_seed_entries, app_registry_leaf_for_canonical}
+
+val PURE_FAT32_FILE_READ_MAX: u64 = 33554432
+extern fn serial_println(msg: text)
+extern fn rt_text_to_bytes(s: text) -> [u8]
+extern fn rt_time_now_unix_micros() -> i64
+extern fn rt_array_new_with_cap(cap: i64) -> [u8]
+extern fn rt_byte_array_new(cap: i64) -> [u8]?
+extern fn rt_typed_bytes_u8_push(array: [u8], value: i64) -> bool
+extern fn rt_bytes_u8_at(array: [u8], index: i64) -> i64
+
+
+use os.services.vfs.nvme_boot_runtime_owner.*
+use os.services.vfs.nvme_filesystem_direct_io.*
+
+fn _vfs_boot_q35_relative_4k_offset(lease: NvmeFilesystemLease, run: u32, op: u32) -> i64:
+    val sectors_per_4k = 4096u64 / lease.namespace_identity.lba_size.to_u64()
+    var slot_count = lease.lba_count / sectors_per_4k
+    if slot_count <= 2u64:
+        return 0
+    if slot_count > 128u64:
+        slot_count = 128u64
+    val slot = 1u64 + (((run.to_u64() * 13u64) + (op.to_u64() * 17u64)) % (slot_count - 1u64))
+    (slot * 4096u64) as i64
+
+fn _vfs_boot_q35_perf_u64_field(text_value: text, prefix: text) -> Result<u64, text>:
+    var normalized = text_value.replace("\n", " ")
+    normalized = normalized.replace("\r", " ")
+    normalized = normalized.replace("\t", " ")
+    for part in normalized.split(" "):
+        val token = part.trim()
+        if token.starts_with(prefix):
+            val value_text = token.substring(prefix.len(), token.len()).trim()
+            if value_text.len() == 0:
+                return Err("invalid-" + prefix)
+            var value: u64 = 0u64
+            for ch in value_text:
+                if ch < "0" or ch > "9":
+                    return Err("invalid-" + prefix)
+                val digit = ch.to_i32() - "0".to_i32()
+                value = value * 10u64 + digit.to_u64()
+            if value == 0u64:
+                return Err("invalid-" + prefix)
+            return Ok(value)
+    Err("missing-" + prefix)
+
+fn _vfs_boot_q35_read_cfat_baseline_text() -> text:
+    val bytes = vfs_boot_mounted_root_read_file_bytes_once("/SYS/PERF/CFAT4K.TXT")
+    if bytes.len() == 0:
+        return ""
+    _vfs_bytes_to_text(bytes, bytes.len().to_i64())
+
+fn _vfs_boot_q35_perf_marker_with_cfat_baseline(
+    simple_read_iops: u64,
+    simple_write_iops: u64,
+    read_p99_us: u64,
+    write_p99_us: u64,
+    fs_consumers: text,
+    queue_depth: u16
+) -> text:
+    val baseline = _vfs_boot_q35_read_cfat_baseline_text()
+    if baseline.len() == 0:
+        return "nvme_perf reason=c-baseline-missing-iops simple_provider=simple-driver " +
+            "workload=4k-random-read-write io_size_bytes=4096 " +
+            "direct_io_path=nvme-lease-shared-dma-4k fs_consumers=" + fs_consumers + " " +
+            "c_bridge_used=false c_baseline_device=same-nvme c_baseline_scope=in-guest c_baseline_cache=direct " +
+            "common_logic_shared=true allocation_per_io=false " +
+            "simple_read_iops=" + simple_read_iops.to_text() +
+            " simple_write_iops=" + simple_write_iops.to_text() +
+            " simple_read_p99_us=" + read_p99_us.to_text() +
+            " simple_write_p99_us=" + write_p99_us.to_text() +
+            " c_read_iops=0 c_write_iops=0 c_read_p99_us=0 c_write_p99_us=0 " +
+            "queue_depth=" + queue_depth.to_text() + " warm_runs=3 max_rss_kib=1"
+
+    val c_read = _vfs_boot_q35_perf_u64_field(baseline, "c_read_iops=")
+    val c_write = _vfs_boot_q35_perf_u64_field(baseline, "c_write_iops=")
+    val c_read_p99 = _vfs_boot_q35_perf_u64_field(baseline, "c_read_p99_us=")
+    val c_write_p99 = _vfs_boot_q35_perf_u64_field(baseline, "c_write_p99_us=")
+    if c_read.is_err() or c_write.is_err() or c_read_p99.is_err() or c_write_p99.is_err():
+        return "nvme_perf reason=c-baseline-missing-iops simple_provider=simple-driver " +
+            "workload=4k-random-read-write io_size_bytes=4096 " +
+            "direct_io_path=nvme-lease-shared-dma-4k fs_consumers=" + fs_consumers + " " +
+            "c_bridge_used=false c_baseline_device=same-nvme c_baseline_scope=in-guest c_baseline_cache=direct " +
+            "common_logic_shared=true allocation_per_io=false " +
+            "simple_read_iops=" + simple_read_iops.to_text() +
+            " simple_write_iops=" + simple_write_iops.to_text() +
+            " simple_read_p99_us=" + read_p99_us.to_text() +
+            " simple_write_p99_us=" + write_p99_us.to_text() +
+            " c_read_iops=0 c_write_iops=0 c_read_p99_us=0 c_write_p99_us=0 " +
+            "queue_depth=" + queue_depth.to_text() + " warm_runs=3 max_rss_kib=1"
+
+    real_device_q35_pure_simple_perf_marker_from_measurements(
+        simple_read_iops,
+        simple_write_iops,
+        read_p99_us,
+        write_p99_us,
+        c_read.unwrap(),
+        c_write.unwrap(),
+        c_read_p99.unwrap(),
+        c_write_p99.unwrap(),
+        queue_depth,
+        3u32,
+        1u64,
+        false
+    )
+
+fn _vfs_boot_q35_ready_fs_consumers(lease: NvmeFilesystemLease) -> Result<text, text>:
+    vfs_boot_nvme_shared_consumer_interface_reason(lease)
+
+fn vfs_boot_nvme_shared_consumer_interface_reason(lease: NvmeFilesystemLease) -> Result<text, text>:
+    val fat = nvme_filesystem_lease_reason(lease, NvmeFilesystemConsumer.Fat32)
+    if fat != "ready":
+        return Err("fat32:" + fat)
+    val nvfs = nvme_filesystem_lease_reason(lease, NvmeFilesystemConsumer.Nvfs)
+    if nvfs != "ready":
+        return Err("nvfs:" + nvfs)
+    val dbfs = nvme_filesystem_lease_reason(lease, NvmeFilesystemConsumer.Dbfs)
+    if dbfs != "ready":
+        return Err("dbfs:" + dbfs)
+    Ok("fat32,nvfs,dbfs")
+
+fn vfs_boot_nvme_q35_pure_simple_perf_probe_serial_lines() -> [text]:
+    """Emit fail-closed q35 pure-Simple NVMe evidence from real shared-DMA 4K I/O."""
+    val storage_reason = vfs_boot_storage_acceptance_reason(
+        vfs_is_ready(),
+        vfs_boot_storage_provider(),
+        vfs_boot_storage_is_pure_simple()
+    )
+    if storage_reason != "ready":
+        return ["[q35-pure-nvme-perf] skipped reason=" + storage_reason]
+    if g_vfs_nvme_active_leases.len() == 0:
+        return ["[q35-pure-nvme-perf] skipped reason=no-active-nvme-lease"]
+    if g_vfs_nvme_direct_adapters.len() == 0:
+        return ["[q35-pure-nvme-perf] skipped reason=no-direct-nvme-adapter"]
+
+    val lease = g_vfs_nvme_active_leases[0]
+    val fs_consumers = _vfs_boot_q35_ready_fs_consumers(lease)
+    if fs_consumers.is_err():
+        return ["[q35-pure-nvme-perf] skipped reason=fs-consumer-lease-not-ready detail=" + fs_consumers.unwrap_err()]
+    val batch_4k_ops: u32 = 32u32
+    val batch_bytes = batch_4k_ops.to_u64() * 4096u64
+    val dma_result = dma_alloc(batch_bytes as i64, DmaDir.Bidirectional)
+    if dma_result.is_err():
+        return ["[q35-pure-nvme-perf] skipped reason=dma-alloc-failed"]
+    val dma = dma_result.unwrap()
+    val owner = DmaOwner(
+        task_id: lease.queue.owner_task,
+        bdf_bus: 0u8,
+        bdf_device: 0u8,
+        bdf_function: 0u8
+    )
+    val shared = dma_buffer_to_shared(dma, owner, DmaCachePolicy.Coherent, batch_bytes)
+
+    var read_ops: u64 = 0u64
+    var write_ops: u64 = 0u64
+    var read_total_us: u64 = 0u64
+    var write_total_us: u64 = 0u64
+    var read_p99_us: u64 = 1u64
+    var write_p99_us: u64 = 1u64
+    var run: u32 = 0u32
+    while run < 3u32:
+        var op: u32 = 0u32
+        while op < 32u32:
+            var offsets: [i64] = []
+            var batch_op: u32 = 0u32
+            while batch_op < batch_4k_ops and op + batch_op < 32u32:
+                offsets.push(_vfs_boot_q35_relative_4k_offset(lease, run, op + batch_op))
+                batch_op = batch_op + 1u32
+            val read_start = rt_time_now_unix_micros()
+            val read_result = vfs_boot_nvme_submit_active_lease_direct_4k_batch(
+                lease,
+                direct_io_read_batch_request(1u64, offsets, shared, 100000u32)
+            )
+            val read_elapsed = _elapsed_us(read_start, rt_time_now_unix_micros())
+            if read_result.is_err():
+                dma_free(dma)
+                return ["[q35-pure-nvme-perf] skipped reason=direct-read-failed"]
+            if read_elapsed > read_p99_us:
+                read_p99_us = read_elapsed
+            read_total_us = read_total_us + read_elapsed
+            read_ops = read_ops + offsets.len().to_u64()
+
+            val write_start = rt_time_now_unix_micros()
+            val write_result = vfs_boot_nvme_submit_active_lease_direct_4k_batch_write_through(
+                lease,
+                direct_io_write_batch_request(1u64, offsets, shared, 100000u32)
+            )
+            val write_elapsed = _elapsed_us(write_start, rt_time_now_unix_micros())
+            if write_result.is_err():
+                dma_free(dma)
+                return ["[q35-pure-nvme-perf] skipped reason=direct-write-failed"]
+            if write_elapsed > write_p99_us:
+                write_p99_us = write_elapsed
+            write_total_us = write_total_us + write_elapsed
+            write_ops = write_ops + offsets.len().to_u64()
+            op = op + (offsets.len() as u32)
+        run = run + 1u32
+
+    dma_free(dma)
+    val simple_read_iops = _iops(read_ops, read_total_us)
+    val simple_write_iops = _iops(write_ops, write_total_us)
+    val access = real_device_q35_pure_simple_access_marker(lease.grant_kind, "resource-grant-set:tok=net0")
+    val perf = _vfs_boot_q35_perf_marker_with_cfat_baseline(
+        simple_read_iops,
+        simple_write_iops,
+        read_p99_us,
+        write_p99_us,
+        fs_consumers.unwrap(),
+        lease.queue.max_depth
+    )
+    [access, perf]

@@ -7,10 +7,20 @@
 # Consumes: IpcInputPort (scheduler for blocking, memory for buffers)
 # Produces: IpcOutputPort (message passing, capability management)
 
-use os.kernel.types.ipc_types.{IpcPort, IpcMessage, IpcEndpoint, IpcFlags}
+use os.kernel.types.ipc_types.{
+    IpcPort, IpcMessage, IpcEndpoint,
+    IPC_FLAG_ASYNC, IPC_FLAG_CAP_TRANSFER, IPC_FLAG_REPLY,
+    OwnedIpcReceiveStatus, OwnedIpcReceiveResult
+}
 use os.kernel.types.task_types.{TaskId, BlockReason}
 use os.kernel.types.capability_types.{CapabilityToken, CapabilityKind, CapabilitySet}
 use os.kernel.ipc.capability.{CapabilityManager}
+use os.kernel.ipc.capability_mint
+use os.kernel.replay.hooks.{replay_hook_ipc_send, replay_hook_ipc_recv}
+use os.kernel.ipc.ipc_queue.{
+    MessageQueue, QueuedIpcMessage, QueuedIpcDeliveryKind, MAX_OWNED_QUEUE_BYTES
+}
+use os.kernel.scheduler.scheduler.{Scheduler}
 
 # ============================================================================
 # Configuration
@@ -18,62 +28,30 @@ use os.kernel.ipc.capability.{CapabilityManager}
 
 val MAX_PORTS: i32 = 1024
 val MAX_MESSAGES: i32 = 64         # Per-port queue depth
+val MAX_OWNED_PAYLOAD_BYTES: i64 = 4096
+val MAX_REPLY_PERMITS: i32 = 1024
 
-# ============================================================================
-# Message Queue — Bounded FIFO per Port
-# ============================================================================
+# Owner-checked copied-delivery status values. Direct manager callers provide
+# consistency data only; trap sends derive their sender from the scheduler.
+val IPC_OWNED_SOURCE_OWNER_MISMATCH: i64 = -3
+val IPC_OWNED_PAYLOAD_TOO_LARGE: i64 = -4
+val IPC_OWNED_PAYLOAD_MISMATCH: i64 = -5
+val IPC_OWNED_QUEUE_BUDGET_EXHAUSTED: i64 = -6
+val IPC_OWNED_CAPABILITY_UNSUPPORTED: i64 = -7
+# Kernel replay rejected the send: it does not match the logged event (DHR P6
+# fails closed rather than performing the live send).
+val IPC_REPLAY_DIVERGED: i64 = -10
 
-struct MessageQueue:
-    """Bounded FIFO queue of IPC messages for a single port."""
-    messages: [IpcMessage?]
-    head: i32
-    tail: i32
-    count: i32
-    capacity: i32
-
-impl MessageQueue:
-    static fn new(capacity: i32) -> MessageQueue:
-        """Create an empty message queue with given capacity."""
-        var messages: [IpcMessage?] = []
-        var i = 0
-        while i < capacity:
-            messages.push(nil)
-            i = i + 1
-        MessageQueue(
-            messages: messages,
-            head: 0,
-            tail: 0,
-            count: 0,
-            capacity: capacity
-        )
-
-    me push(msg: IpcMessage) -> bool:
-        """Enqueue a message. Returns false if queue is full."""
-        if self.count >= self.capacity:
-            return false
-        self.messages[self.tail] = msg
-        self.tail = (self.tail + 1) % self.capacity
-        self.count = self.count + 1
-        true
-
-    me pop() -> IpcMessage?:
-        """Dequeue the next message. Returns nil if empty."""
-        if self.count == 0:
-            return nil
-        val msg = self.messages[self.head]
-        self.messages[self.head] = nil
-        self.head = (self.head + 1) % self.capacity
-        self.count = self.count - 1
-        msg
-
-    fn is_empty() -> bool:
-        self.count == 0
-
-    fn is_full() -> bool:
-        self.count >= self.capacity
-
-    fn len() -> i32:
-        self.count
+fn _ipc_max_ports() -> i32: 1024
+fn _ipc_max_messages() -> i32: 64
+fn _ipc_max_owned_payload_bytes() -> i64: 4096
+fn _ipc_max_reply_permits() -> i32: 1024
+fn _ipc_owned_source_owner_mismatch() -> i64: -3
+fn _ipc_owned_payload_too_large() -> i64: -4
+fn _ipc_owned_payload_mismatch() -> i64: -5
+fn _ipc_owned_queue_budget_exhausted() -> i64: -6
+fn _ipc_owned_capability_unsupported() -> i64: -7
+fn _ipc_replay_diverged() -> i64: -10
 
 # ============================================================================
 # Port State
@@ -90,6 +68,22 @@ struct IpcPortState:
     queue: MessageQueue
     waiters: [TaskId]           # Tasks blocked on recv for this port
     max_depth: i32
+
+struct IpcReplyPermit:
+    """One bounded, exact reverse-port reply right."""
+    owner_task_id: u64
+    source_port: u64
+    destination_port: u64
+
+fn _copy_owned_payload(payload: [u8]) -> [u8]:
+    """Make the queue's byte copy without retaining caller storage."""
+    var copied: [u8] = []
+    for byte in payload:
+        copied.push(byte)
+    copied
+
+fn _owned_receive_without_message(status: OwnedIpcReceiveStatus) -> OwnedIpcReceiveResult:
+    OwnedIpcReceiveResult(status: status, header: nil, payload: [], authenticated_sender: nil)
 
 # ============================================================================
 # IPC Manager
@@ -114,20 +108,32 @@ class IpcManager:
     ports: [IpcPortState?]          # Port table (nil = unused slot)
     next_port_id: u64               # Monotonic port ID allocator
     cap_manager: CapabilityManager  # Capability subsystem
+    reply_permits: [IpcReplyPermit?]
 
 impl IpcManager:
     static fn new() -> IpcManager:
         """Create an IPC manager with empty port table."""
         var ports: [IpcPortState?] = []
         var i = 0
-        while i < MAX_PORTS:
+        while i < _ipc_max_ports():
             ports.push(nil)
             i = i + 1
         IpcManager(
             ports: ports,
             next_port_id: 1,
-            cap_manager: CapabilityManager.new()
+            cap_manager: CapabilityManager.new(),
+            reply_permits: []
         )
+
+    pub(package) me install_boot_task_pouch_exact_v1(
+        task: TaskId, caps: CapabilitySet
+    ) -> bool:
+        """Install the same finite pouch as a staged scheduler boot TCB."""
+        self.cap_manager.install_scheduler_task_capabilities_v1(task, caps)
+
+    pub(package) me remove_boot_task_pouch_v1(task: TaskId):
+        """Rollback an unactivated staged boot task's IPC capability record."""
+        self.cap_manager.destroy_task(task)
 
     # -- Port Lifecycle ------------------------------------------------------
 
@@ -136,7 +142,22 @@ impl IpcManager:
 
         Returns the new port. Returns a port with id=0 if table is full.
         """
-        val slot = self._find_empty_port_slot()
+        # Service discovery must have one unambiguous destination.  Anonymous
+        # reply ports remain freely allocatable, but a second live named port
+        # would make connect(name) silently select whichever table slot happens
+        # to be visited first.
+        if name != "":
+            var existing_index = 0
+            while existing_index < _ipc_max_ports():
+                val existing = self.ports[existing_index]
+                if existing != nil:
+                    val live = existing
+                    if live.name == name:
+                        return IpcPort(id: 0, owner: owner.id)
+                existing_index = existing_index + 1
+        val cap = _ipc_max_ports()
+        val hint = ((self.next_port_id - 1u64) % cap.to_u64()).to_i32()
+        val slot = if self.ports[hint] == nil: hint else: self._find_empty_port_slot()
         if slot < 0:
             return IpcPort(id: 0, owner: owner.id)
 
@@ -146,12 +167,42 @@ impl IpcManager:
         val port_state = IpcPortState(
             port: port,
             name: name,
-            queue: MessageQueue.new(MAX_MESSAGES),
+            queue: MessageQueue.new(_ipc_max_messages()),
             waiters: [],
-            max_depth: MAX_MESSAGES
+            max_depth: _ipc_max_messages()
         )
         self.ports[slot] = port_state
         port
+
+    me destroy_port_owned(task: TaskId, port_id: u64) -> bool:
+        """Destroy one live port only when `task` is its recorded owner.
+
+        Queue payload references and receive-waiter references are released
+        before the table slot is returned to the allocator.  Port IDs remain
+        monotonic, so a stale endpoint can never address a newly allocated
+        port through slot reuse.
+        """
+        val slot = self._find_port_by_id(port_id)
+        if slot < 0:
+            return false
+        val state = self.ports[slot]
+        if state == nil:
+            return false
+        var live = state
+        if live.port.owner != task.id:
+            return false
+        live.queue.clear()
+        live.waiters = []
+        self.ports[slot] = nil
+        var permit_index = 0
+        while permit_index < self.reply_permits.len() as i32:
+            val permit = self.reply_permits[permit_index]
+            if permit != nil:
+                val present = permit
+                if present.source_port == port_id or present.destination_port == port_id:
+                    self.reply_permits[permit_index] = nil
+            permit_index = permit_index + 1
+        true
 
     me connect(name: text) -> IpcPort?:
         """Look up a port by name for service discovery.
@@ -159,7 +210,7 @@ impl IpcManager:
         Returns the port if found, nil otherwise.
         """
         var i = 0
-        while i < MAX_PORTS:
+        while i < _ipc_max_ports():
             val ps = self.ports[i]
             if ps != nil:
                 val port_state = ps
@@ -168,7 +219,320 @@ impl IpcManager:
             i = i + 1
         nil
 
+    fn port_owner_task_id(port_id: u64) -> u64:
+        """Return the kernel-recorded owner task for a live IPC port.
+
+        Port identifiers are transport addresses, not process identities.  This
+        query exposes only the owner captured by create_port(); callers must
+        never infer a PID from the numeric port id itself.
+        """
+        val slot = self._find_port_by_id(port_id)
+        if slot < 0:
+            return 0
+        val state = self.ports[slot]
+        if state == nil:
+            return 0
+        val live = state
+        live.port.owner
+
+    fn port_has_service_name(port_id: u64) -> bool:
+        """Return whether a live port was registered for service discovery."""
+        val slot = self._find_port_by_id(port_id)
+        if slot < 0:
+            return false
+        val state = self.ports[slot]
+        if state == nil:
+            return false
+        val live = state
+        live.name != ""
+
+    fn port_is_owned_by(port_id: u64, owner_id: u64) -> bool:
+        """Check a live port owner without overloading owner ID zero as absence."""
+        val slot = self._find_port_by_id(port_id)
+        if slot < 0:
+            return false
+        val state = self.ports[slot]
+        if state == nil:
+            return false
+        val live = state
+        live.port.owner == owner_id
+
+    fn port_owned_by(port_id: u64, owner: TaskId) -> bool:
+        self.port_is_owned_by(port_id, owner.id)
+
+    fn port_name(port_id: u64) -> text?:
+        val slot = self._find_port_by_id(port_id)
+        if slot < 0:
+            return nil
+        val state = self.ports[slot]
+        if state == nil:
+            return nil
+        val live = state
+        Some(live.name)
+
+    fn _free_reply_permit_slot() -> i32:
+        if self.reply_permits.len() < _ipc_max_reply_permits() as i64:
+            return self.reply_permits.len() as i32
+        var i = 0
+        while i < self.reply_permits.len() as i32:
+            if self.reply_permits[i] == nil:
+                return i
+            i = i + 1
+        -1
+
+    me _store_reply_permit(slot: i32, owner_id: u64, source_port: u64, destination_port: u64):
+        val permit = IpcReplyPermit(
+            owner_task_id: owner_id,
+            source_port: source_port,
+            destination_port: destination_port
+        )
+        if slot == self.reply_permits.len() as i32:
+            self.reply_permits.push(permit)
+        else:
+            self.reply_permits[slot] = permit
+
+    fn _reply_permit_slot(owner_id: u64, source_port: u64, destination_port: u64) -> i32:
+        var i = 0
+        while i < self.reply_permits.len() as i32:
+            val permit = self.reply_permits[i]
+            if permit != nil:
+                val present = permit
+                if (present.owner_task_id == owner_id and
+                    present.source_port == source_port and
+                    present.destination_port == destination_port):
+                    return i
+            i = i + 1
+        -1
+
+    me grant_reply_permit(owner: TaskId, source_port: u64, destination_port: u64) -> bool:
+        """Record one exact reply right after the kernel accepts a request.
+
+        The caller must supply a scheduler-authenticated task and prove that
+        the request was accepted; this ledger does not authenticate either.
+        """
+        if not self.port_is_owned_by(source_port, owner.id):
+            return false
+        if self._find_port_by_id(destination_port) < 0:
+            return false
+        val slot = self._free_reply_permit_slot()
+        if slot < 0:
+            return false
+        self._store_reply_permit(slot, owner.id, source_port, destination_port)
+        true
+
+    fn reply_permit_allows(owner: TaskId, source_port: u64, destination_port: u64) -> bool:
+        if not self.port_is_owned_by(source_port, owner.id):
+            return false
+        if self._find_port_by_id(destination_port) < 0:
+            return false
+        self._reply_permit_slot(owner.id, source_port, destination_port) >= 0
+
+    me consume_reply_permit(owner: TaskId, source_port: u64, destination_port: u64) -> bool:
+        """Consume exactly one live right; a failed lookup leaves all rights."""
+        if not self.port_is_owned_by(source_port, owner.id):
+            return false
+        if self._find_port_by_id(destination_port) < 0:
+            return false
+        val slot = self._reply_permit_slot(owner.id, source_port, destination_port)
+        if slot < 0:
+            return false
+        self.reply_permits[slot] = nil
+        true
+
+    fn next_owned_payload_len(receiver_task: TaskId, port: IpcPort) -> i64:
+        """Preflight a copied receive without consuming or exposing the FIFO head.
+
+        -1 means missing port, -2 wrong receiver, -3 empty queue, and -5
+        invalid queued metadata. A nonnegative result is the payload length.
+        The dispatcher must supply its authenticated current task.
+        """
+        val slot = self._find_port_by_id(port.id)
+        if slot < 0:
+            return -1
+        val state = self.ports[slot]
+        if state == nil:
+            return -1
+        val live = state
+        if live.port.owner != receiver_task.id:
+            return -2
+        live.queue.peek_owned_payload_len()
+
+    fn peek_owned(receiver_task: TaskId, port: IpcPort) -> OwnedIpcReceiveResult:
+        """Copy the next owned record for a checked user copyout before dequeue."""
+        val slot = self._find_port_by_id(port.id)
+        if slot < 0:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.MissingPort)
+        val state = self.ports[slot]
+        if state == nil:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.MissingPort)
+        val live = state
+        if live.port.owner != receiver_task.id:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.Unauthorized)
+        val message = live.queue.peek()
+        if message == nil:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.Empty)
+        val queued = message
+        if queued.delivery_kind == QueuedIpcDeliveryKind.LegacyMetadata:
+            return OwnedIpcReceiveResult(
+                status: OwnedIpcReceiveStatus.MetadataOnly,
+                header: Some(queued.header), payload: [], authenticated_sender: nil
+            )
+        if queued.header.payload_len.to_u64() != queued.payload.len().to_u64():
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.InvalidState)
+        if queued.header.cap_count != 0u32 or queued.header.flags == IPC_FLAG_CAP_TRANSFER:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.InvalidState)
+        OwnedIpcReceiveResult(
+            status: OwnedIpcReceiveStatus.Delivered,
+            header: Some(queued.header), payload: _copy_owned_payload(queued.payload),
+            authenticated_sender: queued.authenticated_sender
+        )
+
     # -- Message Passing -----------------------------------------------------
+
+    me send_owned(
+        sender_task: TaskId,
+        claimed_source_port: u64,
+        header: IpcMessage,
+        payload: [u8]
+    ) -> i64:
+        """Queue a copied message without claiming sender authentication."""
+        self._send_owned(sender_task, claimed_source_port, header, payload, nil)
+
+    me send_owned_from_scheduler(
+        scheduler: Scheduler,
+        claimed_source_port: u64,
+        header: IpcMessage,
+        payload: [u8]
+    ) -> i64:
+        """Queue with the current task identity derived inside the kernel."""
+        val current = scheduler.get_current()
+        self._send_owned(current, claimed_source_port, header, payload, Some(current))
+
+    me _send_owned(
+        sender_task: TaskId,
+        claimed_source_port: u64,
+        header: IpcMessage,
+        payload: [u8],
+        authenticated_sender: TaskId?
+    ) -> i64:
+        """Queue a bounded payload copy after claimed-owner consistency checks.
+
+        Only send_owned_from_scheduler supplies authenticated_sender. Direct
+        manager sends keep it nil even if the caller's TaskId owns the port.
+
+        Returns:
+          0  = success
+          -1 = destination port not found
+          -2 = destination queue full
+          -3 = source port is absent, mismatched, or not claimed-sender-owned
+          -4 = payload exceeds the per-message cap
+          -5 = header payload_len does not match the supplied bytes
+          -6 = destination payload-byte budget exhausted
+          -7 = capability count/transfer is unsupported on this path
+          -8 = reply has no exact one-use permit
+          -9 = reply-permit budget exhausted before request enqueue
+        """
+        if payload.len() > _ipc_max_owned_payload_bytes():
+            return _ipc_owned_payload_too_large()
+        if header.payload_len.to_u64() != payload.len().to_u64():
+            return _ipc_owned_payload_mismatch()
+        if header.cap_count != 0u32 or header.flags == IPC_FLAG_CAP_TRANSFER:
+            return _ipc_owned_capability_unsupported()
+        if claimed_source_port == 0u64 or header.src_port != claimed_source_port:
+            return _ipc_owned_source_owner_mismatch()
+
+        if not self.port_is_owned_by(claimed_source_port, sender_task.id):
+            return _ipc_owned_source_owner_mismatch()
+
+        val destination_slot = self._find_port_by_id(header.dst_port)
+        if destination_slot < 0:
+            return -1
+        val destination_state = self.ports[destination_slot]
+        if destination_state == nil:
+            return -1
+
+        var port_state = destination_state
+        if port_state.queue.is_full():
+            return -2
+        val payload_bytes = payload.len().to_u64()
+        if payload_bytes > MAX_OWNED_QUEUE_BYTES - port_state.queue.owned_payload_bytes:
+            return _ipc_owned_queue_budget_exhausted()
+
+        val is_reply = header.flags == IPC_FLAG_REPLY
+        val is_request = header.flags == IPC_FLAG_ASYNC
+        val reply_slot = if is_reply:
+            self._reply_permit_slot(sender_task.id, claimed_source_port, header.dst_port)
+        else:
+            -1
+        if is_reply and reply_slot < 0:
+            return -8
+        val new_permit_slot = if is_request: self._free_reply_permit_slot() else: -1
+        if is_request and new_permit_slot < 0:
+            return -9
+
+        val owned = QueuedIpcMessage(
+            header: header,
+            payload: _copy_owned_payload(payload),
+            delivery_kind: QueuedIpcDeliveryKind.CopiedPayload,
+            authenticated_sender: authenticated_sender
+        )
+        if not replay_hook_ipc_send(0, header.dst_port as i64, header.payload_len as i64):
+            return _ipc_replay_diverged()
+        if not port_state.queue.push(owned):
+            return _ipc_owned_queue_budget_exhausted()
+        self.ports[destination_slot] = port_state
+        if is_reply:
+            self.reply_permits[reply_slot] = nil
+        if is_request:
+            self._store_reply_permit(
+                new_permit_slot, port_state.port.owner,
+                header.dst_port, claimed_source_port
+            )
+        0
+
+    me recv_owned(receiver_task: TaskId, port: IpcPort) -> OwnedIpcReceiveResult:
+        """Return a typed copied-payload receive outcome.
+
+        A wrong receiver does not consume the FIFO head. Legacy send() entries
+        return MetadataOnly and no payload. Delivered proves queue ownership of
+        the byte copy, not dispatcher authentication of either TaskId.
+        """
+        val slot = self._find_port_by_id(port.id)
+        if slot < 0:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.MissingPort)
+        val state = self.ports[slot]
+        if state == nil:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.MissingPort)
+        var port_state = state
+        if port_state.port.owner != receiver_task.id:
+            return _owned_receive_without_message(OwnedIpcReceiveStatus.Unauthorized)
+
+        val msg = port_state.queue.pop()
+        self.ports[slot] = port_state
+        if msg != nil:
+            val queued = msg
+            if queued.delivery_kind == QueuedIpcDeliveryKind.LegacyMetadata:
+                return OwnedIpcReceiveResult(
+                    status: OwnedIpcReceiveStatus.MetadataOnly,
+                    header: Some(queued.header),
+                    payload: [], authenticated_sender: nil
+                )
+            if queued.header.payload_len.to_u64() != queued.payload.len().to_u64():
+                return _owned_receive_without_message(OwnedIpcReceiveStatus.InvalidState)
+            if queued.header.cap_count != 0u32 or queued.header.flags == IPC_FLAG_CAP_TRANSFER:
+                return _owned_receive_without_message(OwnedIpcReceiveStatus.InvalidState)
+
+            # The receiver TaskId is caller-provided in K1; do not emit it as
+            # authenticated replay provenance.
+            if not replay_hook_ipc_recv(0, port.id as i64, queued.header.payload_len as i64):
+                return _owned_receive_without_message(OwnedIpcReceiveStatus.InvalidState)
+            return OwnedIpcReceiveResult(
+                status: OwnedIpcReceiveStatus.Delivered,
+                header: Some(queued.header),
+                payload: queued.payload,
+                authenticated_sender: queued.authenticated_sender
+            )
+        _owned_receive_without_message(OwnedIpcReceiveStatus.Empty)
 
     me send(msg: IpcMessage) -> i64:
         """Send a message to the destination port.
@@ -182,6 +546,7 @@ impl IpcManager:
           -1 = destination port not found
           -2 = destination queue full
           -3 = capability check failed
+          -10 = kernel replay divergence (fail closed, nothing queued)
         """
         # Find the destination port
         val slot = self._find_port_by_id(msg.dst_port)
@@ -194,24 +559,19 @@ impl IpcManager:
 
         var port_state = ps
 
-        # Enqueue the message
-        val ok = port_state.queue.push(msg)
+        # Legacy metadata-only delivery remains distinct from copied payload.
+        val queued = QueuedIpcMessage(
+            header: msg,
+            payload: [],
+            delivery_kind: QueuedIpcDeliveryKind.LegacyMetadata,
+            authenticated_sender: nil
+        )
+        if not replay_hook_ipc_send(0, msg.dst_port as i64, msg.payload_len as i64):
+            return _ipc_replay_diverged()
+        val ok = port_state.queue.push(queued)
         if not ok:
             self.ports[slot] = port_state
             return -2
-
-        # Wake the first waiting receiver, if any
-        if port_state.waiters.len() > 0:
-            var remaining: [TaskId] = []
-            var first = true
-            for waiter in port_state.waiters:
-                if first:
-                    # This waiter will be unblocked by the caller
-                    # We store the waiter ID for the scheduler to unblock
-                    first = false
-                else:
-                    remaining.push(waiter)
-            port_state.waiters = remaining
 
         self.ports[slot] = port_state
         0
@@ -239,7 +599,10 @@ impl IpcManager:
         self.ports[slot] = port_state
 
         if msg != nil:
-            return msg
+            val queued = msg
+            if not replay_hook_ipc_recv(0, port.id as i64, queued.header.payload_len as i64):
+                return None
+            return queued.header
 
         # Queue empty — non-blocking mode returns nil
         if timeout_ms == 0:
@@ -305,12 +668,28 @@ impl IpcManager:
         self.cap_manager.grant(from, to, cap)
 
     me cap_revoke(cap: CapabilityToken) -> bool:
-        """Revoke a capability token (by generation bump)."""
+        """Revoke a capability token (owner-level, direct)."""
         self.cap_manager.revoke(cap)
+
+    me cap_revoke_transitive(root_token_id: u64) -> i64:
+        """Revoke a token and all delegation descendants (E3 transitive revocation)."""
+        self.cap_manager.revoke_transitive(root_token_id)
 
     me cap_check(task: TaskId, kind: CapabilityKind) -> bool:
         """Check if a task holds a capability of the given kind."""
         self.cap_manager.check(task, kind)
+
+    fn capabilities_for_task(task: TaskId) -> CapabilitySet?:
+        """Return the authoritative task set for launch handoff checks."""
+        self.cap_manager.capabilities_for_task(task)
+
+    me mint_task_capability_set(task: TaskId, kinds: [CapabilityKind]) -> CapabilitySet?:
+        """Mint a pledged, task-owned root set in the authoritative manager."""
+        self.cap_manager.mint_task_capability_set(task, kinds)
+
+    me cap_revoke_all_for_task(task: TaskId):
+        """Rollback all authority for a task during a failed launch."""
+        self.cap_manager.revoke_all_for_task(task)
 
     # -- Cleanup -------------------------------------------------------------
 
@@ -320,12 +699,12 @@ impl IpcManager:
         Called when a task exits. Drains queues, removes port entries.
         """
         var i = 0
-        while i < MAX_PORTS:
+        while i < _ipc_max_ports():
             val ps = self.ports[i]
             if ps != nil:
                 val port_state = ps
                 if port_state.port.owner == task_id.id:
-                    self.ports[i] = nil
+                    self.destroy_port_owned(task_id, port_state.port.id)
             i = i + 1
 
     # -- Internal Helpers ----------------------------------------------------
@@ -333,7 +712,7 @@ impl IpcManager:
     fn _find_empty_port_slot() -> i32:
         """Find the first empty port slot. Returns -1 if full."""
         var i = 0
-        while i < MAX_PORTS:
+        while i < _ipc_max_ports():
             if self.ports[i] == nil:
                 return i
             i = i + 1
@@ -341,8 +720,16 @@ impl IpcManager:
 
     fn _find_port_by_id(port_id: u64) -> i32:
         """Find port slot by port ID. Returns -1 if not found."""
+        val cap = _ipc_max_ports()
+        if port_id > 0u64 and cap > 0:
+            val hint = ((port_id - 1u64) % cap.to_u64()).to_i32()
+            val hint_ps = self.ports[hint]
+            if hint_ps != nil:
+                val port_state = hint_ps
+                if port_state.port.id == port_id:
+                    return hint
         var i = 0
-        while i < MAX_PORTS:
+        while i < cap:
             val ps = self.ports[i]
             if ps != nil:
                 val port_state = ps

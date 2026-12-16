@@ -1,0 +1,689 @@
+#![allow(REQC004)]
+# Scheduler Exec / User-Task Creation helpers.
+#
+# Contains:
+#   - sched_new_with_topology_impl   : Scheduler constructor body
+#   - sched_create_user_task_pid_impl : create user task from UserProcessImage
+#   - sched_create_bootstrap_user_task_pid_impl : slot-0 bootstrap variant
+#   - sched_clone_task_impl          : fork/COW clone
+#   - sched_exec_image_impl          : exec: replace image in-place
+#
+# Scheduler struct is imported from scheduler_types.spl (no circular dep).
+# Split from scheduler.spl to keep the hub under 800 lines.
+
+use os.kernel.types.task_types.{
+    TaskId, TaskState, TaskPriority, TaskContext, BlockReason,
+    UserLoadSegment, UserProcessImage, AddressSpace,
+    SchedulerPolicy, TaskScheduleConfig, TaskIsolationProfile,
+    SchedulerTopology, SchedulerTraceEvent,
+    default_task_schedule, default_task_isolation,
+    user_process_image_entry, user_process_image_stack_top,
+    user_process_image_stack_size, user_process_image_segments,
+    user_process_image_file_bytes, user_process_image_initial_sp,
+    user_process_image_initial_stack_bytes
+}
+use os.kernel.types.vmspace_types.{ProcessVmSpace}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.memory.user_address_space.{create_user_address_space, destroy_user_address_space}
+use os.kernel.memory.vmm_address_space.{stage_user_address_space_scalars, staged_user_address_space_root, staged_user_address_space_id}
+use os.kernel.memory.vmm.{vmm_cow_clone_pages}
+use os.kernel.loader.segment_mapper.{verify_direct_load_entry}
+use os.kernel.loader.process_image.{
+    stage_user_process_image_for_scheduler,
+    staged_process_path, staged_process_entry,
+    staged_process_stack_top, staged_process_stack_size,
+    staged_process_argv, staged_process_envp,
+    staged_process_segments, staged_process_segment_count,
+    staged_process_segment_virt_addr, staged_process_segment_mem_size,
+    staged_process_segment_file_size, staged_process_segment_flags,
+    staged_process_segment_align, staged_process_segment_data,
+    staged_process_file_bytes, staged_process_initial_sp,
+    staged_process_initial_stack_bytes
+}
+use os.kernel.log.klog_api.{log_raw_println}
+
+extern fn serial_println(msg: text)
+use os.kernel.scheduler.scheduler_types.{
+    TaskControlBlock, default_task_security, task_security_fork,
+    MAX_TASKS, PRIORITY_LEVELS, TIME_SLICE_TICKS, SCHED_RT_BASE_PRIORITY_UNSET,
+    sched_exec_arch,
+    ReadyQueue, CpuRunQueue,
+    _address_space_can_map, _scheduler_uses_direct_load_arena, _scheduler_mapped_entry,
+    _map_user_process_image, _initial_user_task_context,
+    Scheduler, SchedulerExecutableAdoptionOwnerStateV1,
+    scheduler_next_task_lifecycle_identity_take_v1
+}
+use os.kernel.scheduler.green_carrier.{green_carrier_execution_state_new, green_carrier_parallelism_new}
+use os.kernel.scheduler.scheduler_task_mgmt.{
+    _find_slot_in, _find_empty_slot_in,
+    sched_release_task_address_space
+}
+
+use os.kernel.scheduler.capability_bridge.{cap_init_task_record}
+use os.kernel.types.arm32_mapping_handle_v1.{
+    scheduler_arm32_mapping_handle_absent_v1,
+    scheduler_arm32_mapping_handle_present_v1
+}
+use os.kernel.types.riscv32_mapping_handle_v1.{
+    scheduler_riscv32_mapping_handle_absent_v1,
+    scheduler_riscv32_mapping_handle_present_v1
+}
+use os.kernel.types.x86_32_mapping_handle_v1.{
+    scheduler_x86_32_mapping_handle_absent_v1,
+    scheduler_x86_32_mapping_handle_present_v1
+}
+use os.kernel.scheduler.server_data_launch_grant_registry.{
+    server_data_launch_grant_revoke_task_lifecycle_v1
+}
+use os.kernel.ipc.capability.{register_task_vmspace}
+
+@cfg(arm64)
+extern fn rt_arm64_record_user_handoff(entry: u64, sp: u64, ttbr0_root: u64)
+
+@cfg(arm64)
+pub fn _record_exec_user_handoff(entry: u64, sp: u64, ttbr0_root: u64):
+    rt_arm64_record_user_handoff(entry, sp, ttbr0_root)
+
+@cfg(arm32)
+pub fn _record_exec_user_handoff(entry: u64, sp: u64, ttbr0_root: u64):
+    val _entry = entry
+    val _sp = sp
+    val _ttbr0_root = ttbr0_root
+
+@cfg(riscv64)
+pub fn _record_exec_user_handoff(entry: u64, sp: u64, ttbr0_root: u64):
+    val _entry = entry
+    val _sp = sp
+    val _ttbr0_root = ttbr0_root
+
+@cfg(riscv32)
+pub fn _record_exec_user_handoff(entry: u64, sp: u64, ttbr0_root: u64):
+    val _entry = entry
+    val _sp = sp
+    val _ttbr0_root = ttbr0_root
+
+@cfg(x86_64)
+pub fn _record_exec_user_handoff(entry: u64, sp: u64, ttbr0_root: u64):
+    val _entry = entry
+    val _sp = sp
+    val _ttbr0_root = ttbr0_root
+
+@cfg(x86)
+pub fn _record_exec_user_handoff(entry: u64, sp: u64, ttbr0_root: u64):
+    val _entry = entry
+    val _sp = sp
+    val _ttbr0_root = ttbr0_root
+
+# ============================================================================
+# Scheduler constructor body
+# ============================================================================
+
+pub fn sched_new_with_topology_impl(detected_topology: SchedulerTopology) -> Scheduler:
+    """Core constructor body for Scheduler.new_with_topology."""
+    var tasks: [TaskControlBlock?] = []
+    var i = 0
+    while i < MAX_TASKS:
+        tasks.push(nil)
+        i = i + 1
+    var queues: [ReadyQueue] = []
+    var p = 0
+    while p < PRIORITY_LEVELS:
+        queues.push(ReadyQueue.new())
+        p = p + 1
+    var cpu_queues: [CpuRunQueue] = []
+    var current_by_cpu: [TaskId] = []
+    var preempt_pending_by_cpu: [TaskId?] = []
+    var rt_runtime_ns_by_cpu: [u64] = []
+    var rt_period_ns_by_cpu: [u64] = []
+    var rt_consumed_ns_by_cpu: [u64] = []
+    var rt_replenish_ns_by_cpu: [u64] = []
+    var rt_throttled_by_cpu: [bool] = []
+    var cpu = 0u32
+    while cpu < detected_topology.cpu_count:
+        cpu_queues.push(CpuRunQueue.new(cpu))
+        current_by_cpu.push(TaskId(id: 0))
+        preempt_pending_by_cpu.push(nil)
+        rt_runtime_ns_by_cpu.push(0)
+        rt_period_ns_by_cpu.push(0)
+        rt_consumed_ns_by_cpu.push(0)
+        rt_replenish_ns_by_cpu.push(0)
+        rt_throttled_by_cpu.push(false)
+        cpu = cpu + 1u32
+    var deadline_remaining_ns_by_slot: [u64] = []
+    var deadline_period_start_ns_by_slot: [u64] = []
+    var deadline_miss_count_by_slot: [u64] = []
+    var deadline_overrun_count_by_slot: [u64] = []
+    var rt_base_priority_by_slot: [i64] = []
+    var slot = 0
+    while slot < MAX_TASKS:
+        deadline_remaining_ns_by_slot.push(0)
+        deadline_period_start_ns_by_slot.push(0)
+        deadline_miss_count_by_slot.push(0)
+        deadline_overrun_count_by_slot.push(0)
+        rt_base_priority_by_slot.push(SCHED_RT_BASE_PRIORITY_UNSET)
+        slot = slot + 1
+    Scheduler(
+        tasks: tasks,
+        current: TaskId(id: 0),
+        current_slot: -1,
+        current_by_cpu: current_by_cpu,
+        preempt_pending_by_cpu: preempt_pending_by_cpu,
+        ready_queues: queues,
+        cpu_runqueues: cpu_queues,
+        topology: detected_topology,
+        rt_runtime_ns_by_cpu: rt_runtime_ns_by_cpu,
+        rt_period_ns_by_cpu: rt_period_ns_by_cpu,
+        rt_consumed_ns_by_cpu: rt_consumed_ns_by_cpu,
+        rt_replenish_ns_by_cpu: rt_replenish_ns_by_cpu,
+        rt_throttled_by_cpu: rt_throttled_by_cpu,
+        deadline_remaining_ns_by_slot: deadline_remaining_ns_by_slot,
+        deadline_period_start_ns_by_slot: deadline_period_start_ns_by_slot,
+        deadline_miss_count_by_slot: deadline_miss_count_by_slot,
+        deadline_overrun_count_by_slot: deadline_overrun_count_by_slot,
+        rt_base_priority_by_slot: rt_base_priority_by_slot,
+        trace_events: [],
+        trace_head: 0,
+        trace_count: 0,
+        tick_count: 0,
+        next_task_id: 1,
+        executable_adoption_state: SchedulerExecutableAdoptionOwnerStateV1.Idle,
+        executable_adoption_pid: 0u64,
+        executable_adoption_token_slot: -1,
+        executable_adoption_token_generation: 0u64,
+        executable_adoption_token_nonce: 0u64,
+        green_execution_state: green_carrier_execution_state_new(detected_topology.cpu_count as i64),
+        green_parallelism_state: green_carrier_parallelism_new(detected_topology.cpu_count as i64)
+    )
+
+# ============================================================================
+# User task creation
+# ============================================================================
+
+pub fn sched_create_user_task_pid_impl(
+    tasks: [TaskControlBlock?],
+    current: TaskId,
+    image: UserProcessImage,
+    priority: TaskPriority,
+    caps: CapabilitySet
+) -> (u64, [TaskControlBlock?], i32):
+    """Create a user task from a UserProcessImage. Returns (pid, updated_tasks, slot) or (0, tasks, -1)."""
+    log_raw_println("[scheduler] create_user_task: image access begin")
+    val entry = user_process_image_entry(image)
+    val stack_top = user_process_image_stack_top(image)
+    val stack_size = user_process_image_stack_size(image)
+    val user_sp = user_process_image_initial_sp(image) & 0xFFFFFFFFFFFFFFF0
+    val initial_stack_bytes = user_process_image_initial_stack_bytes(image)
+    val segments = user_process_image_segments(image)
+    val file_bytes = user_process_image_file_bytes(image)
+    if stack_top == 0 or stack_size == 0 or user_sp == 0:
+        return (0, tasks, -1)
+    if (initial_stack_bytes.len() as u64) > stack_size:
+        return (0, tasks, -1)
+    var slot = _find_empty_slot_in(tasks)
+    if slot < 0:
+        if current.id == 0:
+            slot = 0
+        else:
+            return (0, tasks, -1)
+    val user_as: AddressSpace = create_user_address_space()
+    val map_result = if _address_space_can_map(user_as):
+        _map_user_process_image(user_as, segments, file_bytes, stack_top, stack_size, initial_stack_bytes)
+    else:
+        0
+    if map_result < 0:
+        destroy_user_address_space(user_as)
+        return (0, tasks, -1)
+    val mapped_entry = if _scheduler_uses_direct_load_arena():
+        _scheduler_mapped_entry(user_as, file_bytes, entry)
+    else:
+        entry
+    if mapped_entry != entry:
+        if not verify_direct_load_entry(user_as, file_bytes, entry):
+            destroy_user_address_space(user_as)
+            return (0, tasks, -1)
+    # Mapping and entry validation do not consume a task identity on refusal.
+    val maybe_identity = scheduler_next_task_lifecycle_identity_take_v1()
+    if maybe_identity == nil:
+        destroy_user_address_space(user_as)
+        return (0, tasks, -1)
+    val identity = maybe_identity.unwrap()
+    val user_ctx = _initial_user_task_context(mapped_entry, user_sp)
+    val user_next_id = identity.task_id
+    val id = TaskId(id: user_next_id)
+    val tcb = TaskControlBlock(
+        id: id, lifecycle_generation: identity.lifecycle_generation, name: "user-{id.id}",
+        state: TaskState.Ready, priority: priority, is_user: true,
+        entry_point: mapped_entry, context: user_ctx, user_context: Some(user_ctx),
+        address_space: user_as.phys_root, kernel_stack: 0, user_stack: stack_top,
+        capabilities: caps, parent: Some(current),
+        security: default_task_security(id),
+        schedule: default_task_schedule(priority),
+        isolation: default_task_isolation(user_as.id),
+        assigned_cpu: 0u32, exit_code: 0, ticks_remaining: TIME_SLICE_TICKS,
+        arm32_mapping_handle: scheduler_arm32_mapping_handle_absent_v1(),
+        riscv32_mapping_handle: scheduler_riscv32_mapping_handle_absent_v1(),
+        x86_32_mapping_handle: scheduler_x86_32_mapping_handle_absent_v1(),
+        exec_generation: 1u64,
+        x86_root_generation: 0u64
+    )
+    var new_tasks = tasks
+    new_tasks[slot] = tcb
+    register_task_vmspace(user_next_id.to_u32(), ProcessVmSpace(pml4: user_as.phys_root, id: user_as.id, vma_count: 0, areas: []))
+    cap_init_task_record(id, true)
+    (user_next_id, new_tasks, slot)
+
+pub fn sched_create_user_task_from_bytes_pid_impl(
+    tasks: [TaskControlBlock?],
+    current: TaskId,
+    path: text,
+    bytes: [u8],
+    arch: Architecture,
+    priority: TaskPriority,
+    caps: CapabilitySet
+) -> (u64, [TaskControlBlock?], i32):
+    """Stage loader fields and reconstruct the aggregate inside the scheduler."""
+    serial_println("[scheduler-exec] user-stage call")
+    val staged = stage_user_process_image_for_scheduler(path, bytes, arch, [], [])
+    serial_println("[scheduler-exec] user-stage returned status={staged}")
+    if staged <= 0:
+        return (0, tasks, -1)
+    var local_segments: [UserLoadSegment] = []
+    var segment_idx = 0
+    val staged_count = staged_process_segment_count()
+    serial_println("[scheduler-exec] segment-rebuild begin count={staged_count}")
+    while segment_idx < staged_count:
+        local_segments.push(UserLoadSegment(
+            virt_addr: staged_process_segment_virt_addr(segment_idx),
+            # The staged segment API (staged_process_segment_*) does not
+            # surface file offsets; the rebuild path is metadata-only.
+            file_offset: 0u64,
+            mem_size: staged_process_segment_mem_size(segment_idx),
+            file_size: staged_process_segment_file_size(segment_idx),
+            flags: staged_process_segment_flags(segment_idx),
+            align: staged_process_segment_align(segment_idx),
+            data: staged_process_segment_data(segment_idx)
+        ))
+        segment_idx = segment_idx + 1
+    serial_println("[scheduler-exec] segment-rebuild complete count={local_segments.len()}")
+    val entry = staged_process_entry()
+    val stack_top = staged_process_stack_top()
+    val stack_size = staged_process_stack_size()
+    val user_sp = staged_process_initial_sp() & 0xFFFFFFFFFFFFFFF0
+    val initial_stack_bytes = staged_process_initial_stack_bytes()
+    val file_bytes = staged_process_file_bytes()
+    serial_println("[scheduler-exec] staged-fields complete entry={entry} sp={user_sp}")
+    if stack_top == 0 or stack_size == 0 or user_sp == 0:
+        return (0, tasks, -1)
+    if (initial_stack_bytes.len() as u64) > stack_size:
+        return (0, tasks, -1)
+    var slot = _find_empty_slot_in(tasks)
+    if slot < 0:
+        if current.id == 0:
+            slot = 0
+        else:
+            return (0, tasks, -1)
+    serial_println("[scheduler-exec] address-space create begin slot={slot}")
+    if stage_user_address_space_scalars() <= 0:
+        return (0, tasks, -1)
+    val user_as = AddressSpace(phys_root: staged_user_address_space_root(), id: staged_user_address_space_id())
+    serial_println("[scheduler-exec] address-space create complete root={user_as.phys_root}")
+    val map_result = if _address_space_can_map(user_as):
+        _map_user_process_image(user_as, local_segments, file_bytes, stack_top, stack_size, initial_stack_bytes)
+    else:
+        0
+    serial_println("[scheduler-exec] image-map complete result={map_result}")
+    if map_result < 0:
+        destroy_user_address_space(user_as)
+        return (0, tasks, -1)
+    val mapped_entry = if _scheduler_uses_direct_load_arena():
+        _scheduler_mapped_entry(user_as, file_bytes, entry)
+    else:
+        entry
+    if mapped_entry != entry:
+        if not verify_direct_load_entry(user_as, file_bytes, entry):
+            destroy_user_address_space(user_as)
+            return (0, tasks, -1)
+    val user_ctx = _initial_user_task_context(mapped_entry, user_sp)
+    val maybe_identity = scheduler_next_task_lifecycle_identity_take_v1()
+    if maybe_identity == nil:
+        destroy_user_address_space(user_as)
+        return (0u64, tasks, -1)
+    val identity = maybe_identity.unwrap()
+    val user_next_id = identity.task_id
+    val id = TaskId(id: user_next_id)
+    val tcb = TaskControlBlock(
+        id: id, lifecycle_generation: identity.lifecycle_generation, name: "user-{id.id}",
+        state: TaskState.Ready, priority: priority, is_user: true,
+        entry_point: mapped_entry, context: user_ctx, user_context: Some(user_ctx),
+        address_space: user_as.phys_root, kernel_stack: 0, user_stack: stack_top,
+        capabilities: caps, parent: Some(current),
+        schedule: default_task_schedule(priority),
+        isolation: default_task_isolation(user_as.id),
+        assigned_cpu: 0u32, exit_code: 0, ticks_remaining: TIME_SLICE_TICKS,
+        arm32_mapping_handle: scheduler_arm32_mapping_handle_absent_v1(),
+        riscv32_mapping_handle: scheduler_riscv32_mapping_handle_absent_v1(),
+        x86_32_mapping_handle: scheduler_x86_32_mapping_handle_absent_v1(),
+        exec_generation: 1u64,
+        x86_root_generation: 0u64,
+        security: default_task_security(id)
+    )
+    var new_tasks = tasks
+    new_tasks[slot] = tcb
+    cap_init_task_record(id, true)
+    serial_println("[scheduler-exec] task-install complete pid={user_next_id} slot={slot}")
+    (user_next_id, new_tasks, slot)
+
+pub fn sched_create_bootstrap_user_task_pid_impl(
+    tasks: [TaskControlBlock?],
+    image: UserProcessImage,
+    priority: TaskPriority,
+    caps: CapabilitySet
+) -> (u64, [TaskControlBlock?]):
+    """Bootstrap variant: always uses slot 0. Returns (pid, updated_tasks) or (0, tasks)."""
+    if tasks[0] != nil:
+        return (0, tasks)
+    val entry = user_process_image_entry(image)
+    val stack_top = user_process_image_stack_top(image)
+    val stack_size = user_process_image_stack_size(image)
+    val user_sp = user_process_image_initial_sp(image) & 0xFFFFFFFFFFFFFFF0
+    val initial_stack_bytes = user_process_image_initial_stack_bytes(image)
+    val segments = user_process_image_segments(image)
+    val file_bytes = user_process_image_file_bytes(image)
+    if stack_top == 0 or stack_size == 0 or user_sp == 0:
+        return (0, tasks)
+    if (initial_stack_bytes.len() as u64) > stack_size:
+        return (0, tasks)
+    val user_as: AddressSpace = create_user_address_space()
+    val map_result = if _address_space_can_map(user_as):
+        _map_user_process_image(user_as, segments, file_bytes, stack_top, stack_size, initial_stack_bytes)
+    else:
+        0
+    if map_result < 0:
+        destroy_user_address_space(user_as)
+        return (0, tasks)
+    val mapped_entry = _scheduler_mapped_entry(user_as, file_bytes, entry)
+    if mapped_entry != entry:
+        if not verify_direct_load_entry(user_as, file_bytes, entry):
+            destroy_user_address_space(user_as)
+            return (0, tasks)
+    val maybe_identity = scheduler_next_task_lifecycle_identity_take_v1()
+    if maybe_identity == nil:
+        destroy_user_address_space(user_as)
+        return (0, tasks)
+    val identity = maybe_identity.unwrap()
+    val user_ctx = _initial_user_task_context(mapped_entry, user_sp)
+    val maybe_identity = scheduler_next_task_lifecycle_identity_take_v1()
+    if maybe_identity == nil:
+        destroy_user_address_space(user_as)
+        return (0u64, tasks)
+    val identity = maybe_identity.unwrap()
+    val user_next_id = identity.task_id
+    val id = TaskId(id: user_next_id)
+    val tcb = TaskControlBlock(
+        id: id, lifecycle_generation: identity.lifecycle_generation, name: "bootstrap-user",
+        state: TaskState.Ready, priority: priority, is_user: true,
+        entry_point: mapped_entry, context: user_ctx, user_context: Some(user_ctx),
+        address_space: user_as.phys_root, kernel_stack: 0, user_stack: stack_top,
+        capabilities: caps, parent: nil,
+        security: default_task_security(id),
+        schedule: default_task_schedule(priority),
+        isolation: default_task_isolation(user_as.id),
+        assigned_cpu: 0u32, exit_code: 0, ticks_remaining: TIME_SLICE_TICKS,
+        arm32_mapping_handle: scheduler_arm32_mapping_handle_absent_v1(),
+        riscv32_mapping_handle: scheduler_riscv32_mapping_handle_absent_v1(),
+        x86_32_mapping_handle: scheduler_x86_32_mapping_handle_absent_v1(),
+        exec_generation: 1u64,
+        x86_root_generation: 0u64
+    )
+    var new_tasks = tasks
+    new_tasks[0] = tcb
+    register_task_vmspace(user_next_id.to_u32(), ProcessVmSpace(pml4: user_as.phys_root, id: user_as.id, vma_count: 0, areas: []))
+    _record_exec_user_handoff(mapped_entry, user_sp, user_as.phys_root)
+    cap_init_task_record(id, true)
+    (user_next_id, new_tasks)
+
+@allow(primitive_api) # adopts mapped ring-3 user AS/context into TCB table for FS-exec handoff; returns (pid, updated_tasks, slot)
+pub fn sched_adopt_mapped_user_task_and_run_impl(
+    tasks: [TaskControlBlock?],
+    current: TaskId,
+    name: text,
+    entry: u64,
+    user_stack_top: u64,
+    space: AddressSpace,
+    user_ctx: TaskContext,
+    caps: CapabilitySet
+) -> (u64, [TaskControlBlock?], i32):
+    """Adopt an already-mapped user address space and context into the scheduler."""
+    var tasks_nil = false
+    unsafe:
+        tasks_nil = (tasks == nil)
+    if space.phys_root == 0 or tasks_nil or tasks.len() < MAX_TASKS:
+        return (0u64, tasks, -1)
+    val slot = _find_empty_slot_in(tasks)
+    if slot < 0:
+        return (0u64, tasks, -1)
+    val maybe_identity = scheduler_next_task_lifecycle_identity_take_v1()
+    if maybe_identity.is_none():
+        return (0u64, tasks, -1)
+    val identity = maybe_identity.unwrap()
+    val pid = identity.task_id
+    val id = TaskId(id: pid)
+    val parent_ref: TaskId? = if current.id != 0: Some(current) else: None
+    val tcb = TaskControlBlock(
+        id: id, lifecycle_generation: identity.lifecycle_generation, name: name,
+        state: TaskState.Running, priority: TaskPriority.Normal, is_user: true,
+        entry_point: entry, context: user_ctx, user_context: Some(user_ctx),
+        address_space: space.phys_root, kernel_stack: 0, user_stack: user_stack_top,
+        capabilities: caps, parent: parent_ref,
+        security: default_task_security(id),
+        schedule: default_task_schedule(TaskPriority.Normal),
+        isolation: default_task_isolation(space.id),
+        assigned_cpu: 0u32, exit_code: 0, ticks_remaining: TIME_SLICE_TICKS,
+        arm32_mapping_handle: scheduler_arm32_mapping_handle_absent_v1(),
+        riscv32_mapping_handle: scheduler_riscv32_mapping_handle_absent_v1(),
+        x86_32_mapping_handle: scheduler_x86_32_mapping_handle_absent_v1(),
+        exec_generation: 1u64,
+        x86_root_generation: 0u64
+    )
+    var new_tasks = tasks
+    new_tasks[slot] = tcb
+    register_task_vmspace(
+        pid.to_u32(),
+        ProcessVmSpace(pml4: space.phys_root, id: space.id, vma_count: 0, areas: []))
+    cap_init_task_record(id, true)
+    (pid, new_tasks, slot)
+
+pub fn sched_prepare_reap_adopted_user_task_v1(
+    tasks: [TaskControlBlock?],
+    id: TaskId
+) -> [TaskControlBlock?]:
+    """Detach caller-owned user address_space before reaping an adopted ring-3 TCB."""
+    val slot = _find_slot_in(tasks, id)
+    if slot < 0:
+        return tasks
+    val tcb = tasks[slot]
+    if tcb.is_none():
+        return tasks
+    var task = tcb.unwrap()
+    task.address_space = 0u64
+    var iso = task.isolation
+    iso.address_space_id = 0u64
+    task.isolation = iso
+    var new_tasks = tasks
+    new_tasks[slot] = task
+    register_task_vmspace(
+        id.id.to_u32(),
+        ProcessVmSpace(pml4: 0u64, id: 0u64, vma_count: 0, areas: []))
+    new_tasks
+
+pub fn sched_reap_adopted_task_slot_v1(
+    tasks: [TaskControlBlock?],
+    id: TaskId
+) -> [TaskControlBlock?]:
+    """Fallback slot reclamation when an adopted synchronous task's parent cannot collect it."""
+    val slot = _find_slot_in(tasks, id)
+    if slot < 0:
+        return tasks
+    var new_tasks = tasks
+    unsafe:
+        new_tasks[slot] = nil
+    new_tasks
+
+# ============================================================================
+# Clone task (fork)
+# ============================================================================
+
+pub fn sched_clone_task_impl(
+    tasks: [TaskControlBlock?],
+    parent_id: TaskId
+) -> (TaskId, [TaskControlBlock?], i32):
+    """Fork a task via COW clone. Returns (child_id, updated_tasks, child_slot) or (TaskId(id:0), tasks, -1)."""
+    val parent_slot = _find_slot_in(tasks, parent_id)
+    if parent_slot < 0:
+        return (TaskId(id: 0), tasks, -1)
+    val parent_tcb = tasks[parent_slot]
+    if parent_tcb == nil:
+        return (TaskId(id: 0), tasks, -1)
+    val parent = parent_tcb
+    val child_slot = _find_empty_slot_in(tasks)
+    if child_slot < 0:
+        return (TaskId(id: 0), tasks, -1)
+    # COW has no owned rollback for its shared parent tables. Reserve identity
+    # before invoking it so allocator refusal cannot strand a mutated clone.
+    # A later COW failure burns this pair; issued identities are never reused.
+    val maybe_identity = scheduler_next_task_lifecycle_identity_take_v1()
+    if maybe_identity == nil:
+        return (TaskId(id: 0u64), tasks, -1)
+    val identity = maybe_identity.unwrap()
+    val child_id = TaskId(id: identity.task_id)
+    val child_as = if parent.address_space == 0 or parent.address_space == 1:
+        parent.address_space
+    else:
+        vmm_cow_clone_pages(parent.address_space)
+    val child_as_id = if parent.address_space == 0 or parent.address_space == 1:
+        parent.isolation.address_space_id
+    else:
+        child_as
+    var child_ctx = parent.context
+    child_ctx.rax = 0
+    var child_user_ctx = parent.user_context
+    if child_user_ctx != nil:
+        var user_ctx = child_user_ctx.unwrap()
+        user_ctx.rax = 0
+        child_user_ctx = Some(user_ctx)
+    val child = TaskControlBlock(
+        id: child_id, lifecycle_generation: identity.lifecycle_generation, name: "{parent.name}:fork",
+        state: TaskState.Ready, priority: parent.priority, is_user: parent.is_user,
+        entry_point: parent.entry_point, context: child_ctx, user_context: child_user_ctx,
+        address_space: child_as, kernel_stack: parent.kernel_stack, user_stack: parent.user_stack,
+        capabilities: parent.capabilities, parent: Some(parent_id),
+        security: task_security_fork(parent.security, child_id),
+        schedule: parent.schedule, isolation: default_task_isolation(child_as_id),
+        assigned_cpu: parent.assigned_cpu, exit_code: 0, ticks_remaining: TIME_SLICE_TICKS,
+        # Fork cannot alias either architecture owner's destruction authority.
+        # A future 32-bit fork transaction must attach a distinct mapping.
+        arm32_mapping_handle: scheduler_arm32_mapping_handle_absent_v1(),
+        riscv32_mapping_handle: scheduler_riscv32_mapping_handle_absent_v1(),
+        x86_32_mapping_handle: scheduler_x86_32_mapping_handle_absent_v1(),
+        exec_generation: 1u64,
+        x86_root_generation: 0u64
+    )
+    var new_tasks = tasks
+    new_tasks[child_slot] = child
+    register_task_vmspace(child_id.id.to_u32(), ProcessVmSpace(pml4: child_as, id: child_as_id, vma_count: 0, areas: []))
+    cap_init_task_record(child_id, true)
+    (child_id, new_tasks, child_slot)
+
+# ============================================================================
+# Exec image (replace image in-place)
+# ============================================================================
+
+pub fn sched_exec_image_impl(
+    tasks: [TaskControlBlock?],
+    task_id: TaskId,
+    image: UserProcessImage
+) -> (i32, [TaskControlBlock?]):
+    """Replace a task's image in-place. Returns (error_code, updated_tasks)."""
+    val slot = _find_slot_in(tasks, task_id)
+    if slot < 0:
+        return (-10, tasks)
+    val old_tcb = tasks[slot]
+    if old_tcb == nil:
+        return (-10, tasks)
+    val old_task = old_tcb
+    val is_zombie = match old_task.state:
+        case TaskState.Zombie: true
+        case TaskState.PreparingExit: true
+        case _: false
+    if is_zombie:
+        return (-22, tasks)
+    if old_task.exec_generation == 0u64 or
+        old_task.exec_generation == 0xFFFFFFFFFFFFFFFFu64 or
+        old_task.isolation.capability_generation == 0u64 or
+        old_task.isolation.capability_generation == 0xFFFFFFFFFFFFFFFFu64:
+        return (-75, tasks)
+    # Replacing an owned ARM32 image requires a two-mapping commit.  Reject
+    # before grant, vmspace, or address-space side effects until that owner
+    # transaction exists.
+    if scheduler_arm32_mapping_handle_present_v1(old_task.arm32_mapping_handle):
+        return (-16, tasks)
+    # The RV32 mapper and registry must replace their pinned image atomically;
+    # the legacy exec path has no such transaction and therefore fails closed.
+    if scheduler_riscv32_mapping_handle_present_v1(old_task.riscv32_mapping_handle):
+        return (-16, tasks)
+    # The authenticated x86-32 mapper must atomically replace its retained
+    # root lease. The legacy exec path cannot consume that owner transaction.
+    if scheduler_x86_32_mapping_handle_present_v1(old_task.x86_32_mapping_handle):
+        return (-16, tasks)
+    val entry = user_process_image_entry(image)
+    val stack_top = user_process_image_stack_top(image)
+    val stack_size = user_process_image_stack_size(image)
+    val user_sp = user_process_image_initial_sp(image) & 0xFFFFFFFFFFFFFFF0
+    val initial_stack_bytes = user_process_image_initial_stack_bytes(image)
+    val segments = user_process_image_segments(image)
+    val file_bytes = user_process_image_file_bytes(image)
+    if stack_top == 0 or stack_size == 0 or user_sp == 0:
+        return (-22, tasks)
+    if (initial_stack_bytes.len() as u64) > stack_size:
+        return (-22, tasks)
+    val new_as: AddressSpace = create_user_address_space()
+    val map_result = if _address_space_can_map(new_as):
+        _map_user_process_image(new_as, segments, file_bytes, stack_top, stack_size, initial_stack_bytes)
+    else:
+        0
+    if map_result < 0:
+        destroy_user_address_space(new_as)
+        return (map_result, tasks)
+    val mapped_entry = _scheduler_mapped_entry(new_as, file_bytes, entry)
+    if mapped_entry != entry:
+        if not verify_direct_load_entry(new_as, file_bytes, entry):
+            destroy_user_address_space(new_as)
+            return (-12, tasks)
+    val user_ctx = _initial_user_task_context(mapped_entry, user_sp)
+    if not server_data_launch_grant_revoke_task_lifecycle_v1(
+        old_task.id.id, old_task.lifecycle_generation):
+        destroy_user_address_space(new_as)
+        return (-5, tasks)
+    sched_release_task_address_space(old_task)
+    var new_isolation = old_task.isolation
+    new_isolation.address_space_id = new_as.id
+    new_isolation.capability_generation = new_isolation.capability_generation + 1
+    var task = old_task
+    # Exec replaces the image, not the task lifetime. Keep the scheduler-owned
+    # identity stable while image-scoped grants and address-space state rotate.
+    task.is_user = true
+    task.entry_point = mapped_entry
+    task.context = user_ctx
+    task.user_context = Some(user_ctx)
+    task.address_space = new_as.phys_root
+    task.user_stack = stack_top
+    task.isolation = new_isolation
+    task.exit_code = 0
+    task.ticks_remaining = TIME_SLICE_TICKS
+    task.exec_generation = task.exec_generation + 1u64
+    var new_tasks = tasks
+    new_tasks[slot] = task
+    register_task_vmspace(task.id.id.to_u32(), ProcessVmSpace(pml4: new_as.phys_root, id: new_as.id, vma_count: 0, areas: []))
+    _record_exec_user_handoff(mapped_entry, user_sp, new_as.phys_root)
+    (0, new_tasks)

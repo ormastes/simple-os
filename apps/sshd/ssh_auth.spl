@@ -1,0 +1,617 @@
+#![allow(unnamed_duplicate_typed_args)]
+# SSH Authentication — RFC 4252
+#
+# Supports password and public key authentication.
+# Uses plaintext password comparison (SHA-256 may FAULT on baremetal).
+#
+# Authentication flow:
+#   1. Client sends SSH_MSG_SERVICE_REQUEST for "ssh-userauth"
+#   2. Server responds with SSH_MSG_SERVICE_ACCEPT
+#   3. Client sends SSH_MSG_USERAUTH_REQUEST with method
+#   4. Server responds SUCCESS or FAILURE
+
+use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_text, ssh_put_string, ssh_put_bool, ssh_put_byte, ssh_get_u32, ssh_get_string, ssh_get_text, ssh_ascii_text_to_bytes, SshTextResult, SshStringResult}
+use os.crypto.ed25519.{ed25519_verify}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+val SSH_MSG_USERAUTH_REQUEST: u8 = 50
+val SSH_MSG_USERAUTH_FAILURE: u8 = 51
+val SSH_MSG_USERAUTH_SUCCESS: u8 = 52
+val SSH_MSG_USERAUTH_BANNER: u8 = 53
+val SSH_MSG_USERAUTH_PK_OK: u8 = 60
+val SSH_MSG_USERAUTH_INFO_REQUEST: u8 = 60
+val SSH_MSG_USERAUTH_INFO_RESPONSE: u8 = 61
+
+# Maximum authentication attempts before disconnect
+val MAX_AUTH_ATTEMPTS: u32 = 6
+val MAX_AUTH_EMPTY_POLLS: u32 = 200
+val MAX_USERS: u32 = 64
+val MAX_AUTHORIZED_KEYS_PER_USER: i64 = 128
+val MAX_AUTH_REQUEST_BYTES: i64 = 32768
+
+# ============================================================================
+# Types
+# ============================================================================
+
+struct SshAuthRequest:
+    """Parsed authentication request."""
+    username: text
+    service: text       # "ssh-connection"
+    method: text        # "password", "publickey", or "none"
+    password: text      # For password auth (empty otherwise)
+    key_algo: text      # For publickey auth
+    key_blob: [u8]      # For publickey auth
+    has_signature: bool  # For publickey: true means verify, false means probe
+    signature: [u8]     # For publickey: client's signature over session data
+
+struct SshPasswordVerifier:
+    """Versioned verifier record; plaintext passwords are never retained."""
+    version: text
+    salt: [u8]
+    derived_key: [u8]
+    iterations: i64
+
+struct SshPublicKeyAuthCheck:
+    valid: bool
+    probe_accepted: bool
+    algorithm: text
+    key_blob: [u8]
+
+class SshAuthAttemptBudgetV1:
+    """Connection-owned, allocation-free pre-authentication work budget.
+
+    Every peer packet that reaches the userauth request branch is charged
+    before field decoding, user lookup, key parsing, or signature work.  The
+    owner deliberately does not retain usernames or method names: RFC 4252
+    permits clients to switch either between attempts, and every switch still
+    consumes the same finite budget.
+
+    Empty receive polls are a separate bounded idle state.  Success clears the
+    counters and terminally seals the owner so no later request can reuse it.
+    """
+    attempts_used: u32
+    empty_polls: u32
+    terminal: bool
+    authenticated: bool
+
+impl SshAuthAttemptBudgetV1:
+    static fn create() -> SshAuthAttemptBudgetV1:
+        SshAuthAttemptBudgetV1(
+            attempts_used: 0u32,
+            empty_polls: 0u32,
+            terminal: false,
+            authenticated: false
+        )
+
+    pub fn request_capacity_remaining() -> bool:
+        not self.terminal and self.attempts_used < MAX_AUTH_ATTEMPTS
+
+    pub me charge_request() -> bool:
+        """Reserve one request's work before any variable-cost processing."""
+        if not self.request_capacity_remaining():
+            self.terminal = true
+            return false
+        self.attempts_used = self.attempts_used + 1u32
+        if self.attempts_used >= MAX_AUTH_ATTEMPTS:
+            # The reserved final request may finish in its caller, but no
+            # subsequent request can enter parsing or cryptographic work.
+            self.terminal = true
+        true
+
+    pub me note_empty_poll() -> bool:
+        """Charge an idle receive poll and seal the owner at its exact cap."""
+        if self.terminal or self.empty_polls >= MAX_AUTH_EMPTY_POLLS:
+            self.terminal = true
+            return false
+        self.empty_polls = self.empty_polls + 1u32
+        true
+
+    pub me note_payload():
+        if not self.terminal:
+            self.empty_polls = 0u32
+
+    pub me mark_success():
+        self.attempts_used = 0u32
+        self.empty_polls = 0u32
+        self.authenticated = true
+        self.terminal = true
+
+struct SshUser:
+    """A user entry in the authentication database."""
+    username: text
+    password: text          # Plaintext password (SHA-256 FAULTs on baremetal)
+    authorized_keys: [[u8]] # List of public key blobs
+
+class SshUserDb:
+    """Simple user database for SSH authentication."""
+    users: [SshUser]
+
+impl SshUserDb:
+
+    static fn new() -> SshUserDb:
+        """Create an empty user database."""
+        SshUserDb(users: [])
+
+    me add_user(username: text, password_val: text):
+        """Add a user with a password (plaintext storage for baremetal)."""
+        self.users.push(SshUser(
+            username: username,
+            password: password_val,
+            authorized_keys: []
+        ))
+
+    me add_user_identity(username: text):
+        """Add a key-only identity (no password); attach keys with add_user_key.
+        An empty stored password never authenticates (see authenticate_password)."""
+        self.add_user(username, "")
+
+    me add_user_key(username: text, key_blob: [u8]):
+        """Add an authorized public key for an existing user."""
+        var i: u64 = 0
+        while i < self.users.len():
+            if self.users[i].username == username:
+                self.users[i].authorized_keys.push(key_blob)
+                return
+            i = i + 1
+
+    fn find_user(username: text) -> SshUser?:
+        """Look up a user by name. Returns nil if not found."""
+        var i: u64 = 0
+        while i < self.users.len():
+            if self.users[i].username == username:
+                return self.users[i]
+            i = i + 1
+        nil
+
+    fn authenticate_password(username: text, password_val: text) -> bool:
+        """Check password against stored plaintext.
+        Password compare is constant-time (_blobs_equal) to avoid a timing
+        side-channel on the secret; username compare stays plain (not secret).
+        Both password byte buffers are volatile-wiped after the compare."""
+        var i: u64 = 0
+        while i < self.users.len():
+            val user = self.users[i]
+            if user.username == username:
+                if user.password == "":
+                    return false
+                var stored_bytes: [u8] = ssh_ascii_text_to_bytes(user.password)
+                var given_bytes: [u8] = ssh_ascii_text_to_bytes(password_val)
+                if ssh_password_bytes_match_and_wipe(stored_bytes, given_bytes):
+                    return true
+            i = i + 1
+        false
+
+    fn authenticate_key(username: text, key_blob: [u8]) -> bool:
+        """Check if a public key is authorized for this user.
+
+        Returns true if the key_blob matches one of the user's authorized keys.
+        NOTE: Uses var locals to work around baremetal Cranelift codegen bug.
+        """
+        var user = self.find_user(username)
+        if user == nil:
+            return false
+
+        var ki: u64 = 0
+        while ki < user.authorized_keys.len():
+            var stored = user.authorized_keys[ki]
+            if _blobs_equal(stored, key_blob):
+                return true
+            ki = ki + 1
+
+        false
+
+    fn has_authorized_key() -> bool:
+        """True when at least one user has at least one authorized public key.
+
+        SshdCredentialProvider.is_valid uses this to refuse startup with an
+        identity database no client key could ever authenticate against.
+        """
+        var i: u64 = 0
+        while i < self.users.len():
+            if self.users[i].authorized_keys.len() > 0:
+                return true
+            i = i + 1
+        false
+
+fn sshd_create_default_users() -> SshUserDb:
+    """Create default user database for SSH daemon.
+
+    Standalone function to avoid method resolution ambiguity
+    between SshDaemon.add_user and SshUserDb.add_user in Cranelift codegen.
+    """
+    var db = SshUserDb.new()
+    db.add_user("root", "simpleos")
+    db.add_user("user", "password")
+    db
+
+# ============================================================================
+# Message Parsing
+# ============================================================================
+
+fn ssh_parse_auth_request(data: [u8]) -> Result<SshAuthRequest, text>:
+    """Parse SSH_MSG_USERAUTH_REQUEST.
+
+    Format:
+      byte      SSH_MSG_USERAUTH_REQUEST (50)
+      string    user name
+      string    service name ("ssh-connection")
+      string    method name ("password", "publickey", "none")
+      ... method-specific fields ...
+    """
+    if data.len() < 2:
+        return Err("USERAUTH_REQUEST too short")
+    if data[0] != SSH_MSG_USERAUTH_REQUEST:
+        return Err("not a USERAUTH_REQUEST")
+
+    var off: u64 = 1
+
+    # Username
+    var username: text = ""
+    match ssh_get_text(data, off):
+        Ok(user_pair):
+            username = user_pair.value
+            off = user_pair.next_offset
+        Err(_):
+            return Err("USERAUTH: bad username")
+
+    # Service name
+    var service: text = ""
+    match ssh_get_text(data, off):
+        Ok(svc_pair):
+            service = svc_pair.value
+            off = svc_pair.next_offset
+        Err(_):
+            return Err("USERAUTH: bad service")
+
+    # Method name
+    var method: text = ""
+    match ssh_get_text(data, off):
+        Ok(meth_pair):
+            method = meth_pair.value
+            off = meth_pair.next_offset
+        Err(_):
+            return Err("USERAUTH: bad method")
+
+    var password_val: text = ""
+    var key_algo: text = ""
+    var key_blob: [u8] = []
+    var has_signature: bool = false
+    var signature: [u8] = []
+
+    if method == "password":
+        # bool    FALSE (no password change)
+        # string  plaintext password
+        if off < data.len():
+            off = off + 1   # skip bool byte
+        match ssh_get_text(data, off):
+            Ok(pw_pair):
+                password_val = pw_pair.value
+                off = pw_pair.next_offset
+            Err(_):
+                pass_do_nothing("password auth request has no password field")
+
+    elif method == "publickey":
+        # bool    has_signature
+        # string  public key algorithm name
+        # string  public key blob
+        # [string signature]  — only present when has_signature is true
+        if off < data.len():
+            has_signature = data[off] != 0
+            off = off + 1
+        match ssh_get_text(data, off):
+            Ok(algo_pair):
+                key_algo = algo_pair.value
+                off = algo_pair.next_offset
+            Err(_):
+                pass_do_nothing("publickey auth request has no algorithm field")
+        match ssh_get_string(data, off):
+            Ok(blob_pair):
+                key_blob = blob_pair.data
+                off = blob_pair.next_offset
+            Err(_):
+                pass_do_nothing("publickey auth request has no key blob")
+        # Read signature if has_signature is true
+        if has_signature:
+            if off >= data.len():
+                return Err("USERAUTH: missing publickey signature")
+            match ssh_get_string(data, off):
+                Ok(sig_pair):
+                    signature = sig_pair.data
+                    off = sig_pair.next_offset
+                Err(_):
+                    return Err("USERAUTH: bad publickey signature")
+            # RFC 4252 wraps the signature as string algorithm + string
+            # signature. A well-formed envelope with an empty inner signature
+            # can never verify, so reject it at parse time; opaque legacy
+            # blobs stay parseable and are rejected by ssh_check_public_key_auth.
+            match ssh_get_text(signature, 0):
+                Ok(envelope_algo):
+                    match ssh_get_string(signature, envelope_algo.next_offset):
+                        Ok(envelope_sig):
+                            if envelope_sig.next_offset == signature.len() and envelope_sig.data.len() == 0:
+                                return Err("USERAUTH: empty publickey signature")
+                        Err(_):
+                            pass_do_nothing("opaque publickey signature blob")
+                Err(_):
+                    pass_do_nothing("opaque publickey signature blob")
+
+    elif method == "keyboard-interactive":
+        # string language tag
+        # string submethods
+        match ssh_get_text(data, off):
+            Ok(lang_pair):
+                off = lang_pair.next_offset
+            Err(_):
+                pass_do_nothing("keyboard-interactive auth request has no language tag")
+        match ssh_get_text(data, off):
+            Ok(submethods_pair):
+                off = submethods_pair.next_offset
+            Err(_):
+                pass_do_nothing("keyboard-interactive auth request has no submethods")
+
+    # method == "none" has no additional fields
+
+    if off != data.len():
+        return Err("USERAUTH: trailing data after auth fields")
+
+    Ok(SshAuthRequest(
+        username: username,
+        service: service,
+        method: method,
+        password: password_val,
+        key_algo: key_algo,
+        key_blob: key_blob,
+        has_signature: has_signature,
+        signature: signature
+    ))
+
+# ============================================================================
+# Message Builders
+# ============================================================================
+
+fn ssh_build_auth_success() -> [u8]:
+    """Build SSH_MSG_USERAUTH_SUCCESS message."""
+    var buf: [u8] = []
+    buf.push(SSH_MSG_USERAUTH_SUCCESS)
+    buf
+
+fn _push_raw_string(buf: [u8], data: [u8]) -> [u8]:
+    var out = ssh_put_u32(buf, data.len().to_u32())
+    var i: u64 = 0
+    while i < data.len():
+        out.push(data[i])
+        i = i + 1
+    out
+
+fn ssh_build_auth_failure(methods: [text], partial_success: bool) -> [u8]:
+    """Build SSH_MSG_USERAUTH_FAILURE with available methods.
+
+    Format:
+      byte      SSH_MSG_USERAUTH_FAILURE (51)
+      name-list authentications that can continue
+      boolean   partial success
+    """
+    var buf: [u8] = []
+    buf.push(SSH_MSG_USERAUTH_FAILURE)
+
+    # Build comma-separated method list
+    var method_str: text = ""
+    var i: u64 = 0
+    while i < methods.len():
+        if i > 0:
+            method_str = method_str + ","
+        method_str = method_str + methods[i]
+        i = i + 1
+
+    buf = _push_raw_string(buf, ssh_ascii_text_to_bytes(method_str))
+    buf = ssh_put_bool(buf, partial_success)
+    buf
+
+fn ssh_build_auth_banner(message: text) -> [u8]:
+    """Build SSH_MSG_USERAUTH_BANNER message.
+
+    Format:
+      byte      SSH_MSG_USERAUTH_BANNER (53)
+      string    message (UTF-8)
+      string    language tag
+    """
+    var buf: [u8] = []
+    buf.push(SSH_MSG_USERAUTH_BANNER)
+    buf = _push_raw_string(buf, ssh_ascii_text_to_bytes(message))
+    buf = ssh_put_u32(buf, 0)   # language tag
+    buf
+
+fn ssh_build_userauth_pk_ok(algo: text, key_blob: [u8]) -> [u8]:
+    """Build SSH_MSG_USERAUTH_PK_OK response (RFC 4252 section 7).
+
+    Sent when has_signature=false and the key is acceptable.
+    Tells the client to retry with a real signature.
+
+    Format:
+      byte      SSH_MSG_USERAUTH_PK_OK (60)
+      string    public key algorithm name
+      string    public key blob
+    """
+    var buf: [u8] = []
+    buf.push(SSH_MSG_USERAUTH_PK_OK)
+    buf = _push_raw_string(buf, ssh_ascii_text_to_bytes(algo))
+    buf = ssh_put_string(buf, key_blob)
+    buf
+
+fn ssh_build_userauth_info_request(name: text, instruction: text, prompt: text, echo: bool) -> [u8]:
+    """Build SSH_MSG_USERAUTH_INFO_REQUEST for keyboard-interactive auth."""
+    var buf: [u8] = []
+    buf.push(SSH_MSG_USERAUTH_INFO_REQUEST)
+    buf = _push_raw_string(buf, ssh_ascii_text_to_bytes(name))
+    buf = _push_raw_string(buf, ssh_ascii_text_to_bytes(instruction))
+    buf = ssh_put_u32(buf, 0)
+    buf = ssh_put_u32(buf, 1)
+    buf = _push_raw_string(buf, ssh_ascii_text_to_bytes(prompt))
+    buf = ssh_put_bool(buf, echo)
+    buf
+
+fn ssh_parse_userauth_info_response(data: [u8]) -> Result<text, text>:
+    """Parse SSH_MSG_USERAUTH_INFO_RESPONSE and return the first response."""
+    if data.len() < 5:
+        return Err("USERAUTH_INFO_RESPONSE too short")
+    if data[0] != SSH_MSG_USERAUTH_INFO_RESPONSE:
+        return Err("not a USERAUTH_INFO_RESPONSE")
+    val count = ssh_get_u32(data, 1).to_u64()
+    if count < 1:
+        return Err("USERAUTH_INFO_RESPONSE missing response")
+    match ssh_get_text(data, 5):
+        Ok(response):
+            Ok(response.value)
+        Err(_):
+            Err("USERAUTH_INFO_RESPONSE bad response")
+
+# ============================================================================
+# Public Key Authentication (RFC 4252 section 7)
+# ============================================================================
+
+fn _ssh_parse_ed25519_key_blob(key_blob: [u8]) -> [u8]?:
+    """Extract the 32-byte Ed25519 public key from an SSH key blob.
+
+    Blob format: string "ssh-ed25519", string public key. Returns nil when
+    the blob is not a canonical Ed25519 key blob.
+    """
+    val algo_pair = match ssh_get_text(key_blob, 0):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if algo_pair.value != "ssh-ed25519":
+        return nil
+    val key_pair = match ssh_get_string(key_blob, algo_pair.next_offset):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if key_pair.next_offset != key_blob.len():
+        return nil
+    if key_pair.data.len() != 32:
+        return nil
+    key_pair.data
+
+fn _ssh_decode_signature_envelope(envelope: [u8], expected_algo: text) -> [u8]?:
+    """Decode an RFC 4252 signature blob: string algorithm + string signature.
+
+    Returns nil when the envelope is malformed, names a different algorithm,
+    carries trailing data, or holds an empty signature.
+    """
+    val algo_pair = match ssh_get_text(envelope, 0):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if algo_pair.value != expected_algo:
+        return nil
+    val sig_pair = match ssh_get_string(envelope, algo_pair.next_offset):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if sig_pair.next_offset != envelope.len():
+        return nil
+    if sig_pair.data.len() == 0:
+        return nil
+    sig_pair.data
+
+fn _ssh_publickey_signed_data(request: SshAuthRequest, session_id: [u8]) -> [u8]:
+    """Build the RFC 4252 section 7 signed data for a publickey request.
+
+    Format:
+      string  session identifier
+      byte    SSH_MSG_USERAUTH_REQUEST (50)
+      string  user name
+      string  service name
+      string  "publickey"
+      boolean TRUE
+      string  public key algorithm name
+      string  public key to be used for authentication
+    """
+    var data: [u8] = []
+    data = ssh_put_string(data, session_id)
+    data = ssh_put_byte(data, SSH_MSG_USERAUTH_REQUEST)
+    data = ssh_put_text(data, request.username)
+    data = ssh_put_text(data, request.service)
+    data = ssh_put_text(data, "publickey")
+    data = ssh_put_bool(data, true)
+    data = ssh_put_text(data, request.key_algo)
+    ssh_put_string(data, request.key_blob)
+
+fn _ssh_verify_publickey_signature(request: SshAuthRequest, session_id: [u8]) -> bool:
+    """Verify the Ed25519 signature of a signed publickey request."""
+    val public_key = _ssh_parse_ed25519_key_blob(request.key_blob)
+    if public_key == nil:
+        return false
+    val signature = _ssh_decode_signature_envelope(request.signature, request.key_algo)
+    if signature == nil:
+        return false
+    val signed_data = _ssh_publickey_signed_data(request, session_id)
+    ed25519_verify(public_key, signed_data, signature)
+
+fn ssh_check_public_key_auth(request: SshAuthRequest, session_id: [u8], user_db: SshUserDb) -> SshPublicKeyAuthCheck:
+    """Evaluate a parsed publickey USERAUTH_REQUEST (RFC 4252 section 7).
+
+    An unsigned probe (has_signature=false) yields probe_accepted when the
+    offered key is authorized; the caller answers SSH_MSG_USERAUTH_PK_OK and
+    the client retries with a signature. A signed request is valid only when
+    the key is authorized for the user AND the Ed25519 signature over the
+    session-bound signed data verifies. Authorization is checked before any
+    signature work so an unauthorized key never reaches the verifier.
+    """
+    var valid = false
+    var probe_accepted = false
+    if request.method == "publickey" and request.key_algo == "ssh-ed25519":
+        if user_db.authenticate_key(request.username, request.key_blob):
+            if not request.has_signature:
+                probe_accepted = true
+            else:
+                valid = _ssh_verify_publickey_signature(request, session_id)
+    SshPublicKeyAuthCheck(
+        valid: valid,
+        probe_accepted: probe_accepted,
+        algorithm: request.key_algo,
+        key_blob: request.key_blob
+    )
+
+# ============================================================================
+# Internal Helpers
+# ============================================================================
+
+fn _blobs_equal(a: [u8], b: [u8]) -> bool:
+    """Constant-time comparison of two byte arrays."""
+    if a.len() != b.len():
+        return false
+
+    var diff: u8 = 0
+    var i: u64 = 0
+    while i < a.len():
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
+
+    diff == 0
+
+fn ssh_password_bytes_match_and_wipe(mut stored: [u8], mut given: [u8]) -> bool:
+    """Constant-time compare, then volatile-wipe both password buffers.
+
+    Both buffers are wiped on every path (match or mismatch) through the
+    compiler-resistant `secure_zero_u8_slots` owner, so plaintext password
+    bytes do not outlive the verification call.
+    """
+    val matched = _blobs_equal(stored, given)
+    if stored.len() > 0u64:
+        secure_zero_u8_slots(stored)
+    if given.len() > 0u64:
+        secure_zero_u8_slots(given)
+    matched
+
+export SshPasswordVerifier,SshPublicKeyAuthCheck, SshAuthAttemptBudgetV1
+export SSH_MSG_USERAUTH_REQUEST, SSH_MSG_USERAUTH_FAILURE, SSH_MSG_USERAUTH_PK_OK, SSH_MSG_USERAUTH_SUCCESS
+export MAX_AUTH_ATTEMPTS, MAX_AUTH_EMPTY_POLLS, MAX_AUTHORIZED_KEYS_PER_USER, sshd_create_default_users, ssh_password_bytes_match_and_wipe
+export ssh_check_public_key_auth

@@ -1,0 +1,875 @@
+# Kernel Process Image Builder — ELF Load Plan to UserProcessImage
+#
+# Phase-3 additions:
+#   * Replaces the fixed 64 KB user stack with stack_builder.compute_stack_size(),
+#     which scales with binary size and caps at 128 MB.
+#   * Populates UserProcessImage.initial_sp and .initial_stack_bytes via
+#     stack_builder.build_initial_stack_checked() so libc `_start` can recover argc,
+#     argv, envp, and the auxv vector per the System V ABI.
+
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.loader.elf_loader.{
+    load_user_executable, load_user_executable_unchecked,
+    elf_image_entry, elf_image_segments,
+    elf_segment_file_offset, elf_segment_file_size, elf_segment_virt_addr,
+    elf_segment_mem_size, elf_segment_flags, elf_segment_align,
+    stage_x86_64_user_elf, staged_x86_64_entry,
+    staged_x86_64_file_offset, staged_x86_64_file_size,
+    staged_x86_64_virt_addr, staged_x86_64_mem_size,
+    staged_x86_64_flags, staged_x86_64_align,
+    ElfLoadSegment
+}
+use os.kernel.loader.smf.{smf_has_header, smf_extract_executable_stub, smf_extract_executable_stub_for_arch, smf_extract_executable_stub_unchecked}
+use os.kernel.loader.stack_builder.{
+    build_initial_stack_checked, compute_stack_size, AuxEntry
+}
+use os.kernel.types.task_types.{UserLoadSegment, UserProcessImage}
+
+extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
+extern fn rt_arm_array_get_byte_u32(arr: [u8], idx: u64) -> u32
+extern fn rt_array_new_with_cap(cap: i64) -> [u8]
+extern fn serial_println(msg: text)
+
+@cfg(arm64)
+extern fn rt_arm_array_len_u32(arr: [u8]) -> u32
+
+@cfg(arm64)
+extern fn rt_arm_array_clone_bytes(arr: [u8]) -> [u8]
+
+@cfg(arm64)
+extern fn rt_arm_array_slice_bytes(arr: [u8], offset: u64, size: u64) -> [u8]
+
+@cfg(arm64)
+extern fn rt_arm64_set_exec_image(bytes: [u8]) -> ()
+
+@cfg(arm64)
+extern fn rt_arm_elf64_pt_load_count(bytes: [u8]) -> u32
+
+@cfg(arm64)
+extern fn rt_arm_elf64_entry(bytes: [u8]) -> u64
+
+@cfg(arm64)
+extern fn rt_arm_elf64_pt_load_offset(bytes: [u8], idx: u32) -> u64
+
+@cfg(arm64)
+extern fn rt_arm_elf64_pt_load_vaddr(bytes: [u8], idx: u32) -> u64
+
+@cfg(arm64)
+extern fn rt_arm_elf64_pt_load_filesz(bytes: [u8], idx: u32) -> u64
+
+@cfg(arm64)
+extern fn rt_arm_elf64_pt_load_memsz(bytes: [u8], idx: u32) -> u64
+
+@cfg(arm64)
+extern fn rt_arm_elf64_pt_load_flags(bytes: [u8], idx: u32) -> u32
+
+@cfg(arm64)
+extern fn rt_arm_elf64_pt_load_align(bytes: [u8], idx: u32) -> u64
+
+@cfg(arm64)
+extern fn rt_arm_smf_elf_stub_size(bytes: [u8]) -> u64
+
+@cfg(arm32)
+extern fn rt_arm_smf_elf_stub_size(bytes: [u8]) -> u32
+
+val X86_64_USER_STACK_TOP: u64 = 0x00007FFFFFFFF000
+val X86_32_USER_STACK_TOP: u64 = 0x00000000BFFFF000
+val ARM64_USER_STACK_TOP: u64 = 0x0000004000000000
+val ARM32_USER_STACK_TOP: u64 = 0x0000000081000000
+val RV64_USER_STACK_TOP: u64 = 0x0000004000000000
+# Sv32 copies kernel root entries 512..1023 (>= 0x80000000). Keep the RV32
+# initial stack in the disjoint lower user half.
+val RV32_USER_STACK_TOP: u64 = 0x000000007FFFF000
+
+# Freestanding x86_64 stage3 currently cannot return UserProcessImage (or a
+# Result containing it) across a module boundary reliably. Keep the parsed
+# fields in this owner module and let the scheduler reconstruct the aggregate
+# locally. Arrays/text already use the runtime's stable reference ABI.
+var g_staged_process_path: text = ""
+var g_staged_process_entry: u64 = 0
+var g_staged_process_stack_top: u64 = 0
+var g_staged_process_stack_size: u64 = 0
+var g_staged_process_argv: [text] = []
+var g_staged_process_envp: [text] = []
+var g_staged_process_segments: [UserLoadSegment] = []
+var g_staged_process_segment_virt_addrs: [u64] = []
+var g_staged_process_segment_mem_sizes: [u64] = []
+var g_staged_process_segment_file_sizes: [u64] = []
+var g_staged_process_segment_flags: [u32] = []
+var g_staged_process_segment_aligns: [u64] = []
+var g_staged_process_segment_data: [[u8]] = []
+var g_staged_process_segment_count: i32 = 0
+var g_staged_process_file_bytes: [u8] = []
+var g_staged_process_initial_sp: u64 = 0
+var g_staged_process_initial_stack_bytes: [u8] = []
+
+fn _pi_byte_at(data: [u8], offset: u64) -> u8:
+    # Freestanding x86_64 stores [u8] elements as 8-byte boxed RuntimeValues
+    # (ENCODE_INT, from rt_bytes_from_raw). Plain `data[i]` reads stride-1 garbage
+    # (ELF magic 0x7F arrives as 0xF8=248 = 127<<3). rt_bytes_u8_at decodes.
+    rt_bytes_u8_at(data, offset.to_i64()) as u8
+
+fn _pi_byte_len(data: [u8]) -> u64:
+    data.len() as u64
+
+fn _has_elf_magic(data: [u8]) -> bool:
+    if _pi_byte_len(data) < 4:
+        return false
+    _pi_byte_at(data, 0) == 0x7F.to_u8() and
+        _pi_byte_at(data, 1) == 0x45.to_u8() and
+        _pi_byte_at(data, 2) == 0x4C.to_u8() and
+        _pi_byte_at(data, 3) == 0x46.to_u8()
+
+fn _pi_has_smf_magic(data: [u8]) -> bool:
+    if _pi_byte_len(data) < 4:
+        return false
+    _pi_byte_at(data, 0) == 83.to_u8() and
+        _pi_byte_at(data, 1) == 77.to_u8() and
+        _pi_byte_at(data, 2) == 70.to_u8() and
+        _pi_byte_at(data, 3) == 0.to_u8()
+
+fn _pi_slice_bytes(data: [u8], offset: u64, size: u64) -> [u8]:
+    var out: [u8] = rt_array_new_with_cap(size.to_i64())
+    var i: u64 = 0
+    while i < size:
+        out.push(_pi_byte_at(data, offset + i))
+        i = i + 1
+    out
+
+fn _pi_owned_bytes(data: [u8]) -> [u8]:
+    """Return a fresh owned copy of `data`."""
+    _pi_slice_bytes(data, 0, _pi_byte_len(data))
+
+@cfg(arm64)
+fn _arm_smf_elf_stub_size_unchecked(data: [u8]) -> u64:
+    rt_arm_smf_elf_stub_size(data)
+
+@cfg(arm32)
+fn _arm_smf_elf_stub_size_unchecked(data: [u8]) -> u64:
+    rt_arm_smf_elf_stub_size(data).to_u64()
+
+@cfg(riscv64)
+fn _arm_smf_elf_stub_size_unchecked(data: [u8]) -> u64:
+    0u64
+
+@cfg(riscv32)
+fn _arm_smf_elf_stub_size_unchecked(data: [u8]) -> u64:
+    0u64
+
+@cfg(x86_64)
+fn _arm_smf_elf_stub_size_unchecked(data: [u8]) -> u64:
+    0u64
+
+@cfg(x86)
+fn _arm_smf_elf_stub_size_unchecked(data: [u8]) -> u64:
+    0u64
+
+@cfg(arm64)
+fn _arm64_fallback_user_segments(native_data: [u8]) -> [UserLoadSegment]:
+    """Recover ELF64 PT_LOAD records when the freestanding array result is empty."""
+    var segments: [UserLoadSegment] = []
+    val count = rt_arm_elf64_pt_load_count(native_data)
+    val source_len = _pi_byte_len(native_data)
+    # Bound the fallback independently of the foreign decoder. Never slice a
+    # decoder-supplied file range before proving it is inside the retained ELF.
+    if count == 0u32 or count > 64u32:
+        return segments
+    var idx: u32 = 0u32
+    var retained_file_bytes = 0u64
+    while idx < count:
+        val file_offset = rt_arm_elf64_pt_load_offset(native_data, idx)
+        val file_size = rt_arm_elf64_pt_load_filesz(native_data, idx)
+        val mem_size = rt_arm_elf64_pt_load_memsz(native_data, idx)
+        val virt_addr = rt_arm_elf64_pt_load_vaddr(native_data, idx)
+        val align = rt_arm_elf64_pt_load_align(native_data, idx)
+        if (file_size > mem_size or file_offset > source_len or
+            file_size > source_len - file_offset or
+            retained_file_bytes > source_len or
+            file_size > source_len - retained_file_bytes or
+            (align > 1u64 and file_offset % align != virt_addr % align)):
+            return []
+        retained_file_bytes = retained_file_bytes + file_size
+        segments.push(UserLoadSegment(
+            virt_addr: virt_addr,
+            file_offset: file_offset,
+            mem_size: mem_size,
+            file_size: file_size,
+            flags: rt_arm_elf64_pt_load_flags(native_data, idx),
+            align: align,
+            data: _pi_slice_bytes(native_data, file_offset, file_size)
+        ))
+        idx = idx + 1u32
+    segments
+
+@cfg(arm64)
+fn _arm64_admit_direct_load_segments(
+    native_data: [u8], segments: [UserLoadSegment], entry: u64,
+    stack_top: u64, stack_size: u64
+) -> bool:
+    """Fail closed before an ARM64 direct-load image reaches the scheduler."""
+    val PAGE: u64 = 4096u64
+    val USER_MIN: u64 = 0x1000u64
+    val USER_LIMIT: u64 = 0x0000008000000000u64
+    val MAX_IMAGE_SPAN: u64 = 0x40000000u64
+    val PF_X: u32 = 1u32
+    val PF_W: u32 = 2u32
+    # Require a native little-endian ELF64 ET_EXEC for EM_AARCH64. The
+    # unchecked freestanding bridge otherwise trusts scalar answers from the
+    # runtime decoder without first binding them to the requested architecture.
+    if _pi_byte_len(native_data) < 64u64:
+        return false
+    val elf_type = (_pi_byte_at(native_data, 16) as u64) |
+        ((_pi_byte_at(native_data, 17) as u64) << 8u64)
+    val elf_machine = (_pi_byte_at(native_data, 18) as u64) |
+        ((_pi_byte_at(native_data, 19) as u64) << 8u64)
+    val elf_version = (_pi_byte_at(native_data, 20) as u64) |
+        ((_pi_byte_at(native_data, 21) as u64) << 8u64) |
+        ((_pi_byte_at(native_data, 22) as u64) << 16u64) |
+        ((_pi_byte_at(native_data, 23) as u64) << 24u64)
+    var encoded_entry = 0u64
+    var entry_byte = 0u64
+    while entry_byte < 8u64:
+        encoded_entry = encoded_entry |
+            ((_pi_byte_at(native_data, 24u64 + entry_byte) as u64) << (entry_byte * 8u64))
+        entry_byte = entry_byte + 1u64
+    if (not _has_elf_magic(native_data) or _pi_byte_at(native_data, 4) != 2u8 or
+        _pi_byte_at(native_data, 5) != 1u8 or _pi_byte_at(native_data, 6) != 1u8 or
+        elf_type != 2u64 or elf_machine != 183u64 or elf_version != 1u64 or
+        encoded_entry != entry):
+        return false
+    if (segments.len() == 0 or segments.len() > 64 or stack_size == 0u64 or
+        stack_size > stack_top or stack_top >= USER_LIMIT or
+        stack_top % 16u64 != 0u64 or entry % 4u64 != 0u64):
+        return false
+    val stack_bottom = stack_top - stack_size
+    var image_lo = USER_LIMIT
+    var image_hi = 0u64
+    var entry_is_file_backed_executable = false
+    var i: i64 = 0
+    while i < segments.len():
+        val segment = segments[i]
+        if ((segment.flags & 0xFFFFFFF8u32) != 0u32 or
+            (segment.flags & (PF_W | PF_X)) == (PF_W | PF_X) or
+            segment.file_size > segment.mem_size or
+            segment.data.len() as u64 != segment.file_size):
+            return false
+        if segment.mem_size == 0u64:
+            i = i + 1
+            continue
+        if (segment.virt_addr < USER_MIN or segment.virt_addr >= USER_LIMIT or
+            segment.mem_size > USER_LIMIT - segment.virt_addr):
+            return false
+        if (segment.align > 1u64 and
+            (segment.align & (segment.align - 1u64)) != 0u64):
+            return false
+        val segment_end = segment.virt_addr + segment.mem_size
+        if segment.virt_addr < stack_top and stack_bottom < segment_end:
+            return false
+        if segment.virt_addr < image_lo:
+            image_lo = segment.virt_addr
+        if segment_end > image_hi:
+            image_hi = segment_end
+        if ((segment.flags & PF_X) != 0u32 and segment.file_size > 0u64 and
+            entry >= segment.virt_addr and entry - segment.virt_addr < segment.file_size):
+            entry_is_file_backed_executable = true
+        var earlier: i64 = 0
+        while earlier < i:
+            val prior = segments[earlier]
+            if prior.mem_size > 0u64:
+                if (prior.virt_addr >= USER_LIMIT or
+                    prior.mem_size > USER_LIMIT - prior.virt_addr):
+                    return false
+                val prior_end = prior.virt_addr + prior.mem_size
+                if segment.virt_addr < prior_end and prior.virt_addr < segment_end:
+                    return false
+                val page_start = segment.virt_addr - segment.virt_addr % PAGE
+                val page_end = (segment_end + PAGE - 1u64) / PAGE * PAGE
+                val prior_page_start = prior.virt_addr - prior.virt_addr % PAGE
+                val prior_page_end = (prior_end + PAGE - 1u64) / PAGE * PAGE
+                if (page_start < prior_page_end and prior_page_start < page_end and
+                    (((segment.flags | prior.flags) & (PF_W | PF_X)) == (PF_W | PF_X))):
+                    return false
+            earlier = earlier + 1
+        i = i + 1
+    entry_is_file_backed_executable and image_hi >= image_lo and
+        image_hi - image_lo <= MAX_IMAGE_SPAN
+
+@cfg(arm32)
+fn _arm64_fallback_user_segments(native_data: [u8]) -> [UserLoadSegment]:
+    []
+
+@cfg(riscv64)
+fn _arm64_fallback_user_segments(native_data: [u8]) -> [UserLoadSegment]:
+    []
+
+@cfg(riscv32)
+fn _arm64_fallback_user_segments(native_data: [u8]) -> [UserLoadSegment]:
+    []
+
+@cfg(x86_64)
+fn _arm64_fallback_user_segments(native_data: [u8]) -> [UserLoadSegment]:
+    []
+
+@cfg(x86)
+fn _arm64_fallback_user_segments(native_data: [u8]) -> [UserLoadSegment]:
+    []
+
+@cfg(arm64)
+fn _user_segment_count_for_image(segments: [UserLoadSegment], native_data: [u8]) -> i32:
+    val _native_data = native_data
+    segments.len()
+
+@cfg(arm64)
+fn _user_entry_for_image(elf_entry: u64, native_data: [u8]) -> u64:
+    val _native_data = native_data
+    elf_entry
+
+@cfg(arm32)
+fn _user_segment_count_for_image(segments: [UserLoadSegment], native_data: [u8]) -> i32:
+    segments.len()
+
+@cfg(arm32)
+fn _user_entry_for_image(elf_entry: u64, native_data: [u8]) -> u64:
+    val _native_data = native_data
+    elf_entry
+
+@cfg(riscv64)
+fn _user_segment_count_for_image(segments: [UserLoadSegment], native_data: [u8]) -> i32:
+    segments.len()
+
+@cfg(riscv64)
+fn _user_entry_for_image(elf_entry: u64, native_data: [u8]) -> u64:
+    val _native_data = native_data
+    elf_entry
+
+@cfg(riscv32)
+fn _user_segment_count_for_image(segments: [UserLoadSegment], native_data: [u8]) -> i32:
+    segments.len()
+
+@cfg(riscv32)
+fn _user_entry_for_image(elf_entry: u64, native_data: [u8]) -> u64:
+    val _native_data = native_data
+    elf_entry
+
+@cfg(x86_64)
+fn _user_segment_count_for_image(segments: [UserLoadSegment], native_data: [u8]) -> i32:
+    segments.len()
+
+@cfg(x86_64)
+fn _user_entry_for_image(elf_entry: u64, native_data: [u8]) -> u64:
+    val _native_data = native_data
+    elf_entry
+
+@cfg(x86)
+fn _user_segment_count_for_image(segments: [UserLoadSegment], native_data: [u8]) -> i32:
+    segments.len()
+
+@cfg(x86)
+fn _user_entry_for_image(elf_entry: u64, native_data: [u8]) -> u64:
+    val _native_data = native_data
+    elf_entry
+
+fn _default_stack_top(arch: Architecture) -> Result<u64, text>:
+    match arch:
+        case Architecture.X86_64:
+            Ok(X86_64_USER_STACK_TOP)
+        case Architecture.X86:
+            Ok(X86_32_USER_STACK_TOP)
+        case Architecture.Arm64:
+            Ok(ARM64_USER_STACK_TOP)
+        case Architecture.Arm32:
+            Ok(ARM32_USER_STACK_TOP)
+        case Architecture.Riscv64:
+            Ok(RV64_USER_STACK_TOP)
+        case Architecture.Riscv32:
+            Ok(RV32_USER_STACK_TOP)
+        case _:
+            Err("unsupported architecture for process image")
+
+fn _default_stack_top_unchecked(arch: Architecture) -> u64:
+    match arch:
+        case Architecture.X86_64:
+            X86_64_USER_STACK_TOP
+        case Architecture.X86:
+            X86_32_USER_STACK_TOP
+        case Architecture.Arm64:
+            ARM64_USER_STACK_TOP
+        case Architecture.Arm32:
+            ARM32_USER_STACK_TOP
+        case Architecture.Riscv64:
+            RV64_USER_STACK_TOP
+        case Architecture.Riscv32:
+            RV32_USER_STACK_TOP
+        case _:
+            0
+
+@cfg(arm64)
+fn _native_default_stack_top(_arch: Architecture) -> u64:
+    ARM64_USER_STACK_TOP
+
+@cfg(arm32)
+fn _native_default_stack_top(_arch: Architecture) -> u64:
+    ARM32_USER_STACK_TOP
+
+@cfg(x86_64)
+fn _native_default_stack_top(_arch: Architecture) -> u64:
+    X86_64_USER_STACK_TOP
+
+@cfg(x86)
+fn _native_default_stack_top(_arch: Architecture) -> u64:
+    X86_32_USER_STACK_TOP
+
+@cfg(riscv64)
+fn _native_default_stack_top(_arch: Architecture) -> u64:
+    RV64_USER_STACK_TOP
+
+@cfg(riscv32)
+fn _native_default_stack_top(_arch: Architecture) -> u64:
+    RV32_USER_STACK_TOP
+
+fn _normalise_executable_bytes(data: [u8], arch: Architecture) -> Result<[u8], text>:
+    """Unwrap supported executable containers to the native image bytes."""
+    if _has_elf_magic(data):
+        return Ok(data)
+    if _pi_has_smf_magic(data):
+        return smf_extract_executable_stub_for_arch(data, arch)
+    Err("unsupported executable format")
+
+fn _normalise_executable_bytes_unchecked(data: [u8]) -> [u8]:
+    """Unchecked ARM bridge variant used where Result predicates are unreliable."""
+    val arm_stub_size = _arm_smf_elf_stub_size_unchecked(data)
+    if arm_stub_size > 0u64:
+        return _pi_slice_bytes(data, 0, arm_stub_size)
+    if _has_elf_magic(data):
+        return data
+    if _pi_has_smf_magic(data):
+        val stub = smf_extract_executable_stub_unchecked(data)
+        if stub.len() > 0:
+            return stub
+        return data
+    data
+
+fn _build_user_process_image_from_elf(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    elf_entry: u64,
+    elf_segments: [ElfLoadSegment],
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    match arch:
+        case Architecture.X86_64: ()
+        case Architecture.X86: ()
+        case Architecture.Arm64: ()
+        case Architecture.Arm32: ()
+        case Architecture.Riscv64: ()
+        case Architecture.Riscv32: ()
+        case _: return Err("initial stack builder does not support target")
+    val abi_word_size: u64 = match arch:
+        case Architecture.X86: 4u64
+        case Architecture.Arm32: 4u64
+        case Architecture.Riscv32: 4u64
+        case _: 8u64
+    val stack_top = _native_default_stack_top(arch)
+    var stack_size = compute_stack_size(source_len)
+    if stack_size == 0:
+        stack_size = 8388608
+
+    var effective_argv: [text] = argv
+    if effective_argv.len() == 0:
+        effective_argv = [path]
+
+    var source_segments = elf_segments
+    if source_segments.len() == 0 and abi_word_size == 8u64:
+        source_segments = _arm64_fallback_user_segments(native_data)
+
+    var segments: [UserLoadSegment] = []
+    for seg in source_segments:
+        val file_offset = elf_segment_file_offset(seg)
+        val file_size = elf_segment_file_size(seg)
+        segments.push(UserLoadSegment(
+            virt_addr: elf_segment_virt_addr(seg),
+            file_offset: file_offset,
+            mem_size: elf_segment_mem_size(seg),
+            file_size: file_size,
+            flags: elf_segment_flags(seg),
+            align: elf_segment_align(seg),
+            data: _pi_slice_bytes(native_data, file_offset, file_size)
+        ))
+    if segments.len() == 0 and abi_word_size == 8u64:
+        segments = _arm64_fallback_user_segments(native_data)
+    if segments.len() == 0:
+        return Err("executable has no loadable segments")
+
+    val extra_aux: [AuxEntry] = [AuxEntry(aux_type: 9, value: elf_entry)]  # AT_ENTRY
+    # No kernel CSPRNG owner is wired here yet. Omit AT_RANDOM explicitly;
+    # never publish predictable bytes under an entropy-bearing auxv tag.
+    val stack_frame_result = build_initial_stack_checked(
+        stack_top, stack_size, abi_word_size, [], effective_argv, envp, extra_aux)
+    val stack_frame = match stack_frame_result:
+        case Ok(frame): frame
+        case Err(_): return Err("initial stack construction failed")
+    # Project the one accepted frame directly.  Calling two by-value accessors
+    # here could copy its near-64 KiB byte payload twice.
+    val initial_sp = stack_frame.sp
+    val initial_stack_bytes = stack_frame.bytes
+    serial_println("[process-image] build entry={elf_entry} stack_top={stack_top} stack_size={stack_size} initial_sp={initial_sp} segs={segments.len()}")
+
+    Ok(UserProcessImage(
+        binary_path: path,
+        entry: elf_entry,
+        stack_top: stack_top,
+        stack_size: stack_size,
+        argv: effective_argv,
+        envp: envp,
+        segments: segments,
+        segment_count: _user_segment_count_for_image(segments, native_data),
+        file_bytes: native_data,
+        initial_sp: initial_sp,
+        initial_stack_bytes: initial_stack_bytes
+    ))
+
+pub(package) fn build_user_process_image(
+    path: text,
+    data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text]
+) -> Result<UserProcessImage, text>:
+    """Load an ELF and build a user process image.
+
+    `argv`/`envp` flow in from the spawn syscall. If the caller has no
+    explicit argv (legacy path), it passes `[]` and we seed argv with the
+    binary path so libc `_start` still observes argv[0].
+    """
+    # Copy the caller buffer first so any FAT32/VFS-backed bytes become owned
+    # Simple storage before we parse ELF headers or retain the image.
+    val owned_input = _pi_owned_bytes(data)
+    val native_data = _normalise_executable_bytes(owned_input, arch)?
+    val elf = load_user_executable(native_data, arch)?
+    val entry = _user_entry_for_image(elf_image_entry(elf), native_data)
+    _build_user_process_image_from_elf(
+        path, native_data, arch, argv, envp, entry, elf_image_segments(elf), _pi_byte_len(data)
+    )
+
+fn stage_user_process_image_for_scheduler(
+    path: text,
+    data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text]
+) -> i64:
+    """Parse and stage an image without returning the aggregate across modules."""
+    val input_len = _pi_byte_len(data)
+    val byte0 = if input_len > 0: _pi_byte_at(data, 0).to_u64() else: 0u64
+    val byte1 = if input_len > 1: _pi_byte_at(data, 1).to_u64() else: 0u64
+    val byte2 = if input_len > 2: _pi_byte_at(data, 2).to_u64() else: 0u64
+    val byte3 = if input_len > 3: _pi_byte_at(data, 3).to_u64() else: 0u64
+    serial_println("[process-image] stage begin len={input_len} magic={byte0},{byte1},{byte2},{byte3}")
+    # The syscall boot cache already owns this array. Direct ELF requires no
+    # container normalization, and stage3 corrupts Result<[u8], text> even for
+    # its Ok arm. Keep validated ELF bytes on the reference ABI directly.
+    var native_data: [u8] = data
+    # Do not call the aggregate bool helper here: the freestanding stage3 ABI
+    # has returned false from that helper even while these same decoded scalar
+    # bytes print as 127,69,76,70. Nested scalar comparisons keep the decision
+    # in this owner frame and avoid both the bool-return and Result<[u8],text>
+    # boundaries for a direct ELF boot-cache payload.
+    var direct_elf = false
+    if byte0 == 127u64:
+        if byte1 == 69u64:
+            if byte2 == 76u64:
+                if byte3 == 70u64:
+                    direct_elf = true
+    if not direct_elf:
+        val native_result = _normalise_executable_bytes(data, arch)
+        match native_result:
+            case Ok(value): native_data = value
+            case Err(_):
+                serial_println("[process-image] stage normalize failed")
+                return -8
+    val staged_segment_count = stage_x86_64_user_elf(native_data)
+    if staged_segment_count <= 0:
+        serial_println("[process-image] stage elf parse failed code={staged_segment_count}")
+        return -8
+    val entry = _user_entry_for_image(staged_x86_64_entry(), native_data)
+    val stack_top = _native_default_stack_top(arch)
+    var stack_size = compute_stack_size(_pi_byte_len(data))
+    if stack_size == 0:
+        stack_size = 8388608
+    var effective_argv: [text] = argv
+    if effective_argv.len() == 0:
+        effective_argv = [path]
+    var segments: [UserLoadSegment] = []
+    g_staged_process_segment_virt_addrs = []
+    g_staged_process_segment_mem_sizes = []
+    g_staged_process_segment_file_sizes = []
+    g_staged_process_segment_flags = []
+    g_staged_process_segment_aligns = []
+    g_staged_process_segment_data = []
+    var staged_idx = 0
+    while staged_idx < staged_segment_count:
+        val file_offset = staged_x86_64_file_offset(staged_idx)
+        val file_size = staged_x86_64_file_size(staged_idx)
+        val segment_data = _pi_slice_bytes(native_data, file_offset, file_size)
+        segments.push(UserLoadSegment(
+            virt_addr: staged_x86_64_virt_addr(staged_idx),
+            file_offset: file_offset,
+            mem_size: staged_x86_64_mem_size(staged_idx),
+            file_size: file_size,
+            flags: staged_x86_64_flags(staged_idx),
+            align: staged_x86_64_align(staged_idx),
+            data: segment_data
+        ))
+        g_staged_process_segment_virt_addrs.push(staged_x86_64_virt_addr(staged_idx))
+        g_staged_process_segment_mem_sizes.push(staged_x86_64_mem_size(staged_idx))
+        g_staged_process_segment_file_sizes.push(file_size)
+        g_staged_process_segment_flags.push(staged_x86_64_flags(staged_idx))
+        g_staged_process_segment_aligns.push(staged_x86_64_align(staged_idx))
+        g_staged_process_segment_data.push(segment_data)
+        staged_idx = staged_idx + 1
+    if segments.len() == 0:
+        return -8
+    val extra_aux: [AuxEntry] = [AuxEntry(aux_type: 9, value: entry)]
+    val stack_frame_result = build_initial_stack_checked(
+        stack_top, stack_size, 8, [], effective_argv, envp, extra_aux)
+    val stack_frame = match stack_frame_result:
+        case Ok(frame): frame
+        case Err(_):
+            serial_println("[process-image] stage initial stack rejected")
+            return -8
+    val initial_sp = stack_frame.sp
+    val initial_stack_bytes = stack_frame.bytes
+    g_staged_process_path = path
+    g_staged_process_entry = entry
+    g_staged_process_stack_top = stack_top
+    g_staged_process_stack_size = stack_size
+    g_staged_process_argv = effective_argv
+    g_staged_process_envp = envp
+    g_staged_process_segments = segments
+    g_staged_process_segment_count = _user_segment_count_for_image(segments, native_data)
+    g_staged_process_file_bytes = native_data
+    g_staged_process_initial_sp = initial_sp
+    g_staged_process_initial_stack_bytes = initial_stack_bytes
+    serial_println("[process-image] staged entry={entry} stack_top={stack_top} stack_size={stack_size} initial_sp={initial_sp} segs={segments.len()}")
+    1
+
+fn staged_process_path() -> text: g_staged_process_path
+fn staged_process_entry() -> u64: g_staged_process_entry
+fn staged_process_stack_top() -> u64: g_staged_process_stack_top
+fn staged_process_stack_size() -> u64: g_staged_process_stack_size
+fn staged_process_argv() -> [text]: g_staged_process_argv
+fn staged_process_envp() -> [text]: g_staged_process_envp
+fn staged_process_segments() -> [UserLoadSegment]: g_staged_process_segments
+fn staged_process_segment_virt_addr(idx: i64) -> u64: g_staged_process_segment_virt_addrs[idx]
+fn staged_process_segment_mem_size(idx: i64) -> u64: g_staged_process_segment_mem_sizes[idx]
+fn staged_process_segment_file_size(idx: i64) -> u64: g_staged_process_segment_file_sizes[idx]
+fn staged_process_segment_flags(idx: i64) -> u32: g_staged_process_segment_flags[idx]
+fn staged_process_segment_align(idx: i64) -> u64: g_staged_process_segment_aligns[idx]
+fn staged_process_segment_data(idx: i64) -> [u8]: g_staged_process_segment_data[idx]
+fn staged_process_segment_count() -> i32: g_staged_process_segment_count
+fn staged_process_file_bytes() -> [u8]: g_staged_process_file_bytes
+fn staged_process_initial_sp() -> u64: g_staged_process_initial_sp
+fn staged_process_initial_stack_bytes() -> [u8]: g_staged_process_initial_stack_bytes
+
+@cfg(arm64)
+fn _build_arm64_user_process_image_from_native(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    elf_entry: u64,
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    if arch != Architecture.Arm64:
+        return Err("ARM64 direct-load architecture mismatch")
+    val stack_top = ARM64_USER_STACK_TOP
+    var stack_size = compute_stack_size(source_len)
+    if stack_size == 0:
+        stack_size = 8388608
+
+    var effective_argv: [text] = argv
+    if effective_argv.len() == 0:
+        effective_argv = [path]
+
+    val segments = _arm64_fallback_user_segments(native_data)
+    if not _arm64_admit_direct_load_segments(
+        native_data, segments, elf_entry, stack_top, stack_size):
+        return Err("ARM64 direct-load segment admission failed")
+
+    val frame_result = build_initial_stack_checked(
+        stack_top, stack_size, 8u64, [], effective_argv, envp,
+        [AuxEntry(aux_type: 9u64, value: elf_entry)])
+    val stack_frame = match frame_result:
+        case Ok(frame): frame
+        case Err(_): return Err("ARM64 initial stack construction failed")
+
+    Ok(UserProcessImage(
+        binary_path: path,
+        entry: elf_entry,
+        stack_top: stack_top,
+        stack_size: stack_size,
+        argv: effective_argv,
+        envp: envp,
+        segments: segments,
+        segment_count: segments.len().to_i32(),
+        file_bytes: native_data,
+        initial_sp: stack_frame.sp,
+        initial_stack_bytes: stack_frame.bytes
+    ))
+
+@cfg(arm64)
+fn _build_user_process_image_unchecked_from_native(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    rt_arm64_set_exec_image(native_data)
+    val arm_entry = rt_arm_elf64_entry(native_data)
+    _build_arm64_user_process_image_from_native(
+        path, native_data, arch, argv, envp, arm_entry, source_len
+    )
+
+@cfg(arm32)
+fn _build_user_process_image_unchecked_from_native(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    val elf = load_user_executable_unchecked(native_data, arch)
+    val entry = _user_entry_for_image(elf_image_entry(elf), native_data)
+    _build_user_process_image_from_elf(
+        path, native_data, arch, argv, envp, entry, elf_image_segments(elf), source_len
+    )
+
+@cfg(riscv64)
+fn _build_user_process_image_unchecked_from_native(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    val elf = load_user_executable_unchecked(native_data, arch)
+    val entry = _user_entry_for_image(elf_image_entry(elf), native_data)
+    _build_user_process_image_from_elf(
+        path, native_data, arch, argv, envp, entry, elf_image_segments(elf), source_len
+    )
+
+@cfg(riscv32)
+fn _build_user_process_image_unchecked_from_native(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    val elf = load_user_executable_unchecked(native_data, arch)
+    val entry = _user_entry_for_image(elf_image_entry(elf), native_data)
+    _build_user_process_image_from_elf(
+        path, native_data, arch, argv, envp, entry, elf_image_segments(elf), source_len
+    )
+
+@cfg(x86_64)
+fn _build_user_process_image_unchecked_from_native(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    val elf = load_user_executable_unchecked(native_data, arch)
+    val entry = _user_entry_for_image(elf_image_entry(elf), native_data)
+    _build_user_process_image_from_elf(
+        path, native_data, arch, argv, envp, entry, elf_image_segments(elf), source_len
+    )
+
+@cfg(x86)
+fn _build_user_process_image_unchecked_from_native(
+    path: text,
+    native_data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text],
+    source_len: u64
+) -> Result<UserProcessImage, text>:
+    val elf = load_user_executable_unchecked(native_data, arch)
+    val entry = _user_entry_for_image(elf_image_entry(elf), native_data)
+    _build_user_process_image_from_elf(
+        path, native_data, arch, argv, envp, entry, elf_image_segments(elf), source_len
+    )
+
+fn build_user_process_image_unchecked(
+    path: text,
+    data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text]
+) -> Result<UserProcessImage, text>:
+    """Build through unchecked ELF normalization while preserving image failures."""
+    val owned_input = _pi_owned_bytes(data)
+    val native_data = _normalise_executable_bytes_unchecked(owned_input)
+    serial_println("[process-image] unchecked src_elf={_has_elf_magic(owned_input)} native_len={_pi_byte_len(native_data)} native_elf={_has_elf_magic(native_data)} arch={arch}")
+    _build_user_process_image_unchecked_from_native(
+        path, native_data, arch, argv, envp, _pi_byte_len(data)
+    )
+
+fn probe_user_process_image_unchecked(
+    path: text,
+    data: [u8],
+    arch: Architecture,
+    argv: [text],
+    envp: [text]
+) -> i64:
+    """Exercise the process-image build path and return a scalar ARM-safe status."""
+    match arch:
+        case Architecture.X86_64: ()
+        case Architecture.Arm64: ()
+        case Architecture.Riscv64: ()
+        case _: return -8
+    val owned_input = _pi_owned_bytes(data)
+    val native_data = _normalise_executable_bytes_unchecked(owned_input)
+    val elf = load_user_executable_unchecked(native_data, arch)
+    val entry = _user_entry_for_image(elf_image_entry(elf), native_data)
+    val stack_top_result = _default_stack_top(arch)
+    val stack_top = match stack_top_result:
+        case Ok(value): value
+        case Err(_): return -8
+    var stack_size = compute_stack_size(_pi_byte_len(data))
+    if stack_size == 0:
+        stack_size = 8388608
+
+    var effective_argv: [text] = argv
+    if effective_argv.len() == 0:
+        effective_argv = [path]
+
+    var segment_count: i64 = 0
+    var copied_bytes: u64 = 0
+    for seg in elf_image_segments(elf):
+        val file_size = elf_segment_file_size(seg)
+        copied_bytes = copied_bytes + file_size
+        segment_count = segment_count + 1
+
+    val extra_aux: [AuxEntry] = [AuxEntry(aux_type: 9, value: entry)]  # AT_ENTRY
+    match build_initial_stack_checked(
+        stack_top, stack_size, 8, [], effective_argv, envp, extra_aux):
+        case Ok(_): ()
+        case Err(_): return -8
+    val _probe_aux = extra_aux
+    val _probe_argv = effective_argv
+    val _probe_stack_size = stack_size
+    val _probe_segments = segment_count
+    val _probe_copied = copied_bytes
+    1
