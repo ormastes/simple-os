@@ -4395,7 +4395,8 @@ static void arm64_invalidate_dcache_range(uint64_t addr, uint64_t size)
 #define ARM64_VIRTIO_NET_DEVICE_ID 1U
 #define ARM64_NET_QUEUE_SIZE 8U
 #define ARM64_NET_BUFFER_SIZE 2048U
-#define ARM64_NET_HEADER_SIZE 10U
+/* Modern VirtIO 1.0 (VIRTIO_F_VERSION_1) virtio_net_hdr_v1 is 12 bytes (adds u16 num_buffers). */
+#define ARM64_NET_HEADER_SIZE 12U
 #define ARM64_NET_CONFIG_BASE 0x100U
 #define ARM64_NET_F_MAC 5U
 #define ARM64_NET_F_STATUS 16U
@@ -4457,6 +4458,8 @@ struct arm64_net_used {
     uint16_t idx;
     struct arm64_virtq_used_elem ring[ARM64_NET_QUEUE_SIZE];
 };
+
+#include "arm64_virtio_net_queue_state.h"
 
 static struct arm64_virtq_desc g_arm64_net_rx_desc[ARM64_NET_QUEUE_SIZE]
     __attribute__((aligned(4096)));
@@ -4593,32 +4596,67 @@ RuntimeValue rt_arm64_virtio_net_init(void)
     return 0;
 }
 
+static RuntimeArray *_arm64_net_resolve_array(RuntimeValue addr_or_encoded)
+{
+    uint64_t raw = (uint64_t)addr_or_encoded;
+    if (IS_HEAP(raw)) {
+        RuntimeArray *a = (RuntimeArray *)DECODE_PTR(raw);
+        if (arm64_heap_contains(a, sizeof(RuntimeArray)) &&
+            a->hdr.type == HEAP_ARRAY && _arm64_arr_has_items(a)) {
+            return a;
+        }
+    }
+    if (IS_INT(raw)) {
+        uint64_t unshifted = (uint64_t)DECODE_INT(raw);
+        if (IS_HEAP(unshifted)) {
+            RuntimeArray *a = (RuntimeArray *)DECODE_PTR(unshifted);
+            if (arm64_heap_contains(a, sizeof(RuntimeArray)) &&
+                a->hdr.type == HEAP_ARRAY && _arm64_arr_has_items(a)) {
+                return a;
+            }
+        }
+    }
+    return (RuntimeArray *)0;
+}
+
 RuntimeValue rt_arm64_virtio_net_send(RuntimeValue data_addr, RuntimeValue len_value)
 {
     uint64_t len = (uint64_t)len_value;
     if (!g_arm64_net_ready) return -19;
     if (!data_addr || len == 0ULL || len > 1514ULL) return -22;
     volatile uint32_t *mmio = (volatile uint32_t *)(uintptr_t)g_arm64_net_base;
-    uint16_t slot = ARM64_NET_QUEUE_SIZE;
-    for (uint16_t i = 0; i < ARM64_NET_QUEUE_SIZE; ++i) {
-        if (!g_arm64_net_tx_posted[i]) {
-            slot = i;
-            break;
-        }
+    arm64_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_net_tx_used,
+                                  sizeof(g_arm64_net_tx_used));
+    if (arm64_net_tx_reap_used(&g_arm64_net_tx_used, &g_arm64_net_tx_last_used,
+                               g_arm64_net_tx_posted, &g_arm64_net_tx_completions,
+                               ARM64_NET_QUEUE_SIZE) < 0) {
+        mmio[VMMIO_STATUS / 4U] |= VIRTIO_STATUS_FAILED;
+        g_arm64_net_ready = 0U;
+        return -5;
     }
+    uint16_t slot = arm64_net_tx_find_free(g_arm64_net_tx_posted);
     if (slot == ARM64_NET_QUEUE_SIZE) return -11; /* EAGAIN: queue owned */
     uint8_t *dst = g_arm64_net_tx_buf[slot];
     arm64_net_zero(dst, ARM64_NET_HEADER_SIZE);
-    const uint8_t *src = (const uint8_t *)(uintptr_t)(uint64_t)data_addr;
-    for (uint64_t i = 0; i < len; ++i) dst[ARM64_NET_HEADER_SIZE + i] = src[i];
+    RuntimeArray *src_arr = _arm64_net_resolve_array(data_addr);
+    if (src_arr) {
+        if (len > (uint64_t)src_arr->len) return -22;
+        for (uint64_t i = 0; i < len; ++i) {
+            RuntimeValue item = src_arr->items[i];
+            dst[ARM64_NET_HEADER_SIZE + i] = (uint8_t)(IS_INT(item) ? DECODE_INT(item) : (int64_t)item);
+        }
+    } else {
+        uint64_t raw = (uint64_t)data_addr;
+        if (raw < 0x10000ULL || raw >= 0x100000000ULL) return -22;
+        const uint8_t *src = (const uint8_t *)(uintptr_t)raw;
+        for (uint64_t i = 0; i < len; ++i) dst[ARM64_NET_HEADER_SIZE + i] = src[i];
+    }
     g_arm64_net_tx_desc[slot].addr = (uint64_t)(uintptr_t)dst;
     g_arm64_net_tx_desc[slot].len = (uint32_t)(ARM64_NET_HEADER_SIZE + len);
     g_arm64_net_tx_desc[slot].flags = 0U;
     /* The producer cursor and reusable descriptor identity are independent:
      * timed-out sends retain descriptors until their device completion. */
-    uint16_t avail_slot = (uint16_t)(g_arm64_net_tx_avail.idx % ARM64_NET_QUEUE_SIZE);
-    g_arm64_net_tx_avail.ring[avail_slot] = slot;
-    g_arm64_net_tx_avail.idx++;
+    arm64_net_tx_publish(&g_arm64_net_tx_avail, slot);
     g_arm64_net_tx_posted[slot] = 1U;
     arm64_clean_dcache_range((uint64_t)(uintptr_t)dst, ARM64_NET_HEADER_SIZE + len);
     arm64_clean_dcache_range((uint64_t)(uintptr_t)&g_arm64_net_tx_desc[slot],
@@ -4630,26 +4668,18 @@ RuntimeValue rt_arm64_virtio_net_send(RuntimeValue data_addr, RuntimeValue len_v
     while (polls++ < ARM64_NET_POLL_LIMIT) {
         arm64_invalidate_dcache_range((uint64_t)(uintptr_t)&g_arm64_net_tx_used,
                                       sizeof(g_arm64_net_tx_used));
-        while (g_arm64_net_tx_used.idx != g_arm64_net_tx_last_used) {
-            uint16_t used_slot =
-                (uint16_t)(g_arm64_net_tx_last_used % ARM64_NET_QUEUE_SIZE);
-            struct arm64_virtq_used_elem elem =
-                g_arm64_net_tx_used.ring[used_slot];
-            g_arm64_net_tx_last_used++;
-            if (elem.id >= ARM64_NET_QUEUE_SIZE ||
-                !g_arm64_net_tx_posted[elem.id]) {
-                /* A duplicate or unknown completion cannot release ownership:
-                 * fail closed instead of allowing DMA buffer reuse. */
-                mmio[VMMIO_STATUS / 4U] |= VIRTIO_STATUS_FAILED;
-                g_arm64_net_ready = 0U;
-                return -5;
-            }
-            g_arm64_net_tx_posted[elem.id] = 0U;
-            g_arm64_net_tx_completions++;
-            uint32_t irq = mmio[VMMIO_INTERRUPT_STATUS / 4U];
-            if (irq) mmio[VMMIO_INTERRUPT_ACK / 4U] = irq;
-            if (elem.id == slot) return (RuntimeValue)len;
+        int reaped = arm64_net_tx_reap_used(&g_arm64_net_tx_used,
+                                            &g_arm64_net_tx_last_used,
+                                            g_arm64_net_tx_posted,
+                                            &g_arm64_net_tx_completions, slot);
+        if (reaped < 0) {
+            mmio[VMMIO_STATUS / 4U] |= VIRTIO_STATUS_FAILED;
+            g_arm64_net_ready = 0U;
+            return -5;
         }
+        uint32_t irq = mmio[VMMIO_INTERRUPT_STATUS / 4U];
+        if (irq) mmio[VMMIO_INTERRUPT_ACK / 4U] = irq;
+        if (reaped > 0) return (RuntimeValue)len;
     }
     return -110;
 }
@@ -4700,9 +4730,26 @@ RuntimeValue rt_arm64_virtio_net_recv(RuntimeValue out_addr, RuntimeValue max_va
     }
     arm64_invalidate_dcache_range((uint64_t)(uintptr_t)g_arm64_net_rx_buf[elem.id],
                                   elem.len);
-    uint8_t *out = (uint8_t *)(uintptr_t)(uint64_t)out_addr;
-    for (uint64_t i = 0; i < frame_len; ++i)
-        out[i] = g_arm64_net_rx_buf[elem.id][ARM64_NET_HEADER_SIZE + i];
+    RuntimeArray *dst_arr = _arm64_net_resolve_array(out_addr);
+    if (dst_arr) {
+        if (frame_len > (uint64_t)dst_arr->cap) {
+            arm64_net_repost_rx((uint16_t)elem.id);
+            return -90;
+        }
+        for (uint64_t i = 0; i < frame_len; ++i) {
+            dst_arr->items[i] = ENCODE_INT((uint64_t)g_arm64_net_rx_buf[elem.id][ARM64_NET_HEADER_SIZE + i]);
+        }
+        if ((uint64_t)dst_arr->len < frame_len) dst_arr->len = (uint32_t)frame_len;
+    } else {
+        uint64_t raw = (uint64_t)out_addr;
+        if (raw < 0x10000ULL || raw >= 0x100000000ULL) {
+            arm64_net_repost_rx((uint16_t)elem.id);
+            return -22;
+        }
+        uint8_t *out = (uint8_t *)(uintptr_t)raw;
+        for (uint64_t i = 0; i < frame_len; ++i)
+            out[i] = g_arm64_net_rx_buf[elem.id][ARM64_NET_HEADER_SIZE + i];
+    }
     arm64_net_repost_rx((uint16_t)elem.id);
     g_arm64_net_rx_frames++;
     return (RuntimeValue)frame_len;
@@ -8208,6 +8255,10 @@ RuntimeValue rt_enum_id(RuntimeValue value)
  * rt_unwrap_or_trap. */
 RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
 {
+    if (IS_NIL(value)) {
+        serial_puts("FATAL: .unwrap() called on None\n");
+        for (;;) __asm__ volatile("wfe");
+    }
     RuntimeEnum *e = _rt_enum_cast(value);
     if (!e) return value;
     if ((int64_t)e->enum_id == SPL_OPTION_ENUM_ID) {
@@ -8217,6 +8268,13 @@ RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
             for (;;) __asm__ volatile("wfe");
         }
         return value;
+    }
+    if (((int64_t)e->enum_id == SPL_RESULT_ENUM_ID || e->enum_id == 0u) && e->discriminant == 0u) {
+        return e->payload;
+    }
+    if (((int64_t)e->enum_id == SPL_RESULT_ENUM_ID || e->enum_id == 0u) && e->discriminant == 1u) {
+        serial_puts("FATAL: .unwrap() called on Err\n");
+        for (;;) __asm__ volatile("wfe");
     }
     if (e->discriminant == SPL_HASH_OK) return e->payload;
     if (e->discriminant == SPL_HASH_ERR) {
@@ -8780,8 +8838,14 @@ int64_t rt_strlen(int64_t s)
 __attribute__((weak))
 int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t step)
 {
-    (void)step;
     RuntimeValue v = (RuntimeValue)value;
+    if (IS_HEAP(v)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
+        if (h && h->type == HEAP_ARRAY) {
+            return (int64_t)rt_slice(v, (RuntimeValue)start, (RuntimeValue)end, (RuntimeValue)step);
+        }
+    }
+    (void)step;
     if (!IS_HEAP(v)) {
         const char *p = rt_interp_cstr(v);
         if (p) v = rt_string_from_cstr(p);
@@ -9384,4 +9448,39 @@ int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64
     }
     g_arm64_neon_simd_hits++;
     return dst;
+}
+
+/* --- RuntimeValue type predicates, enum metadata & scoped-object ABI --- */
+int8_t rt_value_is_int(RuntimeValue v)
+{
+    return IS_INT(v) ? 1 : 0;
+}
+
+int8_t rt_value_is_bool(RuntimeValue v)
+{
+    return (v == TRUE_VALUE || v == FALSE_VALUE) ? 1 : 0;
+}
+
+int8_t rt_value_is_float(RuntimeValue v)
+{
+    return IS_FLOAT(v) ? 1 : 0;
+}
+
+void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t *name_ptr, int64_t name_len, int64_t arity)
+{
+    (void)enum_id;
+    (void)discriminant;
+    (void)name_ptr;
+    (void)name_len;
+    (void)arity;
+}
+
+int64_t rt_object_unscoped(RuntimeValue value)
+{
+    return IS_HEAP(value) ? 1 : 0;
+}
+
+int64_t rt_object_release_ok(int64_t token)
+{
+    return token == 1 ? 1 : 0;
 }
