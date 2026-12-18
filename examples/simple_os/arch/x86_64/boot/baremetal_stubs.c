@@ -8047,6 +8047,36 @@ static void fb_draw_text(uint32_t x, uint32_t y, const char *text, uint32_t fg, 
 
 uint64_t g_fb_addr = 0xFD000000;
 uint64_t g_fb_w = 1024;
+uint64_t g_fb_h = 768;
+
+static volatile uint64_t g_gui_simd_fill_hits = 0;
+static volatile uint64_t g_gui_simd_fill_chunks = 0;
+static volatile uint64_t g_gui_simd_fill_tail_pixels = 0;
+static volatile uint64_t g_gui_simd_fill_scalar_parity_checks = 0;
+static volatile uint64_t g_gui_simd_fill_scalar_parity_failures = 0;
+
+RuntimeValue rt_gui_simd_fill_hits(void) { return (RuntimeValue)g_gui_simd_fill_hits; }
+RuntimeValue rt_gui_simd_fill_chunks(void) { return (RuntimeValue)g_gui_simd_fill_chunks; }
+RuntimeValue rt_gui_simd_fill_tail_pixels(void) { return (RuntimeValue)g_gui_simd_fill_tail_pixels; }
+RuntimeValue rt_gui_simd_fill_scalar_parity(void)
+{
+    return g_gui_simd_fill_scalar_parity_checks > 0
+        && g_gui_simd_fill_scalar_parity_failures == 0;
+}
+RuntimeValue rt_gui_simd_fill_enabled(void)
+{
+#if defined(__x86_64__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static void rt_gui_scalar_fill4(uint32_t dst[4], uint32_t color)
+{
+    for (uint32_t i = 0; i < 4u; i++)
+        dst[i] = color;
+}
 
 static void serial_hex(uint64_t v) {
     char hex[] = "0123456789abcdef";
@@ -8065,6 +8095,7 @@ RuntimeValue rt_gui_set_fb(RuntimeValue addr, RuntimeValue w)
     bga_init(width, 768, 32);
     g_fb_addr = g_fb_addr ? g_fb_addr : (uint64_t)addr;  /* prefer PCI-detected addr */
     g_fb_w = (uint64_t)width;
+    if (!g_fb_h) g_fb_h = 768ULL;
     /* Diagnostic: print fb address and width */
     serial_puts("[GUI] fb_addr=0x");
     serial_hex(g_fb_addr);
@@ -8106,15 +8137,77 @@ RuntimeValue rt_gui_hline(RuntimeValue y, RuntimeValue x, RuntimeValue count, Ru
 RuntimeValue rt_gui_fill4(RuntimeValue xy, RuntimeValue wh, RuntimeValue color, RuntimeValue _unused)
 {
     (void)_unused;
-    uint32_t rx = (uint32_t)((uint64_t)xy >> 32);
-    uint32_t ry = (uint32_t)((uint64_t)xy & 0xFFFFFFFF);
-    uint32_t rw = (uint32_t)((uint64_t)wh >> 32);
-    uint32_t rh = (uint32_t)((uint64_t)wh & 0xFFFFFFFF);
+    if (!g_fb_addr || !g_fb_w || !g_fb_h) return 0;
+    uint32_t px = (uint32_t)((uint64_t)xy >> 32);
+    uint32_t py = (uint32_t)((uint64_t)xy & 0xFFFFFFFFu);
+    uint32_t pw = (uint32_t)((uint64_t)wh >> 32);
+    uint32_t ph = (uint32_t)((uint64_t)wh & 0xFFFFFFFFu);
     uint32_t c = (uint32_t)(uint64_t)color;
-    for (uint32_t row = 0; row < rh; row++) {
-        uint64_t base = g_fb_addr + ((uint64_t)(ry + row) * g_fb_w + rx) * 4;
-        mmio_fill_span_u32(base, (uint64_t)rw, c);
+    volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)g_fb_addr;
+    uint64_t x_limit64 = (uint64_t)px + (uint64_t)pw;
+    uint64_t y_limit64 = (uint64_t)py + (uint64_t)ph;
+    uint32_t x_limit = x_limit64 < g_fb_w ? (uint32_t)x_limit64 : (uint32_t)g_fb_w;
+    uint32_t y_limit = y_limit64 < g_fb_h ? (uint32_t)y_limit64 : (uint32_t)g_fb_h;
+    uint64_t call_chunks = 0;
+    uint64_t call_tail = 0;
+
+    if (px >= x_limit || py >= y_limit) return 0;
+    for (uint32_t row = py; row < y_limit; row++) {
+        volatile uint32_t *dst = fb + (uint64_t)row * g_fb_w + px;
+        uint32_t remaining = x_limit - px;
+#if defined(__x86_64__)
+        if (remaining >= 4u) {
+            if (g_gui_simd_fill_scalar_parity_checks == 0) {
+                uint32_t scalar_reference[4];
+                rt_gui_scalar_fill4(scalar_reference, c);
+                __asm__ volatile(
+                    "movd %1, %%xmm0\n\t"
+                    "pshufd $0, %%xmm0, %%xmm0\n\t"
+                    "movdqu %%xmm0, (%0)"
+                    :
+                    : "r"(dst), "r"(c)
+                    : "xmm0", "memory");
+                for (uint32_t i = 0; i < 4u; i++) {
+                    if (dst[i] != scalar_reference[i])
+                        g_gui_simd_fill_scalar_parity_failures++;
+                }
+                g_gui_simd_fill_scalar_parity_checks++;
+                dst += 4;
+                remaining -= 4u;
+                call_chunks++;
+            }
+            if (remaining >= 4u) {
+                uint32_t chunks = remaining >> 2;
+                volatile uint32_t *p = dst;
+                uint32_t n = chunks;
+                __asm__ volatile(
+                    "movd %2, %%xmm0\n\t"
+                    "pshufd $0, %%xmm0, %%xmm0\n\t"
+                    "1:\n\t"
+                    "movdqu %%xmm0, (%0)\n\t"
+                    "addq $16, %0\n\t"
+                    "decl %1\n\t"
+                    "jnz 1b"
+                    : "+r"(p), "+r"(n)
+                    : "r"(c)
+                    : "xmm0", "cc", "memory");
+                dst = p;
+                remaining -= chunks << 2;
+                call_chunks += chunks;
+            }
+        }
+#endif
+        while (remaining > 0u) {
+            *dst++ = c;
+            remaining--;
+            call_tail++;
+        }
     }
+    if (call_chunks > 0) {
+        g_gui_simd_fill_hits++;
+        g_gui_simd_fill_chunks += call_chunks;
+    }
+    g_gui_simd_fill_tail_pixels += call_tail;
     return 0;
 }
 
@@ -18701,6 +18794,9 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
     }
     return dst;
 }
+
+#define SIMPLEOS_DEFINE_RT_GUI_BLEND_SPAN8 1
+#include "direct_lfb_blend_span.h"
 
 /* rt_font_glyph_index is NOT implemented here -- see the report. The
  * freestanding build has no TrueType table parser (glass_render.c's
