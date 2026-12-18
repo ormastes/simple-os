@@ -20,7 +20,7 @@ struct arm64_net_avail {
     uint16_t ring[ARM64_NET_QUEUE_SIZE];
 };
 
-#include "../../../examples/09_embedded/simple_os/arch/arm64/boot/arm64_virtio_net_queue_state.h"
+#include "../../../examples/simple_os/arch/arm64/boot/arm64_virtio_net_queue_state.h"
 
 int main(void)
 {
