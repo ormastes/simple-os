@@ -8077,7 +8077,7 @@ RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, 
     if (st <= 0) st = 1;
     if (IS_HEAP(value)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
-        if (h && h->type == HEAP_ARRAY) {
+        if (arm64_heap_contains(h, sizeof(RuntimeArray)) && h->type == HEAP_ARRAY) {
             if (st == 1) return rt_array_slice(value, start, end);
             RuntimeArray *a = (RuntimeArray *)h;
             if (!_arm64_arr_has_items(a)) return rt_array_new((RuntimeValue)1);
@@ -8090,7 +8090,7 @@ RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, 
             for (int64_t i = s; i < e; i += st) out = rt_array_push(out, a->items[i]);
             return out;
         }
-        if (h && h->type == HEAP_STRING) {
+        if (arm64_heap_contains(h, sizeof(RuntimeString)) && h->type == HEAP_STRING) {
             return rt_string_slice(value, ENCODE_INT((int64_t)start), ENCODE_INT((int64_t)end));
         }
     }
@@ -8841,7 +8841,7 @@ int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t s
     RuntimeValue v = (RuntimeValue)value;
     if (IS_HEAP(v)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
-        if (h && h->type == HEAP_ARRAY) {
+        if (arm64_heap_contains(h, sizeof(RuntimeArray)) && h->type == HEAP_ARRAY) {
             return (int64_t)rt_slice(v, (RuntimeValue)start, (RuntimeValue)end, (RuntimeValue)step);
         }
     }
