@@ -1,3 +1,5 @@
+<p align="center"><img src="https://raw.githubusercontent.com/ormastes/simple/release/1.0.0/assets/brand/simple-iceman.svg" width="72" alt="Simple"></p>
+
 # SimpleOS
 
 A multi-architecture microkernel operating system written in the [Simple language](https://github.com/ormastes/simple).
