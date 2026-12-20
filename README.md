@@ -33,6 +33,8 @@ qemu-system-x86_64 -machine q35 -m 128M -serial stdio \
   -display none -kernel build/simpleos.elf
 ```
 
+`-kernel` is a development shortcut. The real-firmware path (OVMF pflash, FAT32 ESP, no `-kernel`) that mirrors hardware boot is `sh scripts/qualify_ovmf_live_wm.shs`; it needs `OVMF_CODE_4M.fd`, `qemu-system-x86_64`, clang, `lld-link` and `objcopy`.
+
 ## Layout
 
 | Path | Contents |
