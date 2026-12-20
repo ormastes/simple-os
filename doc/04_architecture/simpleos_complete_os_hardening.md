@@ -297,3 +297,16 @@ Selected native budgets are defined in `doc/02_requirements/nfr/simpleos_complet
 ### Neutral
 
 - No new grammar is required. Visibility is enforced through tree-private modules, common contract extraction, facades, manifests, and review gates.
+
+## Release 1.0.0 device and application boundaries
+
+The portable filesystem probe consumes the runtime file ABI. Host runtimes
+and the guest descriptor facade own path resolution, synchronization and
+rename. Keep backend-specific crash guarantees in the storage tests.
+
+The legacy PCI network driver owns the receive pool. Treat the used ring as
+device input. Blocking, polling and future receivers share descriptor and
+length checks before accessing payload memory. The GPU driver owns the
+framebuffer dimensions and clips damage before DMA synchronization.
+Transport discovery belongs to the host preflight. Rendering evidence comes
+from the guest and host frame receipts.

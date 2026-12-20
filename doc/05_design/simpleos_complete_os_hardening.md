@@ -202,3 +202,20 @@ Backend dispatch is extracted into `mount_driver_dispatch.spl`, leaving
 `mount_table.spl` at 736 lines. `dbfs_driver.spl` remains above the 800-line
 maintainability limit; splitting its durability/replay owners is still a
 release blocker rather than a license to expand it further.
+
+## Release 1.0.0 boundary checks
+
+- REQ-003. Write a bounded nonempty payload to a dedicated scratch path.
+  Check length before the checked read, then compare the full payload.
+  Verify again in a separate process after reboot for persistence evidence.
+  The guest sync syscall currently accepts FAT32 descriptors only. The
+  facade closes the temporary descriptor and rejects failed sync before
+  rename. A successful rename provides no directory sync guarantee.
+- REQ-016. Reject a receive descriptor outside either the negotiated queue
+  or the 64 allocated buffers. Only subtract the ten-byte legacy header
+  after bounding the completion by the 2048-byte buffer. Repost a known
+  descriptor on a bad length. Never repost an unknown descriptor.
+- REQ-018. Reject empty damage and origins outside the framebuffer. Clip
+  each extent to the remaining dimension using subtraction to avoid wrapping
+  the far edge. Empty work skips synchronization and submission. Measure
+  frame timing separately with real guest workloads.
