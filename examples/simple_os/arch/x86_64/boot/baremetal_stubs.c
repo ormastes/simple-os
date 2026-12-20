@@ -1157,6 +1157,36 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
+/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
+ * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
+ * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
+ * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
+ * while a syscall is being dispatched; a RIP inside the kernel TEXT window is
+ * ring 0 by the same rule the trampoline uses to pick jmp vs sysretq. */
+extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
+extern char _kernel_text_end[] __attribute__((weak));
+
+int64_t rt_x86_syscall_caller_is_kernel(void)
+{
+    if (&_kernel_syscall_caller_rip == 0) return 0;
+    uint64_t rip = _kernel_syscall_caller_rip;
+    if (rip == 0) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)_kernel_start;
+    if (lo == 0) lo = 0x100000ULL;
+    uint64_t hi = (uint64_t)(uintptr_t)_kernel_text_end;
+    if (hi == 0) hi = (uint64_t)(uintptr_t)_kernel_end;
+    return (rip >= lo && rip < hi) ? 1 : 0;
+}
+
+/* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
+ * -14 (-EFAULT) when the current syscall did not come from ring 0 or the
+ * address is null — a ring-3 caller can never use this to read kernel memory. */
+int64_t rt_x86_kernel_caller_read_byte(uint64_t addr)
+{
+    if (addr == 0 || !rt_x86_syscall_caller_is_kernel()) return -14;
+    return (int64_t)*(volatile const uint8_t *)(uintptr_t)addr;
+}
+
 static int _is_valid_raw_cstr_val(RuntimeValue v)
 {
     int64_t sv = (int64_t)v;
