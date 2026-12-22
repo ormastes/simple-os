@@ -73,59 +73,68 @@ int lstat(const char *path, struct stat *buf) {
  * 2. Directory operations
  * ==================================================================== */
 
+/* The kernel lists a directory by path and answers all names at once: system
+ * call 36 takes path, length, buffer and size, and gives the number of names,
+ * each ended by a zero byte. The stream is that answer; it holds no
+ * descriptor. The kernel gives no types: d_type is DT_UNKNOWN. */
 struct _DIR_impl {
-    int fd;
+    char *names;            /* from malloc */
+    char *next;
+    int64_t left;           /* names not handed out yet */
     struct dirent entry;
-    int eof;
+    char path[];
 };
 
-DIR *opendir(const char *name) {
-    int fd = (int)simpleos_syscall(30, (int64_t)name, (int64_t)strlen(name),
-                                    O_RDONLY, 0, 0);
-    if (fd < 0) { errno = (int)(-fd); return NULL; }
-
-    struct _DIR_impl *d = (struct _DIR_impl *)malloc(sizeof(struct _DIR_impl));
-    if (!d) {
-        simpleos_syscall(33, fd, 0, 0, 0, 0);
-        errno = ENOMEM;
-        return NULL;
+static int _dir_load(struct _DIR_impl *d) {
+    for (size_t size = 4096; size <= 16u << 20; size *= 2) {
+        char *names = malloc(size);
+        if (!names) { errno = ENOMEM; return -1; }
+        int64_t r = simpleos_syscall(36, (int64_t)d->path, (int64_t)strlen(d->path),
+                                      (int64_t)names, (int64_t)size, 0);
+        if (r >= 0) {
+            free(d->names);
+            d->names = d->next = names;
+            d->left = r;
+            return 0;
+        }
+        free(names);
+        if (r != -ERANGE) { errno = (int)(-r); return -1; }
     }
-    d->fd  = fd;
-    d->eof = 0;
+    errno = ENOMEM;
+    return -1;
+}
+
+DIR *opendir(const char *name) {
+    size_t length = strlen(name);
+    struct _DIR_impl *d = malloc(sizeof *d + length + 1);
+    if (!d) { errno = ENOMEM; return NULL; }
+    memset(d, 0, sizeof *d);
+    memcpy(d->path, name, length + 1);
+    if (_dir_load(d) != 0) { free(d); return NULL; }
     return (DIR *)d;
 }
 
 struct dirent *readdir(DIR *dirp) {
     struct _DIR_impl *d = (struct _DIR_impl *)dirp;
-    if (d->eof) return NULL;
-
-    int64_t r = simpleos_syscall(36, d->fd, (int64_t)&d->entry,
-                                  (int64_t)sizeof(struct dirent), 0, 0);
-    if (r == 0) {
-        d->eof = 1;
-        return NULL;
-    }
-    if (r < 0) {
-        errno = (int)(-r);
-        return NULL;
-    }
+    if (d->left == 0) return NULL;
+    size_t length = strlen(d->next);
+    if (length >= sizeof d->entry.d_name) { errno = ENAMETOOLONG; return NULL; }
+    memcpy(d->entry.d_name, d->next, length + 1);
+    d->next += length + 1;
+    d->left--;
     return &d->entry;
 }
 
 int closedir(DIR *dirp) {
     struct _DIR_impl *d = (struct _DIR_impl *)dirp;
-    int fd = d->fd;
+    free(d->names);
     free(d);
-    int64_t r = simpleos_syscall(33, fd, 0, 0, 0, 0);
-    if (r < 0) { errno = (int)(-r); return -1; }
     return 0;
 }
 
 void rewinddir(DIR *dirp) {
-    struct _DIR_impl *d = (struct _DIR_impl *)dirp;
-    /* Seek directory fd back to beginning */
-    simpleos_syscall(46, d->fd, 0, SEEK_SET, 0, 0);
-    d->eof = 0;
+    /* When the kernel refuses, the stream stays where it is; errno says why. */
+    _dir_load((struct _DIR_impl *)dirp);
 }
 
 /* ====================================================================

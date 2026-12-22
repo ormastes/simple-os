@@ -12,3 +12,5 @@ Status: OPEN. Not shown booted for any program that existed before.
 A wrong or double free ended without effect before. Now the program stops with `malloc: not a block` or `malloc: double free` and exit code 134.
 
 To do: relink clang, compile a hello world in the guest, look for `malloc: ` in the serial log; the same for `port/rust/examples/hello.rs`.
+
+The guest clang run should follow soon. A hint from the review for it: C++ aligned `new` passes the alignment to the allocator unchecked. The compiler only gives powers of two; a caller that names the function itself with anything else gets a wrongly aligned block.
