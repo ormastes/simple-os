@@ -129,6 +129,14 @@ static void aes_sub_bytes(spl_u8 state[16]) {
     }
 }
 
+/* Clear key material through a volatile pointer, so the stores stay. */
+static void gcm_wipe(void *data, spl_u64 len) {
+    volatile spl_u8 *p = (volatile spl_u8 *)data;
+    for (spl_u64 i = 0ULL; i < len; i = i + 1ULL) {
+        p[i] = 0U;
+    }
+}
+
 static void aes_shift_rows(spl_u8 state[16]) {
     spl_u8 tmp[16];
     tmp[0] = state[0];  tmp[1] = state[5];  tmp[2] = state[10]; tmp[3] = state[15];
@@ -136,6 +144,7 @@ static void aes_shift_rows(spl_u8 state[16]) {
     tmp[8] = state[8];  tmp[9] = state[13]; tmp[10] = state[2]; tmp[11] = state[7];
     tmp[12] = state[12]; tmp[13] = state[1]; tmp[14] = state[6]; tmp[15] = state[11];
     rv_memcpy_u8(state, tmp, 16ULL);
+    gcm_wipe(tmp, 16ULL);
 }
 
 static void aes_mix_columns(spl_u8 state[16]) {
@@ -187,6 +196,7 @@ static void aes256_key_expansion(const spl_u8 key[32], spl_u8 out[240]) {
             bytes = bytes + 1U;
         }
     }
+    gcm_wipe(temp, 4ULL);
 }
 
 static void aes256_encrypt_block_raw(const spl_u8 round_keys[240], const spl_u8 in[16], spl_u8 out[16]) {
@@ -203,6 +213,7 @@ static void aes256_encrypt_block_raw(const spl_u8 round_keys[240], const spl_u8 
     aes_shift_rows(state);
     aes_add_round_key(state, round_keys, 14U);
     rv_memcpy_u8(out, state, 16ULL);
+    gcm_wipe(state, 16ULL);
 }
 
 static void gcm_inc32(spl_u8 counter[16]) {
@@ -221,6 +232,7 @@ static void gcm_inc32(spl_u8 counter[16]) {
 static void gcm_gf_mul(const spl_u8 x[16], const spl_u8 y[16], spl_u8 out[16]) {
     spl_u8 z[16];
     spl_u8 v[16];
+    spl_u8 next[16];
     rv_memzero_u8(z, 16ULL);
     rv_memcpy_u8(v, y, 16ULL);
     for (spl_u32 i = 0U; i < 128U; i = i + 1U) {
@@ -232,7 +244,6 @@ static void gcm_gf_mul(const spl_u8 x[16], const spl_u8 y[16], spl_u8 out[16]) {
             }
         }
         spl_u8 lsb = (spl_u8)(v[15] & 1U);
-        spl_u8 next[16];
         next[0] = (spl_u8)((v[0] >> 1) & 0x7fU);
         if (lsb != 0U) {
             next[0] = (spl_u8)(next[0] ^ 0xe1U);
@@ -243,6 +254,7 @@ static void gcm_gf_mul(const spl_u8 x[16], const spl_u8 y[16], spl_u8 out[16]) {
         rv_memcpy_u8(v, next, 16ULL);
     }
     rv_memcpy_u8(out, z, 16ULL);
+    gcm_wipe(z, 16ULL); gcm_wipe(v, 16ULL); gcm_wipe(next, 16ULL);
 }
 
 /* The state of one GCM operation. The input is read, and the output written,
@@ -262,6 +274,7 @@ static void gcm_absorb(GcmState *st, const spl_u8 block[16]) {
         mixed[i] = (spl_u8)(block[i] ^ st->y[i]);
     }
     gcm_gf_mul(mixed, st->h, st->y);
+    gcm_wipe(mixed, 16ULL);
 }
 
 static void gcm_absorb_array(GcmState *st, spl_i64 array_value, spl_u64 len) {
@@ -295,14 +308,6 @@ static void gcm_finish(GcmState *st, spl_u64 aad_len, spl_u64 text_len, spl_u8 t
     gcm_absorb(st, lengths);
     for (spl_u32 i = 0U; i < 16U; i = i + 1U) {
         tag[i] = (spl_u8)(st->y[i] ^ st->ej0[i]);
-    }
-}
-
-/* Clear key material through a volatile pointer, so the stores stay. */
-static void gcm_wipe(void *data, spl_u64 len) {
-    volatile spl_u8 *p = (volatile spl_u8 *)data;
-    for (spl_u64 i = 0ULL; i < len; i = i + 1ULL) {
-        p[i] = 0U;
     }
 }
 
