@@ -212,10 +212,20 @@ RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
     if (e->hdr.type != HEAP_ENUM) return value;
     const uint32_t ok = 2405352012u, err = 4200179024u;
     const uint32_t some = 4053299545u, none = 2371748697u;
+    /* Positional discriminants (Some/Ok=0, None/Err=1) are what the seed
+     * emits: `Ok(x)` lowers to rt_enum_new(0, 0, x). Matching only the hashed
+     * tags returned the enum WRAPPER for every positional Ok, so callers read
+     * struct fields off the box (DmaAddrs.phys / DeviceGrant.bar0_phys = 0;
+     * bug simpleos_x86_64_desktop_degraded_no_disk_2026-12-21). Mirrors
+     * runtime_native.c rt_unwrap_or_trap. */
     if (e->enum_id == 1u) {
-        if (e->discriminant == some) return e->payload;
-        if (e->discriminant == none) SIMPLEOS_FV_PANIC("called unwrap on None");
+        if (e->discriminant == 0u || e->discriminant == some) return e->payload;
+        if (e->discriminant == 1u || e->discriminant == none) SIMPLEOS_FV_PANIC("called unwrap on None");
         return value;
+    }
+    if (e->enum_id == 0u || e->enum_id == 2u) {
+        if (e->discriminant == 0u) return e->payload;
+        if (e->discriminant == 1u) SIMPLEOS_FV_PANIC("called unwrap on Err");
     }
     if (e->discriminant == ok) return e->payload;
     if (e->discriminant == err) SIMPLEOS_FV_PANIC("called unwrap on Err");

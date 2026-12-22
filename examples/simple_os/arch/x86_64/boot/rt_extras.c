@@ -82,6 +82,7 @@ extern RuntimeValue rt_array_new(RuntimeValue cap);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
 extern RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx);
 extern RuntimeValue rt_array_len(RuntimeValue arr);
+extern RuntimeValue rt_array_copy(RuntimeValue arr);
 extern RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
 extern RuntimeValue rt_enum_new(RuntimeValue eid, RuntimeValue disc, RuntimeValue payload);
 extern RuntimeValue rt_print(RuntimeValue val);
@@ -102,6 +103,29 @@ static RuntimeArray *_decode_arr(RuntimeValue v) {
     return a;
 }
 
+/* Two layouts share the HEAP_ARRAY tag on x86_64, and _decode_arr admits both:
+ *   array (baremetal_stubs.c, and what compiled code inlines):
+ *     u64 len @8, u64 cap @16, items POINTER @24
+ *   tuple (rt_tuple_new below, the RuntimeArray struct of this TU):
+ *     u32 len @8, u32 cap @12, slots INLINE @16
+ * Reading an array through `a->items[i]` yields cap and the items pointer as
+ * elements 0 and 1 and never reaches the last two, so ["cuda", ..., "cpu"]
+ * did not "contain" cpu and every cpu-pinned desktop text run was refused
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22). A non-empty
+ * tuple has cap == len != 0 where an array has the high half of its u64 len. */
+static int _arr_is_tuple(RuntimeArray *a) {
+    return a->cap != 0;
+}
+
+/* Element i (i < a->len) of an array or tuple, as a tagged value. */
+static RuntimeValue _arr_get(RuntimeArray *a, uint32_t i) {
+    if (_arr_is_tuple(a)) return a->items[i];
+    const uint8_t *items = *(const uint8_t **)((uint8_t *)a + 24);
+    if (!items) items = (const uint8_t *)a + 32;
+    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) return ENCODE_INT((int64_t)items[i]);
+    return ((const RuntimeValue *)items)[i];
+}
+
 
 /* ===================================================================
  * 2. GENUINELY IMPLEMENTED — value ops, volatile, ptr, tuple, etc.
@@ -113,9 +137,14 @@ RuntimeValue rt_value_int(RuntimeValue i) {
     return ENCODE_INT(i);
 }
 
-RuntimeValue rt_value_float(RuntimeValue f_raw) {
-    /* f_raw is a raw double bit-cast to i64 */
-    return (RuntimeValue)(((uint64_t)f_raw & ~TAG_MASK) | TAG_FLOAT);
+/* Real f64 ABI, as compiled code calls it (runtime_sffi.rs: rt_value_float
+ * [F64] -> [I64], rt_value_as_float [I64] -> [F64]): the double travels in
+ * xmm0. These took and returned its bits in integer registers, so boxing
+ * stored whatever rdi held. Every [f64] element write was garbage, and the
+ * glyph rasterizer's crossing lists filled letters solid or left them empty
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22). */
+RuntimeValue rt_value_float(double f) {
+    return ENCODE_FLOAT(f);
 }
 
 RuntimeValue rt_value_bool(RuntimeValue b) {
@@ -131,14 +160,8 @@ RuntimeValue rt_value_as_int(RuntimeValue v) {
     return 0;
 }
 
-RuntimeValue rt_value_as_float(RuntimeValue v) {
-    if (IS_FLOAT(v)) {
-        double f = DECODE_FLOAT(v);
-        RuntimeValue r;
-        __builtin_memcpy(&r, &f, 8);
-        return r;
-    }
-    return 0;
+double rt_value_as_float(RuntimeValue v) {
+    return IS_FLOAT(v) ? DECODE_FLOAT(v) : 0.0;
 }
 
 RuntimeValue rt_value_as_bool(RuntimeValue v) {
@@ -224,9 +247,10 @@ RuntimeValue rt_value_clone(RuntimeValue v) {
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
+        if (!_arr_is_tuple(a)) return rt_array_copy(v);
         RuntimeValue new_arr = rt_array_new(ENCODE_INT(a->cap));
         for (uint32_t i = 0; i < a->len; i++) {
-            rt_array_push(new_arr, a->items[i]);
+            rt_array_push(new_arr, _arr_get(a, i));
         }
         return new_arr;
     }
@@ -366,38 +390,37 @@ RuntimeValue rt_volatile_write_u64(RuntimeValue addr, RuntimeValue val) {
 }
 
 
-/* ---- rt_ptr_* (raw pointer read/write — for unsafe OS code) ---- */
-
-RuntimeValue rt_ptr_read_i32(RuntimeValue addr, RuntimeValue offset) {
-    int32_t *p = (int32_t *)((uintptr_t)addr + (uintptr_t)offset);
-    return ENCODE_INT((int64_t)*p);
-}
+/* ---- rt_ptr_* (raw pointer read/write — for unsafe OS code) ----
+ * `extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32` and its siblings
+ * pass and return RAW scalars, as on arm64 and hosted. Tagging the result and
+ * untagging the value here stored value>>3 in memory: a round trip only lost
+ * the low 3 bits, but framebuffer pixels, page-table reads and HDA DMA
+ * descriptors were all wrong by a factor of 8. */
 
 RuntimeValue rt_ptr_read_i16(RuntimeValue addr, RuntimeValue offset) {
-    int16_t *p = (int16_t *)((uintptr_t)addr + (uintptr_t)offset);
-    return ENCODE_INT((int64_t)*p);
+    return (RuntimeValue)(int64_t)*(volatile int16_t *)((uintptr_t)addr + (uintptr_t)offset);
+}
+
+RuntimeValue rt_ptr_read_i32(RuntimeValue addr, RuntimeValue offset) {
+    return (RuntimeValue)(int64_t)*(volatile int32_t *)((uintptr_t)addr + (uintptr_t)offset);
 }
 
 RuntimeValue rt_ptr_read_i64(RuntimeValue addr, RuntimeValue offset) {
-    int64_t *p = (int64_t *)((uintptr_t)addr + (uintptr_t)offset);
-    return ENCODE_INT(*p);
+    return (RuntimeValue)*(volatile int64_t *)((uintptr_t)addr + (uintptr_t)offset);
 }
 
 RuntimeValue rt_ptr_write_i16(RuntimeValue addr, RuntimeValue offset, RuntimeValue value) {
-    int16_t *p = (int16_t *)((uintptr_t)addr + (uintptr_t)offset);
-    *p = (int16_t)DECODE_INT(value);
+    *(volatile int16_t *)((uintptr_t)addr + (uintptr_t)offset) = (int16_t)(int64_t)value;
     return NIL_VALUE;
 }
 
 RuntimeValue rt_ptr_write_i32(RuntimeValue addr, RuntimeValue offset, RuntimeValue value) {
-    int32_t *p = (int32_t *)((uintptr_t)addr + (uintptr_t)offset);
-    *p = (int32_t)DECODE_INT(value);
+    *(volatile int32_t *)((uintptr_t)addr + (uintptr_t)offset) = (int32_t)(int64_t)value;
     return NIL_VALUE;
 }
 
 RuntimeValue rt_ptr_write_i64(RuntimeValue addr, RuntimeValue offset, RuntimeValue value) {
-    int64_t *p = (int64_t *)((uintptr_t)addr + (uintptr_t)offset);
-    *p = DECODE_INT(value);
+    *(volatile int64_t *)((uintptr_t)addr + (uintptr_t)offset) = (int64_t)value;
     return NIL_VALUE;
 }
 
@@ -1339,7 +1362,7 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
     RuntimeArray *a = _decode_arr(haystack);
     if (a) {
         for (uint32_t i = 0; i < a->len; i++) {
-            if (rt_native_eq(a->items[i], needle)) return 1;
+            if (rt_native_eq(_arr_get(a, i), needle)) return 1;
         }
         return 0;
     }
@@ -1407,7 +1430,7 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
         }
         RuntimeValue result = rt_array_new(ENCODE_INT(e > s ? e - s : 0));
         for (int64_t i = s; (stride > 0) ? (i < e) : (i > e); i += stride) {
-            rt_array_push(result, a->items[i]);
+            rt_array_push(result, _arr_get(a, (uint32_t)i));
         }
         return result;
     }
@@ -1498,6 +1521,7 @@ RuntimeValue rt_bytes_from_raw(RuntimeValue ptr, RuntimeValue len) {
     return arr;
 }
 
+extern int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity);
 RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     RuntimeArray *a = _decode_arr(arr_rv);
     if (!a || a->len == 0) return rt_string_from_cstr("");
@@ -1506,8 +1530,14 @@ RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     runtime_heap_header_init(&s->hdr, HEAP_STRING);
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + a->len + 1);
     s->len = a->len;
-    for (uint32_t i = 0; i < a->len; i++) {
-        s->data[i] = (char)(int64_t)DECODE_INT(a->items[i]);
+    /* Packed [u8] stores 1 byte per element; reading it as tagged 8-byte
+     * slots turned every sha256 hex digest into garbage (fonts rejected
+     * reason=sha256, 2026-12-21). The checked copy handles both layouts. */
+    if (a->hdr.gc_flags & 0x08 /* BYTE_PACKED */) {
+        if (rt_array_bytes_copy_checked(arr_rv, (uint8_t *)s->data, (int64_t)a->len) != (int64_t)a->len) return NIL_VALUE;
+    } else {
+        for (uint32_t i = 0; i < a->len; i++)
+            s->data[i] = (char)(int64_t)DECODE_INT(_arr_get(a, i));
     }
     s->data[a->len] = '\0';
     return ENCODE_PTR(s);
@@ -1829,7 +1859,16 @@ NOP1(rt_set_macro_trace)
 NOP1(rt_file_copy)
 NOP2(rt_file_copy_to)
 NOP1(rt_file_create)
-NOP1(rt_file_exists)
+/* rt_file_exists: codegen lowers every Simple call to (ptr, len) (text_arg_indices),
+ * so a Simple @export("C") named rt_file_exists cannot be ABI-correct. Bridge the
+ * raw pair to the kernel VFS via a weak, non-rt Simple export; kernels that do not
+ * provide it keep the old "absent" answer. */
+extern int64_t simpleos_vfs_file_exists_text(RuntimeValue path) __attribute__((weak));
+_Bool rt_file_exists(const uint8_t *path_ptr, uint64_t path_len) {
+    if (!simpleos_vfs_file_exists_text || !path_ptr || path_len == 0) return 0;
+    RuntimeValue s = rt_string_new((RuntimeValue)(uintptr_t)path_ptr, (RuntimeValue)path_len);
+    return simpleos_vfs_file_exists_text(s) != 0;
+}
 NOP1(rt_file_is_dir)
 NOP1(rt_file_is_file)
 NOP2(rt_file_lock)
@@ -1966,10 +2005,6 @@ NOP1(rt_condition_notify_all)
 NOP1(rt_context_new)
 NOP2(rt_context_get)
 NOP3(rt_context_set)
-NOP1(rt_mutex_new)
-NOP1(rt_mutex_lock)
-NOP1(rt_mutex_unlock)
-NOP1(rt_mutex_try_lock)
 NOP1(rt_semaphore_new)
 NOP1(rt_semaphore_acquire)
 NOP1(rt_semaphore_release)
@@ -4099,7 +4134,12 @@ extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val);
  * buffer. Falls back to the previous empty-array behaviour for a non-positive
  * or out-of-range request. */
 RuntimeValue rt_byte_array_new(RuntimeValue capacity) {
-    RuntimeValue rv = rt_bytes_alloc_packed_cap(capacity);
+    /* Simple passes the extern i64 RAW. rt_bytes_alloc_packed_cap sniffs a
+     * zero low tag as ENCODE_INT, so a multiple-of-8 capacity (25125512) was
+     * shifted to cap/8 and the buffer regrew by doubling. Encode explicitly. */
+    int64_t raw = (int64_t)capacity;
+    if (raw < 0 || raw > 0x4000000LL) return rt_bytes_alloc_packed_empty();
+    RuntimeValue rv = rt_bytes_alloc_packed_cap(ENCODE_INT(raw));
     if (rv == (RuntimeValue)3 /* NIL */) return rt_bytes_alloc_packed_empty();
     return rv;
 }
