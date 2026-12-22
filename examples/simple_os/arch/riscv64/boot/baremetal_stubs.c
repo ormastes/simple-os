@@ -441,9 +441,7 @@ RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
  * EXISTING runtime symbol, not a new one. CIRBuilder.indent_str calls it, so
  * the build-and-run row's link failed with
  * `ld.lld: error: undefined symbol: rt_string_repeat` once rt_exit was
- * supplied. Signature (i64, i64) -> i64 is taken from codegen's own runtime
- * symbol table, i.e. the tagged RuntimeValue convention that every other
- * string entry point in this file already uses.
+ * supplied. The count is a raw integer: both compilers pass it unboxed.
  *
  * Built on the exact rt_string_concat idiom above (rv_alloc + HEAP_STRING
  * header + ENCODE_PTR), not copied from a sibling arch. A non-positive count
@@ -947,7 +945,8 @@ RuntimeValue rt_byte_array_new_len(RuntimeValue len)
 {
     int64_t n = (int64_t)len;
     if (n < 0) return NIL_VALUE;
-    RuntimeValue arr = rt_array_new((RuntimeValue)n);
+    /* Tagged: rt_array_new would read a raw length divisible by 8 as 1/8 of it. */
+    RuntimeValue arr = rt_array_new(ENCODE_INT(n));
     if (arr == NIL_VALUE) return NIL_VALUE;
     for (int64_t i = 0; i < n; i++) {
         if (!rt_array_push(arr, ENCODE_INT(0))) return NIL_VALUE;
