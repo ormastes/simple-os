@@ -14,8 +14,11 @@ int main(void) {
     const int64_t statuses[] = {0, -16, -22, -4096, INT64_MIN, INT64_MAX};
     for (unsigned i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {
         assert(rt_x86_exec_token_install(1, 2, 0x3007) == 1);
+        assert(_bare_exec_mode == 1 && _bare_exec_halt_on_exit == 0 && resets == (int)i + 1); /* no old files */
         assert(rt_x86_exec_token_install(4, 5, 0x6000) == 0);
+        assert(resets == (int)i + 1); /* a refused install changes nothing */
         _x86_exec_token_complete_result(statuses[i]);
+        assert(_bare_exec_mode == 0);
         /* A completed result still owns the slot until it is consumed. */
         assert(rt_x86_exec_token_install(4, 5, 0x6000) == 0);
         out = 123;
@@ -40,8 +43,8 @@ int main(void) {
     assert(rt_x86_exec_token_take_result(1, 2, 0x3000) == -4096);
     assert(rt_x86_exec_token_take_result_v2(1, 2, 0x3000, &out) == 0);
     assert(rt_x86_exec_token_install(4, 5, 0x6000) == 1);
-    assert(rt_x86_exec_token_cancel(4, 9, 0x6000) == 0);
-    assert(rt_x86_exec_token_cancel(4, 5, 0x6000) == 1);
+    assert(rt_x86_exec_token_cancel(4, 9, 0x6000) == 0 && _bare_exec_mode == 1);
+    assert(rt_x86_exec_token_cancel(4, 5, 0x6000) == 1 && _bare_exec_mode == 0);
     assert(rt_x86_exec_token_take_result_v2(4, 5, 0x6000, &out) == 0);
 
     /* Exercise the bounded owner slot and exact raw-read function used by
