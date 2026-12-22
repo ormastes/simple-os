@@ -1287,7 +1287,7 @@ RuntimeValue rt_typed_words_u32_at(RuntimeValue arr, RuntimeValue idx)
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
     if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
@@ -1297,8 +1297,9 @@ RuntimeValue rt_typed_words_u32_set(RuntimeValue arr, RuntimeValue idx, RuntimeV
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return 0;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
     int64_t i = (int64_t)idx;
+    if (i < 0) i += (int64_t)a->len;
     if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
     a->items[i] = ENCODE_INT((uint32_t)val);
     return 1;
@@ -1307,7 +1308,7 @@ RuntimeValue rt_typed_words_u64_at(RuntimeValue arr, RuntimeValue idx)
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
     if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
@@ -1323,7 +1324,13 @@ RuntimeValue rt_typed_words_u64_push(RuntimeValue arr, int64_t val)
 }
 int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
 {
-    rt_array_set(arr, (RuntimeValue)idx, rt_value_u64(val));
+    if (!IS_HEAP(arr)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
+    int64_t i = idx;
+    if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || (uint64_t)i >= (uint64_t)a->len) return 0;
+    a->items[i] = rt_value_u64(val);
     return 1;
 }
 RuntimeValue rt_array_new_with_cap_f64(int64_t cap)
@@ -1455,13 +1462,15 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
             RuntimeArray *aa = (RuntimeArray *)ha;
             RuntimeArray *ab = (RuntimeArray *)hb;
             if (aa->len != ab->len) return 0;
+            if (aa->len > 0 && (!_arm64_arr_has_items(aa) || !_arm64_arr_has_items(ab))) return 0;
             for (uint64_t i = 0; i < aa->len; i++) {
                 if (!rt_native_eq(aa->items[i], ab->items[i])) return 0;
             }
             return 1;
         }
-        if (ha && hb && ha->type == hb->type &&
-            (ha->type == HEAP_WIDE_INT || ha->type == HEAP_WIDE_UINT))
+        if (ha && hb && ha->type == HEAP_WIDE_INT && hb->type == HEAP_WIDE_INT)
+            return ((RuntimeWideInt *)ha)->value == ((RuntimeWideInt *)hb)->value;
+        if (ha && hb && ha->type == HEAP_WIDE_UINT && hb->type == HEAP_WIDE_UINT)
             return ((RuntimeWideUInt *)ha)->value == ((RuntimeWideUInt *)hb)->value;
         return 0;
     }
@@ -3710,7 +3719,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_with_source(RuntimeValue self_rv)
     if ((uint32_t)w == g_fb_w) {
         for (int64_t i = 0; i < total; i++) {
             uint32_t px = fb[i];
-            out[i] = (RuntimeValue)(uint64_t)px;
+            out[i] = ENCODE_INT(px);
             sum += (uint64_t)px;
         }
     } else {
@@ -3719,7 +3728,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_with_source(RuntimeValue self_rv)
             const volatile uint32_t *row = fb + (uint64_t)y * g_fb_w;
             for (int32_t x = 0; x < w; x++) {
                 uint32_t px = row[x];
-                out[dst_i++] = (RuntimeValue)(uint64_t)px;
+                out[dst_i++] = ENCODE_INT(px);
                 sum += (uint64_t)px;
             }
         }
@@ -3777,7 +3786,7 @@ RuntimeValue rt_arm64_baremetal_read_pixels_region(RuntimeValue self_rv, int32_t
         for (int32_t dx = 0; dx < rw; dx++) {
             int32_t sx = rx + dx;
             dst_row[dx] = (sx >= 0 && sx < fb_w && (uint32_t)sx < g_fb_w)
-                ? (RuntimeValue)(uint64_t)src_row[sx] : 0;
+                ? ENCODE_INT(src_row[sx]) : 0;
         }
     }
     return ENCODE_PTR(arr);
@@ -8405,21 +8414,10 @@ RuntimeValue rt_byte_array_new_len(RuntimeValue len)
  * `index` is a raw i64 (hosted twin rt_string_byte_at). */
 RuntimeValue rt_string_byte_at(RuntimeValue string, RuntimeValue index)
 {
-    if (index < 0) return 0;
-    const uint8_t *data;
-    uint64_t len;
-    if (IS_HEAP(string)) {
-        RuntimeString *s = (RuntimeString *)DECODE_PTR(string);
-        if (!s || s->hdr.type != HEAP_STRING) return 0;
-        data = (const uint8_t *)s->data;
-        len = s->len;
-    } else {
-        data = (const uint8_t *)(uintptr_t)string;
-        if (!data) return 0;
-        len = strlen((const char *)data);
-    }
-    if ((uint64_t)index >= len) return 0;
-    return (RuntimeValue)data[index];
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    if (index < 0 || !_rt_str_view(string, &p, &len) || (uint64_t)index >= len) return 0;
+    return (RuntimeValue)(uint8_t)p[index];
 }
 
 /* Tagged byte/int array -> text; any element outside 0..255 fails to empty
@@ -8852,12 +8850,24 @@ int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t s
             return (int64_t)rt_slice(v, (RuntimeValue)start, (RuntimeValue)end, (RuntimeValue)step);
         }
     }
-    (void)step;
-    if (!IS_HEAP(v)) {
-        const char *p = rt_interp_cstr(v);
-        if (p) v = rt_string_from_cstr(p);
-    }
-    return (int64_t)rt_string_slice(v, ENCODE_INT(start), ENCODE_INT(end));
+    const char *p = (const char *)0;
+    uint64_t size = 0;
+    if (!_rt_str_view(v, &p, &size) || step < 1) return NIL_VALUE;
+    int64_t len = (int64_t)size;
+    int64_t finish = end < 0 ? 0 : (end > len ? len : end);
+    int64_t begin = start < 0 ? 0 : (start > finish ? finish : start);
+    if (begin >= finish) return (int64_t)rt_string_new((RuntimeValue)(uintptr_t)p, 0);
+    if (step == 1) return (int64_t)rt_string_new((RuntimeValue)(uintptr_t)(p + begin), finish - begin);
+    uint64_t ustep = (uint64_t)step;
+    uint64_t count = (uint64_t)(finish - begin - 1) / ustep + 1ULL;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)count + 1);
+    if (!r) return NIL_VALUE;
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + (size_t)count + 1);
+    r->len = count;
+    for (uint64_t k = 0; k < count; k++) r->data[k] = p[begin + (int64_t)(k * ustep)];
+    r->data[count] = '\0';
+    return (int64_t)ENCODE_PTR(r);
 }
 
 __attribute__((weak))
@@ -9495,11 +9505,11 @@ int64_t rt_string_slice_fresh(int64_t value, int64_t start, int64_t end, int64_t
 {
     const char *p = (const char *)0;
     uint64_t size = 0;
-    if (!_rt_str_view(value, &p, &size)) return NIL_VALUE;
+    if (!_rt_str_view(value, &p, &size) || step != 1)
+        return rt_slice_text_bytes(value, start, end, step);
     int64_t len = (int64_t)size;
     int64_t finish = end < 0 ? 0 : (end > len ? len : end);
     int64_t begin = start < 0 ? 0 : (start > finish ? finish : start);
-    if (step != 1) begin = finish;
     return rt_string_new((RuntimeValue)(uintptr_t)(p + begin), finish - begin);
 }
 
@@ -9519,8 +9529,9 @@ __attribute__((weak)) int64_t rt_text_is_ascii(int64_t value)
 static uint64_t arm_bytes_le(int64_t value, int64_t idx, int64_t count)
 {
     RuntimeArray *a = _arm64_as_arr(value);
-    if (a && idx < 0) idx += (int64_t)a->len;
-    if (!a || idx < 0 || (uint64_t)a->len < (uint64_t)count ||
+    if (!a || !_arm64_arr_has_items(a)) return 0;
+    if (idx < 0) idx += (int64_t)a->len;
+    if (idx < 0 || (uint64_t)a->len < (uint64_t)count ||
         (uint64_t)idx > (uint64_t)a->len - (uint64_t)count) return 0;
     uint64_t out = 0;
     for (int64_t i = 0; i < count; i++)
@@ -9535,7 +9546,7 @@ int64_t rt_typed_bytes_u64_le_unchecked(int64_t a, int64_t idx) { return (int64_
 int64_t rt_utf8_count_codepoints(int64_t value)
 {
     RuntimeArray *a = _arm64_as_arr(value);
-    if (!a) return 0;
+    if (!a || (a->len > 0 && !_arm64_arr_has_items(a))) return 0;
     int64_t count = 0;
     for (uint64_t i = 0; i < a->len; count++) {
         uint64_t b = arm_bytes_le(value, (int64_t)i, 1);
@@ -9549,7 +9560,7 @@ int64_t rt_utf8_count_codepoints(int64_t value)
 int64_t rt_utf8_find_invalid(int64_t value)
 {
     RuntimeArray *a = _arm64_as_arr(value);
-    if (!a) return 0;
+    if (!a || (a->len > 0 && !_arm64_arr_has_items(a))) return 0;
     for (uint64_t i = 0; i < a->len;) {
         uint64_t b = arm_bytes_le(value, (int64_t)i, 1);
         uint64_t width = b < 0x80 ? 1 : b < 0xc2 ? 0 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : b < 0xf5 ? 4 : 0;
