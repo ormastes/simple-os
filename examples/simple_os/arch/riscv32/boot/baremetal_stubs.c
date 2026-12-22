@@ -126,6 +126,15 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     return ENCODE_PTR(s);
 }
 
+#include "../../common/boot/text_codepoint_runtime.h"
+
+/* n.chr(): takes the raw code point. This runtime has no empty text object, so
+ * an invalid code point gives nil. */
+RuntimeValue rt_char_from_code(int64_t code)
+{
+    return text_dot_from_char_code(code);
+}
+
 RuntimeValue rt_rv32_probe_store32(RuntimeValue addr, RuntimeValue value)
 {
     *(volatile uint32_t *)(uintptr_t)addr = (uint32_t)(uintptr_t)value;

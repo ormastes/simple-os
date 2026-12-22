@@ -1654,11 +1654,6 @@ RuntimeValue rt_simd_profile_name(void) { return rt_string_from_cstr("scalar"); 
 RuntimeValue rt_simd_str_equal(RuntimeValue a, RuntimeValue b) { return rt_native_eq(a, b); }
 RuntimeValue rt_text_count_codepoints(RuntimeValue value) { return rt_string_len(value); }
 RuntimeValue rt_utf8_count_codepoints(RuntimeValue value) { return rt_string_len(value); }
-RuntimeValue text_dot_from_char_code(RuntimeValue code) {
-    char buf[2];
-    buf[0] = (char)(DECODE_INT(code) & 0x7F);
-    buf[1] = '\0';
-    return rt_string_from_cstr(buf);
-}
+#include "../../common/boot/text_codepoint_runtime.h"
 
 /* End of rt_extras.c */

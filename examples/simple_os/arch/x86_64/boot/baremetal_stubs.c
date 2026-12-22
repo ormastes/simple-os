@@ -1506,7 +1506,8 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     return 0;
 }
 
-void rt_print_str(RuntimeValue str)
+/* Prints a text given as a tagged value. */
+static void print_text_value(RuntimeValue str)
 {
     if (HAS_HEADER(str)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
@@ -1524,12 +1525,7 @@ void rt_print_str(RuntimeValue str)
     }
 }
 
-void rt_println_str(RuntimeValue str)
-{
-    rt_print_str(str);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
@@ -1539,12 +1535,12 @@ void rt_print_value(RuntimeValue val)
         serial_put_dec(DECODE_INT(val));
     } else if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
-        if (h && h->object_type == HEAP_STRING) rt_print_str(val);
+        if (h && h->object_type == HEAP_STRING) print_text_value(val);
         else { serial_puts("<object>"); }
     } else {
         /* Try as raw pointer */
         RuntimeString *s = (RuntimeString *)(uintptr_t)val;
-        if (rt_object_has_header(s) && s->hdr.object_type == HEAP_STRING && s->len < 0x100000) rt_print_str(val);
+        if (rt_object_has_header(s) && s->hdr.object_type == HEAP_STRING && s->len < 0x100000) print_text_value(val);
         else serial_put_dec(val);
     }
 }
@@ -8643,9 +8639,7 @@ RuntimeValue rt_cli_print(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_println(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_cli_eprint(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_eprintln(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_eprint_str(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_eprint_value(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_eprintln_str(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_eprintln_value(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 int8_t rt_log_target_device_write_bytes(const char *ptr, int64_t len) {
     if (!ptr || len <= 0) return 0;
