@@ -257,7 +257,7 @@ _start:
 /* ===================================================================
  * Blocking EL0 entry trampoline.
  *
- * AAPCS64 requires x19-x30 and d8-d15 to survive this call. The 192-byte frame also
+ * AAPCS64 requires x19-x30 and d8-d15 to survive this call. The 224-byte frame also
  * retains the kernel translation state needed when syscall 0 returns through
  * arm64_user_exit_resume (stack-chained on sp_el1 for nested EL0 calls).
  *
@@ -275,13 +275,16 @@ _start:
     .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     fmov    d\r, xzr            /* also clears the upper half */
     .endr
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+    msr     tpidr_el0, xzr
     .endm
 
     .balign 4
     .globl arm64_enter_user_virtual
     .type arm64_enter_user_virtual, @function
 arm64_enter_user_virtual:
-    sub     sp, sp, #192
+    sub     sp, sp, #224
     stp     x19, x20, [sp, #0]
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
@@ -292,6 +295,12 @@ arm64_enter_user_virtual:
     stp     d10, d11, [sp, #144]
     stp     d12, d13, [sp, #160]
     stp     d14, d15, [sp, #176]
+    /* An outer program's stack and thread pointers, and the interrupt mask. */
+    mrs     x9, sp_el0
+    mrs     x10, tpidr_el0
+    stp     x9, x10, [sp, #192]
+    mrs     x9, daif
+    str     x9, [sp, #208]
     mrs     x9, ttbr0_el1
     mrs     x10, sctlr_el1
     stp     x9, x10, [sp, #96]
@@ -354,7 +363,12 @@ arm64_user_exit_resume:
     ldp     d10, d11, [sp, #144]
     ldp     d12, d13, [sp, #160]
     ldp     d14, d15, [sp, #176]
-    add     sp, sp, #192
+    ldp     x9, x10, [sp, #192]
+    msr     sp_el0, x9
+    msr     tpidr_el0, x10
+    ldr     x9, [sp, #208]
+    add     sp, sp, #224
+    msr     daif, x9
     ret
 
     .size arm64_user_exit_resume, . - arm64_user_exit_resume
@@ -595,11 +609,8 @@ _alignment_handler:
     eret
 
 .Lnot_align_fault:
-    /* Restore registers, then branch to the fault printer. (This used to
-     * fall through, but arm64_enter_el0 is now laid down immediately after
-     * this block, so the fall-through re-entered arm64_enter_el0 and
-     * re-faulted forever — a non-alignment fault here became an infinite
-     * loop instead of a named FAULT report.) */
+    /* Restore registers, then branch to the fault printer. Do not
+     * fall through: other code follows this block. */
     ldp     x0,  x1,  [sp, #0]
     ldp     x2,  x3,  [sp, #16]
     ldp     x4,  x5,  [sp, #32]
@@ -618,87 +629,6 @@ _alignment_handler:
     ldr     x30,       [sp, #240]
     add     sp, sp, #272
     b       _fault_handler
-
-/* ===================================================================
- * EL0 enter with kernel resume frame — payload ring-3 handoff (lane-C1).
- *
- * arm64_enter_el0(root, entry, user_sp) installs the user address space and
- * erets into EL0, but first records the kernel resume context (SP, LR, and
- * the callee-saved x19-x28) in arm64_resume_ctx (owned by baremetal_stubs.c).
- * When the payload later SVCs exit(0), rt_arm64_handle_user_svc calls
- * arm64_resume_from_el0(code), which unwinds straight back to the C caller
- * of arm64_enter_el0 with x0 = the payload's exit code — the same longjmp
- * savepoint shape as the x86 lane's rt_x86_exec_token_install path, and the
- * "nested kernel resume frame" the user_entry bridge documents as required.
- *
- * arm64_resume_ctx layout (uint64_t[22], baremetal_stubs.c):
- *   [0] resume_sp  [1] resume_lr  [2..11] x19..x28  [12] armed
- *   [13] x29  [14..21] d8..d15
- * =================================================================== */
-
-    .globl arm64_enter_el0
-    .type arm64_enter_el0, @function
-arm64_enter_el0:
-    adrp    x9, arm64_resume_ctx
-    add     x9, x9, :lo12:arm64_resume_ctx
-    mov     x10, sp
-    str     x10, [x9, #0]
-    str     x30, [x9, #8]
-    stp     x19, x20, [x9, #16]
-    stp     x21, x22, [x9, #32]
-    stp     x23, x24, [x9, #48]
-    stp     x25, x26, [x9, #64]
-    stp     x27, x28, [x9, #80]
-    str     x29, [x9, #104]
-    stp     d8, d9, [x9, #112]
-    stp     d10, d11, [x9, #128]
-    stp     d12, d13, [x9, #144]
-    stp     d14, d15, [x9, #160]
-    mov     x10, #1
-    str     x10, [x9, #96]
-    /* Install the user translation and enter EL0 (same sequence as
-     * arm64_enter_user_virtual; MAIR/TCR were programmed by the caller). */
-    msr     ttbr0_el1, x0
-    dsb     sy
-    tlbi    vmalle1
-    dsb     sy
-    isb
-    mrs     x3, sctlr_el1
-    orr     x3, x3, #1
-    msr     sctlr_el1, x3
-    isb
-    msr     sp_el0, x2
-    msr     elr_el1, x1
-    msr     spsr_el1, xzr
-    isb
-    clear_user_registers
-    eret
-    .size arm64_enter_el0, .-arm64_enter_el0
-
-    .globl arm64_resume_from_el0
-    .type arm64_resume_from_el0, @function
-arm64_resume_from_el0:
-    /* x0 = payload exit code; never returns to the exception frame. */
-    adrp    x9, arm64_resume_ctx
-    add     x9, x9, :lo12:arm64_resume_ctx
-    mov     x11, x0
-    ldp     x19, x20, [x9, #16]
-    ldp     x21, x22, [x9, #32]
-    ldp     x23, x24, [x9, #48]
-    ldp     x25, x26, [x9, #64]
-    ldp     x27, x28, [x9, #80]
-    ldr     x29, [x9, #104]
-    ldp     d8, d9, [x9, #112]
-    ldp     d10, d11, [x9, #128]
-    ldp     d12, d13, [x9, #144]
-    ldp     d14, d15, [x9, #160]
-    ldr     x30, [x9, #8]
-    ldr     x12, [x9, #0]
-    str     xzr, [x9, #96]
-    mov     sp, x12
-    mov     x0, x11
-    ret
-    .size arm64_resume_from_el0, .-arm64_resume_from_el0
 
 /* ===================================================================
  * Lower EL AArch64 synchronous handler
@@ -833,7 +763,7 @@ _lower_el_aarch64_sync_handler:
 
 .Llower_el_user_exit:
     /* Exit never returns to EL0. Discard the exception frame and resume the
-     * blocking kernel call through its 192-byte AAPCS/system-register frame. */
+     * blocking kernel call through its 224-byte AAPCS/system-register frame. */
     add     sp, sp, #272
     b       arm64_user_exit_resume
 
