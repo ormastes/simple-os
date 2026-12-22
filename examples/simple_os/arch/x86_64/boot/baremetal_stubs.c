@@ -8495,13 +8495,23 @@ RuntimeValue rt_gui_render_desktop(RuntimeValue unused1, RuntimeValue unused2)
     return 0;
 }
 
-RuntimeValue rt_dict_new(void) { return NIL_VALUE; }
-RuntimeValue rt_dict_get(RuntimeValue d, RuntimeValue k) { (void)d; (void)k; return NIL_VALUE; }
-RuntimeValue rt_dict_set(RuntimeValue d, RuntimeValue k, RuntimeValue v) { (void)d; (void)k; (void)v; return NIL_VALUE; }
-RuntimeValue rt_dict_len(RuntimeValue d) { (void)d; return 0; /* raw untagged */ }
-RuntimeValue rt_dict_keys(RuntimeValue d) { (void)d; return NIL_VALUE; }
-RuntimeValue rt_dict_values(RuntimeValue d) { (void)d; return NIL_VALUE; }
-RuntimeValue rt_dict_clear(RuntimeValue d) { (void)d; return NIL_VALUE; }
+/* A dict is a map. Answers as in the hosted runtime: a missing key is nil, set
+ * and clear answer 1 or 0, len is raw. */
+RuntimeValue rt_panic(RuntimeValue msg);
+RuntimeValue rt_map_has(RuntimeValue map, RuntimeValue key);
+RuntimeValue rt_map_remove(RuntimeValue map, RuntimeValue key);
+RuntimeValue rt_map_keys(RuntimeValue map);
+RuntimeValue rt_map_values(RuntimeValue map);
+RuntimeValue rt_map_clear(RuntimeValue map);
+RuntimeValue rt_dict_new(RuntimeValue capacity) { (void)capacity; return rt_map_new(); }
+RuntimeValue rt_dict_get(RuntimeValue d, RuntimeValue k) { return rt_map_get(d, k); }
+RuntimeValue rt_dict_set(RuntimeValue d, RuntimeValue k, RuntimeValue v) { return !IS_NIL(k) && !IS_NIL(rt_map_set(d, k, v)); }
+RuntimeValue rt_dict_contains(RuntimeValue d, RuntimeValue k) { return rt_map_has(d, k); }
+RuntimeValue rt_dict_remove(RuntimeValue d, RuntimeValue k) { return rt_map_remove(d, k); }
+RuntimeValue rt_dict_len(RuntimeValue d) { return rt_len(d); }
+RuntimeValue rt_dict_keys(RuntimeValue d) { return rt_map_keys(d); }
+RuntimeValue rt_dict_values(RuntimeValue d) { return rt_map_values(d); }
+RuntimeValue rt_dict_clear(RuntimeValue d) { return !IS_NIL(rt_map_clear(d)); }
 RuntimeValue rt_array_first(RuntimeValue v) { RuntimeArray *a = runtime_array_from_abi(v); return a && a->len ? _array_get(a, 0) : NIL_VALUE; }
 RuntimeValue rt_array_last(RuntimeValue v) { RuntimeArray *a = runtime_array_from_abi(v); return a && a->len ? _array_get(a, a->len - 1) : NIL_VALUE; }
 RuntimeValue rt_string_index_of(RuntimeValue str, RuntimeValue needle);
@@ -14047,7 +14057,7 @@ static void map_grow(RuntimeMap *m)
     if (new_cap < 16) new_cap = 16;
     RuntimeValue *nk = (RuntimeValue *)malloc(new_cap * sizeof(RuntimeValue));
     RuntimeValue *nv = (RuntimeValue *)malloc(new_cap * sizeof(RuntimeValue));
-    if (!nk || !nv) return; /* OOM: silently fail on bare metal */
+    if (!nk || !nv) rt_panic(rt_string_from_cstr("no memory for a dict"));
     for (uint32_t i = 0; i < m->len; i++) {
         nk[i] = m->keys[i];
         nv[i] = m->values[i];
@@ -14074,7 +14084,6 @@ RuntimeValue rt_map_set(RuntimeValue map, RuntimeValue key, RuntimeValue value)
     }
     /* Insert new entry */
     if (m->len >= m->cap) map_grow(m);
-    if (m->len >= m->cap) return map; /* grow failed */
     m->keys[m->len]   = key;
     m->values[m->len]  = value;
     m->len++;
@@ -19420,3 +19429,70 @@ S0(spl_thread_pool_spawn_worker)
 S0(rt_swi_build) S0(rt_swi_byte_to_char) S0(rt_swi_char_to_byte) S0(rt_swi_free)
 S0(mmio_read8) S0(pmm_alloc_page) S0(read_header) S0(write_header)
 S0(write_header_field) S0(stdin_read_char)
+
+/* ------------------------------------------------------------------------
+ * Functions that compiled code calls for ownership, enums and dispatch. The
+ * contracts are those of runtime_native.c in ormastes/simple.
+ * ------------------------------------------------------------------------ */
+
+/* Release an array that the compiler proved to have no other owner, but not
+ * what its elements point at. This runtime has no reference counts. */
+void rt_array_free(RuntimeValue array)
+{
+    RuntimeArray *a = runtime_array_from_abi(array);
+    if (!simpleos_reclaim_block(&_heap_state, a)) return; /* static */
+    if (simpleos_reclaim_block(&_heap_state, a->items)) free(a->items);
+    a->hdr.object_type = 0; /* a stale handle is no array any more */
+    free(a);
+}
+
+/* 1: no scope owns the object, so its creator may release it. */
+int64_t rt_object_unscoped(RuntimeValue value) { return ((uint64_t)value & TAG_MASK) == TAG_HEAP; }
+int64_t rt_object_release_ok(int64_t token) { return token == 1; }
+
+/* Variant names serve only the text of an enum, which this runtime prints
+ * without them. */
+void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t *name, int64_t len, int64_t arity)
+{
+    (void)enum_id; (void)discriminant; (void)name; (void)len; (void)arity;
+}
+
+/* Marks variants whose payload is a plain f64, again only for the text. */
+void rt_enum_register_raw_f64_payload(int32_t enum_id, int32_t discriminant)
+{
+    (void)enum_id; (void)discriminant;
+}
+
+/* `option.unwrap_or(default)` and `result.unwrap_or(default)`. Nil is None; a
+ * value that is neither is its own payload. Variants carry an index or a name hash. */
+RuntimeValue rt_unwrap_or_value(RuntimeValue value, RuntimeValue fallback)
+{
+    if (IS_NIL(value)) return fallback;
+    if (!IS_HEAP(value)) return value;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.object_type != HEAP_ENUM) return value;
+    uint32_t d = e->discriminant;
+    if (e->enum_id == 1) {
+        if (d == 0 || d == 4053299545U) return e->payload;  /* Some */
+        if (d == 1 || d == 2371748697U) return fallback;    /* None */
+    } else if (e->enum_id == 0 || e->enum_id == 2) {
+        if (d == 0 || d == 2405352012U) return e->payload;  /* Ok */
+        if (d == 1 || d == 4200179024U) return fallback;    /* Err */
+    }
+    return value;
+}
+
+_Bool rt_is_interpreter_runtime(void) { return 0; }
+_Bool rt_is_jit_runtime(void) { return 0; }
+
+void rt_typed_words_byte_write_trap(void)
+{
+    rt_panic(rt_string_from_cstr("a [u8] array was written through a word-typed array parameter"));
+}
+
+int64_t rt_value_not_callable(RuntimeValue callee)
+{
+    (void)callee;
+    rt_panic(rt_string_from_cstr("call of a value that is not a function"));
+    return 0;
+}

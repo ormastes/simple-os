@@ -1169,7 +1169,10 @@ RuntimeValue rt_method_not_found(RuntimeValue name) {
     return NIL_VALUE;
 }
 
+extern int64_t rt_map_has(RuntimeValue map, RuntimeValue key);
+
 RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
+    if (rt_map_has(haystack, needle)) return 1;
     /* Array contains check */
     RuntimeArray *a = _decode_arr(haystack);
     if (a) {

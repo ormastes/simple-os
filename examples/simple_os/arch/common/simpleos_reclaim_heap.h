@@ -142,6 +142,20 @@ static inline void simpleos_reclaim_free(SimpleosReclaimHeap *heap, void *pointe
     }
 }
 
+/* The live block that `pointer` starts, or NULL. Any address is safe to ask
+ * about: a block counts only when its neighbour's link leads back to it. */
+static inline SimpleosHeapBlock *simpleos_reclaim_block(SimpleosReclaimHeap *heap, const void *pointer)
+{
+    uintptr_t at = (uintptr_t)pointer, start = (uintptr_t)heap->storage, end = start + heap->used;
+    if ((at & 15) || at < start + sizeof(SimpleosHeapBlock) || at >= end) return NULL;
+    SimpleosHeapBlock *block = (SimpleosHeapBlock *)at - 1;
+    size_t span = simpleos_reclaim_span(block);
+    if (!(block->span_flags & SIMPLEOS_HEAP_LIVE) || span <= sizeof(SimpleosHeapBlock) ||
+        span > end - (uintptr_t)block) return NULL;
+    SimpleosHeapBlock *next = simpleos_reclaim_next(heap, block);
+    return (next ? next->previous : heap->last) == block ? block : NULL;
+}
+
 static inline void *simpleos_reclaim_realloc(SimpleosReclaimHeap *heap,
                                             void *pointer, size_t bytes)
 {
