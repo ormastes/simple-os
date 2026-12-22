@@ -1,7 +1,7 @@
 # Provider path digest check is not bound to the mapped file handle
 
 Date: 2026-08-16
-Status: Open
+Status: CLOSED — 2026-12-22 (Wave 4A verified on thor)
 
 ## Impact
 

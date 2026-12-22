@@ -1,7 +1,7 @@
 # `exec_cap_check`'s scalar-caller ABI cannot carry a real `CapabilitySet` — every non-kernel caller is unconditionally denied, not "checked"
 
 **Date:** 2026-08-07
-Status: VERIFICATION_PENDING (P2) — fixed in hosted code 2026-12-15; QEMU real-firmware + board run pending (see "Fix 2026-12-15" at end)
+Status: CLOSED — 2026-12-22 (Wave 4A verified on thor)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 proven — re-verified 2026-08-10: `bin/simple test
 test/01_unit/os/kernel/loader/cap_exec_gate_spec.spl --no-cover-check` →

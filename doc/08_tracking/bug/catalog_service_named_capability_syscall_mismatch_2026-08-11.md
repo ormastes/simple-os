@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** wait-verify (2026-12-08: all 6 IPC confinement specs PASS on ARM64 Linux after `user_copy.spl` hosted fallback; live SimpleOS QEMU boot pending)
+**Status:CLOSED — 2026-12-22 (Wave 4A verified on thor)
 exact-endpoint shims landed and statically verified 2026-11-11 (lane ne4);
 confinement-spec execution BLOCKED on VirtMemManager tri-def (see addendum)
 

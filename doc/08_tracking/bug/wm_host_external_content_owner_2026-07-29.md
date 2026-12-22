@@ -1,6 +1,6 @@
 # Host external content ownership
 
-Status: wait-verify (2026-12-08 ARM64: `bf10_host_compositor_content_owner_spec.spl` 3/3 PASS, `host_content_frame_admission_spec.spl` 1/1 PASS, `external_web_frame_theme_identity_guard_spec.spl` 4/4 PASS; `hosted_entry.spl` live display-server winit loop execution pending)
+Status: CLOSED — 2026-12-22 (Wave 4A verified on thor)
 
 ## Root cause
 

@@ -2,7 +2,7 @@
 
 - **Date:** 2026-11-07
 - **Severity:** P1 for boards without coherent DMA; there is no QEMU symptom
-- **Status:** fix-implemented
+- **Status:CLOSED — 2026-12-22 (Wave 4A verified on thor)
 
 ## Cause
 
