@@ -97,6 +97,16 @@ __attribute__((naked, section(".text.entry"))) void _start(void)
     );
 }
 
+#include "../../common/baremetal_16550_serial.h"
+/* The one place where this kernel ends for want of memory; never NULL. Weak:
+ * the runtimes of one kernel each have a heap and all bring this function. */
+__attribute__((weak, noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    uart_puts("[PANIC] heap exhausted\r\n");
+    for (;;) __asm__ volatile("wfi");
+}
+#define RV_HEAP_EXHAUSTED_REPORT() rt_heap_exhausted(size)
 #include "../../common/baremetal_bump_heap.h"
 
 static RuntimeValue *runtime_array_inline_items(RuntimeArray *array)
@@ -130,9 +140,15 @@ void *calloc(size_t n, size_t size)
     return rv_calloc(n, size);
 }
 
+void *memcpy(void *dst, const void *src, size_t n);
+
 void *realloc(void *ptr, size_t size)
 {
-    return rv_realloc(ptr, size);
+    void *next = rv_alloc(size);
+    if (!ptr) return next;
+    /* The old size is not recorded, but the old block ends before the new one. */
+    size_t old = (size_t)((unsigned char *)next - (unsigned char *)ptr);
+    return memcpy(next, ptr, old < size ? old : size);
 }
 
 void *memcpy(void *dst, const void *src, size_t n)
@@ -213,6 +229,7 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     uint64_t cap = simpleos_raw_or_encoded_int(cap_val);
     if (cap == 0) cap = 16;
     if (cap < 16) cap = 16;
+    if (cap > RV_HEAP_SIZE / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *array = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + cap * sizeof(RuntimeValue));
     if (!array) return NIL_VALUE;
     array->hdr.type = HEAP_ARRAY;
@@ -246,9 +263,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue value)
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     if (a->len >= a->cap) {
         uint64_t new_cap = a->cap ? a->cap * 2U : 16U;
-        /* Keep growth bounded by the 64 KiB freestanding bump heap. The
-         * array header remains stable while its item storage moves. */
-        if (new_cap > 4096U) return NIL_VALUE;
+        /* The array header remains stable while its item storage moves. */
         RuntimeValue *grown = (RuntimeValue *)rv_alloc((size_t)new_cap * sizeof(RuntimeValue));
         if (!grown) return NIL_VALUE;
         RuntimeValue *old_items = runtime_array_items(a);
@@ -288,6 +303,7 @@ static int8_t rt_array_set(RuntimeValue array_value, RuntimeValue index, Runtime
 RuntimeValue rt_tuple_new(RuntimeValue len_value)
 {
     uint64_t len = simpleos_raw_or_encoded_int(len_value);
+    if (len > RV_HEAP_SIZE / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *array = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + len * sizeof(RuntimeValue));
     if (!array) return NIL_VALUE;
     array->hdr.type = HEAP_ARRAY;

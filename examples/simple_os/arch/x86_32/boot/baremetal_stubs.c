@@ -236,13 +236,19 @@ typedef struct {
 static char   _heap[4 * 1024 * 1024] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for(;;) outb(0xF4, 0);
+}
+
 void *malloc(size_t sz)
 {
+    /* Compared before rounding up, which could wrap; both are multiples of 16. */
+    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
     sz = (sz + 15) & ~(size_t)15;
-    if (_heap_off + sz > sizeof(_heap)) {
-        serial_puts("[PANIC] heap exhausted\r\n");
-        for(;;) outb(0xF4, 0);
-    }
     void *p = &_heap[_heap_off];
     _heap_off += sz;
     return p;
@@ -256,12 +262,15 @@ void free(void *p)
 void *realloc(void *p, size_t sz)
 {
     void *n = malloc(sz);
-    if (p && n) __builtin_memcpy(n, p, sz);
+    /* The old size is not recorded, but the old block ends before the new one. */
+    size_t old = p ? (size_t)((char *)n - (char *)p) : 0;
+    if (p) __builtin_memcpy(n, p, old < sz ? old : sz);
     return n;
 }
 
 void *calloc(size_t n, size_t sz)
 {
+    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
     size_t total = n * sz;
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
@@ -271,8 +280,9 @@ void *calloc(size_t n, size_t sz)
 RuntimeValue rt_alloc(RuntimeValue sz)
 {
     /* sz is raw (untagged) per the Rust runtime ABI. */
+    if (sz == 0) return NIL_VALUE;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
     size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
     void *p = malloc(bytes);
     if (!p) return NIL_VALUE;
     return ENCODE_PTR(p);
@@ -281,8 +291,9 @@ RuntimeValue rt_alloc(RuntimeValue sz)
 RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
 {
     /* sz is raw (untagged) per the Rust runtime ABI. */
+    if (sz == 0) return NIL_VALUE;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
     size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
     void *p = malloc(bytes);
     if (!p) return NIL_VALUE;
     __builtin_memset(p, 0, bytes);
@@ -307,9 +318,9 @@ RuntimeValue rt_x86_32_probe_store32(RuntimeValue addr, RuntimeValue value)
 /* Raw pointer (0 on failure) from the same bump heap as rt_alloc. */
 RuntimeValue rt_x86_32_probe_alloc(RuntimeValue size)
 {
-    size_t bytes = (size_t)(uint32_t)size;
-    if (bytes == 0 || bytes > 0x1000000) return 0;
-    return (RuntimeValue)(uintptr_t)malloc(bytes);
+    if (size == 0) return 0;
+    if (size > sizeof(_heap)) rt_heap_exhausted((size_t)-1);
+    return (RuntimeValue)(uintptr_t)malloc((size_t)size);
 }
 
 RuntimeValue rt_dealloc(RuntimeValue ptr)
@@ -1838,7 +1849,7 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue value)
 /* The freestanding array externs take raw capacities and indices. */
 RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
-    if (cap_val > 0x100000) return NIL_VALUE;
+    if (cap_val > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     uint32_t cap = cap_val < 64 ? 64 : (uint32_t)cap_val;
     size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
     RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
@@ -1851,12 +1862,17 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     return ENCODE_PTR(a);
 }
 
-/* The bool-returning push ABI cannot publish a moved heap handle. */
+/* The bool-returning push ABI cannot publish a moved heap handle, so a full
+ * array stops: callers do not look at the answer, and would lose the element. */
 int8_t rt_array_push(RuntimeValue arr, RuntimeValue val)
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len >= a->cap) return 0;
+    if (!a || a->hdr.type != HEAP_ARRAY) return 0;
+    if (a->len >= a->cap) {
+        serial_puts("[PANIC] array full, x86_32 arrays do not grow\r\n");
+        rt_heap_exhausted(sizeof(RuntimeArray) + ((size_t)a->cap + 1) * sizeof(RuntimeValue));
+    }
     a->items[a->len++] = val;
     return 1;
 }

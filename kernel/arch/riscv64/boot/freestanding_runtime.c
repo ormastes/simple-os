@@ -132,16 +132,39 @@ static spl_u64 rt_align8(spl_u64 value) {
     return (value + 7ULL) & ~7ULL;
 }
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+static void uart_put_byte(spl_u8 byte);
+__attribute__((noreturn)) void rt_heap_exhausted(spl_u64 bytes) {
+    (void)bytes;
+    for (const char *p = "[PANIC] heap exhausted\r\n"; *p; p = p + 1) {
+        uart_put_byte((spl_u8)*p);
+    }
+    for (;;) {
+        __asm__ volatile("wfi");
+    }
+}
+
+/* count elements of 8 bytes and a header, or stop: the product may wrap. */
+static spl_i64 rt_slots_size(spl_u64 header, spl_u64 count) {
+    if (count > (g_freestanding_heap_limit - g_freestanding_heap_next) / sizeof(spl_i64)) {
+        rt_heap_exhausted(~0ULL);
+    }
+    return (spl_i64)(header + count * sizeof(spl_i64));
+}
+
 void *rt_alloc(spl_i64 size) {
     spl_u64 next;
     spl_u64 bytes;
-    if (size <= 0) {
+    if (size == 0) {
         return (void *)0;
+    }
+    if (size < 0) {
+        rt_heap_exhausted((spl_u64)size);
     }
     bytes = rt_align8((spl_u64)size);
     next = rt_align8(g_freestanding_heap_next);
-    if (next + bytes > g_freestanding_heap_limit) {
-        return (void *)0;
+    if (next > g_freestanding_heap_limit || bytes > g_freestanding_heap_limit - next) {
+        rt_heap_exhausted((spl_u64)size);
     }
     g_freestanding_heap_next = next + bytes;
     return (void *)next;
@@ -378,7 +401,7 @@ spl_i64 rt_array_new(spl_i64 capacity_value) {
     if (!array) {
         return rt_nil();
     }
-    array->data = (spl_i64 *)rt_alloc((spl_i64)(capacity * sizeof(spl_i64)));
+    array->data = (spl_i64 *)rt_alloc(rt_slots_size(0, capacity));
     if (!array->data) {
         return rt_nil();
     }
@@ -438,7 +461,7 @@ spl_i64 rt_array_push(spl_i64 array_value, spl_i64 value) {
     }
     if (array->len >= array->capacity) {
         new_capacity = array->capacity < 4 ? 4 : array->capacity * 2;
-        new_data = (spl_i64 *)rt_alloc((spl_i64)(new_capacity * sizeof(spl_i64)));
+        new_data = (spl_i64 *)rt_alloc(rt_slots_size(0, new_capacity));
         if (!new_data) {
             return 0;
         }
@@ -662,7 +685,7 @@ spl_i64 rt_array_repeat(spl_i64 value, spl_i64 count_value) {
 
 spl_i64 rt_tuple_new(spl_i64 len_value) {
     spl_u64 len = len_value < 0 ? 0 : (spl_u64)len_value;
-    RtTuple *tuple = (RtTuple *)rt_alloc((spl_i64)(sizeof(RtTuple) + len * sizeof(spl_i64)));
+    RtTuple *tuple = (RtTuple *)rt_alloc(rt_slots_size(sizeof(RtTuple), len));
     if (!tuple) {
         return rt_nil();
     }

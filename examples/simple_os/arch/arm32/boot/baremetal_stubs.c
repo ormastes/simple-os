@@ -149,13 +149,19 @@ typedef struct {
 static char   _heap[64 * 1024 * 1024] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for(;;) __asm__ volatile("wfe");
+}
+
 void *malloc(size_t sz)
 {
+    /* Compared before rounding up, which could wrap; both are multiples of 16. */
+    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
     sz = (sz + 15) & ~(size_t)15;
-    if (_heap_off + sz > sizeof(_heap)) {
-        serial_puts("[PANIC] heap exhausted\r\n");
-        for(;;) __asm__ volatile("wfe");
-    }
     void *p = &_heap[_heap_off];
     _heap_off += sz;
     return p;
@@ -169,12 +175,15 @@ void free(void *p)
 void *realloc(void *p, size_t sz)
 {
     void *n = malloc(sz);
-    if (p && n) __builtin_memcpy(n, p, sz);
+    /* The old size is not recorded, but the old block ends before the new one. */
+    size_t old = p ? (size_t)((char *)n - (char *)p) : 0;
+    if (p) __builtin_memcpy(n, p, old < sz ? old : sz);
     return n;
 }
 
 void *calloc(size_t n, size_t sz)
 {
+    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
     size_t total = n * sz;
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
@@ -184,8 +193,9 @@ void *calloc(size_t n, size_t sz)
 RuntimeValue rt_alloc(RuntimeValue sz)
 {
     /* sz is raw (untagged) per the Rust runtime ABI. */
+    if (sz == 0) return NIL_VALUE;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
     size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
     void *p = malloc(bytes);
     if (!p) return NIL_VALUE;
     return ENCODE_PTR(p);
@@ -194,8 +204,9 @@ RuntimeValue rt_alloc(RuntimeValue sz)
 RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
 {
     /* sz is raw (untagged) per the Rust runtime ABI. */
+    if (sz == 0) return NIL_VALUE;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
     size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
     void *p = malloc(bytes);
     if (!p) return NIL_VALUE;
     __builtin_memset(p, 0, bytes);
@@ -938,7 +949,6 @@ RuntimeValue rt_array_push(RuntimeValue arr, RuntimeValue val)
         uint32_t new_cap = old_cap ? old_cap * 2 : 64;
         size_t new_size = sizeof(RuntimeArray) + (size_t)new_cap * sizeof(RuntimeValue);
         RuntimeArray *grown = (RuntimeArray *)realloc(a, new_size);
-        if (!grown) return ENCODE_PTR(a);
         grown->hdr.size = (uint32_t)new_size;
         grown->cap = new_cap;
         for (uint32_t i = old_cap; i < new_cap; i++) grown->items[i] = NIL_VALUE;

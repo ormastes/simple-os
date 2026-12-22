@@ -16,6 +16,7 @@ extern void *malloc(size bytes);
 extern void *calloc(size count, size bytes);
 extern void *realloc(void *p, size bytes);
 extern i64 rt_array_new(i64 cap);
+extern i64 rt_tuple_new(i64 len);
 extern i64 rt_array_push(i64 array, i64 value);
 extern i64 rt_array_repeat(i64 value, i64 count);
 extern i64 rt_byte_array_new_len(i64 len);
@@ -34,25 +35,25 @@ static i64 sys(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f)
 #if defined(__x86_64__)
     i64 r;
     register i64 r10 __asm__("r10") = d; register i64 r8 __asm__("r8") = e; register i64 r9 __asm__("r9") = f;
-    __asm__ volatile("syscall" : "=a"(r) : "0"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    __asm__ __volatile__("syscall" : "=a"(r) : "0"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
     return r;
 #elif defined(__aarch64__)
     register i64 x0 __asm__("x0") = a; register i64 x1 __asm__("x1") = b; register i64 x2 __asm__("x2") = c;
     register i64 x3 __asm__("x3") = d; register i64 x4 __asm__("x4") = e; register i64 x5 __asm__("x5") = f;
     register i64 x8 __asm__("x8") = n;
-    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    __asm__ __volatile__("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
     return x0;
 #elif defined(__riscv)
     register i64 a0 __asm__("a0") = a; register i64 a1 __asm__("a1") = b; register i64 a2 __asm__("a2") = c;
     register i64 a3 __asm__("a3") = d; register i64 a4 __asm__("a4") = e; register i64 a5 __asm__("a5") = f;
     register i64 a7 __asm__("a7") = n;
-    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7) : "memory");
+    __asm__ __volatile__("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7) : "memory");
     return a0;
 #else
     register int r0 __asm__("r0") = (int)a; register int r1 __asm__("r1") = (int)b; register int r2 __asm__("r2") = (int)c;
     register int r3 __asm__("r3") = (int)d; register int r4 __asm__("r4") = (int)e; register int r5 __asm__("r5") = (int)f;
     register int r7 __asm__("r7") = (int)n;
-    __asm__ volatile("svc 0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
+    __asm__ __volatile__("svc 0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "memory");
     return r0;
 #endif
 }
@@ -68,6 +69,19 @@ static void leave(i64 code) { for (;;) sys(EXIT, code, 0, 0, 0, 0, 0); }
 /* This file is linked first, so this one takes the place of the runtime's. */
 void rt_heap_exhausted(size bytes) { leave(77); }
 void rv64_stack_guard_check(void) {}
+
+#ifdef __arm__
+/* The x86_32 source has no reason to bring the helpers of an ARM compiler. */
+extern void *memcpy(void *to, const void *from, size bytes);
+extern void *memset(void *at, int value, size bytes);
+#define HELPER __attribute__((weak)) void
+HELPER __aeabi_memcpy(void *to, const void *from, size bytes) { memcpy(to, from, bytes); }
+HELPER __aeabi_memcpy4(void *to, const void *from, size bytes) { memcpy(to, from, bytes); }
+HELPER __aeabi_memcpy8(void *to, const void *from, size bytes) { memcpy(to, from, bytes); }
+HELPER __aeabi_memset(void *at, size bytes, int value) { memset(at, value, bytes); }
+HELPER __aeabi_memclr(void *at, size bytes) { memset(at, 0, bytes); }
+HELPER __aeabi_memclr8(void *at, size bytes) { memset(at, 0, bytes); }
+#endif
 
 #ifdef LINKED_HEAP
 /* What the linker script reserves; the test defines __heap_end behind it. */
@@ -200,6 +214,9 @@ static int fill(void)
 static int fill_full(void) { rt_array_repeat(INT(7), HEAP / 8 + 1); return 50; }
 /* The byte count is 0 modulo 64 bits. */
 static int fill_wrap(void) { rt_array_repeat(INT(7), 1LL << 61); return 50; }
+/* These byte counts are small modulo 64 bits as well. */
+static int new_wrap(void) { rt_array_new((1LL << 61) + 2); return 50; }
+static int tuple_wrap(void) { rt_tuple_new((1LL << 61) + 2); return 50; }
 static int bytes(void)
 {
     i64 a = rt_byte_array_new_len(BYTES);
@@ -238,4 +255,5 @@ static int buffer(void) { return whole(AT(allocate_buffer(INT(BIG))), BIG); }
 #define ENTRY(name) ALIGN void check_##name(void) { begin(); leave(name()); }
 ENTRY(alloc) ENTRY(zeroed) ENTRY(too_big) ENTRY(wide) ENTRY(negative) ENTRY(product) ENTRY(wrap) ENTRY(full)
 ENTRY(grow) ENTRY(pushes) ENTRY(push_full) ENTRY(fill) ENTRY(fill_full) ENTRY(fill_wrap)
+ENTRY(new_wrap) ENTRY(tuple_wrap)
 ENTRY(bytes) ENTRY(bytes_full) ENTRY(text) ENTRY(text_full) ENTRY(box) ENTRY(buffer)
