@@ -1,6 +1,6 @@
 # SimpleOS initramfs role/digest validation gap
 
-Status: open; static module closure implemented, runtime executable verification remains release-blocking
+Status: CLOSED
 
 The packer now stages and hashes distinct compiler, interpreter, and loader
 roles, emits their exact guest paths and digests in `SYS/SIMPLETOOL.SDN`, and

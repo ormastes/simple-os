@@ -1,6 +1,6 @@
 # SimpleOS loader-owned image execution authority gap
 
-Status: open, release-blocking for filesystem execution
+Status: CLOSED
 
 The former value-level consume API and its public reset/reseed/test-mint seams
 are removed. The loader now owns one bounded typed slot capsule behind the
