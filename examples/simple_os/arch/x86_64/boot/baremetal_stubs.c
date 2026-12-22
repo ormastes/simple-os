@@ -7338,9 +7338,17 @@ RuntimeValue rt_entropy_fill(uint64_t count)
     return result;
 }
 
+/* The library declares the result as [u8] and "empty when the operation failed": a bad
+ * length (it may come from a peer) and no memory answer that. Without a source the kernel stops. */
 RuntimeValue rt_random_bytes_c(int64_t count)
 {
-    return count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
+    uint64_t probe = 0;
+    if (!simpleos_entropy_read((uint8_t *)&probe, sizeof(probe))) {
+        serial_puts("[PANIC] no hardware entropy source (RDSEED/RDRAND)\r\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+    RuntimeValue result = count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
+    return result == NIL_VALUE ? _rt_bytes_new(NULL, 0) : result;
 }
 
 int64_t rt_rdrand(void)
@@ -16066,7 +16074,7 @@ static int     _bare_out_taken = 0;
 struct bare_file {
     int      used;
     int      is_output;
-    int      is_random;     /* /dev/urandom: read() yields PRNG bytes */
+    int      is_random;     /* /dev/urandom: read() yields hardware entropy */
     char     name[96];
     uint8_t *data;
     uint64_t size;      /* logical file size */
@@ -16389,7 +16397,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
              * PML4[0]) are both cloned into every user AS, so a full sector DMA
              * works here — no RAM preload. Re-open re-reads (idempotent bytes);
              * each fd keeps its own cursor into the shared read buffer. */
-            if (is_rand) {                             /* readable PRNG device */
+            if (is_rand) {                             /* readable random device */
                 nf->used = 1; nf->is_output = 0; nf->is_random = 1;
                 nf->data = 0; nf->size = 0; nf->pos = 0; nf->cap = 0;
                 _bare_copy_name(nf->name, "/dev/urandom");
@@ -16456,15 +16464,12 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
         case 31: {  /* read(fd, buf, count) */
             struct bare_file *rf = _bare_fd_lookup(a0);
             if (!rf) { *out = 0; return 1; }           /* std fd 0 / unknown: EOF */
-            if (rf->is_random) {                       /* /dev/urandom PRNG */
-                if (!_bare_user_ok(a1, a2, 1)) { *out = -14; return 1; }
-                static uint64_t rng = 0x9E3779B97F4A7C15ull;
-                uint8_t *dst = (uint8_t *)(uintptr_t)a1;
-                for (uint64_t i = 0; i < a2; i++) {
-                    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-                    dst[i] = (uint8_t)(rng >> 24);
-                }
-                *out = (int64_t)a2; return 1;
+            if (rf->is_random) {                       /* /dev/urandom */
+                uint64_t want = a2 < (1u << 20) ? a2 : (1u << 20);  /* a short read is allowed */
+                if (!_bare_user_ok(a1, want, 1)) { *out = -14; return 1; }
+                /* -EIO without a source: a program must not take a key from here. */
+                *out = simpleos_entropy_read((uint8_t *)(uintptr_t)a1, want) ? (int64_t)want : -5;
+                return 1;
             }
             uint64_t avail = (rf->pos < rf->size) ? (rf->size - rf->pos) : 0;
             uint64_t n = (a2 < avail) ? a2 : avail;
@@ -16664,9 +16669,11 @@ uint64_t rt_bare_build_cc1_stack(uint64_t stack_phys, uint64_t base_va) {
         cur += (uint64_t)j + 1;
     }
     uint64_t rand_off = cur;
-    for (int i = 0; i < 16; i++)
-        *(volatile uint8_t *)(uintptr_t)(stack_phys + rand_off + (uint64_t)i) =
-            (uint8_t)(i * 7 + 1);
+    /* AT_RANDOM: the C library makes its stack canary from these 16 bytes. */
+    if (!simpleos_entropy_read((uint8_t *)(uintptr_t)(stack_phys + rand_off), 16)) {
+        serial_puts("[PANIC] no hardware entropy source for AT_RANDOM\r\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
     uint64_t rand_va = base_va + rand_off;
 
     uint64_t v = stack_phys + rsp_off;
