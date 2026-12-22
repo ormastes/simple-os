@@ -72,6 +72,8 @@ use os.userlib.server_startup.{server_startup_evidence_consume_v1}
 
 extern fn serial_println(msg: text)
 extern fn rt_net_socket(proto: i64) -> i64
+@unsafe(reason: "raw wall-clock microsecond provider; negative sentinel is failure", capabilities: [ffi])
+extern fn rt_time_now_unix_micros() -> i64
 extern fn rt_net_bind(sock_fd: i64, port_num: i64) -> i64
 extern fn rt_net_listen(sock_fd: i64, backlog: i64) -> i64
 extern fn rt_net_accept(sock_fd: i64) -> i64
@@ -224,6 +226,19 @@ class DbdLiveClientSessionV1:
         self.commands.close()
         self.transaction.clear()
         self.budget.close()
+
+enum DbdPublishStatusV1:
+    Published
+    RecordInvalid
+    LimitReached
+    Failed
+    Uncertain
+
+fn _dbd_clock_seconds() -> i64:
+    """Wall-clock seconds, or 0 when the platform has no clock."""
+    val micros = unsafe(capabilities: [ffi]):
+        rt_time_now_unix_micros()
+    if micros < 0: 0 else: micros / 1000000
 
 pub class DbdServer:
     """Freestanding-kernel wrapper around the real RedisServer engine."""
@@ -444,26 +459,15 @@ impl DbdServer:
         self.quarantine_present = false
         _dbd_log("[dbd] backend=vfs-log replayed={replayed}")
 
-    me persist_journal_line(line: text) -> bool:
-        """Append one durable journal record. Fail-closed: only returns true
-        when the full updated journal verifiably round-trips through the
-        VFS write hub.
+    me publish_vfs_log(updated: text) -> bool:
+        """Replace the journal file. Fail-closed: only returns true when the
+        full updated journal verifiably round-trips through the VFS write hub.
 
         This bounded fallback is intentionally not called performant: lacking
         a crash-atomic append+sync VFS primitive, it rewrites and rereads the
         complete journal for every mutation.  The tracked DBFS/TLS/auth gap
         records the resulting O(total journal bytes) per-operation blocker.
         """
-        if line.len() <= 0 or line.len() > DBD_MAX_LINE_BYTES:
-            return false
-        val appended_bytes = line.len() + 1
-        if not self.persistence.can_append(appended_bytes):
-            _dbd_log("[dbd] persist FAILED (journal record limit or unhealthy journal)")
-            return false
-        val updated = self.log_text + line + "\n"
-        if updated.len() > DBD_MAX_JOURNAL_BYTES:
-            _dbd_log("[dbd] persist FAILED (journal limit)")
-            return false
         val expected = text_to_bytes(updated)
         if not g_vfs_write_file_bytes(DBD_LOG_PATH, expected):
             _dbd_log("[dbd] persist FAILED (write rejected)")
@@ -477,15 +481,42 @@ impl DbdServer:
             self.persistence.mark_unhealthy()
             self.quarantine_present = _dbd_quarantine_exact(verify)
             return false
+        true
+
+    me publish_records(records: [[text]]) -> DbdPublishStatusV1:
+        """Make all records durable with one journal replacement, or none."""
+        var lines: [text] = []
+        var bytes: i64 = 0
+        for record in records:
+            val line = dbd_encode_journal_line(record)
+            if line == "" or line.len() > DBD_MAX_LINE_BYTES:
+                return DbdPublishStatusV1.RecordInvalid
+            lines.push(line)
+            bytes = bytes + line.len() + 1
+        if not self.persistence.can_append_batch(lines.len().to_i64(), bytes):
+            return DbdPublishStatusV1.LimitReached
+        # Join once: repeated text concatenation makes an N-command EXEC
+        # quadratic in journal bytes under value semantics.
+        val updated = self.log_text + lines.join("\n") + "\n"
+        if self.backend_is_dbfs:
+            val committed = self.dbfs_adapter.commit_and_sync(
+                DBD_LOG_PATH, rt_string_to_byte_array(updated))
+            if committed.is_err():
+                self.persistence.mark_unhealthy()
+                if self.dbfs_adapter.commit_outcome_uncertain():
+                    return DbdPublishStatusV1.Uncertain
+                return DbdPublishStatusV1.Failed
+        elif not self.publish_vfs_log(updated):
+            return DbdPublishStatusV1.Failed
         self.log_text = updated
-        if not self.persistence.commit_verified(appended_bytes):
-            # The exact record is already durable.  Quarantine later work but
-            # report this publication as committed so the caller applies the
-            # same mutation in memory; otherwise restart would reveal a write
-            # that the live engine skipped.
+        if not self.persistence.commit_verified_batch(lines.len().to_i64(), bytes):
+            # The records are already durable. Report them as published so the
+            # caller applies the same change in memory, and only refuse later
+            # work; otherwise a restart would reveal a write that the live
+            # engine skipped.
             self.persistence.mark_unhealthy()
             _dbd_log("[dbd] durable accounting diverged after publication")
-        true
+        DbdPublishStatusV1.Published
 
     # ------------------------------------------------------------------
     # Command handling — durability wraps the REAL dispatch(); it never
@@ -497,101 +528,79 @@ impl DbdServer:
             return "-ERR durable journal unavailable\r\n"
         if args.len() == 0:
             return self.engine.dispatch(args)
+        self.engine.set_clock(_dbd_clock_seconds())
         # Durability wraps the REAL dispatch(); mutation classification and
         # journal encoding live in dbd_protocol (spec-tested), not here.
         if not dbd_command_is_mutating(args[0]):
             return self.engine.dispatch(args)
-        # The shared Redis engine also mutates through INCR, EXPIRE, and
-        # FLUSHALL. Until the journal defines exact replay semantics for those
-        # commands, reject them before dispatch rather than acknowledge a
-        # memory-only mutation that disappears after filesystem restart.
+        # Reject a command without a journal record before dispatch rather
+        # than acknowledge a memory-only change that disappears on restart.
         if not dbd_command_has_durable_journal_semantics(args[0]):
             return "-ERR durable command unsupported\r\n"
-        if self.backend_is_dbfs:
-            val journal_line = dbd_encode_journal_line(args)
-            if journal_line == "" or journal_line.len() > DBD_MAX_LINE_BYTES:
-                return "-ERR command too long to journal\r\n"
-            val appended_bytes = journal_line.len() + 1
-            if not self.persistence.can_append(appended_bytes):
-                return "-ERR persist failed\r\n"
-            val updated = self.log_text + journal_line + "\n"
-            val committed = self.dbfs_adapter.commit_and_sync(
-                DBD_LOG_PATH, rt_string_to_byte_array(updated))
-            if committed.is_err():
-                self.persistence.mark_unhealthy()
-                if self.dbfs_adapter.commit_outcome_uncertain():
+        val plan = self.engine.plan_journal(args)
+        if plan.reply != "":
+            return plan.reply
+        if plan.records.len() > 0:
+            match self.publish_records(plan.records):
+                case DbdPublishStatusV1.Published: ()
+                case DbdPublishStatusV1.RecordInvalid:
+                    return "-ERR command too long to journal\r\n"
+                case DbdPublishStatusV1.LimitReached:
+                    return "-ERR persist failed\r\n"
+                case DbdPublishStatusV1.Failed:
+                    return "-ERR persist failed\r\n"
+                case DbdPublishStatusV1.Uncertain:
                     return "-ERR durable publication outcome uncertain\r\n"
-                return "-ERR persist failed\r\n"
-            self.log_text = updated
-            if not self.persistence.commit_verified(appended_bytes):
-                # Publication is authoritative after commit_and_sync(). Keep
-                # the live engine aligned with recovery and quarantine only
-                # subsequent work.
-                self.persistence.mark_unhealthy()
-            return self.engine.dispatch(args)
-        val journal_line = dbd_encode_journal_line(args)
-        if journal_line == "" or journal_line.len() > DBD_MAX_LINE_BYTES:
-            return "-ERR command too long to journal\r\n"
-        if not self.persist_journal_line(journal_line):
-            return "-ERR persist failed\r\n"
         self.engine.dispatch(args)
 
     me handle_transaction(commands: [[text]]) -> text:
-        """Publish one bounded MULTI mutation set, then dispatch in order.
+        """Run one bounded MULTI set on a copy, publish it, then adopt the copy.
 
-        DBFS receives one generation-bound transactional replacement for the
-        whole write set. No queued command reaches the canonical Redis owner
-        before that publication succeeds, so a failed EXEC has no partial
-        in-memory or durable effect. Read-only batches need no journal write.
+        INCR and expiries depend on the commands before them, so the records
+        can only be made while running. DBFS receives one generation-bound
+        transactional replacement for the whole write set, and the live engine
+        changes only after that succeeds: a failed EXEC has no partial
+        in-memory or durable effect. Read-only batches need no copy or write.
         """
+        if not self.persistence.healthy:
+            return "-ERR durable journal unavailable\r\n"
         if commands.len() == 0:
             return "*0\r\n"
-        var journal_lines: [text] = []
-        var journal_bytes: i64 = 0
-        var mutation_count: i64 = 0
+        self.engine.set_clock(_dbd_clock_seconds())
+        var mutating = false
         for args in commands:
             if args.len() > 0 and dbd_command_is_mutating(args[0]):
                 if not dbd_command_has_durable_journal_semantics(args[0]):
                     return "-EXECABORT durable command unsupported\r\n"
-                val line = dbd_encode_journal_line(args)
-                if line == "" or line.len() > DBD_MAX_LINE_BYTES:
-                    return "-EXECABORT command cannot be journaled\r\n"
-                val added = line.len() + 1
-                if added > DBD_MAX_JOURNAL_BYTES - journal_bytes:
-                    return "-EXECABORT transaction journal limit\r\n"
-                journal_lines.push(line)
-                journal_bytes = journal_bytes + added
-                mutation_count = mutation_count + 1
-        if mutation_count > 0:
-            if not self.backend_is_dbfs or not self.dbfs_adapter.ready():
-                return "-EXECABORT DBFS transaction owner unavailable\r\n"
-            if not self.persistence.can_append_batch(
-                mutation_count, journal_bytes):
-                return "-EXECABORT durable journal limit\r\n"
-            if journal_bytes > DBD_MAX_JOURNAL_BYTES - self.log_text.len():
-                return "-EXECABORT durable journal limit\r\n"
-            # Join once: repeated text concatenation makes an N-command EXEC
-            # quadratic in journal bytes under value semantics.
-            val journal_suffix = journal_lines.join("\n") + "\n"
-            val updated = self.log_text + journal_suffix
-            val committed = self.dbfs_adapter.commit_and_sync(
-                DBD_LOG_PATH, rt_string_to_byte_array(updated))
-            if committed.is_err():
-                self.persistence.mark_unhealthy()
-                if self.dbfs_adapter.commit_outcome_uncertain():
-                    return "-ERR EXEC durable outcome uncertain\r\n"
-                return "-EXECABORT durable publication failed\r\n"
-            self.log_text = updated
-            if not self.persistence.commit_verified_batch(
-                mutation_count, journal_bytes):
-                # The complete transaction journal is already published.
-                # Dispatch it below so live state matches restart state, then
-                # leave the owner unhealthy to reject subsequent mutations.
-                self.persistence.mark_unhealthy()
+                mutating = true
+        # Copying the store costs no more than the journal rewrite below.
+        var staged = if mutating: self.engine.staged_copy() else: self.engine
+        var records: [[text]] = []
         var response_parts: [text] = [
             "*" + commands.len().to_text() + "\r\n"]
         for args in commands:
-            response_parts.push(self.engine.dispatch(args))
+            var refusal = ""
+            if args.len() > 0 and dbd_command_is_mutating(args[0]):
+                val plan = staged.plan_journal(args)
+                refusal = plan.reply
+                for record in plan.records:
+                    records.push(record)
+            # As in Redis, one failing command does not undo the others.
+            response_parts.push(if refusal != "": refusal else: staged.dispatch(args))
+        if records.len() > 0:
+            if not self.backend_is_dbfs or not self.dbfs_adapter.ready():
+                return "-EXECABORT DBFS transaction owner unavailable\r\n"
+            match self.publish_records(records):
+                case DbdPublishStatusV1.Published: ()
+                case DbdPublishStatusV1.RecordInvalid:
+                    return "-EXECABORT command cannot be journaled\r\n"
+                case DbdPublishStatusV1.LimitReached:
+                    return "-EXECABORT durable journal limit\r\n"
+                case DbdPublishStatusV1.Failed:
+                    return "-EXECABORT durable publication failed\r\n"
+                case DbdPublishStatusV1.Uncertain:
+                    return "-ERR EXEC durable outcome uncertain\r\n"
+        self.engine = staged
         response_parts.join("")
 
     # ------------------------------------------------------------------
@@ -858,6 +867,32 @@ impl DbdServer:
                                     live.close()
                                     self.finish_client(client_fd, live.budget)
                                     return true
+                                if not owned_command.known_command:
+                                    # Answer from the bounded name alone; the
+                                    # arguments never become text and never
+                                    # reach the engine or the journal.
+                                    if not live.budget.admit_request():
+                                        val _ = live.send_text(
+                                            client_fd,
+                                            "-ERR request quota exceeded\r\n")
+                                        val _ = ingress.zeroize_plaintext_frames()
+                                        live.close()
+                                        self.finish_client(client_fd, live.budget)
+                                        return true
+                                    val unknown_name = rt_string_from_byte_array(
+                                        owned_command.command_name)
+                                    # Inside MULTI this fails the transaction,
+                                    # so the following EXEC is refused.
+                                    val _ = live.transaction.queue([unknown_name])
+                                    if live.send_text(
+                                        client_fd,
+                                        "-ERR unknown command '{unknown_name}'\r\n") !=
+                                        DbdTlsSendStatusV1.Sent:
+                                        val _ = ingress.zeroize_plaintext_frames()
+                                        live.close()
+                                        self.finish_client(client_fd, live.budget)
+                                        return true
+                                    continue
                                 val command_text =
                                     rt_string_from_byte_array(
                                         owned_command.bytes)
