@@ -75,6 +75,7 @@ double copysign(double x, double y);
 double fmin(double x, double y);
 double fmax(double x, double y);
 double fma(double x, double y, double z);
+float fmaf(float x, float y, float z);
 double hypot(double x, double y);
 
 /* Near-zero accurate variants */

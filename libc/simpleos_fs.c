@@ -420,6 +420,50 @@ int link(const char *oldpath, const char *newpath) {
     return -1;
 }
 
+/* The *at functions. The kernel has no call that starts at a directory
+ * descriptor. Joining the descriptor's path with `path` would look right and
+ * reopen the race these functions exist to close (the runtime keeps a server
+ * inside its home with them), so a relative path below a descriptor fails
+ * with ENOSYS and nothing is done. */
+static int at_is_plain(int dirfd, const char *path) {
+    if (dirfd == AT_FDCWD || path[0] == '/') return 1;
+    errno = ENOSYS;
+    return 0;
+}
+
+int openat(int dirfd, const char *path, int flags, ...) {
+    int mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+    return at_is_plain(dirfd, path) ? open(path, flags, mode) : -1;
+}
+
+int mkdirat(int dirfd, const char *path, mode_t mode) {
+    return at_is_plain(dirfd, path) ? mkdir(path, mode) : -1;
+}
+
+int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
+    if (flags & ~AT_SYMLINK_NOFOLLOW) { errno = EINVAL; return -1; }
+    if (!at_is_plain(dirfd, path)) return -1;
+    return flags ? lstat(path, buf) : stat(path, buf);
+}
+
+int unlinkat(int dirfd, const char *path, int flags) {
+    if (flags & ~AT_REMOVEDIR) { errno = EINVAL; return -1; }
+    if (!at_is_plain(dirfd, path)) return -1;
+    return flags ? rmdir(path) : unlink(path);
+}
+
+/* Onto an existing file: exactly what rename() does today. */
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    if (!at_is_plain(olddirfd, oldpath) || !at_is_plain(newdirfd, newpath)) return -1;
+    return rename(oldpath, newpath);
+}
+
 /* mkstemp(): replace the trailing "XXXXXX" and create the file exclusively
  * (O_CREAT|O_EXCL, 0600), retrying on EEXIST. runtime_native.c uses it for
  * process_run stderr capture. The name sequence mixes a per-process counter
@@ -493,6 +537,14 @@ int access(const char *path, int mode) {
 int chmod(const char *path, mode_t mode) {
     /* No chmod syscall yet */
     (void)path;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+}
+
+int fchmod(int fd, mode_t mode) {
+    /* No system call for it either. */
+    (void)fd;
     (void)mode;
     errno = ENOSYS;
     return -1;

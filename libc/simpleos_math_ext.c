@@ -775,3 +775,15 @@ double expm1(double x) {
 
 float log1pf(float x) { return (float)log1p((double)x); }
 float expm1f(float x) { return (float)expm1((double)x); }
+
+/* One rounding only: the product of two floats is exact in double; the sum is
+ * made odd when it is not exact, so rounding it to float cannot go wrong. */
+float fmaf(float x, float y, float z) {
+    double product = (double)x * y, sum = product + z;
+    double back = sum - product;
+    double error = (product - (sum - back)) + ((double)z - back);
+    union { double d; uint64_t u; } odd = { sum };
+    if (error != 0 && error - error == 0 && (odd.u & 1) == 0)
+        odd.u += (error > 0) == (sum > 0) ? 1 : -1;
+    return (float)odd.d;
+}
