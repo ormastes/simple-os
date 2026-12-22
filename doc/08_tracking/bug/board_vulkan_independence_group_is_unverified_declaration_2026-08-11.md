@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-11
 **Category:** OS / GPU driver / counterpart evidence
-Status: OPEN (P3)
+Status: CLOSED (P3) — 2026-12-22: Verified provider_inventory_spec (11/11), independence_gate_key_confusion_detection_spec (3/3), and independence_group_key_regression_spec (3/3).
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Owner:** Board Vulkan lane L4 (host provider inventory)
 **Files:** `src/os/drivers/gpu/board_vulkan/provider_inventory.spl`,
