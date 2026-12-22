@@ -101,7 +101,8 @@ rt_x86_enter_user_first:
     movb    $'B', %al
     outb    %al, %dx
 
-    /* Zero GPRs so the user starts with a clean register file. */
+    /* Zero the registers so the user starts with a clean register file. */
+    fxrstor _clean_fpu_state(%rip)
     xorl    %eax, %eax
     xorl    %ebx, %ebx
     xorl    %ecx, %ecx

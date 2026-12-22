@@ -32,6 +32,10 @@ kernel_syscall_entry_asm:
     /* System V C wants rdi=num, rsi=a0, rdx=a1, rcx=a2, r8=a3, r9=a4, stack=a5 */
     pushq   %rcx            /* caller RIP */
     pushq   %r11            /* caller RFLAGS */
+    /* The floating point registers and settings belong to the program. */
+    subq    $512, %rsp
+    fxsave  (%rsp)
+    fxrstor _clean_fpu_state(%rip)
     subq    $8, %rsp        /* keep 16-byte alignment with one stack arg */
     pushq   %r9             /* C arg6: a5 */
     movq    %r8, %r9        /* C arg5: a4 */
@@ -43,8 +47,7 @@ kernel_syscall_entry_asm:
     call    simpleos_syscall_from_user
 
     addq    $16, %rsp       /* discard a5 and alignment pad */
-    popq    %r11            /* caller RFLAGS */
-    popq    %rcx            /* caller RIP */
+    movq    512+8(%rsp), %rcx /* caller RIP */
 
     /* With an address outside the lower half, SYSRETQ of an Intel CPU faults
      * while still in ring 0, on the stack of the program. SYSCALL at the very
@@ -52,6 +55,8 @@ kernel_syscall_entry_asm:
     movq    %rcx, %rdx
     shrq    $47, %rdx
     jnz     .Lkse_bad_return
+    fxrstor (%rsp)
+    movq    512(%rsp), %r11 /* caller RFLAGS */
     /* The program must not see values of the kernel. */
     xorl    %edx, %edx
     xorl    %esi, %esi
@@ -93,6 +98,16 @@ _kernel_syscall_scratch_rsp:
     .skip 8
 
     .section .data
+    /* FXRSTOR image: all registers zero, every exception masked. Loaded on every
+     * way in from ring 3 and before a new program starts. */
+    .align 16
+    .globl _clean_fpu_state
+_clean_fpu_state:
+    .word   0x37F           /* x87 control word */
+    .skip   22
+    .long   0x1F80          /* MXCSR */
+    .skip   512 - 28
+
     .align 8
     .globl _kernel_syscall_stack_top
 _kernel_syscall_stack_top:

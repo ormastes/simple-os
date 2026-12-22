@@ -9,10 +9,28 @@ __asm__(
     /* 1: set them, then fault. */
     "fault_program_1:\n"
     "pushfq; orl $0x44400, (%rsp); popfq; ud2\n"
+    /* 2: every vector register is zero at the start. Unmask all exceptions, make
+     * a system call, find the own registers and settings again, exit(7). */
+    "fault_program_2:\n"
+    ".irp n, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n por %xmm\\n, %xmm0\n .endr\n"
+    "movq %xmm0, %rax; movhlps %xmm0, %xmm0; movq %xmm0, %rcx; orq %rcx, %rax; jnz 1f\n"
+    "pushq $0x340; fldcw (%rsp); movl $0, (%rsp); ldmxcsr (%rsp)\n"
+    "movq %rsp, %xmm15\n"
+    "movl $0xffff, %eax; syscall\n"
+    "movq %xmm15, %rax; cmpq %rsp, %rax; jne 1f\n"
+    "stmxcsr (%rsp); cmpl $0, (%rsp); jne 1f\n"
+    "fnstcw (%rsp); cmpw $0x340, (%rsp); jne 1f\n"
+    "movl $7, %edi; xorl %eax, %eax; syscall\n"
+    "1: ud2\n"
+    /* 3: unmask all exceptions, then fault. */
+    "fault_program_3:\n"
+    "pushq $0x340; fldcw (%rsp); movl $0, (%rsp); ldmxcsr (%rsp); ud2\n"
     "fault_program_end:\n"
     ".popsection\n");
-extern const char fault_program_0[], fault_program_1[], fault_program_end[];
-static const char *const programs[] = { fault_program_0, fault_program_1, fault_program_end };
+extern const char fault_program_0[], fault_program_1[], fault_program_2[], fault_program_3[],
+    fault_program_end[];
+static const char *const programs[] = { fault_program_0, fault_program_1, fault_program_2,
+    fault_program_3, fault_program_end };
 long fault_probe_program(long n) { return (long)programs[n]; }
 long fault_probe_program_size(long n) { return programs[n + 1] - programs[n]; }
 

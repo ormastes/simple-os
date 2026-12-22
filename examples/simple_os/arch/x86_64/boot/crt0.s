@@ -390,6 +390,7 @@ _fault_handler:
     movq %rbp, %rsi
     pushq $2                     /* the CPU keeps DF and AC of a program */
     popfq
+    fxrstor _clean_fpu_state(%rip)  /* a program may have unmasked exceptions */
     andq $-16, %rsp
     call simpleos_fault
 
