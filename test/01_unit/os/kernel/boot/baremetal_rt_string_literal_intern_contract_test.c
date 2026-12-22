@@ -1,5 +1,5 @@
 /* Harness for baremetal_rt_string_literal_intern_contract_test.shs. The
- * constructors above this point are the real x86_64 boot definitions. */
+ * constructors above this point are the real boot definitions. */
 static size_t test_heap_used;
 
 static void *test_malloc(size_t n)
