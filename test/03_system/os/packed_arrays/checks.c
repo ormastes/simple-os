@@ -148,8 +148,59 @@ static void run(void)
     rt_array_clear(a); check("clear", rt_array_len(a) == 0 && rt_array_get(a, 0) == NIL_VALUE);
 }
 
+/* Functions that once answered a constant. */
+extern RuntimeValue rt_enum_new(RuntimeValue, RuntimeValue, RuntimeValue), rt_enum_new_none(int32_t, int32_t, RuntimeValue);
+extern RuntimeValue rt_is_none(RuntimeValue), rt_unwrap_or_self(RuntimeValue), rt_enum_payload(RuntimeValue);
+extern int8_t rt_is_none_variant(RuntimeValue);
+extern RuntimeValue rt_string_from_cstr(const char *);
+extern RuntimeValue rt_string_find(RuntimeValue, RuntimeValue), rt_string_rfind(RuntimeValue, RuntimeValue);
+extern RuntimeValue rt_text_to_lower_ascii(RuntimeValue), rt_text_to_upper_ascii(RuntimeValue);
+extern int8_t rt_utf8_validate(RuntimeValue);
+extern int64_t rt_utf8_find_invalid(RuntimeValue), rt_env_get_i64(RuntimeValue, int64_t);
+extern int64_t spl_mutex_create(void);
+extern int8_t spl_mutex_lock(int64_t), spl_mutex_try_lock(int64_t), spl_mutex_unlock(int64_t);
+extern void spl_mutex_destroy(int64_t);
+
+static void once(const char *name, int ok)
+{
+    serial_puts("[packed] function "); serial_puts(name); serial_puts(ok ? " ok\r\n" : " BAD\r\n");
+}
+#define TEXT(s) rt_string_from_cstr(s)
+
+static int utf8(const char *bytes, int len, int64_t bad_at)
+{
+    RuntimeValue v = rt_bytes_alloc_packed_cap(ENCODE_INT(8));
+    for (int i = 0; i < len; i++) rt_array_push(v, ENCODE_INT((uint8_t)bytes[i]));
+    return rt_utf8_validate(v) == (bad_at < 0) && rt_utf8_find_invalid(v) == bad_at;
+}
+
+static void functions(void)
+{
+    RuntimeValue none = rt_enum_new_none(1, 1, NIL_VALUE), other = rt_enum_new_none(77, 5, NIL_VALUE);
+    RuntimeValue some0 = rt_enum_new(1, 0, ENCODE_INT(0)), idle = rt_enum_new(77, 0, NIL_VALUE);
+    once("none", IS_HEAP(none) && rt_is_none(none) == 1 && rt_is_none_variant(none) == 1 && rt_unwrap_or_self(none) == NIL_VALUE);
+    once("none-of-other-enum", IS_HEAP(other) && rt_is_none_variant(other) == 1 && rt_unwrap_or_self(other) == other);
+    once("some-zero", rt_is_none(some0) == 0 && rt_is_none_variant(some0) == 0 && rt_unwrap_or_self(some0) == 0);
+    once("variant-without-payload", rt_is_none(idle) == 0 && rt_is_none_variant(idle) == 0);
+    once("none-is-not-zero", rt_native_eq(none, some0) == 0 && rt_native_eq(none, 0) == 0);
+    once("find", rt_string_find(TEXT("a--b--c"), TEXT("--")) == 1 && rt_string_find(TEXT("abc"), TEXT("x")) == -1);
+    once("rfind", rt_string_rfind(TEXT("a--b--c"), TEXT("--")) == 4 && rt_string_rfind(TEXT("abc"), TEXT("x")) == -1);
+    once("ascii-case", rt_native_eq(rt_text_to_lower_ascii(TEXT("A@Z[z\xC3\x84")), TEXT("a@z[z\xC3\x84")) &&
+                       rt_native_eq(rt_text_to_upper_ascii(TEXT("a`z{Z")), TEXT("A`Z{Z")));
+    once("utf8-good", utf8("a\xC3\xA9", 3, -1) && utf8("\xE2\x82\xAC", 3, -1) && utf8("\xF0\x9F\x98\x80", 4, -1) && utf8("\xF4\x8F\xBF\xBF", 4, -1) && utf8("", 0, -1));
+    once("utf8-bad", utf8("a\x80", 2, 1) && utf8("\xC0\xAF", 2, 0) && utf8("\xE0\x80\xAF", 3, 0) && utf8("\xED\xA0\x80", 3, 0) &&
+                     utf8("\xF4\x90\x80\x80", 4, 0) && utf8("ab\xE2\x82", 4, 2) && utf8("\xFF", 1, 0) && utf8("\xC3(", 2, 0));
+    once("env-default", rt_env_get_i64(TEXT("X"), -5) == -5);
+    int64_t m = spl_mutex_create(), n = spl_mutex_create();
+    once("mutex", m && n && m != n && spl_mutex_lock(m) == 1 && spl_mutex_try_lock(m) == 0 && spl_mutex_try_lock(n) == 1 &&
+                  spl_mutex_unlock(m) == 1 && spl_mutex_try_lock(m) == 1 && spl_mutex_unlock(m) == 1 && spl_mutex_unlock(m) == 0);
+    once("mutex-invalid", spl_mutex_lock(0) == 0 && spl_mutex_try_lock(0) == 0 && spl_mutex_unlock(0) == 0);
+    spl_mutex_destroy(m); spl_mutex_destroy(n);
+}
+
 int64_t packed_array_checks(void)
 {
     for (packed = 1; packed >= 0; packed--) run();
+    functions();
     return 0;
 }

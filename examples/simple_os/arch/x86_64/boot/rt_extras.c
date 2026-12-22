@@ -1292,17 +1292,11 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
     return 0;
 }
 
+/* Only an Option (enum id 1) is unwrapped; None becomes nil. */
 RuntimeValue rt_unwrap_or_self(RuntimeValue val) {
-    if (IS_NIL(val)) return NIL_VALUE;
-    /* If it's an enum (Optional), unwrap payload */
-    if (IS_HEAP(val)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_ENUM) {
-            RuntimeEnum *e = (RuntimeEnum *)h;
-            if (!IS_NIL(e->payload)) return e->payload;
-        }
-    }
-    return val;
+    if (!IS_HEAP(val)) return val;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(val);
+    return e && e->hdr.type == HEAP_ENUM && e->enum_id == 1 ? e->payload : val;
 }
 
 RuntimeValue rt_range(RuntimeValue start, RuntimeValue end) {
@@ -1541,16 +1535,7 @@ RuntimeValue rt_time_now_iso(void) {
     return rt_string_from_cstr("1970-01-01T00:00:00Z");
 }
 
-/* Calendar components — no RTC, return epoch-zero */
-RuntimeValue rt_time_year(RuntimeValue ts) { (void)ts; return ENCODE_INT(1970); }
-RuntimeValue rt_time_month(RuntimeValue ts) { (void)ts; return ENCODE_INT(1); }
-RuntimeValue rt_time_day(RuntimeValue ts) { (void)ts; return ENCODE_INT(1); }
-RuntimeValue rt_time_hour(RuntimeValue ts) { (void)ts; return ENCODE_INT(0); }
-RuntimeValue rt_time_minute(RuntimeValue ts) { (void)ts; return ENCODE_INT(0); }
-RuntimeValue rt_time_second(RuntimeValue ts) { (void)ts; return ENCODE_INT(0); }
 
-RuntimeValue rt_timestamp_from_iso(RuntimeValue s) { (void)s; return ENCODE_INT(0); }
-RuntimeValue rt_timestamp_parse(RuntimeValue s, RuntimeValue fmt) { (void)s; (void)fmt; return ENCODE_INT(0); }
 RuntimeValue rt_timestamp_to_iso(RuntimeValue ts) { (void)ts; return rt_string_from_cstr("1970-01-01T00:00:00Z"); }
 RuntimeValue rt_timestamp_to_string(RuntimeValue ts) { (void)ts; return rt_string_from_cstr("1970-01-01T00:00:00Z"); }
 RuntimeValue rt_timestamp_diff_seconds(RuntimeValue a, RuntimeValue b) { return ENCODE_INT(DECODE_INT(a) - DECODE_INT(b)); }
@@ -1631,18 +1616,9 @@ RuntimeValue rt_get_env(RuntimeValue name) { (void)name; return NIL_VALUE; }
 RuntimeValue rt_get_host_target_code(void) { return ENCODE_INT(0); }
 RuntimeValue rt_getpid(void) { return ENCODE_INT(0); }
 RuntimeValue rt_hostname(void) { return rt_string_from_cstr("simpleos"); }
-RuntimeValue rt_native_build(RuntimeValue args) { (void)args; return NIL_VALUE; }
 RuntimeValue rt_dyn_torch_tensor_from_bits_1d(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; return NIL_VALUE; }
 
 RuntimeValue rt_dict_insert(RuntimeValue d, RuntimeValue k, RuntimeValue v) { (void)d; (void)k; (void)v; return NIL_VALUE; }
-RuntimeValue rt_ensure_dir(RuntimeValue path) { (void)path; return NIL_VALUE; }
-RuntimeValue rt_exec(RuntimeValue cmd) { (void)cmd; return NIL_VALUE; }
-RuntimeValue rt_shell(RuntimeValue cmd, RuntimeValue args, RuntimeValue env) { (void)cmd; (void)args; (void)env; return NIL_VALUE; }
-RuntimeValue rt_system(RuntimeValue cmd) { (void)cmd; return ENCODE_INT(-1); }
-RuntimeValue rt_mmap(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return NIL_VALUE; }
-RuntimeValue rt_munmap(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; return NIL_VALUE; }
-RuntimeValue rt_msync(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return NIL_VALUE; }
-RuntimeValue rt_madvise(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return NIL_VALUE; }
 
 
 /* ===================================================================
@@ -3963,7 +3939,6 @@ RuntimeValue QualcommBackend_dot_is_adreno_gpu(void) { return FALSE_VALUE; }
 RuntimeValue tools__pkg__pkg_repository__TlsClient(void) { return NIL_VALUE; }
 RuntimeValue generate_css(void) { return rt_string_from_cstr(""); }
 RuntimeValue noalloc_log_debug(void) { return NIL_VALUE; }
-RuntimeValue panic(void) { return NIL_VALUE; }
 
 RuntimeValue arch__x86_64__desktop_e2e_entry__SYS_IPC_CREATE_PORT(void) { return ENCODE_INT(22); }
 
@@ -3985,9 +3960,6 @@ RuntimeValue emu_draw_rect_blend_mode(void) { return NIL_VALUE; }
 RuntimeValue emu_draw_shadow_rect(void) { return NIL_VALUE; }
 RuntimeValue emu_draw_triangle_outline(void) { return NIL_VALUE; }
 
-RuntimeValue rt_aes_decrypt_block_with_expanded(void) { return NIL_VALUE; }
-RuntimeValue rt_aes_encrypt_block_with_expanded(void) { return NIL_VALUE; }
-RuntimeValue rt_arm64_set_exec_image(void) { return NIL_VALUE; }
 RuntimeValue rt_arm_array_clone_bytes(void) { return NIL_VALUE; }
 RuntimeValue rt_arm_array_empty_exact(void) { return rt_array_new(ENCODE_INT(0)); }
 RuntimeValue rt_arm_array_slice_bytes(void) { return rt_array_new(ENCODE_INT(0)); }
@@ -4050,16 +4022,9 @@ RuntimeValue rt_engine2d_rocm_upload_host_buf(void) { return NIL_VALUE; }
 RuntimeValue rt_engine2d_rocm_upload_pixels(void) { return NIL_VALUE; }
 RuntimeValue rt_engine2d_upload_host_buf(void) { return NIL_VALUE; }
 RuntimeValue rt_engine2d_upload_pixels(void) { return NIL_VALUE; }
-RuntimeValue rt_env_get_i64(void) { return ENCODE_INT(0); }
 RuntimeValue rt_fb_blit32(void) { return NIL_VALUE; }
 RuntimeValue rt_fb_fill32(void) { return NIL_VALUE; }
-RuntimeValue rt_file_fsync(void) { return FALSE_VALUE; }
-RuntimeValue rt_file_fsync_cached(void) { return FALSE_VALUE; }
-RuntimeValue rt_file_mmap_len(void) { return ENCODE_INT(0); }
-RuntimeValue rt_file_mmap_read_bytes_rv(void) { return NIL_VALUE; }
 RuntimeValue rt_file_mmap_read_text_rv(void) { return rt_string_from_cstr(""); }
-RuntimeValue rt_file_write_text_at_cached(void) { return FALSE_VALUE; }
-RuntimeValue rt_file_write_text_at_cached_repeat(void) { return FALSE_VALUE; }
 RuntimeValue rt_intel_engine2d_download_pixels(void) { return NIL_VALUE; }
 RuntimeValue rt_intel_engine2d_set_args_blit(void) { return NIL_VALUE; }
 RuntimeValue rt_intel_engine2d_set_args_circle(void) { return NIL_VALUE; }
@@ -4073,8 +4038,6 @@ RuntimeValue rt_intel_engine2d_upload_host_buf(void) { return NIL_VALUE; }
 RuntimeValue rt_intel_engine2d_upload_pixels(void) { return NIL_VALUE; }
 RuntimeValue rt_io_tcp_drain_line(void) { return rt_string_from_cstr(""); }
 RuntimeValue rt_io_tcp_read_exact(void) { return rt_string_from_cstr(""); }
-RuntimeValue rt_io_tcp_read_exact_len(void) { return ENCODE_INT(0); }
-RuntimeValue rt_io_tcp_write_text_read_exact_len(void) { return ENCODE_INT(0); }
 RuntimeValue rt_metal_dispatch_compute(void) { return ENCODE_INT(-1); }
 RuntimeValue rt_metal_end_compute_encoder(void) { return ENCODE_INT(-1); }
 RuntimeValue rt_oneapi_compile_opencl(void) { return ENCODE_INT(0); }
@@ -4102,8 +4065,6 @@ RuntimeValue rt_rank_query(void) { return ENCODE_INT(0); }
 RuntimeValue rt_rank_select_build(void) { return NIL_VALUE; }
 RuntimeValue rt_rank_select_free(void) { return NIL_VALUE; }
 RuntimeValue rt_select_query(void) { return ENCODE_INT(0); }
-RuntimeValue rt_simd_aes_round_last_u8x16(void) { return NIL_VALUE; }
-RuntimeValue rt_simd_aes_round_u8x16(void) { return NIL_VALUE; }
 RuntimeValue rt_simd_detect_profile(void) { return ENCODE_INT(0); }
 RuntimeValue rt_simd_has_rvv(void) { return FALSE_VALUE; }
 RuntimeValue rt_simd_profile_name(void) { return rt_string_from_cstr("scalar"); }
@@ -4111,17 +4072,8 @@ RuntimeValue rt_simd_str_equal(RuntimeValue a, RuntimeValue b) { return rt_nativ
 RuntimeValue rt_simd_str_last_index_of(void) { return ENCODE_INT(-1); }
 RuntimeValue rt_simd_str_search(void) { return ENCODE_INT(-1); }
 RuntimeValue rt_sqrt(RuntimeValue value) { return value; }
-RuntimeValue rt_swi_build(void) { return NIL_VALUE; }
-RuntimeValue rt_swi_byte_to_char(RuntimeValue value) { return value; }
-RuntimeValue rt_swi_char_to_byte(RuntimeValue value) { return value; }
-RuntimeValue rt_swi_free(void) { return NIL_VALUE; }
 RuntimeValue rt_text_count_codepoints(RuntimeValue value) { return rt_string_len(value); }
-RuntimeValue rt_text_to_lower_ascii(RuntimeValue value) { return value; }
-RuntimeValue rt_text_to_upper_ascii(RuntimeValue value) { return value; }
-RuntimeValue rt_time_now_unix(void) { return ENCODE_INT(0); }
 RuntimeValue rt_utf8_count_codepoints(RuntimeValue value) { return rt_string_len(value); }
-RuntimeValue rt_utf8_find_invalid(void) { return ENCODE_INT(-1); }
-RuntimeValue rt_utf8_validate(void) { return TRUE_VALUE; }
 RuntimeValue rt_webgpu_compute_draw(void) { return NIL_VALUE; }
 RuntimeValue rt_webgpu_create_surface(void) { return ENCODE_INT(0); }
 RuntimeValue rt_webgpu_destroy_surface(void) { return NIL_VALUE; }

@@ -650,12 +650,6 @@ RuntimeValue spl_alloc_buffer(RuntimeValue size)
     return allocate_buffer(size);
 }
 
-RuntimeValue spl_free_buffer(RuntimeValue ptr)
-{
-    /* No-op on bump allocator */
-    (void)ptr;
-    return NIL_VALUE;
-}
 
 RuntimeValue spl_read_u8(RuntimeValue ptr, RuntimeValue off)
 {
@@ -831,130 +825,30 @@ RuntimeValue unsafe_addr_of(RuntimeValue v)
  * 5. Synchronization stubs (no-ops for single-threaded baremetal)
  * =================================================================== */
 
-RuntimeValue spl_mutex_create(void)
-{
-    /* Return a dummy non-nil handle so callers don't think it failed */
-    return ENCODE_INT(1);
-}
 
-RuntimeValue spl_mutex_lock(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_mutex_try_lock(RuntimeValue m)
-{
-    (void)m;
-    return TRUE_VALUE; /* always succeeds */
-}
 
-RuntimeValue spl_mutex_unlock(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_mutex_destroy(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_condvar_create(void)
-{
-    return ENCODE_INT(1); /* dummy handle */
-}
 
-RuntimeValue spl_condvar_wait(RuntimeValue c, RuntimeValue m)
-{
-    (void)c; (void)m;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_condvar_wait_timeout(RuntimeValue c, RuntimeValue m, RuntimeValue ms)
-{
-    (void)c; (void)m; (void)ms;
-    return FALSE_VALUE; /* timed out — no actual wait */
-}
 
-RuntimeValue spl_condvar_signal(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_condvar_broadcast(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_condvar_destroy(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_thread_create(RuntimeValue fn, RuntimeValue arg)
-{
-    (void)fn; (void)arg;
-    return NIL_VALUE; /* no threads on baremetal */
-}
 
-RuntimeValue spl_thread_join(RuntimeValue t)
-{
-    (void)t;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_thread_detach(RuntimeValue t)
-{
-    (void)t;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_thread_yield(void)
-{
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_thread_sleep(RuntimeValue ms)
-{
-    (void)ms;
-    return NIL_VALUE;
-}
 
-RuntimeValue spl_thread_current_id(void)
-{
-    return ENCODE_INT(0);
-}
 
-RuntimeValue spl_thread_cpu_count(void)
-{
-    return ENCODE_INT(1);
-}
 
-RuntimeValue spl_thread_pool_spawn_worker(RuntimeValue fn, RuntimeValue arg)
-{
-    (void)fn; (void)arg;
-    return NIL_VALUE;
-}
 
 /* ===================================================================
  * 6. Miscellaneous
  * =================================================================== */
 
-RuntimeValue clock_ms(void)
-{
-    /* No timer driver yet — return 0 */
-    return ENCODE_INT(0);
-}
 
-RuntimeValue current_time_micros(void)
-{
-    return ENCODE_INT(0);
-}
 
 RuntimeValue type_id_of(RuntimeValue v)
 {

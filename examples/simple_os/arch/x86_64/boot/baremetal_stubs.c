@@ -674,6 +674,8 @@ typedef struct {
     uint32_t     discriminant;
     RuntimeValue payload;
 } RuntimeEnum;
+#define DISC_NONE 2371748697U    /* the compiler's hash of "None" */
+#define ENUM_IS_NONE 1u           /* hdr.reserved: a None of any enum */
 
 typedef struct {
     HeapHeader    hdr;
@@ -8377,9 +8379,11 @@ RuntimeValue rt_dict_values(RuntimeValue d) { (void)d; return NIL_VALUE; }
 RuntimeValue rt_dict_clear(RuntimeValue d) { (void)d; return NIL_VALUE; }
 RuntimeValue rt_array_first(RuntimeValue v) { RuntimeArray *a = _array_of(v); return a && a->len ? _array_get(a, 0) : NIL_VALUE; }
 RuntimeValue rt_array_last(RuntimeValue v) { RuntimeArray *a = _array_of(v); return a && a->len ? _array_get(a, a->len - 1) : NIL_VALUE; }
-RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n) { (void)v; (void)n; return NIL_VALUE; }
-RuntimeValue rt_string_find(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return (RuntimeValue)(-1); }
-RuntimeValue rt_string_rfind(RuntimeValue s, RuntimeValue sub) { (void)s; (void)sub; return (RuntimeValue)(-1); }
+RuntimeValue rt_string_index_of(RuntimeValue str, RuntimeValue needle);
+RuntimeValue rt_string_last_index_of(RuntimeValue str, RuntimeValue needle);
+/* Raw byte offset, or -1. */
+RuntimeValue rt_string_find(RuntimeValue s, RuntimeValue sub) { RuntimeValue at = rt_string_index_of(s, sub); return at < 0 ? -1 : DECODE_INT(at); }
+RuntimeValue rt_string_rfind(RuntimeValue s, RuntimeValue sub) { RuntimeValue at = rt_string_last_index_of(s, sub); return at < 0 ? -1 : DECODE_INT(at); }
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep);
 RuntimeValue rt_string_join(RuntimeValue a, RuntimeValue sep) { return rt_array_join(a, sep); }
 RuntimeValue rt_string_to_int(RuntimeValue s)
@@ -8456,21 +8460,6 @@ int8_t rt_file_append_text(const char *path, int64_t path_len, const char *conte
     free(combined);
     return ok;
 }
-RuntimeValue rt_file_open(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return NIL_VALUE; }
-RuntimeValue rt_file_close(RuntimeValue a) { (void)a; return NIL_VALUE; }
-RuntimeValue rt_file_remove(RuntimeValue a) { (void)a; return NIL_VALUE; }
-RuntimeValue rt_file_find(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return NIL_VALUE; }
-RuntimeValue rt_file_get_size(RuntimeValue a) { (void)a; return ENCODE_INT(0); }
-RuntimeValue rt_file_canonicalize(RuntimeValue a) { (void)a; return NIL_VALUE; }
-RuntimeValue rt_file_hash(RuntimeValue a) { (void)a; return NIL_VALUE; }
-RuntimeValue rt_file_read_lines(RuntimeValue a) { (void)a; return NIL_VALUE; }
-RuntimeValue rt_write_file(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return NIL_VALUE; }
-RuntimeValue rt_cli_file_exists(RuntimeValue a) { (void)a; return ENCODE_INT(0); }
-RuntimeValue rt_process_execute(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return NIL_VALUE; }
-RuntimeValue rt_process_exists(RuntimeValue a) { (void)a; return ENCODE_INT(0); }
-RuntimeValue rt_process_is_running(RuntimeValue a) { (void)a; return ENCODE_INT(0); }
-RuntimeValue rt_process_run_with_limits(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a;(void)b;(void)c;(void)d; return NIL_VALUE; }
-RuntimeValue rt_process_spawn_async(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return NIL_VALUE; }
 RuntimeValue rt_cli_print(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_println(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_cli_eprint(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
@@ -13678,14 +13667,15 @@ RuntimeValue rt_enum_check_discriminant(RuntimeValue value, RuntimeValue expecte
 }
 
 /* rt_is_none(value) → 1 if nil or None enum, 0 otherwise */
+/* As in the hosted runtime: nil, or variant None of Option (enum id 1). A value
+ * of another enum is present even when its variant carries nothing. */
 RuntimeValue rt_is_none(RuntimeValue value)
 {
     if (IS_NIL(value)) return 1;
     if (!IS_HEAP(value)) return 0;
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
-    if (!e || e->hdr.object_type != HEAP_ENUM) return 0;
-    /* None variant has nil payload */
-    return IS_NIL(e->payload) ? 1 : 0;
+    return e && e->hdr.object_type == HEAP_ENUM && e->enum_id == 1 &&
+           (e->discriminant == 1 || e->discriminant == DISC_NONE);
 }
 
 /* rt_is_some(value) → 1 if Some enum (non-nil payload), 0 otherwise */
@@ -14273,7 +14263,6 @@ TRAP_STUB_RET(rt_thread_create, 1)
 TRAP_STUB_RET(rt_thread_join, 1)
 /* Safe no-ops on single-threaded bare metal */
 RuntimeValue rt_thread_yield(void)          { return NIL_VALUE; }  /* yield: no-op */
-RuntimeValue rt_thread_current(void)        { return ENCODE_INT(0); }  /* thread ID 0 */
 /* rt_thread_sleep intentionally has NO RuntimeValue stub here: the real
  * freestanding-native body `void rt_thread_sleep(int64_t millis)` lives below
  * (~line 17420, single i64 param per RuntimeFuncSpec). A RuntimeValue-typed
@@ -15165,12 +15154,6 @@ RuntimeValue rt_auth_find_user(RuntimeValue uname_rv)
     return 0;
 }
 
-RuntimeValue rt_auth_check_key(RuntimeValue uname_rv, RuntimeValue key_blob_rv)
-{
-    (void)uname_rv;
-    (void)key_blob_rv;
-    return 0;
-}
 
 /* rt_parse_auth_verify — C-side parser for SSH_MSG_USERAUTH_REQUEST (C12 test).
  *
@@ -18752,11 +18735,6 @@ RuntimeValue rt_metal_device_supports_metal3(int64_t device)
     return 0; /* raw bool convention: false, no Metal device */
 }
 
-int64_t rt_metal_load_library_file(int64_t device, RuntimeValue path)
-{
-    (void)device; (void)path;
-    return 0; /* invalid/absent library handle */
-}
 
 int64_t rt_metal_load_library_bytes(int64_t device, RuntimeValue bytes)
 {
@@ -18770,21 +18748,6 @@ int64_t rt_metal_load_library_bytes_raw(int64_t device, int64_t data_ptr, int64_
     return 0; /* invalid/absent library handle */
 }
 
-/* rt_file_is_char_device: pulled into this freestanding x86_64 kernel link
- * via os.compositor.vulkan_compositor_backend.detect_virtio_gpu_device(),
- * which is in this kernel's build closure. Same device-absent-body
- * reasoning as the CUDA/Metal block above (not the fabricated-stub pattern
- * the link gate rejects): a baremetal kernel has no host filesystem to
- * stat(2), so "false" (no character device at any path) is the TRUTHFUL
- * answer, not a fabricated one -- and it is exactly the sentinel
- * detect_virtio_gpu_device() already treats as "device absent", the same
- * branch a real host without a render node takes. See
- * doc/08_tracking/bug/vulkan_detect_virtio_gpu_device_is_existence_check_not_device_probe_2026-08-07.md. */
-RuntimeValue rt_file_is_char_device(RuntimeValue path)
-{
-    (void)path;
-    return 0; /* raw bool convention: false, no filesystem on this target */
-}
 
 RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t offset,
                                                    int64_t count, int64_t const_color)
@@ -18942,3 +18905,143 @@ long long rt_black_box(long long value)
     __asm__ volatile("" : "+r"(value) : : "memory");
     return value;
 }
+
+/* ---- device-absent answers: this target has no Metal device ---- */
+int64_t rt_metal_load_library_file(int64_t device, RuntimeValue path)
+{
+    (void)device; (void)path;
+    return 0; /* invalid/absent library handle */
+}
+RuntimeValue rt_file_is_char_device(RuntimeValue path)
+{
+    (void)path;
+    return 0; /* raw bool convention: false, no filesystem on this target */
+}
+
+/* A None. The flag tells it from a variant of another enum without a payload. */
+RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t discriminant, RuntimeValue payload)
+{
+    RuntimeValue value = rt_enum_new(enum_id, discriminant, payload);
+    if (IS_HEAP(value)) ((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved |= ENUM_IS_NONE;
+    return value;
+}
+
+int8_t rt_is_none_variant(RuntimeValue value)
+{
+    if (rt_is_none(value)) return 1;
+    if (!IS_HEAP(value)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    return e && e->hdr.object_type == HEAP_ENUM && (e->hdr.reserved & ENUM_IS_NONE) != 0;
+}
+
+/* ---- text ---- */
+
+/* Length of the valid UTF-8 prefix. Refuses overlong forms, surrogates and
+ * values over U+10FFFF. */
+static uint64_t _utf8_valid_prefix(RuntimeArray *a)
+{
+    uint64_t i = 0;
+    while (i < a->len) {
+        uint32_t c = (uint32_t)DECODE_INT(_array_get(a, i)), least;
+        int more;
+        if (c < 0x80) { i++; continue; }
+        if (c >= 0xC2 && c < 0xE0) { more = 1; least = 0x80; c &= 0x1F; }
+        else if (c >= 0xE0 && c < 0xF0) { more = 2; least = 0x800; c &= 0x0F; }
+        else if (c >= 0xF0 && c < 0xF5) { more = 3; least = 0x10000; c &= 0x07; }
+        else return i;
+        if (a->len - i <= (uint64_t)more) return i;
+        for (int k = 1; k <= more; k++) {
+            uint64_t next = (uint64_t)DECODE_INT(_array_get(a, i + (uint64_t)k));
+            if ((next & ~0x3FULL) != 0x80) return i;
+            c = c << 6 | (uint32_t)(next & 0x3F);
+        }
+        if (c < least || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) return i;
+        i += (uint64_t)more + 1;
+    }
+    return i;
+}
+
+int8_t rt_utf8_validate(RuntimeValue bytes)
+{
+    RuntimeArray *a = _array_of(bytes);
+    return a && _utf8_valid_prefix(a) == a->len;
+}
+
+int64_t rt_utf8_find_invalid(RuntimeValue bytes)
+{
+    RuntimeArray *a = _array_of(bytes);
+    if (!a) return 0;
+    uint64_t at = _utf8_valid_prefix(a);
+    return at == a->len ? -1 : (int64_t)at;
+}
+
+static RuntimeValue _ascii_case(RuntimeValue text, char from, int shift)
+{
+    if (!IS_HEAP(text)) return text;
+    RuntimeString *s = (RuntimeString *)DECODE_PTR(text);
+    if (!s || s->hdr.object_type != HEAP_STRING) return text;
+    RuntimeValue copy = rt_string_new((RuntimeValue)(uintptr_t)s->data, (RuntimeValue)s->len);
+    if (!IS_HEAP(copy)) return copy;
+    char *data = ((RuntimeString *)DECODE_PTR(copy))->data;
+    for (uint64_t i = 0; i < s->len; i++)
+        if (data[i] >= from && data[i] < from + 26) data[i] = (char)(data[i] + shift);
+    return copy;
+}
+RuntimeValue rt_text_to_lower_ascii(RuntimeValue text) { return _ascii_case(text, 'A', 32); }
+RuntimeValue rt_text_to_upper_ascii(RuntimeValue text) { return _ascii_case(text, 'a', -32); }
+
+/* ---- mutex: one word, 0 free and 1 held. Raw arguments and results. ---- */
+
+int64_t spl_mutex_create(void)
+{
+    uint32_t *word = (uint32_t *)malloc(sizeof *word);
+    if (word) *word = 0;
+    return (int64_t)(uintptr_t)word;
+}
+int8_t spl_mutex_try_lock(int64_t mutex)
+{
+    return mutex && !__atomic_exchange_n((uint32_t *)(uintptr_t)mutex, 1u, __ATOMIC_ACQUIRE);
+}
+/* Nothing can put the caller to sleep here, so it waits actively. */
+int8_t spl_mutex_lock(int64_t mutex)
+{
+    if (!mutex) return 0;
+    while (!spl_mutex_try_lock(mutex)) __asm__ volatile("pause");
+    return 1;
+}
+/* 0 when the mutex was not held. */
+int8_t spl_mutex_unlock(int64_t mutex)
+{
+    return mutex && __atomic_exchange_n((uint32_t *)(uintptr_t)mutex, 0u, __ATOMIC_RELEASE);
+}
+void spl_mutex_destroy(int64_t mutex) { if (mutex) free((void *)(uintptr_t)mutex); }
+
+/* ---- time and environment ---- */
+int64_t clock_ms(void) { return (int64_t)rt_time_now_unix_micros() / 1000; }
+int64_t current_time_micros(void) { return (int64_t)rt_time_now_unix_micros(); }
+void spl_thread_sleep(int64_t millis) { rt_thread_sleep(millis); }
+/* The kernel has no environment, so every variable has its default. */
+int64_t rt_env_get_i64(RuntimeValue key, int64_t fallback) { (void)key; return fallback; }
+void panic(RuntimeValue message) { rt_panic(message); }
+
+/* ---- not available in this kernel ----
+ * These once answered nil, 0 or true, which a caller could take for success (a
+ * -> bool caller reads nil as true). They stop and print their name instead. */
+S0(rt_aes_encrypt_block_with_expanded) S0(rt_aes_decrypt_block_with_expanded)
+S0(rt_simd_aes_round_u8x16) S0(rt_simd_aes_round_last_u8x16)
+S0(rt_file_open) S0(rt_file_close) S0(rt_file_remove) S0(rt_file_canonicalize)
+S0(rt_file_hash) S0(rt_file_read_lines) S0(rt_file_fsync) S0(rt_write_file)
+S0(rt_mmap) S0(rt_munmap) S0(rt_msync) S0(rt_madvise)
+S0(rt_process_exists) S0(rt_process_is_running) S0(rt_process_run_with_limits)
+S0(rt_exec) S0(rt_shell) S0(rt_system) S0(rt_arm64_set_exec_image)
+S0(rt_time_year) S0(rt_time_month) S0(rt_time_day) S0(rt_time_hour)
+S0(rt_time_minute) S0(rt_time_second) S0(rt_timestamp_from_iso) S0(rt_timestamp_parse)
+S0(spl_condvar_create) S0(spl_condvar_wait) S0(spl_condvar_wait_timeout)
+S0(spl_condvar_signal) S0(spl_condvar_broadcast) S0(spl_condvar_destroy)
+S0(spl_thread_create) S0(spl_thread_join) S0(spl_thread_detach)
+S0(spl_thread_current_id) S0(spl_thread_pool_spawn_worker)
+S0(rt_swi_build) S0(rt_swi_byte_to_char) S0(rt_swi_char_to_byte) S0(rt_swi_free)
+S0(mmio_read8) S0(pmm_alloc_page) S0(read_header) S0(write_header)
+S0(write_header_field) S0(stdin_read_char)
+int64_t spl_thread_cpu_count(void) { return 1; }  /* the kernel starts one CPU */
+void spl_thread_yield(void) { __asm__ volatile("pause"); }

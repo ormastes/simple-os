@@ -519,11 +519,6 @@ RuntimeValue floor(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue 
     return a; /* floor of integer is itself */
 }
 
-RuntimeValue file_metadata(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE; /* No filesystem metadata on baremetal */
-}
 
 RuntimeValue path_components(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
         RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
@@ -11863,11 +11858,6 @@ RuntimeValue async_join(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeV
     return NIL_VALUE;
 }
 
-RuntimeValue async_read_file(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 RuntimeValue async_select(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
         RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
@@ -11881,11 +11871,6 @@ RuntimeValue async_sleep(RuntimeValue a, RuntimeValue b, RuntimeValue c, Runtime
     return NIL_VALUE;
 }
 
-RuntimeValue async_write_file(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 RuntimeValue async_yield(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
         RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
@@ -11967,11 +11952,6 @@ RuntimeValue di_setup_from_config(RuntimeValue a, RuntimeValue b, RuntimeValue c
 
 /* --- directory operations --- */
 
-RuntimeValue dir_read(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- LSP engine --- */
 
@@ -12019,17 +11999,7 @@ RuntimeValue engine_type_at(RuntimeValue a, RuntimeValue b, RuntimeValue c, Runt
 
 /* --- filesystem --- */
 
-RuntimeValue fs_read_text(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue fs_write_text(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- async futures --- */
 
@@ -12141,19 +12111,9 @@ RuntimeValue memory_init(RuntimeValue a, RuntimeValue b, RuntimeValue c, Runtime
 
 /* --- MMIO (host) --- */
 
-RuntimeValue mmio_read8(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- physical memory (host) --- */
 
-RuntimeValue pmm_alloc_page(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- async promises --- */
 
@@ -12189,19 +12149,9 @@ RuntimeValue promise_is_completed(RuntimeValue a, RuntimeValue b, RuntimeValue c
 
 /* --- I/O read --- */
 
-RuntimeValue read_header(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- stdin readline --- */
 
-RuntimeValue readln(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- test scheduling --- */
 
@@ -12267,139 +12217,29 @@ RuntimeValue simple_contract_check_msg(RuntimeValue a, RuntimeValue b, RuntimeVa
 
 /* --- stdin --- */
 
-RuntimeValue stdin_read_char(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- TCP networking --- */
 
-RuntimeValue tcp_listener_accept(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_listener_accept_timeout(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_listener_bind(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_listener_close(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_listener_local_addr(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_listener_set_nonblocking(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_close(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_connect(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_connect_timeout(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_flush(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_local_addr(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_peer_addr(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_read(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_read_exact(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_read_line(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_set_nodelay(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_set_nonblocking(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_set_read_timeout(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_set_write_timeout(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_write(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue tcp_stream_write_all(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- test infrastructure --- */
 
@@ -12435,89 +12275,19 @@ RuntimeValue test_user_service(RuntimeValue a, RuntimeValue b, RuntimeValue c, R
 
 /* --- UDP networking --- */
 
-RuntimeValue udp_socket_bind(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_close(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_connect(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_join_multicast(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_leave_multicast(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_local_addr(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_recv(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_recv_from(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_send(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_send_to(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_set_broadcast(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_set_multicast_loop(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_set_nonblocking(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue udp_socket_set_read_timeout(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- UPX compression --- */
 
@@ -12559,37 +12329,12 @@ RuntimeValue upx_is_compressed(RuntimeValue a, RuntimeValue b, RuntimeValue c, R
 
 /* --- URL parsing --- */
 
-RuntimeValue url_parse(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- directory walking --- */
 
-RuntimeValue walk_dir(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
 /* --- I/O write --- */
 
-RuntimeValue write_header(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue write_header_field(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
-RuntimeValue write_message(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    return NIL_VALUE;
-}
 
