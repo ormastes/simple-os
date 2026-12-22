@@ -2633,6 +2633,7 @@ static uint64_t arm64_last_elf_direct_entry = 0;
 extern char _start[];
 extern char _vectors[];
 extern char _stack_top[];
+extern char _stack_bottom[];
 extern char _sbss[];
 extern void _lower_el_aarch64_sync_handler(void);
 
@@ -2707,16 +2708,15 @@ static int arm64_user_as_kernel_window_prepare(uint64_t root)
     uint64_t kernel_page = (uint64_t)(uintptr_t)_start & ~4095ULL;
     uint64_t kernel_end = ((uint64_t)(uintptr_t)_sbss + 4095ULL) & ~4095ULL;
     uint64_t stack_top = (uint64_t)(uintptr_t)_stack_top;
-    uint64_t current_sp = 0;
-    __asm__ volatile("mov %0, sp" : "=r"(current_sp));
 
     while (kernel_page < kernel_end) {
         if (!arm64_user_as_map_identity_el1(root, kernel_page, rx_el1)) return 0;
         kernel_page += 4096ULL;
     }
     if (!arm64_user_as_map_identity_el1(root, uart, rw_el1_nx)) return 0;
-    if (!arm64_user_as_map_identity_el1(root, stack_top - 1ULL, rw_el1_nx)) return 0;
-    if (!arm64_user_as_map_identity_el1(root, current_sp, rw_el1_nx)) return 0;
+    /* The SVC handler runs on this stack with translation on, at any depth. */
+    for (uint64_t page = (uint64_t)(uintptr_t)_stack_bottom & ~4095ULL; page < stack_top; page += 4096ULL)
+        if (!arm64_user_as_map_identity_el1(root, page, rw_el1_nx)) return 0;
     return 1;
 }
 
@@ -2939,6 +2939,9 @@ static void arm64_enter_user_virtual(uint64_t root, uint64_t entry, uint64_t sp)
         "msr spsr_el1, xzr\n\t"
         "isb\n\t"
         /* No kernel value may reach EL0. */
+        "msr fpcr, xzr\n\t"
+        "msr fpsr, xzr\n\t"
+        "msr tpidr_el0, xzr\n\t"
         ".irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30\n\t"
         "mov x\\r, xzr\n\t"
         ".endr\n\t"

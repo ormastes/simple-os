@@ -1701,6 +1701,7 @@ extern int64_t spl_handle_fcntl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
 extern int64_t spl_handle_file_sync(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_handle_server_startup_evidence_consume_v1(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_shim_file_capability_check(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
+extern int64_t spl_shim_file_path_authorize(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_arm64_net_socket_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_arm64_net_bind_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_arm64_net_listen_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
@@ -1785,7 +1786,7 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         /* File syscalls (open/read/write/stat/close) are handled by the C
          * handlers below, NOT the Simple strong shims: the strong-shim
          * execution parks the guest after a syscall (run-20260926_045921 —
-         * the CPU parks at arm64_enter_el0 after a strong-shim stat), while
+         * the CPU parks at the EL0 entry after a strong-shim stat), while
          * the C-only mmap path round-trips fine. stat is path-metadata;
          * a3=1 selects fd-mode (the guest libc's fstat), answered from the
          * fd table so LLVM sees the real size (R5b: a zeroed fstat made
@@ -6032,8 +6033,6 @@ static uint64_t arm64_elf64_load_phoff(RuntimeValue bytes, uint32_t wanted)
 #define ARM64_UAS_REGION_SIZE 0x00200000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
 #define ARM64_UAS_MAX_SPACES 16U
-#define ARM64_USER_ENTRY_FRAME_BYTES 128ULL
-#define ARM64_LOWER_EL_FRAME_BYTES 272ULL
 #define ARM64_MAX_RECORDED_HANDOFFS 64U
 #define ARM64_PTE_VALID (1ULL << 0)
 #define ARM64_PTE_TABLE (1ULL << 1)
@@ -6083,11 +6082,6 @@ static uint64_t arm64_last_elf_direct_entry = 0;
 static uint8_t arm64_user_stdout_bytes[ARM64_USER_STDOUT_MAX];
 static uint32_t arm64_user_stdout_len = 0;
 
-/* Kernel resume frame for the payload ring-3 handoff (arm64_enter_el0 /
- * arm64_resume_from_el0 in crt0.S). Layout: [0] sp, [1] lr, [2..11] x19..x28,
- * [12] armed, [13] x29, [14..21] d8..d15. */
-uint64_t arm64_resume_ctx[22];
-
 /* Physical page pool for the ring-3 payload launcher: image PT_LOAD copies,
  * the user stack, and the anonymous mmap heap all bump-allocate from this
  * fixed window (guest RAM above the UAS arenas). Reset per launch — a dead
@@ -6116,6 +6110,7 @@ static uint64_t arm64_user_page_alloc(void)
 extern char _start[];
 extern char _vectors[];
 extern char _stack_top[];
+extern char _stack_bottom[];
 extern char _sbss[];
 extern void _lower_el_aarch64_sync_handler(void);
 extern uint64_t arm64_enter_user_virtual(uint64_t root, uint64_t entry,
@@ -6204,24 +6199,15 @@ static int arm64_user_as_kernel_window_prepare(uint64_t root)
     uint64_t kernel_page = (uint64_t)(uintptr_t)_start & ~4095ULL;
     uint64_t kernel_end = ((uint64_t)(uintptr_t)_sbss + 4095ULL) & ~4095ULL;
     uint64_t stack_top = (uint64_t)(uintptr_t)_stack_top;
-    uint64_t current_sp = 0;
-    __asm__ volatile("mov %0, sp" : "=r"(current_sp));
 
     while (kernel_page < kernel_end) {
         if (!arm64_user_as_map_identity_el1(root, kernel_page, rx_el1)) return 0;
         kernel_page += 4096ULL;
     }
     if (!arm64_user_as_map_identity_el1(root, uart, rw_el1_nx)) return 0;
-    if (!arm64_user_as_map_identity_el1(root, stack_top - 1ULL, rw_el1_nx)) return 0;
-    uint64_t return_stack_bytes = ARM64_USER_ENTRY_FRAME_BYTES + ARM64_LOWER_EL_FRAME_BYTES;
-    if (current_sp < return_stack_bytes) return 0;
-    uint64_t return_page = (current_sp - return_stack_bytes) & ~4095ULL;
-    uint64_t current_sp_page = current_sp & ~4095ULL;
-    while (return_page <= current_sp_page) {
-        if (!arm64_user_as_map_identity_el1(root, return_page, rw_el1_nx)) return 0;
-        if (return_page == current_sp_page) break;
-        return_page += 4096ULL;
-    }
+    /* The program may be entered from a higher stack pointer than this one. */
+    for (uint64_t page = (uint64_t)(uintptr_t)_stack_bottom & ~4095ULL; page < stack_top; page += 4096ULL)
+        if (!arm64_user_as_map_identity_el1(root, page, rw_el1_nx)) return 0;
     return 1;
 }
 
@@ -6494,7 +6480,7 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
  * EL0 file-syscall handlers (C, clang-bringup lane, R4).
  *
  * The Simple strong shims (spl_handle_file_*) park the guest after a
- * syscall (run-20260926_045921: the CPU parks at arm64_enter_el0 after a
+ * syscall (run-20260926_045921: the CPU parks at the EL0 entry after a
  * strong-shim stat; the Simple->C strong-shim execution is the trigger —
  * the C-only mmap path round-trips fine). These C handlers mirror the
  * proven C-only mmap path instead: raw user-VA access through
@@ -6526,6 +6512,7 @@ static struct {
     uint32_t offset;
     int ram_index;      /* index into g_svc_ram_files, -1 for FAT32 files */
     uint8_t *bounce;    /* FAT32 files: whole-file bounce buffer (malloc'd) */
+    uint64_t owner_root; /* the program that opened it */
 } g_svc_fds[SVC_MAX_FDS];
 
 static struct {
@@ -6578,6 +6565,52 @@ static int64_t svc_copy_path(uint64_t user_path, uint64_t path_len, char *out, u
         return -1;
     out[path_len] = '\0';
     return (int64_t)path_len;
+}
+
+#define SVC_PATH_OPEN 30
+#define SVC_PATH_UNLINK 39
+#define SVC_PATH_RENAME_OLD 44
+#define SVC_PATH_RENAME_NEW 4400
+/* Ask the permission owner whether the caller may do this to a path. out
+ * receives the exact path it approved: use only that, because the caller's own
+ * string may be relative. Returns its length or -errno. */
+static int64_t svc_authorize_path(uint64_t operation, uint64_t user_path, uint64_t path_len,
+                                  uint64_t flags, char *out, uint64_t cap)
+{
+    if (!spl_shim_file_path_authorize) return -1; /* deny without owner */
+    __builtin_memset(out, 0, cap);
+    int64_t n = spl_shim_file_path_authorize(operation, user_path, path_len, flags,
+                                            (uint64_t)(uintptr_t)out, cap - 1);
+    if (n < 0) return n;
+    if (n == 0 || (uint64_t)n >= cap || __builtin_strlen(out) != (uint64_t)n) return -1;
+    return n;
+}
+
+/* The address space the running syscall came from. The recorded handoff root is
+ * only the last program prepared, which a nested launch changes. */
+static uint64_t svc_caller_root(void)
+{
+    uint64_t root;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(root));
+    return root & ARM64_PTE_OUTPUT_MASK;
+}
+
+static int svc_fd_visible(int fd)
+{
+    return g_svc_fds[fd].used && g_svc_fds[fd].owner_root == svc_caller_root();
+}
+
+static void svc_fd_close(int fd)
+{
+    if (g_svc_fds[fd].bounce) free(g_svc_fds[fd].bounce);
+    __builtin_memset(&g_svc_fds[fd], 0, sizeof(g_svc_fds[fd]));
+}
+
+/* Close every file a program holds when it exits. */
+static void arm64_close_user_files(uint64_t root)
+{
+    for (int i = 3; i < SVC_MAX_FDS; i++)
+        if (g_svc_fds[i].used && g_svc_fds[i].owner_root == root) svc_fd_close(i);
 }
 
 static int svc_ram_find(const char *path)
@@ -6661,7 +6694,7 @@ static int64_t arm64_svc_file_stat(uint64_t path_va, uint64_t path_len, uint64_t
         uint8_t st[96];
         __builtin_memset(st, 0, sizeof(st));
         if (fd >= 3) {
-            if (fd >= SVC_MAX_FDS || !g_svc_fds[fd].used) return -9; /* EBADF */
+            if (fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9; /* EBADF */
             uint32_t size = g_svc_fds[fd].size;
             st[48] = (uint8_t)(size & 0xFF);
             st[49] = (uint8_t)((size >> 8) & 0xFF);
@@ -6779,7 +6812,9 @@ static int64_t arm64_svc_file_stat(uint64_t path_va, uint64_t path_len, uint64_t
 static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t flags)
 {
     char path[128];
-    if (svc_copy_path(path_va, path_len, path, sizeof(path) - 1) < 0) return -14;
+    int64_t allowed = svc_authorize_path(SVC_PATH_OPEN, path_va, path_len, flags, path, sizeof(path));
+    if (allowed < 0) return allowed;
+    path_len = (uint64_t)allowed;
     /* TEMP DIAG (lane-C1 bring-up): log every open + its resolve outcome. */
     serial_puts("[open] path=");
     serial_puts(path);
@@ -6795,6 +6830,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
             for (int i = 0; i < SVC_MAX_RAM_FILES; i++)
                 if (!g_svc_ram_files[i].used) { ri = i; break; }
             if (ri < 0) return -28; /* ENOSPC */
+            if (path_len >= sizeof(g_svc_ram_files[ri].path)) return -36; /* never a cut-off name */
             __builtin_memset(&g_svc_ram_files[ri], 0, sizeof(g_svc_ram_files[ri]));
             g_svc_ram_files[ri].used = 1;
             __builtin_strncpy(g_svc_ram_files[ri].path, path, sizeof(g_svc_ram_files[ri].path) - 1);
@@ -6803,6 +6839,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
             g_svc_ram_files[ri].size = 0;
         }
         g_svc_fds[fd].used = 1;
+        g_svc_fds[fd].owner_root = svc_caller_root();
         g_svc_fds[fd].writable = 1;
         g_svc_fds[fd].cluster = 0;
         g_svc_fds[fd].size = g_svc_ram_files[ri].size;
@@ -6816,6 +6853,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     int ri = svc_ram_find(path);
     if (ri >= 0) {
         g_svc_fds[fd].used = 1;
+        g_svc_fds[fd].owner_root = svc_caller_root();
         g_svc_fds[fd].writable = 0;
         g_svc_fds[fd].cluster = 0;
         g_svc_fds[fd].size = g_svc_ram_files[ri].size;
@@ -6836,6 +6874,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
         truthful errno for an absent path; clang's __has_include probe
         requires it (-ENOSYS reads as "exists", R7 boot-4/5). */
     g_svc_fds[fd].used = 1;
+    g_svc_fds[fd].owner_root = svc_caller_root();
     g_svc_fds[fd].writable = 0;
     g_svc_fds[fd].cluster = cluster;
     g_svc_fds[fd].size = size;
@@ -6849,7 +6888,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
 static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t count)
 {
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !g_svc_fds[fd].used) return -9;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (count == 0) return 0;
     if (!arm64_user_range_accessible(buf_va, count, 1)) return -14;
     if (g_svc_fds[fd].offset >= g_svc_fds[fd].size) return 0;
@@ -6883,7 +6922,7 @@ static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t coun
 static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t count)
 {
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !g_svc_fds[fd].used) return -9;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (count == 0) return 0;
     if (!arm64_user_range_accessible(buf_va, count, 0)) return -14;
     int ri = g_svc_fds[fd].ram_index;
@@ -6902,9 +6941,8 @@ static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t cou
 static int64_t arm64_svc_file_close(uint64_t fd_v)
 {
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !g_svc_fds[fd].used) return -9;
-    if (g_svc_fds[fd].bounce) free(g_svc_fds[fd].bounce);
-    __builtin_memset(&g_svc_fds[fd], 0, sizeof(g_svc_fds[fd]));
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    svc_fd_close(fd);
     return 0;
 }
 
@@ -6913,7 +6951,8 @@ static int64_t arm64_svc_file_close(uint64_t fd_v)
 static int64_t arm64_svc_file_unlink(uint64_t path_va, uint64_t path_len)
 {
     char path[128];
-    if (svc_copy_path(path_va, path_len, path, sizeof(path) - 1) < 0) return -14;
+    int64_t allowed = svc_authorize_path(SVC_PATH_UNLINK, path_va, path_len, 0, path, sizeof(path));
+    if (allowed < 0) return allowed;
     int ri = svc_ram_find(path);
     if (ri < 0) return -2; /* ENOENT — not a guest-created RAM file */
     g_svc_ram_files[ri].used = 0;
@@ -6924,7 +6963,7 @@ static int64_t arm64_svc_file_unlink(uint64_t path_va, uint64_t path_len)
 static int64_t arm64_svc_file_ftruncate(uint64_t fd_v, uint64_t size_v)
 {
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !g_svc_fds[fd].used) return -9;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
     if (size_v > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
@@ -6941,8 +6980,11 @@ static int64_t arm64_svc_file_rename(uint64_t old_va, uint64_t old_len,
                                      uint64_t new_va, uint64_t new_len)
 {
     char oldp[128], newp[128];
-    if (svc_copy_path(old_va, old_len, oldp, sizeof(oldp) - 1) < 0) return -14;
-    if (svc_copy_path(new_va, new_len, newp, sizeof(newp) - 1) < 0) return -14;
+    int64_t allowed = svc_authorize_path(SVC_PATH_RENAME_OLD, old_va, old_len, 0, oldp, sizeof(oldp));
+    if (allowed < 0) return allowed;
+    allowed = svc_authorize_path(SVC_PATH_RENAME_NEW, new_va, new_len, 0, newp, sizeof(newp));
+    if (allowed < 0) return allowed;
+    if ((uint64_t)allowed >= sizeof(g_svc_ram_files[0].path)) return -36;
     int ri = svc_ram_find(oldp);
     if (ri < 0) return -2; /* ENOENT — not a guest-created RAM file */
     int ex = svc_ram_find(newp);
@@ -6986,7 +7028,7 @@ static int64_t arm64_svc_file_lseek(uint64_t fd_v, uint64_t offset_v, uint64_t w
 {
     int fd = (int)fd_v;
     if (fd < 3) return -38; /* ENOSYS — stdio: tolerated (see above) */
-    if (fd >= SVC_MAX_FDS || !g_svc_fds[fd].used) return -9;
+    if (fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     int64_t offset = (int64_t)offset_v;
     if (whence == 0) {              /* SEEK_SET */
         if (offset < 0) return -22;
@@ -7013,7 +7055,7 @@ static int64_t arm64_svc_file_fcntl(uint64_t fd_v, uint64_t cmd_v, uint64_t arg)
 {
     int fd = (int)fd_v;
     int cmd = (int)cmd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !g_svc_fds[fd].used) return -9;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (cmd == 3) return g_svc_fds[fd].writable ? SVC_O_WRONLY : 0; /* F_GETFL */
     if (cmd == 1) return 0;   /* F_GETFD */
     if (cmd == 2) return 0;   /* F_SETFD */
@@ -7215,10 +7257,6 @@ RuntimeValue rt_arm64_probe_recorded_user_handoff_for_pid(RuntimeValue pid_val)
     return rt_arm64_probe_recorded_user_handoff();
 }
 
-/* Defined in crt0.S: unwind to the arm64_enter_el0 caller with x0 = the
- * payload's exit code; never returns. */
-extern void arm64_resume_from_el0(uint64_t exit_code) __attribute__((noreturn));
-
 uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
                                   uint64_t a2, uint64_t a3, uint64_t a4,
                                   uint64_t elr, uint64_t esr)
@@ -7226,12 +7264,7 @@ uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
     (void)elr;
     (void)esr;
     if (id == 0) {
-        if (arm64_resume_ctx[12]) {
-            /* Payload ring-3 handoff: resume the kernel frame recorded by
-             * arm64_enter_el0 instead of ending the whole boot. */
-            serial_puts("[arm64-user] svc exit; resume kernel\r\n");
-            arm64_resume_from_el0(a0);
-        }
+        arm64_close_user_files(svc_caller_root());
         serial_puts("[arm-fs-exec] user-svc-exit:ok code=");
         serial_put_dec((int64_t)a0);
         serial_puts("\r\n");
@@ -7301,13 +7334,11 @@ RuntimeValue rt_arm64_enter_recorded_user_live_for_pid(RuntimeValue pid_val)
  * so this validates the ELF straight out of that region, copies each PT_LOAD
  * page into freshly allocated physical frames (per-page permission union, BSS
  * zero-fill), maps an 8 MiB user stack carrying the SysV argc/argv/envp/auxv
- * frame, and erets into EL0 via arm64_enter_el0 (crt0.S), which records the
- * kernel resume frame so the payload's exit(0) SVC returns here with its exit
+ * frame, and erets into EL0 via arm64_enter_user_virtual (crt0.S), which keeps
+ * the kernel state on its stack so the payload's exit(0) SVC returns here with its exit
  * code. This deliberately bypasses the fail-closed authenticated spawn seam
  * (fs_exec_prepare_spawn -> -13) for the bring-up lane only; production
  * execution must go through fs_exec_adopt_authenticated_v1. */
-extern uint64_t arm64_enter_el0(uint64_t root, uint64_t entry, uint64_t user_sp);
-
 static uint16_t arm64_payload_u16(const uint8_t *p, uint64_t off)
 {
     return (uint16_t)(p[off] | ((uint16_t)p[off + 1ULL] << 8));
@@ -7509,12 +7540,9 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
         serial_puts("[payload] FAIL handoff preflight\r\n");
         return -5;
     }
-    /* Program the translation regime for the user AS (same values the probe
-     * path installs) before the eret in arm64_enter_el0. */
-    __asm__ volatile("msr mair_el1, %0\n\tmsr tcr_el1, %1\n\tdsb sy\n\tisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
     serial_puts("[payload] eret to EL0\r\n");
-    uint64_t code = arm64_enter_el0(root, entry, user_sp);
+    uint64_t code = arm64_enter_user_virtual(root, entry, user_sp,
+        ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     serial_puts("[payload] payload exited code=");
     serial_put_dec((int64_t)code);
     serial_puts("\r\n");
