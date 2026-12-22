@@ -872,9 +872,10 @@ RuntimeValue glob_matches(RuntimeValue pattern, RuntimeValue path)
 /* Basic xorshift64 PRNG state (seeded on first use) */
 static uint64_t prng_state = 0;
 
+extern int64_t rt_rdrand(void);
 static uint64_t xorshift64(void)
 {
-    if (prng_state == 0) prng_state = 0xDEADBEEFCAFEBABEULL; /* seed */
+    if (prng_state == 0) prng_state = (uint64_t)rt_rdrand();
     uint64_t x = prng_state;
     x ^= x << 13;
     x ^= x >> 7;
