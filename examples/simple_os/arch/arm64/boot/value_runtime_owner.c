@@ -1,4 +1,6 @@
 /* SimpleOS ARM64 scalar/value ABI owners needed by filesystem applications. */
+/* Unaligned access faults while the MMU is off; see baremetal_stubs.c. */
+#pragma clang attribute push(__attribute__((target("strict-align"))), apply_to = function)
 #include <stdint.h>
 #ifndef SIMPLEOS_RUNTIME_OWNER_EMBEDDED
 #include "../../common/baremetal_runtime.h"
@@ -97,3 +99,5 @@ ARM_ANY_ORDERED(rt_any_gt, >)
 ARM_ANY_ORDERED(rt_any_le, <=)
 ARM_ANY_ORDERED(rt_any_ge, >=)
 #undef ARM_ANY_ORDERED
+
+#pragma clang attribute pop

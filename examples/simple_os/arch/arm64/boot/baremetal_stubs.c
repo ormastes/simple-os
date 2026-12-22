@@ -1,3 +1,7 @@
+/* Boot code runs with the MMU off, where RAM is Device memory and any unaligned
+ * access faults even with SCTLR_EL1.A clear. Clang -O2 merges byte loads such as
+ * the FAT32 BPB fields into unaligned ones, so forbid that in every build lane. */
+#pragma clang attribute push(__attribute__((target("strict-align"))), apply_to = function)
 #include <stdint.h>
 #include "../../common/boot/freestanding_bool_abi.h"
 #include <stddef.h>
@@ -9560,3 +9564,5 @@ int64_t rt_utf8_find_invalid(int64_t value)
     }
     return -1;
 }
+
+#pragma clang attribute pop
