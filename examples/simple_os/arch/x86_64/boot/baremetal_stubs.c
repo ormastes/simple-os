@@ -19034,3 +19034,12 @@ void rt_typed_f64_store_type_trap(void)
 {
     rt_panic(rt_string_from_cstr("f64 array store: the value is not a float"));
 }
+
+/* Return the value through a barrier the optimiser cannot see through.
+ * std.common.crypto.constant_time decides on this value, so a stub that
+ * returned 0 would make every comparison of secrets succeed. */
+long long rt_black_box(long long value)
+{
+    __asm__ volatile("" : "+r"(value) : : "memory");
+    return value;
+}

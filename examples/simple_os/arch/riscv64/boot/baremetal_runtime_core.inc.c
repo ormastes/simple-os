@@ -3545,3 +3545,12 @@ int64_t rt_text_is_ascii(int64_t value)
     for (uint64_t i = 0; i < s->len; i++) if ((unsigned char)s->data[i] >= 0x80) return 0;
     return 1;
 }
+
+/* Return the value through a barrier the optimiser cannot see through.
+ * std.common.crypto.constant_time decides on this value, so a stub that
+ * returned 0 would make every comparison of secrets succeed. */
+long long rt_black_box(long long value)
+{
+    __asm__ volatile("" : "+r"(value) : : "memory");
+    return value;
+}

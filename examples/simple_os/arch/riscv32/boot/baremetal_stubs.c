@@ -373,3 +373,12 @@ __attribute__((naked, section(".text.entry"))) void _start(void)
         "j 1b\n"
     );
 }
+
+/* Return the value through a barrier the optimiser cannot see through.
+ * std.common.crypto.constant_time decides on this value, so a stub that
+ * returned 0 would make every comparison of secrets succeed. */
+long long rt_black_box(long long value)
+{
+    __asm__ volatile("" : "+r"(value) : : "memory");
+    return value;
+}

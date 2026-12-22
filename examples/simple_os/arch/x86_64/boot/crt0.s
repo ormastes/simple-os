@@ -321,6 +321,14 @@ long_mode_entry:
     movq $boot64_idt_msg, %rsi
     call boot64_serial_puts
 
+    /* An image that links made-up symbols says so on every boot. */
+    .weak simpleos_image_notice
+    movabsq $simpleos_image_notice, %rsi
+    testq %rsi, %rsi
+    jz .no_image_notice
+    call boot64_serial_puts
+.no_image_notice:
+
     /* Run Simple module-global initializers before the entry point.
      * Freestanding builds have no C main wrapper to call this, so do it here.
      * Weak: skip if the linker didn't provide an aggregator. Preserve the
