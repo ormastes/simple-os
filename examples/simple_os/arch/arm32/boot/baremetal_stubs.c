@@ -573,7 +573,7 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     return NIL_VALUE;
 }
 
-void rt_print_str(RuntimeValue str)
+static void print_text_value(RuntimeValue str)
 {
     const uint32_t max_serial_text = 512;
     if (IS_HEAP(str)) {
@@ -593,9 +593,17 @@ void rt_print_str(RuntimeValue str)
     }
 }
 
-void rt_println_str(RuntimeValue str)
+/* The compiler lowers print of a text to (address, length), not to a tagged
+ * value. */
+void rt_print_str(const char *text, int64_t len)
 {
-    rt_print_str(str);
+    if (!text) return;
+    for (int64_t i = 0; i < len; i++) serial_putchar(text[i]);
+}
+
+void rt_println_str(const char *text, int64_t len)
+{
+    rt_print_str(text, len);
     serial_putchar('\r');
     serial_putchar('\n');
 }
@@ -608,11 +616,11 @@ void rt_print_value(RuntimeValue val)
         serial_put_dec(DECODE_INT(val));
     } else if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_STRING) rt_print_str(val);
+        if (h && h->type == HEAP_STRING) print_text_value(val);
         else { serial_puts("<object>"); }
     } else {
         RuntimeString *s = (RuntimeString *)(uintptr_t)val;
-        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) rt_print_str(val);
+        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) print_text_value(val);
         else serial_put_dec(val);
     }
 }
@@ -1698,7 +1706,9 @@ RuntimeValue rt_arm32_context_restore(RuntimeValue ctx_ptr_val)
     return NIL_VALUE;
 }
 
-RuntimeValue rt_arm32_context_switch(RuntimeValue from_ptr_val, RuntimeValue to_ptr_val)
+/* Declared with u32 parameters: a 64-bit RuntimeValue would take the second
+ * argument from r2 instead of r1. */
+RuntimeValue rt_arm32_context_switch(uint32_t from_ptr_val, uint32_t to_ptr_val)
 {
     rt_arm32_context_save(from_ptr_val);
     rt_arm32_context_restore(to_ptr_val);
@@ -3397,8 +3407,8 @@ RuntimeValue rt_arm32_fs_privilege_fault_entry(void)
     return (RuntimeValue)probe;
 }
 
-RuntimeValue rt_arm32_exec_stale_reap_selftest(RuntimeValue token_val,
-                                               RuntimeValue generation_val)
+RuntimeValue rt_arm32_exec_stale_reap_selftest(uint32_t token_val,
+                                               uint32_t generation_val)
 {
     uint32_t token = (uint32_t)token_val;
     uint32_t generation = (uint32_t)generation_val;
@@ -3407,8 +3417,8 @@ RuntimeValue rt_arm32_exec_stale_reap_selftest(RuntimeValue token_val,
     return 1;
 }
 
-RuntimeValue rt_arm32_context_roundtrip_probe(RuntimeValue token_val,
-                                             RuntimeValue generation_val)
+RuntimeValue rt_arm32_context_roundtrip_probe(uint32_t token_val,
+                                             uint32_t generation_val)
 {
     uint32_t token = (uint32_t)token_val;
     uint32_t generation = (uint32_t)generation_val;
