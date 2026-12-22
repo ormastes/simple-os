@@ -9644,3 +9644,25 @@ long long rt_black_box(long long value)
     __asm__ volatile("" : "+r"(value) : : "memory");
     return value;
 }
+
+/* ---- entropy: the RNDR instruction (FEAT_RNG) ---- */
+
+int64_t rt_entropy_hardware_ready(void)
+{
+    uint64_t features;
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(features));
+    return (features >> 60) != 0;
+}
+
+/* RNDR sets Z when it has no random number. After ten refusals, or on a CPU
+ * without RNDR, the kernel stops: there is no weaker source to fall back to. */
+uint64_t rt_rndr(void)
+{
+    for (int attempt = 0; rt_entropy_hardware_ready() && attempt < 10; attempt++) {
+        uint64_t value, ok;
+        __asm__ volatile("mrs %0, s3_3_c2_c4_0; cset %1, ne" : "=r"(value), "=r"(ok) :: "cc");
+        if (ok) return value;
+    }
+    serial_puts("FATAL: no hardware random numbers\r\n");
+    for (;;) __asm__ volatile("wfe");
+}
