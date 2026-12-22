@@ -14039,7 +14039,6 @@ S2(rt_register_isr)
 S1(rt_send_eoi)
 S0(rt_get_interrupt_flag)
 
-S1(rt_time_now_ms)
 S0(rt_time_now_nanos)
 S0(rt_time_monotonic)
 S1(rt_sleep_ms)
@@ -17696,7 +17695,7 @@ extern RuntimeValue rt_value_float(RuntimeValue f_raw);  /* rt_extras.c */
 /* rt_time_now() used to be declared extern here as living in rt_extras.c,
  * but that file is never linked for x86_64 (llvm_native_link.spl:1980-2029),
  * so it bound to auto_stubs.c's weak nil stub. Replaced by the local
- * calibrated TSC clock (_bm_uptime_ms) below. */
+ * calibrated TSC clock (_bm_uptime_us) below. */
 
 /* Local string view helper. Matches rt_string_len / rt_string_eq above:
  * IS_HEAP + non-null only, deliberately NOT hdr.object_type == HEAP_STRING, since
@@ -18135,15 +18134,20 @@ static uint64_t _bm_tsc_frequency_hz(void) { return 0; }
 
 static uint64_t _bm_boot_tsc;
 
-/* Milliseconds since first use of the clock. 0 when calibration failed. */
-static uint64_t _bm_uptime_ms(void)
+/* Microseconds since the first use of the clock. A clock that stands still would
+ * switch off every deadline, login limit and token lifetime, so without a
+ * measured frequency the kernel stops. */
+static uint64_t _bm_uptime_us(void)
 {
     if (_bm_boot_tsc == 0) _bm_boot_tsc = _bm_rdtsc();
     uint64_t frequency = _bm_tsc_frequency_hz();
-    if (frequency == 0) return 0;
+    if (frequency == 0) {
+        serial_puts("FATAL: this machine has no clock with a known frequency\r\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
     uint64_t elapsed = _bm_rdtsc() - _bm_boot_tsc;
-    return (elapsed / frequency) * 1000ULL
-         + ((elapsed % frequency) * 1000ULL) / frequency;
+    return (elapsed / frequency) * 1000000ULL
+         + ((elapsed % frequency) * 1000000ULL) / frequency;
 }
 
 /* Raw SFFI hardware primitives required by entry-closure driver probes. */
@@ -18169,9 +18173,11 @@ RuntimeValue rt_memory_barrier(void)
     return NIL_VALUE;
 }
 
+/* Monotonic, counted from the start of the kernel: no real-time clock is read
+ * yet, so this is no calendar time. */
 RuntimeValue rt_time_now_unix_micros(void)
 {
-    return (RuntimeValue)(_bm_uptime_ms() * 1000ULL);
+    return (RuntimeValue)_bm_uptime_us();
 }
 
 /* rt_thread_sleep: block the caller for `millis` milliseconds.
@@ -18410,7 +18416,7 @@ RuntimeValue rt_interp_call(const uint8_t *name, uint64_t len,
  * it silently read a constant 0 -- see the clock block's header comment. */
 RuntimeValue rt_time_now_monotonic_ms(void)
 {
-    return (RuntimeValue)_bm_uptime_ms();
+    return (RuntimeValue)(_bm_uptime_us() / 1000ULL);
 }
 
 /* ===================================================================
@@ -18990,36 +18996,10 @@ static RuntimeValue _ascii_case(RuntimeValue text, char from, int shift)
 RuntimeValue rt_text_to_lower_ascii(RuntimeValue text) { return _ascii_case(text, 'A', 32); }
 RuntimeValue rt_text_to_upper_ascii(RuntimeValue text) { return _ascii_case(text, 'a', -32); }
 
-/* ---- mutex: one word, 0 free and 1 held. Raw arguments and results. ---- */
-
-int64_t spl_mutex_create(void)
-{
-    uint32_t *word = (uint32_t *)malloc(sizeof *word);
-    if (word) *word = 0;
-    return (int64_t)(uintptr_t)word;
-}
-int8_t spl_mutex_try_lock(int64_t mutex)
-{
-    return mutex && !__atomic_exchange_n((uint32_t *)(uintptr_t)mutex, 1u, __ATOMIC_ACQUIRE);
-}
-/* Nothing can put the caller to sleep here, so it waits actively. */
-int8_t spl_mutex_lock(int64_t mutex)
-{
-    if (!mutex) return 0;
-    while (!spl_mutex_try_lock(mutex)) __asm__ volatile("pause");
-    return 1;
-}
-/* 0 when the mutex was not held. */
-int8_t spl_mutex_unlock(int64_t mutex)
-{
-    return mutex && __atomic_exchange_n((uint32_t *)(uintptr_t)mutex, 0u, __ATOMIC_RELEASE);
-}
-void spl_mutex_destroy(int64_t mutex) { if (mutex) free((void *)(uintptr_t)mutex); }
-
 /* ---- time and environment ---- */
+int64_t rt_time_now_ms(void) { return (int64_t)rt_time_now_unix_micros() / 1000; }
 int64_t clock_ms(void) { return (int64_t)rt_time_now_unix_micros() / 1000; }
 int64_t current_time_micros(void) { return (int64_t)rt_time_now_unix_micros(); }
-void spl_thread_sleep(int64_t millis) { rt_thread_sleep(millis); }
 /* The kernel has no environment, so every variable has its default. */
 int64_t rt_env_get_i64(RuntimeValue key, int64_t fallback) { (void)key; return fallback; }
 void panic(RuntimeValue message) { rt_panic(message); }
@@ -19036,12 +19016,7 @@ S0(rt_process_exists) S0(rt_process_is_running) S0(rt_process_run_with_limits)
 S0(rt_exec) S0(rt_shell) S0(rt_system) S0(rt_arm64_set_exec_image)
 S0(rt_time_year) S0(rt_time_month) S0(rt_time_day) S0(rt_time_hour)
 S0(rt_time_minute) S0(rt_time_second) S0(rt_timestamp_from_iso) S0(rt_timestamp_parse)
-S0(spl_condvar_create) S0(spl_condvar_wait) S0(spl_condvar_wait_timeout)
-S0(spl_condvar_signal) S0(spl_condvar_broadcast) S0(spl_condvar_destroy)
-S0(spl_thread_create) S0(spl_thread_join) S0(spl_thread_detach)
-S0(spl_thread_current_id) S0(spl_thread_pool_spawn_worker)
+S0(spl_thread_pool_spawn_worker)
 S0(rt_swi_build) S0(rt_swi_byte_to_char) S0(rt_swi_char_to_byte) S0(rt_swi_free)
 S0(mmio_read8) S0(pmm_alloc_page) S0(read_header) S0(write_header)
 S0(write_header_field) S0(stdin_read_char)
-int64_t spl_thread_cpu_count(void) { return 1; }  /* the kernel starts one CPU */
-void spl_thread_yield(void) { __asm__ volatile("pause"); }

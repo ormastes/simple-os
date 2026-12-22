@@ -157,9 +157,6 @@ extern RuntimeValue rt_string_find(RuntimeValue, RuntimeValue), rt_string_rfind(
 extern RuntimeValue rt_text_to_lower_ascii(RuntimeValue), rt_text_to_upper_ascii(RuntimeValue);
 extern int8_t rt_utf8_validate(RuntimeValue);
 extern int64_t rt_utf8_find_invalid(RuntimeValue), rt_env_get_i64(RuntimeValue, int64_t);
-extern int64_t spl_mutex_create(void);
-extern int8_t spl_mutex_lock(int64_t), spl_mutex_try_lock(int64_t), spl_mutex_unlock(int64_t);
-extern void spl_mutex_destroy(int64_t);
 
 static void once(const char *name, int ok)
 {
@@ -191,11 +188,6 @@ static void functions(void)
     once("utf8-bad", utf8("a\x80", 2, 1) && utf8("\xC0\xAF", 2, 0) && utf8("\xE0\x80\xAF", 3, 0) && utf8("\xED\xA0\x80", 3, 0) &&
                      utf8("\xF4\x90\x80\x80", 4, 0) && utf8("ab\xE2\x82", 4, 2) && utf8("\xFF", 1, 0) && utf8("\xC3(", 2, 0));
     once("env-default", rt_env_get_i64(TEXT("X"), -5) == -5);
-    int64_t m = spl_mutex_create(), n = spl_mutex_create();
-    once("mutex", m && n && m != n && spl_mutex_lock(m) == 1 && spl_mutex_try_lock(m) == 0 && spl_mutex_try_lock(n) == 1 &&
-                  spl_mutex_unlock(m) == 1 && spl_mutex_try_lock(m) == 1 && spl_mutex_unlock(m) == 1 && spl_mutex_unlock(m) == 0);
-    once("mutex-invalid", spl_mutex_lock(0) == 0 && spl_mutex_try_lock(0) == 0 && spl_mutex_unlock(0) == 0);
-    spl_mutex_destroy(m); spl_mutex_destroy(n);
 }
 
 int64_t packed_array_checks(void)
