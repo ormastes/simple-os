@@ -106,7 +106,7 @@ void __cxa_guard_abort(long long *guard) {
 void *_Znwm(unsigned long size) {
     /* C++ [expr.new]: operator new for a size-0 request must still return a
      * non-null, distinct pointer (never fail for size 0). This guest's
-     * malloc(0) deliberately returns NULL (see simpleos_dlmalloc.c:134,
+     * malloc(0) deliberately returns NULL (see simpleos_malloc.c,
      * valid under C's malloc(0)-may-return-NULL rule), so operator new must
      * bump 0 up to a minimal nonzero request before delegating, or every
      * zero-size `new T[0]`/empty-allocation call spuriously aborts. Root
@@ -288,4 +288,8 @@ extern int64_t simpleos_syscall(int64_t, int64_t, int64_t, int64_t,
 void _Exit(int status) {
     simpleos_syscall(0, (int64_t)status, 0, 0, 0, 0);
     __builtin_unreachable();
+}
+
+void _exit(int status) {
+    _Exit(status);
 }

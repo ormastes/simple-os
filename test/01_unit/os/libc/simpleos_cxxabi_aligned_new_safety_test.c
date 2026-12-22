@@ -15,11 +15,15 @@ int errno;
 int64_t simpleos_syscall(int64_t number, int64_t a, int64_t b, int64_t c,
                          int64_t d, int64_t e)
 {
-    (void)number; (void)a; (void)b; (void)c; (void)d; (void)e;
-    return -1;
+    static _Alignas(4096) char arena[1 << 20];
+    static size_t used;
+    (void)a; (void)c; (void)d; (void)e;
+    if (number != 10 || (size_t)b > sizeof arena - used) return -12;
+    used += (size_t)b;
+    return (int64_t)(uintptr_t)(arena + used - (size_t)b);
 }
 
-#include "src/os/libc/simpleos_dlmalloc.c"
+#include "src/os/libc/simpleos_malloc.c"
 #include "src/os/libc/simpleos_cxxabi.c"
 
 #undef main

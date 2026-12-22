@@ -4,7 +4,7 @@
  * Provides posix_memalign, aligned_alloc, memalign, valloc, pvalloc.
  * This facade must never return an allocation that the primary allocator does
  * not own: callers are entitled to pass every successful result to free().
- * The current dlmalloc owner guarantees 16-byte payload alignment, but it has
+ * The current allocator guarantees 16-byte payload alignment, but it has
  * no registered over-aligned allocation format.  Requests above that proven
  * contract therefore fail closed until the allocator grows an owned aligned
  * block representation.
@@ -41,7 +41,7 @@ int posix_memalign(void **memptr, size_t alignment, size_t size) {
 
     /*
      * Do not use an anonymous mmap or return an interior over-allocation.
-     * Neither has an ownership record understood by simpleos_dlmalloc free()
+     * Neither has an ownership record understood by simpleos_malloc free()
      * and both make a valid free() silently leak.  The allocator's payload
      * layout is explicitly rounded to this alignment.
      */
