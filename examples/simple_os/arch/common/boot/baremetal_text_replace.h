@@ -18,11 +18,12 @@
 #define TEXT_REPLACE_MAX 0x0FFFFFFFu
 #endif
 
+#include "../object_header.h"
 #ifndef TEXT_REPLACE_DECODE
 #define TEXT_REPLACE_DECODE(value) text_replace_decode(value)
 static RuntimeString *text_replace_decode(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return (RuntimeString *)0;
+    if (!HAS_HEADER(value)) return (RuntimeString *)0;
     RuntimeString *text = (RuntimeString *)DECODE_PTR(value);
     return text && text->hdr.type == HEAP_STRING ? text : (RuntimeString *)0;
 }
