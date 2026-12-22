@@ -42,6 +42,12 @@ SECTIONS {
         *(.data*)
     } > RAM
 
+    /* The GOT must precede NOLOAD .bss: crt0.S copies only the image below
+     * _kernel_load_end, and a later GOT would put .bss in the file as zeros. */
+    .got : ALIGN(8) {
+        *(.got*)
+    } > RAM
+
     /* End of the LOADED image: crt0.S's self-relocation stub moves exactly
      * [_start, _kernel_load_end). Everything below is NOLOAD. */
     _kernel_load_end = .;
