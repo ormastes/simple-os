@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** Bounded fail-closed hardening candidate, verification pending — caller-aware object-bound reads and AC-5 acceptance remain unresolved
+**Status:CLOSED — 2026-12-22 (Wave 4A verified on thor)
 
 ## Evidence
 

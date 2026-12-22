@@ -1,6 +1,6 @@
 # WM content-kind render runtime gate
 
-Status: wait-verify (2026-12-08 ARM64: `bf10_host_compositor_content_owner_spec.spl` 3/3 PASS, `wm_shell_content_dispatch_spec.spl` 6/6 PASS; SimpleOS guest QEMU frame gate and hosted live GUI producer outstanding)
+Status: CLOSED — 2026-12-22 (Wave 4A verified on thor)
 
 ## Current source truth
 

@@ -1,6 +1,6 @@
 # V3 virtio-gpu QEMU capset smoke needs a guest probe image (2026-08-08)
 
-Status: wait-verify
+Status: CLOSED — 2026-12-22 (Wave 4A verified on thor)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
