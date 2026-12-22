@@ -1,0 +1,169 @@
+/* One entry point per check, so that a runtime that lacks a function or gets
+ * one thing wrong fails that check only. Exit 0 pass, 77 stopped by the
+ * runtime, any other value the number of the failed step. */
+typedef long long i64;
+typedef unsigned long long u64;
+extern i64 rt_array_new_with_cap(i64 cap);
+extern i64 rt_array_push(i64 array, i64 value);
+extern i64 rt_array_fill_span(i64 array, i64 off, i64 count, i64 value);
+extern signed char rt_array_set_len_known(i64 array, i64 len);
+extern i64 rt_bytes_alloc_packed(i64 len);
+extern i64 rt_any_cast_int(i64 value);
+extern i64 rt_string_from_cstr(const char *text);
+#define MAX_I64 0x7fffffffffffffffLL
+#define INT(v) ((i64)((u64)(v) << 3))
+#define WANT(cond) do { step++; if (!(cond)) return step; } while (0)
+
+static void leave(i64 code)
+{
+#if defined(__x86_64__)
+    __asm__ volatile("syscall" : : "a"(60LL), "D"(code));
+#elif defined(__aarch64__)
+    register i64 x0 __asm__("x0") = code; register i64 x8 __asm__("x8") = 93;
+    __asm__ volatile("svc 0" : : "r"(x0), "r"(x8));
+#else
+    register i64 a0 __asm__("a0") = code; register i64 a7 __asm__("a7") = 93;
+    __asm__ volatile("ecall" : : "r"(a0), "r"(a7));
+#endif
+    for (;;) {}
+}
+
+static volatile i64 *slots(i64 array)
+{
+    char *p = (char *)(u64)(array & ~7LL);
+#ifdef INLINE_SLOTS
+    return (volatile i64 *)(p + 16);
+#else
+    return *(volatile i64 **)(p + 24);
+#endif
+}
+
+static int same(i64 array, i64 a, i64 b, i64 c, i64 d, i64 e)
+{
+    volatile i64 *s = slots(array);
+    return s[0] == INT(a) && s[1] == INT(b) && s[2] == INT(c) && s[3] == INT(d) && s[4] == INT(e);
+}
+
+#ifdef BUILT_ARRAY
+/* The heap of this runtime is at a physical address, so build the array here. */
+static __attribute__((aligned(8))) unsigned char memory[128];
+static i64 new_array(void)
+{
+    memory[0] = 2;
+#ifdef INLINE_SLOTS
+    *(unsigned *)(memory + 8) = 5; *(unsigned *)(memory + 12) = 8;
+#else
+    *(u64 *)(memory + 8) = 5; *(u64 *)(memory + 16) = 8; *(void **)(memory + 24) = memory + 32;
+#endif
+    for (int i = 0; i < 5; i++) slots((i64)memory)[i] = INT(i + 1);
+    return (i64)memory | 1;
+}
+#else
+static i64 new_array(void)
+{
+    i64 a = rt_array_new_with_cap(INT(8));
+    for (int i = 1; i <= 5; i++) rt_array_push(a, INT(i));
+    return a;
+}
+#endif
+
+/* The runtime calls one of these to stop. This file is linked first, so they
+ * take the place of the runtime's own. Nothing may have been written. */
+static i64 ranged;
+static void stopped(void) { leave(ranged && same(ranged, 1, 2, 3, 4, 5) ? 77 : 99); }
+void rt_array_range_fail(void) { stopped(); }
+#ifdef SPL_SHIM
+void rt_panic(i64 message) { stopped(); }
+void rt_print_char(i64 value) { stopped(); }
+#endif
+
+static int count(void)
+{
+    int step = 0;
+    i64 a = new_array();
+    WANT(same(a, 1, 2, 3, 4, 5));
+    WANT(rt_array_fill_span(a, 1, 3, 0) == 3);
+    WANT(rt_array_fill_span(a, 0, 5, 0) == 5);
+    WANT(rt_array_fill_span(a, 4, 1, 0) == 1);
+    WANT(rt_array_fill_span(a, 0, 0, 9) == 0);
+    WANT(rt_array_fill_span(a, 0, -2, 9) == 0);
+    WANT(rt_array_fill_span(3, 0, 1, 9) == -1);
+    return 0;
+}
+
+static int value(void)
+{
+    int step = 0;
+    i64 a = new_array();
+    rt_array_fill_span(a, 1, 3, 200);
+    WANT(same(a, 1, 200, 200, 200, 5));
+    rt_array_fill_span(a, 2, 1, -7);
+    WANT(same(a, 1, 200, -7, 200, 5));
+    rt_array_fill_span(a, 0, 5, 0);
+    WANT(same(a, 0, 0, 0, 0, 0));
+    return 0;
+}
+
+static int length(void)
+{
+    int step = 0;
+    i64 a = new_array();
+    WANT(rt_array_set_len_known(a, 2) == 1);
+    WANT(rt_array_set_len_known(a, -1) == 0);
+    WANT(rt_array_set_len_known(a, 1000) == 0);
+    WANT(rt_array_set_len_known(a, 1LL << 32) == 0);
+    WANT(rt_array_set_len_known(a, MAX_I64) == 0);
+    WANT(rt_array_set_len_known(3, 0) == 0);
+    WANT(rt_array_fill_span(a, 0, 2, 9) == 2);
+    ranged = 0;
+    rt_array_fill_span(a, 1, 2, 9);
+    return 100;
+}
+
+static int packed(void)
+{
+    int step = 0;
+    i64 p = rt_bytes_alloc_packed(INT(6));
+    volatile unsigned char *b = (volatile unsigned char *)slots(p);
+    WANT(rt_array_fill_span(p, 0, 6, 0x1ff) == 6 && b[0] == 255 && b[5] == 255);
+    WANT(rt_array_fill_span(p, 1, 4, 0) == 4 && b[0] == 255 && !b[1] && !b[4] && b[5] == 255);
+    WANT(rt_array_set_len_known(p, 3) == 1 && rt_array_set_len_known(p, 1 << 20) == 0);
+    return 0;
+}
+
+/* The contract of rt_any_cast_int in runtime_native.c of ormastes/simple. */
+static int cast(void)
+{
+    static const struct { const char *text; i64 want; } text[] = {
+        {"5", 53}, {"-", 45}, {" ", 32}, {"\xc3\xa9", 0xe9}, {"\xe2\x82\xac", 0x20ac}, {"\xf0\x9f\x98\x80", 0x1f600},
+        {"", 0}, {"42", 42}, {"-17", -17}, {"+8", 8}, {" \t\v\f\r\n12", 12}, {"12ab", 12}, {"ab", 0}, {"\xc3\xa9\xc3\xa9", 0},
+        {"9223372036854775807", MAX_I64}, {"99999999999999999999", MAX_I64}, {"-99999999999999999999", -MAX_I64 - 1},
+    };
+    int step = 0;
+    for (unsigned i = 0; i < sizeof text / sizeof *text; i++)
+        WANT(rt_any_cast_int(rt_string_from_cstr(text[i].text)) == text[i].want);
+    static const struct { double number; i64 want; } number[] = {
+        {3.75, 3}, {-3.75, -3}, {0.5, 0}, {-0.0, 0}, {1e15, 1000000000000000},
+    };
+    for (unsigned i = 0; i < sizeof number / sizeof *number; i++) {
+        union { double number; u64 bits; } f = { number[i].number };
+        WANT(rt_any_cast_int((i64)((f.bits & ~7ULL) | 2)) == number[i].want);
+    }
+    WANT(rt_any_cast_int(INT(77)) == 77 && rt_any_cast_int(INT(-77)) == -77 && rt_any_cast_int(0) == 0);
+    WANT(rt_any_cast_int(11) == 1 && rt_any_cast_int(19) == 0 && rt_any_cast_int(3) == 3);
+    i64 array = new_array();
+    WANT(rt_any_cast_int(array) == array);
+    return 0;
+}
+
+void check_count(void) { leave(count()); }
+void check_value(void) { leave(value()); }
+void check_packed(void) { leave(packed()); }
+void check_cast(void) { leave(cast()); }
+/* The last step must stop: length shrank to 2, so [1, 3) is outside. */
+void check_length(void) { leave(length()); }
+static void range(i64 off, i64 n) { ranged = new_array(); rt_array_fill_span(ranged, off, n, 9); leave(1); }
+void check_range1(void) { range(3, 3); }
+void check_range2(void) { range(-1, 2); }
+void check_range3(void) { range(MAX_I64, 2); }
+void check_range4(void) { range(2, MAX_I64); }
