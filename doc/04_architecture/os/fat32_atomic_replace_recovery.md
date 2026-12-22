@@ -64,7 +64,9 @@ are not recovery authority.
 
 Records are copy-on-write between banks: payload first, device flush, header
 last, device flush.  A torn write makes the candidate invalid; recovery uses
-the highest valid generation.  A terminal `DONE` record is itself a newer
+the highest valid generation.  Volume setup writes an empty `DONE` record to
+bank 1, and mount adds it once to an older volume with a blank journal, so this
+also holds for the first replacement.  A terminal `DONE` record is itself a newer
 valid record, so an older committed bank can never be replayed after cleanup.
 No sector-write atomicity is assumed; checksummed redundant banks plus ordered
 flush are required.
