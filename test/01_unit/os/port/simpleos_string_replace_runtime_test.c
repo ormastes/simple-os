@@ -1,56 +1,75 @@
-#define SIMPLEOS_RUNTIME_UNIT_TEST 1
-#define malloc simpleos_test_malloc
-#define free simpleos_test_free
-#define calloc simpleos_test_calloc
-#define realloc simpleos_test_realloc
-#define memcpy simpleos_test_memcpy
-#define memcmp simpleos_test_memcmp
+/* Runs arch/common/boot/baremetal_text_replace.h on the host. TEXT_LEN is the
+ * type of RuntimeString.len: uint32_t on x86_32 and arm32, uint64_t elsewhere. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-#include "examples/09_embedded/simple_os/arch/riscv64/boot/ghdl_boot_info_runtime.c"
+typedef int64_t RuntimeValue;
+typedef struct { uint32_t type, size; } HeapHeader;
+typedef struct { HeapHeader hdr; TEXT_LEN len; char data[]; } RuntimeString;
+#define HEAP_STRING 1
+#define NIL ((RuntimeValue)3)
+#define IS_HEAP(v) (((v) & 7) == 1)
+#define ENCODE_PTR(p) ((RuntimeValue)(uintptr_t)(p) | 1)
+#define DECODE_PTR(v) ((void *)((uintptr_t)(v) & ~(uintptr_t)7))
 
-static RuntimeValue text(const char *data, uintptr_t len)
+static size_t allocated;
+static void *test_alloc(size_t size) { allocated = size; return malloc(size); }
+#define TEXT_REPLACE_ALLOC(size) test_alloc(size)
+#define TEXT_REPLACE_MAX 64u
+#include "../../../../examples/simple_os/arch/common/boot/baremetal_text_replace.h"
+
+static RuntimeValue text(const char *chars)
 {
-    return rt_string_new((RuntimeValue)(uintptr_t)data, (RuntimeValue)len);
+    size_t len = strlen(chars);
+    RuntimeString *t = malloc(sizeof(RuntimeString) + len + 1);
+    t->hdr.type = HEAP_STRING;
+    t->hdr.size = 0;
+    t->len = (TEXT_LEN)len;
+    memcpy(t->data, chars, len + 1);
+    return ENCODE_PTR(t);
 }
 
-static int text_equals(RuntimeValue value, const char *expected, uint32_t expected_len)
+static int failures;
+static void check(int ok, const char *what)
 {
-    if (!IS_HEAP(value)) return 0;
-    RuntimeString *string = (RuntimeString *)DECODE_PTR(value);
-    if (!string || string->hdr.type != HEAP_STRING || string->len != expected_len) return 0;
-    for (uint32_t i = 0; i < expected_len; i++) {
-        if (string->data[i] != expected[i]) return 0;
-    }
-    return 1;
+    if (!ok) { printf("FAIL %s\n", what); failures++; }
 }
+
+static void expect_text(const char *in, const char *old, const char *with, const char *want)
+{
+    RuntimeString *r = DECODE_PTR(rt_string_replace(text(in), text(old), text(with)));
+    check(r->hdr.type == HEAP_STRING && r->len == strlen(want) && strcmp(r->data, want) == 0, want);
+}
+
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
 
 int main(void)
 {
-    RuntimeValue repeated = text("aXaXc", 5);
-    RuntimeValue x = text("X", 1);
-    RuntimeValue dash = text("-", 1);
-    if (!text_equals(rt_string_replace(repeated, x, dash), "a-a-c", 5)) return 1;
+    expect_text("aXaXc", "X", "-", "a-a-c");
+    expect_text("aaa", "a", "bb", "bbbbbb");
+    expect_text("abcabc", "b", "", "acac");
+    expect_text("aaa", "aa", "b", "ba");
+    expect_text("aba", "a", "aba", "abababa");
+    expect_text("ab", "ab", "", "");
+    expect_text("xab", "ab", "cd", "xcd");
 
-    RuntimeValue expanding = text("aaa", 3);
-    RuntimeValue a = text("a", 1);
-    RuntimeValue bb = text("bb", 2);
-    if (!text_equals(rt_string_replace(expanding, a, bb), "bbbbbb", 6)) return 2;
+    RuntimeValue in = text("xyz"), a = text("a"), empty = text("");
+    check(rt_string_replace(in, a, a) == in, "no match returns the input");
+    check(rt_string_replace(in, empty, a) == in, "empty needle returns the input");
+    check(rt_string_replace(in, text("xyzw"), a) == in, "long needle returns the input");
+    check(rt_string_replace(in, NIL, a) == in, "nil needle returns the input");
+    check(rt_string_replace(NIL, a, a) == NIL, "nil input stays nil");
+    check(rt_string_replace(empty, a, a) == empty, "empty input returns the input");
+    RuntimeString *cut = DECODE_PTR(rt_string_replace(in, text("y"), NIL));
+    check(cut->len == 2 && strcmp(cut->data, "xz") == 0, "nil replacement is empty");
+    check(rt_string_replace_all(in, a, a) == in, "replace_all is the same function");
 
-    RuntimeValue deleting = text("abcabc", 6);
-    RuntimeValue b = text("b", 1);
-    RuntimeValue empty = text("", 0);
-    if (!text_equals(rt_string_replace(deleting, b, empty), "acac", 4)) return 3;
-
-    RuntimeValue missing = text("xyz", 3);
-    if (rt_string_replace(missing, a, bb) != missing) return 4;
-    if (rt_string_replace(missing, empty, bb) != missing) return 5;
-
-    RuntimeValue aliased = text("aba", 3);
-    if (!text_equals(rt_string_replace(aliased, a, aliased), "abababa", 7)) return 6;
-
-    RuntimeValue overlapping = text("aaa", 3);
-    RuntimeValue aa = text("aa", 2);
-    RuntimeValue one_b = text("b", 1);
-    if (!text_equals(rt_string_replace(overlapping, aa, one_b), "ba", 2)) return 7;
-    return 0;
+    /* 8 * 8 is the limit exactly, one more character is over it. */
+    RuntimeString *full = DECODE_PTR(rt_string_replace(text("aaaaaaaa"), a, text("12345678")));
+    check(full->len == 64 && allocated == sizeof(RuntimeString) + 65, "result at the limit");
+    RuntimeValue over = text("aaaaaaaab");
+    check(rt_string_replace(over, a, text("12345678")) == over, "result over the limit");
+    return failures ? 1 : 0;
 }
