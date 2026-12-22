@@ -293,11 +293,9 @@ long_mode_entry:
     /* Set up 64-bit stack */
     movq $_stack_top, %rsp
 
-    /* Install minimal IDT — catches faults from stubbed function calls.
-     * All 256 vectors point to _fault_handler which returns 0 in RAX.
-     */
+    /* IDT: every vector has its own 16-byte stub in _fault_stubs. */
     leaq _idt(%rip), %rdi
-    leaq _fault_handler(%rip), %rsi
+    leaq _fault_stubs(%rip), %rsi
     movl $256, %ecx
 .fill_idt:
     movq %rsi, %rax
@@ -311,6 +309,7 @@ long_mode_entry:
     movl %eax, 8(%rdi)            /* offset 63:32 */
     movl $0, 12(%rdi)             /* reserved */
     addq $16, %rdi
+    addq $16, %rsi
     decl %ecx
     jnz .fill_idt
 
@@ -356,197 +355,54 @@ long_mode_entry:
     hlt
     jmp .halt64
 
-/* Recoverable fault handler: prints fault address and returns RAX=0x3 (nil).
+/* Every CPU exception ends in simpleos_fault (baremetal_stubs.c), which stops
+ * the kernel or ends the user program. Nothing goes on after a fault: a made-up
+ * result could pass for a correct key or password.
  *
- * Prints "FAULT @ 0x<RIP>\r\n" to COM1 (first 32 faults), then recovers by
- * setting RAX=0x3 (tagged nil) and advancing RIP past the faulting insn.
- * This lets the test suite continue past stubbed/unresolved function calls.
+ * One instruction may fault: the store of rt_harden_text_write_trap_probe to a
+ * read-only page. It is recognised by its address.
  *
- * Stack on entry (no error code): [RIP, CS, RFLAGS, RSP, SS]
- * Stack on entry (with error code): [errcode, RIP, CS, RFLAGS, RSP, SS]
- * We detect error code by checking if value at +8(%rsp) == 0x08 (CS).
+ * The CPU pushes [error code,] RIP, CS, RFLAGS, RSP, SS; only the vector tells
+ * whether there is an error code. The stubs push 0 where there is none, then the
+ * vector.
  */
 .align 16
+_fault_stubs:
+.set vector, 0
+.rept 256
+    .align 16
+    .if vector != 8 && vector != 17 && vector != 21 && vector != 29 && vector != 30 && (vector < 10 || vector > 14)
+    pushq $0
+    .endif
+    pushq $vector
+    jmp _fault_handler
+    .set vector, vector + 1
+.endr
+
+.align 16
 _fault_handler:
-    /* Count faults; only print first 32 to keep output manageable */
     pushq %rax
-    leaq _fault_count(%rip), %rax
-    lock incq (%rax)
-    cmpq $32, (%rax)
+    leaq .harden_text_probe_target(%rip), %rax
+    cmpq %rax, 24(%rsp)           /* RIP */
     popq %rax
-    ja .fault_recover_silent
+    je .harden_text_probe_fault
+    movq %rsp, %rdi
+    movq %rbp, %rsi
+    cld
+    andq $-16, %rsp
+    call simpleos_fault
 
-    /* Print "FAULT @ 0x" to COM1 (port 0x3F8) */
-    pushq %rax
-    pushq %rdx
-    pushq %rcx
-    pushq %rsi
-
-    /* Wait for UART TX ready then send char — inline for each byte */
-    movw $0x3FD, %dx
-.fw0: inb %dx, %al
-    testb $0x20, %al
-    jz .fw0
-    movw $0x3F8, %dx
-    movb $'F', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw1: inb %dx, %al
-    testb $0x20, %al
-    jz .fw1
-    movw $0x3F8, %dx
-    movb $'A', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw2: inb %dx, %al
-    testb $0x20, %al
-    jz .fw2
-    movw $0x3F8, %dx
-    movb $'U', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw3: inb %dx, %al
-    testb $0x20, %al
-    jz .fw3
-    movw $0x3F8, %dx
-    movb $'L', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw4: inb %dx, %al
-    testb $0x20, %al
-    jz .fw4
-    movw $0x3F8, %dx
-    movb $'T', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw5: inb %dx, %al
-    testb $0x20, %al
-    jz .fw5
-    movw $0x3F8, %dx
-    movb $' ', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw6: inb %dx, %al
-    testb $0x20, %al
-    jz .fw6
-    movw $0x3F8, %dx
-    movb $'@', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw7: inb %dx, %al
-    testb $0x20, %al
-    jz .fw7
-    movw $0x3F8, %dx
-    movb $' ', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw8: inb %dx, %al
-    testb $0x20, %al
-    jz .fw8
-    movw $0x3F8, %dx
-    movb $'0', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fw9: inb %dx, %al
-    testb $0x20, %al
-    jz .fw9
-    movw $0x3F8, %dx
-    movb $'x', %al
-    outb %al, %dx
-
-    /* Get faulting RIP: check for error code.
-     * Stack: [saved rsi, saved rcx, saved rdx, saved rax, RIP-or-errcode, ...]
-     * +32(%rsp) = first frame value. If +40(%rsp) == 0x08, no error code.
-     * Otherwise +40(%rsp) is errcode and +48(%rsp) has CS. */
-    cmpq $0x08, 40(%rsp)
-    je .fh_no_errcode
-    movq 40(%rsp), %rsi           /* RIP (after error code) */
-    jmp .fh_print_rip
-.fh_no_errcode:
-    movq 32(%rsp), %rsi           /* RIP (no error code) */
-
-.fh_print_rip:
-    /* Print RSI as 16 hex digits to COM1 */
-    movl $16, %ecx
-.fh_hex_loop:
-    rolq $4, %rsi                 /* rotate left 4 bits (MSB first) */
-    movq %rsi, %rax
-    andq $0x0F, %rax
-    cmpb $10, %al
-    jb .fh_digit
-    addb $('a' - 10), %al
-    jmp .fh_send
-.fh_digit:
-    addb $'0', %al
-.fh_send:
-    movw $0x3FD, %dx
-.fh_wait: inb %dx, %al
-    testb $0x20, %al
-    jz .fh_wait
-    movw $0x3F8, %dx
-    /* Recalculate the digit (inb clobbered %al) */
-    movq %rsi, %rax
-    andq $0x0F, %rax
-    cmpb $10, %al
-    jb .fh_digit2
-    addb $('a' - 10), %al
-    jmp .fh_out
-.fh_digit2:
-    addb $'0', %al
-.fh_out:
-    outb %al, %dx
-    decl %ecx
-    jnz .fh_hex_loop
-
-    /* Print \r\n */
-    movw $0x3FD, %dx
-.fhcr: inb %dx, %al
-    testb $0x20, %al
-    jz .fhcr
-    movw $0x3F8, %dx
-    movb $'\r', %al
-    outb %al, %dx
-    movw $0x3FD, %dx
-.fhlf: inb %dx, %al
-    testb $0x20, %al
-    jz .fhlf
-    movw $0x3F8, %dx
-    movb $'\n', %al
-    outb %al, %dx
-
-    popq %rsi
-    popq %rcx
-    popq %rdx
-    popq %rax
-
-    /* Fall through to recovery */
-
-.fault_recover_silent:
-    /* Recovery: set RAX=0x3 (nil tagged value) and advance RIP.
-     * For ud2 (0x0F 0x0B), advance by 2 bytes.
-     * For other faults, advance by 2 (best effort).
-     * Determine if error code was pushed (check CS at expected position). */
-    cmpq $0x08, 8(%rsp)
-    je .fr_no_errcode
-
-    /* Error code present: stack is [errcode, RIP, CS, RFLAGS, RSP, SS] */
-    addq $2, 8(%rsp)                /* advance RIP by 2 */
-    movq $0x3, %rax                 /* RAX = nil (tagged special 0x3) */
-    addq $8, %rsp                   /* pop error code */
-    iretq
-
-.fr_no_errcode:
-    /* No error code: stack is [RIP, CS, RFLAGS, RSP, SS] */
-    addq $2, (%rsp)                 /* advance RIP by 2 */
-    movq $0x3, %rax                 /* RAX = nil (tagged special 0x3) */
+.harden_text_probe_fault:
+    movq $1, _text_probe_faulted(%rip)
+    addq $2, 16(%rsp)             /* behind the two-byte store */
+    addq $16, %rsp                /* vector and error code */
     iretq
 
 /* Runtime W^X probe.
  *
- * Converts the first 2 MiB identity huge-page mapping into 4 KiB pages, clears
+ * Converts the 2 MiB huge-page mapping of this code into 4 KiB pages, clears
  * RW on this probe's code page, attempts a write to that page, then restores
- * RW. The existing recoverable #PF handler advances past the two-byte faulting
- * store, so success is measured by the fault counter increasing.
+ * RW. _fault_handler notes the fault of that one store and goes on behind it.
  */
 .global rt_harden_text_write_trap_probe
 .type rt_harden_text_write_trap_probe, @function
@@ -556,11 +412,14 @@ rt_harden_text_write_trap_probe:
     pushq %rbx
     pushq %r12
 
-    movq _fault_count(%rip), %r8
+    movq $0, _text_probe_faulted(%rip)
 
+    leaq .harden_text_probe_target(%rip), %rax
+    andq $~0x1fffff, %rax         /* the 2 MiB of this code */
+    movq %rax, %r9
+    shrq $21, %r9                 /* its boot_pd entry */
     leaq boot_text_pt(%rip), %rdi
     xorq %rcx, %rcx
-    xorq %rax, %rax
 .harden_fill_pt:
     movq %rax, %rdx
     orq $0x3, %rdx                 /* P | RW */
@@ -573,7 +432,7 @@ rt_harden_text_write_trap_probe:
     leaq .harden_text_probe_target(%rip), %rax
     movq %rax, %r12
     andq $0x1fffff, %r12
-    shrq $12, %r12                 /* PT index within first 2 MiB */
+    shrq $12, %r12                 /* PT index within its 2 MiB */
 
     movq (%rdi,%r12,8), %rbx
     andq $~0x2, %rbx               /* clear RW for the code page */
@@ -581,7 +440,8 @@ rt_harden_text_write_trap_probe:
 
     leaq boot_text_pt(%rip), %rbx
     orq $0x3, %rbx
-    movq %rbx, boot_pd(%rip)       /* replace first huge PDE with PT */
+    leaq boot_pd(%rip), %rcx
+    movq %rbx, (%rcx,%r9,8)        /* replace the huge PDE with the PT */
     invlpg (%rax)
 
 .harden_text_probe_target:
@@ -592,11 +452,7 @@ rt_harden_text_write_trap_probe:
     movq %rbx, (%rdi,%r12,8)
     invlpg (%rax)
 
-    xorq %rax, %rax
-    cmpq %r8, _fault_count(%rip)
-    jbe .harden_probe_done
-    movq $1, %rax
-.harden_probe_done:
+    movq _text_probe_faulted(%rip), %rax
     popq %r12
     popq %rbx
     popq %rbp
@@ -718,7 +574,7 @@ gdt64_ptr:
  * ================================================================== */
 .section .bss
 .align 8
-_fault_count:
+_text_probe_faulted:
     .quad 0
 
 .align 4096
