@@ -1594,6 +1594,7 @@ static int rt_native_eq_mixed_text(RuntimeValue a, RuntimeValue b)
 
 RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
 {
+again:
     /* Fast path: bitwise identical (same int, same pointer, both nil) */
     if (a == b) return 1;
     /* Heap objects: compare by content if both are strings */
@@ -1608,6 +1609,16 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
                 if (sa->data[i] != sb->data[i]) return 0;
             }
             return 1;
+        }
+        /* Same enum, same variant, equal payload. Each use of a variant is its
+         * own allocation, so the address says nothing. Loops: no stack use. */
+        if (ha && hb && ha->type == HEAP_ENUM && hb->type == HEAP_ENUM) {
+            RuntimeEnum *ea = (RuntimeEnum *)ha;
+            RuntimeEnum *eb = (RuntimeEnum *)hb;
+            if (ea->enum_id != eb->enum_id || ea->discriminant != eb->discriminant) return 0;
+            a = ea->payload;
+            b = eb->payload;
+            goto again;
         }
         return 0;
     }
