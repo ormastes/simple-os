@@ -627,6 +627,8 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     return ENCODE_PTR(s);
 }
 
+#include "../../common/boot/text_codepoint_runtime.h"
+
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
@@ -850,7 +852,8 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     return NIL_VALUE;
 }
 
-void rt_print_str(RuntimeValue str)
+/* Prints a text given as a tagged value. */
+static void print_text_value(RuntimeValue str)
 {
     if (IS_HEAP(str)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
@@ -867,12 +870,7 @@ void rt_print_str(RuntimeValue str)
     }
 }
 
-void rt_println_str(RuntimeValue str)
-{
-    rt_print_str(str);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
@@ -882,11 +880,11 @@ void rt_print_value(RuntimeValue val)
         serial_put_dec(DECODE_INT(val));
     } else if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_STRING) rt_print_str(val);
+        if (h && h->type == HEAP_STRING) print_text_value(val);
         else { serial_puts("<object>"); }
     } else {
         RuntimeString *s = (RuntimeString *)(uintptr_t)val;
-        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) rt_print_str(val);
+        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) print_text_value(val);
         else serial_put_dec(val);
     }
 }
@@ -2855,9 +2853,7 @@ RuntimeValue rt_cli_print(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_println(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_cli_eprint(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_eprintln(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_eprint_str(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_eprint_value(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_eprintln_str(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_eprintln_value(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_cstring_to_text(RuntimeValue p) { (void)p; return NIL_VALUE; }
 RuntimeValue rt_profiler_is_active(void) { return ENCODE_INT(0); }
@@ -9106,20 +9102,43 @@ int64_t rt_raw_f64_to_string(double value)
     return (int64_t)rt_string_from_cstr(buf);
 }
 
+/* A user enum variant named `None`. The larger hdr.size marks it; the
+ * RuntimeEnum layout the other accessors read is unchanged. */
+typedef struct {
+    RuntimeEnum base;
+    uint64_t    named_none;
+} NamedNoneEnum;
+
 int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
 {
-    return (int64_t)rt_enum_new((RuntimeValue)enum_id, (RuntimeValue)discriminant, (RuntimeValue)payload);
+    NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
+    if (!e) return NIL_VALUE;
+    e->base.hdr.type = HEAP_ENUM;
+    e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
+    e->base.enum_id = (uint32_t)enum_id;
+    e->base.discriminant = (uint32_t)discriminant;
+    e->base.payload = (RuntimeValue)payload;
+    e->named_none = 1;
+    return (int64_t)ENCODE_PTR(e);
 }
 
+/* 1 for nil, Option None or a user `None` variant */
 int8_t rt_is_none_variant(int64_t value)
 {
-    return rt_is_none((RuntimeValue)value) ? 1 : 0;
+    if (IS_NIL((RuntimeValue)value)) return 1;
+    RuntimeEnum *e = _rt_enum_cast((RuntimeValue)value);
+    if (!e) return 0;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum) &&
+        ((NamedNoneEnum *)e)->named_none == 1) return 1;
+    return e->enum_id == 1u && rt_is_none((RuntimeValue)value) ? 1 : 0;
 }
 
+/* Option payload; any other value, including a user enum or a Result, is
+ * returned unchanged (hosted: runtime_native.c). */
 int64_t rt_unwrap_or_self(int64_t value)
 {
     RuntimeEnum *e = _rt_enum_cast((RuntimeValue)value);
-    if (e) return (int64_t)e->payload;
+    if (e && e->enum_id == 1u) return (int64_t)e->payload;
     return value;
 }
 

@@ -409,6 +409,8 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     return ENCODE_PTR(s);
 }
 
+#include "../../common/boot/text_codepoint_runtime.h"
+
 static RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     uintptr_t len = 0;

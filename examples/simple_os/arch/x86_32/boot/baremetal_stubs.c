@@ -489,6 +489,14 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 /* The heap is 4 MiB, so keep the cache small. */
 #define TEXT_LITERAL_CACHE_SIZE 1024u
 #include "../../common/boot/baremetal_text_literal_cache.h"
+#include "../../common/boot/text_codepoint_runtime.h"
+
+/* n.chr(): takes the raw code point; an invalid one gives an empty text. */
+RuntimeValue rt_char_from_code(int64_t code)
+{
+    RuntimeValue text = text_dot_from_char_code(code);
+    return IS_NIL(text) ? rt_string_new(0, 0) : text;
+}
 
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
@@ -754,20 +762,7 @@ static void print_text_value(RuntimeValue str)
     }
 }
 
-/* The compiler lowers print of a text to (address, length), not to a tagged
- * value. */
-void rt_print_str(const char *text, int64_t len)
-{
-    if (!text) return;
-    for (int64_t i = 0; i < len; i++) serial_putchar(text[i]);
-}
-
-void rt_println_str(const char *text, int64_t len)
-{
-    rt_print_str(text, len);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
