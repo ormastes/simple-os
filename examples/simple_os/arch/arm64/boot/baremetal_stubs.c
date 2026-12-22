@@ -6568,6 +6568,7 @@ static int64_t svc_copy_path(uint64_t user_path, uint64_t path_len, char *out, u
 }
 
 #define SVC_PATH_OPEN 30
+#define SVC_PATH_STAT 34
 #define SVC_PATH_UNLINK 39
 #define SVC_PATH_RENAME_OLD 44
 #define SVC_PATH_RENAME_NEW 4400
@@ -6731,7 +6732,11 @@ static int64_t arm64_svc_file_stat(uint64_t path_va, uint64_t path_len, uint64_t
         return svc_user_memcpy_to(stat_va, st, sizeof(st)) == sizeof(st) ? 0 : -14;
     }
     char path[128];
-    if (svc_copy_path(path_va, path_len, path, sizeof(path) - 1) < 0) return -14;
+    int64_t allowed = svc_authorize_path(SVC_PATH_STAT, path_va, path_len, 0, path, sizeof(path));
+    /* A refusal must read as "no such file": it hides the file, and LLVM takes
+     * any other error for a file that exists but is broken. */
+    if (allowed < 0) return allowed == -1 ? -2 : allowed;
+    path_len = (uint64_t)allowed;
     /* The root directory always exists. LLVM's FileManager stats the PARENT
      * of an input file before the file itself (getDirectoryFromFile), so
      * stat("/") must succeed or the file is rejected pre-open with the
