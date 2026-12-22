@@ -70,6 +70,7 @@ extern RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx);
 extern RuntimeValue rt_array_len(RuntimeValue arr);
 extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val);
 RuntimeValue rt_slice_text_bytes(RuntimeValue value, int64_t start, int64_t end, int64_t step);
+extern RuntimeValue rt_array_copy(RuntimeValue arr);
 extern RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
 extern RuntimeValue rt_enum_new(RuntimeValue eid, RuntimeValue disc, RuntimeValue payload);
 extern RuntimeValue rt_print(RuntimeValue val);
@@ -100,9 +101,14 @@ RuntimeValue rt_value_int(RuntimeValue i) {
     return ENCODE_INT(i);
 }
 
-RuntimeValue rt_value_float(RuntimeValue f_raw) {
-    /* f_raw is a raw double bit-cast to i64 */
-    return (RuntimeValue)(((uint64_t)f_raw & ~TAG_MASK) | TAG_FLOAT);
+/* Real f64 ABI, as compiled code calls it (runtime_sffi.rs: rt_value_float
+ * [F64] -> [I64], rt_value_as_float [I64] -> [F64]): the double travels in
+ * xmm0. These took and returned its bits in integer registers, so boxing
+ * stored whatever rdi held. Every [f64] element write was garbage, and the
+ * glyph rasterizer's crossing lists filled letters solid or left them empty
+ * (bug=simpleos_x86_64_desktop_no_text_array_runtime_2026-12-22). */
+RuntimeValue rt_value_float(double f) {
+    return ENCODE_FLOAT(f);
 }
 
 RuntimeValue rt_value_bool(RuntimeValue b) {
@@ -114,14 +120,8 @@ RuntimeValue rt_value_as_int(RuntimeValue v) {
     return 0;
 }
 
-RuntimeValue rt_value_as_float(RuntimeValue v) {
-    if (IS_FLOAT(v)) {
-        double f = DECODE_FLOAT(v);
-        RuntimeValue r;
-        __builtin_memcpy(&r, &f, 8);
-        return r;
-    }
-    return 0;
+double rt_value_as_float(RuntimeValue v) {
+    return IS_FLOAT(v) ? DECODE_FLOAT(v) : 0.0;
 }
 
 RuntimeValue rt_value_as_bool(RuntimeValue v) {
@@ -206,12 +206,7 @@ RuntimeValue rt_value_clone(RuntimeValue v) {
         return rt_string_new((RuntimeValue)(uintptr_t)s->data, (RuntimeValue)s->len);
     }
     if (h->type == HEAP_ARRAY) {
-        RuntimeArray *a = (RuntimeArray *)h;
-        RuntimeValue new_arr = rt_array_new(ENCODE_INT(a->cap));
-        for (uint32_t i = 0; i < a->len; i++) {
-            rt_array_push(new_arr, runtime_array_element(a, (uint64_t)i));
-        }
-        return new_arr;
+        return rt_array_copy(v);
     }
     return v;
 }
@@ -324,38 +319,38 @@ RuntimeValue rt_volatile_write_u32(RuntimeValue addr, RuntimeValue val) {
     return NIL_VALUE;
 }
 
-/* ---- rt_ptr_* (raw pointer read/write — for unsafe OS code) ---- */
+/* ---- rt_ptr_* (raw pointer read/write — for unsafe OS code) ----
+ * `extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32` and its siblings
+ * pass and return RAW scalars, as on arm64 and hosted. Tagging the result and
+ * untagging the value here stored value>>3 in memory: a round trip only lost
+ * the low 3 bits, but framebuffer pixels, page-table reads and HDA DMA
+ * descriptors were all wrong by a factor of 8. */
 
-RuntimeValue rt_ptr_read_i32(RuntimeValue addr, RuntimeValue offset) {
-    int32_t *p = (int32_t *)((uintptr_t)addr + (uintptr_t)offset);
-    return ENCODE_INT((int64_t)*p);
-}
 
 RuntimeValue rt_ptr_read_i16(RuntimeValue addr, RuntimeValue offset) {
-    int16_t *p = (int16_t *)((uintptr_t)addr + (uintptr_t)offset);
-    return ENCODE_INT((int64_t)*p);
+    return (RuntimeValue)(int64_t)*(volatile int16_t *)((uintptr_t)addr + (uintptr_t)offset);
+}
+
+RuntimeValue rt_ptr_read_i32(RuntimeValue addr, RuntimeValue offset) {
+    return (RuntimeValue)(int64_t)*(volatile int32_t *)((uintptr_t)addr + (uintptr_t)offset);
 }
 
 RuntimeValue rt_ptr_read_i64(RuntimeValue addr, RuntimeValue offset) {
-    int64_t *p = (int64_t *)((uintptr_t)addr + (uintptr_t)offset);
-    return ENCODE_INT(*p);
+    return (RuntimeValue)*(volatile int64_t *)((uintptr_t)addr + (uintptr_t)offset);
 }
 
 RuntimeValue rt_ptr_write_i16(RuntimeValue addr, RuntimeValue offset, RuntimeValue value) {
-    int16_t *p = (int16_t *)((uintptr_t)addr + (uintptr_t)offset);
-    *p = (int16_t)DECODE_INT(value);
+    *(volatile int16_t *)((uintptr_t)addr + (uintptr_t)offset) = (int16_t)(int64_t)value;
     return NIL_VALUE;
 }
 
 RuntimeValue rt_ptr_write_i32(RuntimeValue addr, RuntimeValue offset, RuntimeValue value) {
-    int32_t *p = (int32_t *)((uintptr_t)addr + (uintptr_t)offset);
-    *p = (int32_t)DECODE_INT(value);
+    *(volatile int32_t *)((uintptr_t)addr + (uintptr_t)offset) = (int32_t)(int64_t)value;
     return NIL_VALUE;
 }
 
 RuntimeValue rt_ptr_write_i64(RuntimeValue addr, RuntimeValue offset, RuntimeValue value) {
-    int64_t *p = (int64_t *)((uintptr_t)addr + (uintptr_t)offset);
-    *p = DECODE_INT(value);
+    *(volatile int64_t *)((uintptr_t)addr + (uintptr_t)offset) = (int64_t)value;
     return NIL_VALUE;
 }
 
@@ -1496,6 +1491,16 @@ RuntimeValue  rt_args_all(void)               { return rt_array_new((RuntimeValu
 /* --- Host env/set --- */
 
 /* --- Host file I/O --- */
+/* rt_file_exists: codegen lowers every Simple call to (ptr, len) (text_arg_indices),
+ * so a Simple @export("C") named rt_file_exists cannot be ABI-correct. Bridge the
+ * raw pair to the kernel VFS via a weak, non-rt Simple export; kernels that do not
+ * provide it keep the old "absent" answer. */
+extern int64_t simpleos_vfs_file_exists_text(RuntimeValue path) __attribute__((weak));
+_Bool rt_file_exists(const uint8_t *path_ptr, uint64_t path_len) {
+    if (!simpleos_vfs_file_exists_text || !path_ptr || path_len == 0) return 0;
+    RuntimeValue s = rt_string_new((RuntimeValue)(uintptr_t)path_ptr, (RuntimeValue)path_len);
+    return simpleos_vfs_file_exists_text(s) != 0;
+}
 
 /* --- Host I/O (io_*, epoll, terminal, stdin/out) --- */
 
@@ -1604,7 +1609,12 @@ extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val);
  * buffer. Falls back to the previous empty-array behaviour for a non-positive
  * or out-of-range request. */
 RuntimeValue rt_byte_array_new(RuntimeValue capacity) {
-    RuntimeValue rv = rt_bytes_alloc_packed_cap(ENCODE_INT(capacity));
+    /* Simple passes the extern i64 RAW. rt_bytes_alloc_packed_cap sniffs a
+     * zero low tag as ENCODE_INT, so a multiple-of-8 capacity (25125512) was
+     * shifted to cap/8 and the buffer regrew by doubling. Encode explicitly. */
+    int64_t raw = (int64_t)capacity;
+    if (raw < 0 || raw > 0x4000000LL) return rt_bytes_alloc_packed_empty();
+    RuntimeValue rv = rt_bytes_alloc_packed_cap(ENCODE_INT(raw));
     if (rv == (RuntimeValue)3 /* NIL */) return rt_bytes_alloc_packed_empty();
     return rv;
 }

@@ -119,7 +119,8 @@ typedef struct {
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8: codegen inlines .len() as an i64 load there");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16 to match compiler-emitted string objects");
 
-#if defined(__x86_64__)
+/* A test on another host asks for this layout by name. */
+#if defined(__x86_64__) || defined(SIMPLEOS_TEST_X86_64_LAYOUT)
 #include "x86_64_array_layout.h"
 /* The layout x86_64 codegen and baremetal_stubs.c use: 64-bit len and cap and
  * an items POINTER. Reading such an array through the inline-items layout below
