@@ -5,6 +5,7 @@
  *
  * Runs on one hart, before and between drivers: it polls and allocates nothing. */
 #include <stdint.h>
+#include "rv64_sha256_compress.h"
 
 /* ---- Zkr (seed CSR, 0x015) ------------------------------------------------ */
 
@@ -56,24 +57,28 @@ static int zkr_half(uint16_t *out)
     return 0;
 }
 
-/* The specification promises 8 bits of entropy in each 16-bit sample, so every
- * output word takes 8 samples (128 bits read for 64 bits given). */
-static int zkr_word(uint64_t *out)
+/* 32 bytes. The specification promises 8 bits of entropy in each 16-bit sample:
+ * SHA-256 over 40 samples (80 bytes) takes in 320 bits for the 256 it gives. */
+static int zkr_block(uint8_t out[32])
 {
-    uint64_t a = 0, b = 0;
-    for (int i = 0; i < 8; i++) {
+    uint8_t block[128] = {0};
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    int ok = 1;
+    for (int i = 0; ok && i < 80; i += 2) {
         uint16_t half = 0;
-        if (!zkr_half(&half)) return 0;
-        if (i < 4) a = (a << 16) | half; else b = (b << 16) | half;
+        ok = zkr_half(&half);
+        block[i] = (uint8_t)half; block[i + 1] = (uint8_t)(half >> 8);
     }
-    /* splitmix64 finalizer over one half, then over both: no sample is dropped. */
-    a = (a ^ (a >> 30)) * 0xBF58476D1CE4E5B9ull;
-    a = (a ^ (a >> 27)) * 0x94D049BB133111EBull;
-    a ^= a >> 31;
-    a = ((a ^ b) ^ ((a ^ b) >> 30)) * 0xBF58476D1CE4E5B9ull;
-    a = (a ^ (a >> 27)) * 0x94D049BB133111EBull;
-    *out = a ^ (a >> 31);
-    return 1;
+    block[80] = 0x80; block[126] = 640 >> 8; block[127] = 640 & 0xff;   /* padding, length in bits */
+    sha256_compress(state, block);
+    sha256_compress(state, block + 64);
+    for (int i = 0; ok && i < 32; i++) out[i] = (uint8_t)(state[i / 4] >> (24 - 8 * (i % 4)));
+    for (int i = 0; i < 128; i++) ((volatile uint8_t *)block)[i] = 0;
+    for (int i = 0; i < 8; i++) ((volatile uint32_t *)state)[i] = 0;
+    return ok;
 }
 
 /* ---- virtio-rng on the MMIO transport (QEMU virt) --------------------------- */
@@ -137,6 +142,7 @@ static int rng_draw(volatile uint32_t *m, uint8_t *out, uint32_t count)
         m[0x40 / 4] = (uint32_t)((uintptr_t)&g_rng >> 12);
         m[0x70 / 4] = 7;
     }
+    g_rng.avail[0] = 1;                                 /* NO_INTERRUPT: this code polls */
     for (uint16_t round = 0; got < count && round < 64; round++) {
         g_rng.desc[0].addr = (uintptr_t)(g_rng.data + got);
         g_rng.desc[0].len = count - got;
@@ -180,16 +186,7 @@ int simpleos_entropy_read(uint8_t *out, uint64_t count)
     int ok = count == 0 || use_zkr || rng != 0;
     for (uint64_t i = 0; ok && i < count;) {
         uint8_t block[64];
-        uint32_t size = 0;
-        if (use_zkr) {
-            for (size = 0; ok && size < 64; size += 8) {
-                uint64_t word = 0;
-                ok = zkr_word(&word);
-                for (int k = 0; k < 8; k++) block[size + k] = (uint8_t)(word >> (8 * k));
-            }
-        } else {
-            ok = rng_draw(rng, block, 64);
-        }
+        ok = use_zkr ? zkr_block(block) && zkr_block(block + 32) : rng_draw(rng, block, 64);
         for (int w = 0; ok && w < 8; w++) {
             uint64_t word = 0;
             for (int k = 0; k < 8; k++) word |= (uint64_t)block[8 * w + k] << (8 * k);

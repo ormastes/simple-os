@@ -7335,16 +7335,17 @@ RuntimeValue rt_entropy_fill(uint64_t count)
     return result;
 }
 
-/* The library declares the result as [u8], not [u8]?, so a refusal would read as an
- * empty array and a caller could go on with it: stop instead. */
+/* The library declares the result as [u8] and "empty when the operation failed": a bad
+ * length (it may come from a peer) and no memory answer that. Without a source the kernel stops. */
 RuntimeValue rt_random_bytes_c(int64_t count)
 {
-    RuntimeValue result = count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
-    if (result == NIL_VALUE) {
-        serial_puts("[PANIC] no hardware entropy source (RDSEED/RDRAND), or a bad length\r\n");
+    uint64_t probe = 0;
+    if (!simpleos_entropy_read((uint8_t *)&probe, sizeof(probe))) {
+        serial_puts("[PANIC] no hardware entropy source (RDSEED/RDRAND)\r\n");
         for (;;) __asm__ volatile("cli; hlt");
     }
-    return result;
+    RuntimeValue result = count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
+    return result == NIL_VALUE ? _rt_bytes_new(NULL, 0) : result;
 }
 
 int64_t rt_rdrand(void)
