@@ -1426,10 +1426,12 @@ static int rt_native_eq_mixed_text(RuntimeValue a, RuntimeValue b)
     return -1;
 }
 
-/* Nesting past this limit, including a cycle, compares unequal. */
+/* Array nesting past this limit, including a cycle, compares unequal. Enum
+ * payloads loop instead: a long equal enum chain is equal and uses no stack. */
 #define ARM_EQ_MAX_DEPTH 256
 static RuntimeValue arm_native_eq(RuntimeValue a, RuntimeValue b, int depth)
 {
+again:
     if (a == b) return 1;
     if (depth >= ARM_EQ_MAX_DEPTH) return 0;
     if (IS_HEAP(a) && IS_HEAP(b)) {
@@ -1448,7 +1450,9 @@ static RuntimeValue arm_native_eq(RuntimeValue a, RuntimeValue b, int depth)
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
             if (ea->enum_id != eb->enum_id || ea->discriminant != eb->discriminant) return 0;
-            return arm_native_eq(ea->payload, eb->payload, depth + 1);
+            a = ea->payload;
+            b = eb->payload;
+            goto again;
         }
         if (ha && hb && ha->type == HEAP_ARRAY && hb->type == HEAP_ARRAY) {
             RuntimeArray *aa = (RuntimeArray *)ha;
