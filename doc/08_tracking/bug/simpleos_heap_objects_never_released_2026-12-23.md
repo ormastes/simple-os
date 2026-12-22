@@ -39,8 +39,12 @@ released at the end (`baremetal_runtime_core.inc.c:2177`). x86_64 answers 0.
 The heap can already reuse memory, so no new allocator is needed. In this order:
 
 1. **Lock the heap.** `simpleos_reclaim_heap.h` says that the caller serializes
-   access; `malloc` and `free` do not. Find out first whether an interrupt
-   handler, a second CPU or a second task can allocate.
+   access; `malloc` and `free` do not. On x86_64 at ba5b245 nothing can allocate
+   at the same time (read in the source, not tested): every interrupt vector
+   ends the program or stops the machine, system calls run with interrupts off,
+   and a second CPU only counts itself and halts. So a release needs no lock
+   today, but it does as soon as a timer switches tasks or a second CPU runs
+   kernel code. Say so in the comment of the release function.
 2. **Refuse a bad release.** `simpleos_reclaim_free` trusts the pointer. A
    second release puts a free block on the list twice. L20's branch adds
    `simpleos_reclaim_block`, which tells whether an address is a live block.
@@ -77,6 +81,44 @@ owners write to it. In a server that can put one session's data into another's.
   `malloc` does not. Keys stay readable after a release until overwritten.
 - **Values that are not in the heap:** literals, static objects, user memory.
   The check in step 2 covers them.
+
+## Kernel functions that hand back their argument
+
+Read in the x86_64 kernel at 994e389 (`baremetal_stubs.c` if no file is named),
+in the C runtime of the host (`runtime_native.c`) and in the compiler; nothing
+was run. "New" in the last column means that the compiler may free the result.
+
+| Kernel function | Hands back | Host | What the compiler believes |
+|---|---|---|---|
+| `rt_string_concat` | always new | always new | new |
+| `rt_value_to_string` (`:1422`) | the string itself | the same | not new, **except** for `print` of an `any` value |
+| `rt_to_string` (`:9267`), `rt_value_format_string` without a format (`:9942`) | the string itself | the same for `rt_to_string`; the other not compared | not new |
+| `rt_string_trim`, `_trim_start`, `_trim_end` (`:9625`-`:9645`) | the string itself if nothing is cut | always new | borrowed (release plan); new in the seed's rule |
+| `rt_string_to_upper`, `_to_lower` (`:9654`, `:9671`) | the string itself, only on failure | always new | as for trim |
+| `rt_string_repeat` (`:9694`) | the string itself for one repeat or an empty text | the same for one repeat | no rule found |
+| `rt_string_replace` (`common/baremetal_text_replace.h`) | the string itself without a match | the same | new in the seed's rule |
+| `rt_string_split` (`:9449`) | a new array that holds the string itself if the separator is longer | not compared | borrowed |
+| `rt_string_new` with length 0 | one shared empty text | shared, marked "never free" | new |
+| `rt_for_iterable` (`:1118`) | the collection itself | the same for arrays | no rule found |
+| `rt_enum_payload` (`:13961`), `rt_unwrap_or_self` (`:19335`), `rt_unwrap_or_trap` | a part of the argument, or itself | the same | a part, not new |
+| `rt_array_copy` (`:10210`) | the argument if it is no array | the same | no rule found |
+| `rt_push`, `rt_clear`, `rt_sort`, `rt_array_sort`, `rt_map_set`, `rt_map_clear` | the changed collection | the same for `rt_sort`; others not compared | no rule found |
+| `rt_clone` (`:9292`), `rt_freeze` (`:9311`), `rt_value_clone`, `rt_shared_clone` (`rt_extras.c:199`, `:903`) | the argument for what they do not copy | not compared | no rule found |
+
+The seed's rule (`array_move.rs`, `is_fresh_text_method_name`) is active only
+in its JIT, which does not run in the kernel.
+
+What has to change before `rt_string_free` frees anything:
+
+- `trim`, `trim_start`, `trim_end`, `to_upper`, `to_lower`: always make a new
+  text, as the host does.
+- The empty text of `rt_string_new`: needs a mark that refuses a release.
+- `rt_value_to_string`: `switch_operators_calls.spl:3205` of the compiler marks
+  its result new when an `any` value is printed, and frees it (`:3302`). If the
+  value is a text, that would be the caller's text. The host may have the same
+  mistake; this was read, not tried.
+- `rt_string_replace`, `rt_string_repeat`: the same as on the host today. Copy,
+  or the compiler must never count them as new.
 
 ## How to prove it
 
@@ -122,3 +164,10 @@ builds from the kit was not tried.
 Proposal: fill `arch/` of the kit from `examples/simple_os/arch`, change the
 README, then delete these copies. `arch/x86_64/boot/ovmf_gop_wm_efi_entry.c`
 stays: it has no counterpart, and `scripts/qualify_ovmf_live_wm.shs` builds it.
+
+## When the heap is full
+
+`rt_heap_exhausted` prints a message and stops the CPU it runs on. On x86_64
+and x86_32 it also turns interrupts off; arm and riscv only wait in a loop, so
+an interrupt handler could still run there. No runtime stops the other CPUs. On
+x86_64 a second CPU only halts today, so nothing goes on.
