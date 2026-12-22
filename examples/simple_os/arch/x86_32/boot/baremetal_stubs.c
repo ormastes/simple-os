@@ -748,7 +748,7 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
  * 7. Print functions
  * =================================================================== */
 
-void rt_print_str(RuntimeValue str)
+static void print_text_value(RuntimeValue str)
 {
     if (IS_HEAP(str)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
@@ -766,9 +766,17 @@ void rt_print_str(RuntimeValue str)
     }
 }
 
-void rt_println_str(RuntimeValue str)
+/* The compiler lowers print of a text to (address, length), not to a tagged
+ * value. */
+void rt_print_str(const char *text, int64_t len)
 {
-    rt_print_str(str);
+    if (!text) return;
+    for (int64_t i = 0; i < len; i++) serial_putchar(text[i]);
+}
+
+void rt_println_str(const char *text, int64_t len)
+{
+    rt_print_str(text, len);
     serial_putchar('\r');
     serial_putchar('\n');
 }
@@ -781,12 +789,12 @@ void rt_print_value(RuntimeValue val)
         serial_put_dec(DECODE_INT(val));
     } else if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_STRING) rt_print_str(val);
+        if (h && h->type == HEAP_STRING) print_text_value(val);
         else { serial_puts("<object>"); }
     } else {
         /* Try as raw pointer */
         RuntimeString *s = (RuntimeString *)(uintptr_t)val;
-        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) rt_print_str(val);
+        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) print_text_value(val);
         else serial_put_dec(val);
     }
 }
@@ -2120,19 +2128,23 @@ S1(rt_closure_new) S2(rt_closure_call) S1(rt_closure_bind)
 
 /* --- Port I/O: real x86 implementations --- */
 
-RuntimeValue rt_port_outb_real(RuntimeValue port, RuntimeValue val)
+/* Compiled code passes each parameter at its declared width: u8, u16 and u32
+ * take one 4-byte stack slot. A 64-bit RuntimeValue takes two, so a function
+ * declared with several narrow parameters must not use it here. */
+
+RuntimeValue rt_port_outb_real(uint32_t port, uint32_t val)
 {
     outb((uint16_t)port, (uint8_t)val);
     return NIL_VALUE;
 }
 
-RuntimeValue rt_port_outw_real(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outw_real(uint32_t port, uint32_t val)
 {
     outw((uint16_t)port, (uint16_t)val);
     return NIL_VALUE;
 }
 
-RuntimeValue rt_port_outl_real(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outl_real(uint32_t port, uint32_t val)
 {
     outl((uint16_t)port, (uint32_t)val);
     return NIL_VALUE;
@@ -2238,13 +2250,16 @@ static uint32_t x86_32_current_cr3(void)
     return cr3 & ~0x1FU;
 }
 
-uint32_t rt_x86_32_current_cr3(void)
+/* Bootstrap-mode builds read an i32 or u32 result as 64 bits (edx:eax). The
+ * functions the kernel entry calls therefore return a full 64-bit value, which
+ * a caller that reads only eax accepts as well. */
+uint64_t rt_x86_32_current_cr3(void)
 {
     uint32_t active = x86_32_current_cr3();
     return active ? active : x86_32_user_cr3;
 }
 
-int32_t rt_x86_32_exec_token_install(uint32_t task, uint32_t generation,
+int64_t rt_x86_32_exec_token_install(uint32_t task, uint32_t generation,
                                      uint32_t expected_cr3)
 {
     expected_cr3 &= ~0x1FU;
@@ -2258,7 +2273,7 @@ int32_t rt_x86_32_exec_token_install(uint32_t task, uint32_t generation,
     return 1;
 }
 
-int32_t rt_x86_32_exec_token_cancel(uint32_t task, uint32_t generation,
+int64_t rt_x86_32_exec_token_cancel(uint32_t task, uint32_t generation,
                                     uint32_t expected_cr3)
 {
     if (!x86_32_exec_active || task != x86_32_exec_task ||
@@ -2268,7 +2283,7 @@ int32_t rt_x86_32_exec_token_cancel(uint32_t task, uint32_t generation,
     return 1;
 }
 
-int32_t rt_x86_32_exec_token_take_result(uint32_t task, uint32_t generation,
+int64_t rt_x86_32_exec_token_take_result(uint32_t task, uint32_t generation,
                                          uint32_t expected_cr3)
 {
     if (!x86_32_result_valid || task != x86_32_result_task ||
@@ -2470,7 +2485,7 @@ int32_t rt_x86_32_tss_set_esp0(uint32_t esp0)
  * generation that owns the run-to-completion execution token.  The bounded
  * probe rejects slot collisions instead of silently sharing an esp0 stack
  * between distinct tasks. */
-int32_t rt_x86_32_tss_bind_task(uint32_t task_id, uint32_t generation)
+int64_t rt_x86_32_tss_bind_task(uint32_t task_id, uint32_t generation)
 {
     uint32_t slot;
     uint32_t stack_top;
@@ -2489,7 +2504,7 @@ int32_t rt_x86_32_tss_bind_task(uint32_t task_id, uint32_t generation)
     return rt_x86_32_tss_set_esp0(stack_top);
 }
 
-int32_t rt_x86_32_tss_init(void)
+int64_t rt_x86_32_tss_init(void)
 {
     struct __attribute__((packed)) { uint16_t limit; uint32_t base; } gdtr;
     uint32_t tss_base = (uint32_t)(uintptr_t)&x86_32_tss;
@@ -2525,13 +2540,13 @@ int32_t rt_x86_32_tss_init(void)
 }
 
 RuntimeValue rt_x86_32_trigger_int80(
-    RuntimeValue id,
-    RuntimeValue arg0,
-    RuntimeValue arg1,
-    RuntimeValue arg2,
-    RuntimeValue arg3,
-    RuntimeValue arg4,
-    RuntimeValue arg5
+    uint32_t id,
+    uint32_t arg0,
+    uint32_t arg1,
+    uint32_t arg2,
+    uint32_t arg3,
+    uint32_t arg4,
+    uint32_t arg5
 )
 {
     uint32_t eax = (uint32_t)id;
@@ -2550,11 +2565,11 @@ RuntimeValue rt_x86_32_trigger_int80(
     return (RuntimeValue)eax;
 }
 
-RuntimeValue rt_port_outb(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outb(uint32_t port, uint32_t val)
     __attribute__((alias("rt_port_outb_real")));
-RuntimeValue rt_port_outw(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outw(uint32_t port, uint32_t val)
     __attribute__((alias("rt_port_outw_real")));
-RuntimeValue rt_port_outl(RuntimeValue port, RuntimeValue val)
+RuntimeValue rt_port_outl(uint32_t port, uint32_t val)
     __attribute__((alias("rt_port_outl_real")));
 RuntimeValue rt_port_inb(RuntimeValue port)
     __attribute__((alias("rt_port_inb_real")));
@@ -2751,7 +2766,7 @@ typedef struct {
 } X86_32SavedContext;
 
 __attribute__((naked)) RuntimeValue
-rt_x86_32_context_switch(RuntimeValue from_ptr_val, RuntimeValue to_ptr_val)
+rt_x86_32_context_switch(uint32_t from_ptr_val, uint32_t to_ptr_val)
 {
     __asm__ volatile(
         /* Snapshot before using any GPR as a pointer.  After pushfl/pusha:
@@ -2833,8 +2848,8 @@ RuntimeValue rt_x86_32_context_roundtrip_probe(void)
     x86_32_context_probe_to.ss = 0x10U;
     x86_32_context_probe_to.ds = 0x10U;
     x86_32_context_probe_to.es = 0x10U;
-    rt_x86_32_context_switch((RuntimeValue)(uintptr_t)&x86_32_context_probe_from,
-                             (RuntimeValue)(uintptr_t)&x86_32_context_probe_to);
+    rt_x86_32_context_switch((uint32_t)(uintptr_t)&x86_32_context_probe_from,
+                             (uint32_t)(uintptr_t)&x86_32_context_probe_to);
     if (x86_32_context_probe_ecx != 0x13579BDFU ||
         x86_32_context_probe_edx != 0x2468ACE0U ||
         !x86_32_context_probe_from.eip || !x86_32_context_probe_from.esp ||

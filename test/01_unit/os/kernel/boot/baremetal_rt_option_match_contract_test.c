@@ -4,7 +4,9 @@ static int failures;
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL %s\n", #cond); failures++; } } while (0)
 
 #define DISC_SOME 4053299545LL
+#ifndef DISC_NONE
 #define DISC_NONE 2371748697LL
+#endif
 
 #ifdef SHIM_ENUM_ID
 static RuntimeValue rt_enum_id(RuntimeValue v) { return ((RuntimeEnum *)DECODE_PTR(v))->enum_id; }

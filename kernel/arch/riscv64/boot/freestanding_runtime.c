@@ -1401,16 +1401,6 @@ void rt_thread_sleep(spl_i64 millis) {
     }
 }
 
-spl_u64 rt_riscv_seed(void) {
-    spl_u64 cycle;
-    spl_u64 time;
-    spl_u64 instret;
-    __asm__ volatile("rdcycle %0" : "=r"(cycle));
-    __asm__ volatile("rdtime %0" : "=r"(time));
-    __asm__ volatile("rdinstret %0" : "=r"(instret));
-    return cycle ^ (time << 21) ^ (time >> 7) ^ (instret << 13) ^ (instret >> 17);
-}
-
 spl_u64 rt_riscv_read_sstatus(void) {
 #if defined(__riscv)
     spl_u64 value;
@@ -2531,13 +2521,6 @@ spl_i64 rt_storage_nvfs_ready(void) {
 
 spl_i64 rt_storage_nvfs_arena_ready(void) {
     return g_rt_blk_nvfs_arena_ready ? 1 : 0;
-}
-
-spl_i64 rt_entropy_hardware_ready(void) {
-    /* RISC-V TLS remains blocked until SBI/hardware RNG entropy is wired.
-     * cycle+time+instret jitter is boot entropy only, not production TLS
-     * entropy. */
-    return 0;
 }
 
 spl_i64 rt_boot_tcp_bind(spl_i64 addr) {
