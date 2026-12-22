@@ -128,19 +128,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
     _serial_puts_impl("\r\n");
 }
  
- /* rt_x86_syscall — C-ABI wrapper that actually emits the `syscall`
-  * instruction. The Simple-side asm-volatile block in
-  * src/os/userlib/syscall_raw.spl currently lowers to a no-op stub that
-  * simply returns a constant, so posix_spawn → syscall(13, ...) never
-  * traps. Until the Simple compiler lowers `asm volatile` to the real
-  * instruction, route through this extern.
-  *
-  * Register convention matches the x86_64 System V SYSCALL ABI:
-  *   rax = syscall number
- *   rdi, rsi, rdx, r10, r8 = args 0..4  (r10 for arg3, NOT rcx — rcx
- *     holds the caller's saved RIP post-SYSCALL)
- *   rax = int64_t return value
- */
 /* rt_copy_user_byte — single-byte copy from a user-mode virtual address.
  * The Simple-side `_copy_user_bytes` loop in src/os/kernel/ipc/syscall.spl
  * appears to miscompile in the baremetal freestanding build (args.arg1 = 22
@@ -152,29 +139,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
      return *(const uint8_t*)(uintptr_t)ptr_addr;
  }
  
- int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
-                        uint64_t a3, uint64_t a4) {
-     int64_t result;
-     /* Load every register explicitly from memory to avoid register-allocator
-      * reordering between the Sys V C ABI (arg3 in rcx, arg4 in r8, arg5 in
-      * r9) and the SYSCALL ABI (arg3 in r10, arg4 in r8). Memory operands are
-      * slower but unambiguous; the caller is in the kernel-stack path so the
-      * extra spill is negligible. */
-     __asm__ volatile(
-         "movq %1, %%rax\n\t"
-         "movq %2, %%rdi\n\t"
-         "movq %3, %%rsi\n\t"
-         "movq %4, %%rdx\n\t"
-         "movq %5, %%r10\n\t"
-         "movq %6, %%r8\n\t"
-         "syscall\n\t"
-         "movq %%rax, %0"
-         : "=m"(result)
-         : "m"(id), "m"(a0), "m"(a1), "m"(a2), "m"(a3), "m"(a4)
-         : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r10", "r11", "memory"
-    );
-    return result;
-}
 
 #else
 /* Stubs for non-x86 host analysis (never called at runtime) */
@@ -1317,25 +1281,30 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
-/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
- * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
- * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
- * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
- * while a syscall is being dispatched; a RIP inside the kernel TEXT window is
- * ring 0 by the same rule the trampoline uses to pick jmp vs sysretq. */
-extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
-extern char _kernel_text_end[] __attribute__((weak));
+/* 1 while the dispatcher works for kernel code. Set by rt_x86_syscall, cleared
+ * by the SYSCALL entry (syscall_entry.s): a user program cannot influence it. */
+uint64_t _kernel_syscall_from_kernel;
+int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                            uint64_t a3, uint64_t a4, uint64_t a5);
+
+
+/* A system call by kernel code, for example the desktop shell. It calls the
+ * dispatcher like any function; the SYSCALL instruction is for ring 3 only. */
+int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
+                       uint64_t a3, uint64_t a4)
+{
+    uint64_t flags, before = _kernel_syscall_from_kernel;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    _kernel_syscall_from_kernel = 1;
+    int64_t result = rt_syscall_dispatch(id, a0, a1, a2, a3, a4, 0);
+    _kernel_syscall_from_kernel = before;
+    if (flags & 0x200) __asm__ volatile("sti");
+    return result;
+}
 
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
-    if (&_kernel_syscall_caller_rip == 0) return 0;
-    uint64_t rip = _kernel_syscall_caller_rip;
-    if (rip == 0) return 0;
-    uint64_t lo = (uint64_t)(uintptr_t)_kernel_start;
-    if (lo == 0) lo = 0x100000ULL;
-    uint64_t hi = (uint64_t)(uintptr_t)_kernel_text_end;
-    if (hi == 0) hi = (uint64_t)(uintptr_t)_kernel_end;
-    return (rip >= lo && rip < hi) ? 1 : 0;
+    return _kernel_syscall_from_kernel != 0;
 }
 
 /* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
@@ -15949,14 +15918,19 @@ static void _x86_exec_token_complete_result(int64_t rc) {
 extern void rt_x86_ring3_resume(int64_t rc);
 extern int64_t rt_x86_ring3_resume_valid(void);
 
-/* The user program is over, by exit or by a fault. Its result goes to whoever
- * holds the exec token (which is free again), and the kernel call that started
- * the program returns. Comes back only if nobody waits for the program. */
-static void rt_x86_ring3_exit(int64_t status)
+/* The running user program is over, by exit or by a fault. Its result goes to the
+ * holder of the exec token (which is free again), and the kernel call that
+ * started the program returns. Never comes back: if no kernel call waits, or
+ * the token belongs to another program, the machine stops with a message. */
+__attribute__((noreturn)) void rt_x86_ring3_exit(int64_t status)
 {
-    if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
-    if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
+    int stranger = _x86_exec_token_active && !_x86_exec_token_current_valid();
+    if (_x86_exec_token_active && !stranger) _x86_exec_token_complete_result(status);
+    if (!stranger && !_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
+    _serial_puts_impl(stranger ? "[PANIC] a program ended that does not hold the exec token\r\n"
+                               : "[PANIC] nobody waits for this user program\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
@@ -16300,7 +16274,8 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             serial_puts("[syscall] exit status=");
             serial_put_dec((int64_t)a0);
             serial_puts("\r\n");
-            rt_x86_ring3_exit((int64_t)a0);
+            if (!_bare_exec_halt_on_exit) rt_x86_ring3_exit((int64_t)a0);
+            if (_x86_exec_token_active) _x86_exec_token_complete_result((int64_t)a0);
             outb(0xF4, (uint8_t)((a0 << 1) | 1));
             __asm__ __volatile__("cli; hlt");
             *out = 0; return 1;
@@ -16736,6 +16711,46 @@ int64_t rt_x86_tss_init(void) {
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
+}
+
+/* The task model of kernel/ipc: which program runs, and its system calls with
+ * the checks of its rights. Null in an image that has no such model. */
+__attribute__((weak)) int64_t spl_syscall_adopted_v1(void);
+__attribute__((weak)) int64_t spl_syscall_trap_v1(uint64_t num, uint64_t a0, uint64_t a1,
+    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+
+/* Every system call that a program makes comes here (syscall_entry.s), and
+ * nothing else does. A program with a task is served by the task model only; any
+ * other is a toolchain program and gets the bare-exec calls. Neither reaches the
+ * switch of rt_syscall_dispatch, which checks no rights and serves the kernel.
+ * An image without the task model still uses the switch. */
+static int64_t _syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                                  uint64_t a3, uint64_t a4, uint64_t a5) {
+    if (!spl_syscall_adopted_v1 || !spl_syscall_trap_v1)
+        return rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
+    if (spl_syscall_adopted_v1())
+        return spl_syscall_trap_v1(num, a0, a1, a2, a3, a4, a5);
+    int64_t result = -38;
+    if (_bare_exec_mode) (void)_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &result);
+    return result;
+}
+
+/* The lowest word of the system call stack (syscall_entry.s). A call that ran
+ * past the stack has overwritten it; the memory below belongs to others. */
+extern uint64_t _kernel_syscall_stack_base[];
+
+int64_t simpleos_syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                                   uint64_t a3, uint64_t a4, uint64_t a5) {
+    const uint64_t mark = 0x57AC6E4DULL;
+    _kernel_syscall_stack_base[0] = mark;
+    int64_t result = _syscall_from_user(num, a0, a1, a2, a3, a4, a5);
+    if (_kernel_syscall_stack_base[0] != mark) {
+        _serial_puts_impl("[PANIC] the kernel stack overflowed in system call ");
+        serial_put_dec((int64_t)num);
+        _serial_puts_impl("\r\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+    return result;
 }
 
 /* ----------------------------------------------------------------------------
@@ -19253,10 +19268,9 @@ __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rb
         _serial_puts_impl(" status=139\r\n");
         again = 0;
         rt_x86_ring3_exit(139);
-        _serial_puts_impl("[PANIC] nobody waits for this user program");
     }
-    else _serial_puts_impl(" callers:");
-    for (int i = 0; !user && i < 24 && rbp >= 0x1000 && !(rbp & 7) && ((const uint64_t *)rbp)[1]; i++) {
+    _serial_puts_impl(" callers:");
+    for (int i = 0; i < 24 && rbp >= 0x1000 && !(rbp & 7) && ((const uint64_t *)rbp)[1]; i++) {
         _serial_puts_impl(" ");
         serial_put_hex(((const uint64_t *)rbp)[1]);
         uint64_t next = ((const uint64_t *)rbp)[0];
@@ -19265,4 +19279,14 @@ __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rb
     }
     _serial_puts_impl("\r\n");
     for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* From syscall_entry.s: the program made its system call from an address that
+ * SYSRETQ must not see. It ends like after a fault. */
+__attribute__((noreturn)) void simpleos_bad_user_return(uint64_t rip)
+{
+    _serial_puts_impl("\r\n[fault] user program: system call from rip=");
+    serial_put_hex(rip);
+    _serial_puts_impl(" status=139\r\n");
+    rt_x86_ring3_exit(139);
 }
