@@ -15836,6 +15836,8 @@ static uint64_t _x86_current_cr3(void) {
     return value & ~0xfffULL;
 }
 
+void simpleos_bare_exec_reset(void);
+
 int64_t rt_x86_exec_token_install(uint64_t task, uint64_t generation,
                                   uint64_t expected_cr3) {
     expected_cr3 &= ~0xfffULL;
@@ -15849,6 +15851,9 @@ int64_t rt_x86_exec_token_install(uint64_t task, uint64_t generation,
     _x86_exec_result_valid = 0;
     _bare_exec_mode = 1;
     _bare_exec_halt_on_exit = 0;
+    /* The next program may hold other grants: it must not inherit the files
+     * and outputs of the last one. */
+    simpleos_bare_exec_reset();
     return 1;
 }
 
@@ -15864,6 +15869,7 @@ int64_t rt_x86_exec_token_cancel(uint64_t task, uint64_t generation,
         (expected_cr3 & ~0xfffULL) != _x86_exec_token_cr3)
         return 0;
     _x86_exec_token_active = 0;
+    _bare_exec_mode = 0;
     return 1;
 }
 
@@ -15917,6 +15923,7 @@ static void _x86_exec_token_complete_result(int64_t rc) {
     _x86_exec_result_rc = rc;
     _x86_exec_result_valid = 1;
     _x86_exec_token_active = 0;
+    _bare_exec_mode = 0;
 }
 
 extern void rt_x86_ring3_resume(int64_t rc);
@@ -16084,11 +16091,11 @@ static struct bare_file *_bare_fd_lookup(uint64_t fd) {
     (void)fd; return 0;
 }
 
-static void _bare_copy_name(char *dst, uint64_t src, uint64_t len) {
-    uint64_t n = len; if (n > 94) n = 94;
-    const char *s = (const char *)(uintptr_t)src;
-    for (uint64_t i = 0; i < n; i++) dst[i] = s[i];
-    dst[n] = '\0';
+/* `src` is a kernel-owned, authorized path of at most 95 bytes. */
+static void _bare_copy_name(char *dst, const char *src) {
+    int i = 0;
+    for (; i < 95 && src[i]; i++) dst[i] = src[i];
+    dst[i] = '\0';
 }
 
 /* base64-dump a RAM output file to serial, framed for host reconstruction. */
@@ -16126,12 +16133,109 @@ static void _bare_dump_all_outputs(void) {
             _bare_dump_output(&_bare_files[i]);
 }
 
-/* Debug: print an in-guest path (user ptr + len) to serial. */
-static void _bare_dbg_path(const char *tag, uint64_t src, uint64_t len) {
+/* Trace one kernel-owned path to serial. */
+static void _bare_dbg_path(const char *tag, const char *path) {
     serial_puts(tag);
-    const char *p = (const char *)(uintptr_t)src;
-    for (uint64_t i = 0; i < len && i < 80; i++) _serial_putchar_impl(p[i]);
+    serial_puts(path);
     serial_puts("\r\n");
+}
+
+/* ---- User memory -----------------------------------------------------------
+ * These handlers run in ring 0 on the program's page tables, which also map the
+ * kernel. Every address the program passes is checked here before it is used.
+ *
+ * The tables are read on the KERNEL's CR3 (saved by rt_x86_enter_user_first):
+ * the program's image may cover the identity address of a table frame, and it
+ * must not be able to supply its own entries. SFMASK keeps interrupts off. */
+extern uint64_t _ring3_resume_buf[8];
+extern uint64_t _ring3_resume_valid;
+#define BARE_USER_IO_MAX (1ull << 30)
+
+static int _bare_user_ok(uint64_t va, uint64_t len, int write) {
+    if (len == 0) return 1;
+    if (va < 0x1000 || len > BARE_USER_IO_MAX || va >= (1ull << 47) ||
+        len > (1ull << 47) - va || !_ring3_resume_valid)
+        return 0;
+    const uint64_t need = write ? 7u : 5u;             /* P | U, and W */
+    uint64_t user_cr3 = 0;
+    int ok = 1;
+    __asm__ __volatile__("mov %%cr3,%0" : "=r"(user_cr3));
+    __asm__ __volatile__("mov %0,%%cr3" : : "r"(_ring3_resume_buf[7]) : "memory");
+    for (uint64_t page = va & ~0xfffull; ok && page < va + len; page += 0x1000) {
+        uint64_t table = user_cr3 & 0x000ffffffffff000ull;
+        for (int shift = 39; shift >= 12; shift -= 9) {
+            uint64_t e = ((volatile uint64_t *)(uintptr_t)table)[(page >> shift) & 0x1ff];
+            if ((e & need) != need) { ok = 0; break; }
+            if ((e & 0x80) && (shift == 30 || shift == 21)) break;   /* huge */
+            table = e & 0x000ffffffffff000ull;
+        }
+    }
+    __asm__ __volatile__("mov %0,%%cr3" : : "r"(user_cr3) : "memory");
+    return ok;
+}
+
+/* ---- File permission --------------------------------------------------------
+ * The Simple permission record decides. `operation` is the syscall number, 4400
+ * for the new name of a rename. Handlers may use only the path written to
+ * `out`: it is the canonical one that was checked. */
+__attribute__((weak)) extern int64_t spl_shim_file_kernel_path_authorize(
+    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+#define BARE_PATH_CAP 96   /* struct bare_file.name, with its NUL */
+
+static int64_t _bare_authorize_kernel(uint64_t operation, const char *path,
+                                      uint64_t flags, char out[BARE_PATH_CAP]) {
+    if (!spl_shim_file_kernel_path_authorize) return -1;   /* deny without owner */
+    int64_t n = spl_shim_file_kernel_path_authorize(
+        operation, (uint64_t)(uintptr_t)path, (uint64_t)strlen(path), flags,
+        (uint64_t)(uintptr_t)out, BARE_PATH_CAP - 1);
+    if (n < 0) return n;
+    if (n == 0 || n >= BARE_PATH_CAP) return -1;
+    out[n] = '\0';
+    return n;
+}
+
+/* Copy a program's path once. Returns its length or a negative errno. */
+static int64_t _bare_copy_path(uint64_t src, uint64_t len, char out[256]) {
+    if (len == 0) return -22;
+    if (len > 255) return -36;
+    if (!_bare_user_ok(src, len, 0)) return -14;
+    for (uint64_t i = 0; i < len; i++) {
+        out[i] = ((const char *)(uintptr_t)src)[i];
+        if (out[i] == '\0') return -22;
+    }
+    out[len] = '\0';
+    return (int64_t)len;
+}
+
+static int64_t _bare_authorize(uint64_t operation, uint64_t src, uint64_t len,
+                               uint64_t flags, char out[BARE_PATH_CAP]) {
+    char raw[256];
+    int64_t n = _bare_copy_path(src, len, raw);
+    return n < 0 ? n : _bare_authorize_kernel(operation, raw, flags, out);
+}
+
+static int _bare_is_random(const char *path) {
+    return strcmp(path, "/dev/urandom") == 0 || strcmp(path, "/dev/random") == 0;
+}
+
+/* Find an authorized path on the disk. A flat image holds "/dir/name" as
+ * "/name"; that is another file, so it needs its own permission. On success
+ * `path` names the file that was found. */
+static int _bare_find(uint64_t operation, uint64_t flags, char path[BARE_PATH_CAP],
+                      uint32_t *cluster, uint32_t *size) {
+    if (fat32_find_file(path, cluster, size) == 0) return 1;
+    const char *base = path;
+    for (const char *p = path; *p; p++) if (*p == '/') base = p;
+    if (base == path || base[1] == '\0') return 0;
+    char flat[BARE_PATH_CAP];
+    if (_bare_authorize_kernel(operation, base, flags, flat) < 0) {
+        _bare_dbg_path("[sc] root fallback refused path=", base);
+        return 0;
+    }
+    if (fat32_find_file(flat, cluster, size) != 0) return 0;
+    for (int i = 0; i < BARE_PATH_CAP; i++) path[i] = flat[i];
+    return 1;
 }
 
 /* Native bare-exec syscall handler. Returns 1 (handled, result in *out) or 0
@@ -16180,6 +16284,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             struct bare_file *mf = _bare_fd_lookup(a4);
             uint64_t p = _user_heap_bump(a1);
             if (p == 0) { *out = -12; return 1; }
+            if (mf && !mf->is_output && !_bare_user_ok(p, a1, 1)) { *out = -14; return 1; }
             if (mf && !mf->is_output) {
                 uint8_t *dst = (uint8_t *)(uintptr_t)p;
                 uint64_t off = a5;
@@ -16201,6 +16306,20 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             return 1;
         case 30: {  /* open(path, path_len, flags, mode) -> fd. O_CREAT|O_WRONLY
                      * (0x40|0x1) => RAM output; else load from FAT32 into RAM. */
+            char raw[256], path[BARE_PATH_CAP];
+            int64_t plen = _bare_copy_path(a0, a1, raw);
+            if (plen < 0) { *out = plen; return 1; }
+            /* The random device holds no file data, so it needs no grant. */
+            int is_rand = _bare_is_random(raw);
+            if (!is_rand) {
+                plen = _bare_authorize_kernel(30, raw, a2, path);
+                if (plen < 0) {
+                    _bare_dbg_path("[sc] open refused path=", raw);
+                    *out = plen; return 1;
+                }
+                is_rand = _bare_is_random(path);
+            }
+            if (is_rand && (a2 & 0x243u)) { *out = -1; return 1; }  /* read-only */
             int slot = -1;
             for (int i = 0; i < BARE_MAX_FILES; i++)
                 if (!_bare_files[i].used) { slot = i; break; }
@@ -16212,7 +16331,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                  * unique-temp create was INVISIBLE in the serial log and the
                  * resulting -EMFILE looked like slot exhaustion when 3 of 8
                  * slots were free (lane C4 rung 4 mis-diagnosis, 2026-08-06). */
-                _bare_dbg_path("[sc] create path=", a0, a1);
+                _bare_dbg_path("[sc] create path=", path);
                 if (_bare_out_taken) {
                     /* There is exactly ONE output buffer, but a linker needs
                      * TWO O_CREATs: llvm::sys::fs::createUniqueFile CREATES
@@ -16231,17 +16350,17 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                         struct bare_file *ef = &_bare_files[i];
                         if (ef->used && ef->is_output && ef->size == 0) {
                             ef->pos = 0;
-                            _bare_copy_name(ef->name, a0, a1);
+                            _bare_copy_name(ef->name, path);
                             *out = 3 + i; return 1;
                         }
                     }
                     *out = -24; return 1;
                 }
                 _bare_out_taken = 1;
-                nf->used = 1; nf->is_output = 1;
+                nf->used = 1; nf->is_output = 1; nf->is_random = 0;
                 nf->data = _bare_out_buf; nf->cap = BARE_OUT_CAP;
                 nf->size = 0; nf->pos = 0;
-                _bare_copy_name(nf->name, a0, a1);
+                _bare_copy_name(nf->name, path);
                 *out = 3 + slot; return 1;
             }
             /* input: read the requested file off FAT32/NVMe ON DEMAND. This
@@ -16250,53 +16369,19 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
              * PML4[0]) are both cloned into every user AS, so a full sector DMA
              * works here — no RAM preload. Re-open re-reads (idempotent bytes);
              * each fd keeps its own cursor into the shared read buffer. */
-            _bare_dbg_path("[sc] open path=", a0, a1);
-            /* /dev/urandom (or /dev/random): a readable PRNG device. */
-            {
-                const char *ps = (const char *)(uintptr_t)a0;
-                int is_rand = 0;
-                if (a1 >= 6) {
-                    const char *suf = ps + (a1 - 6);          /* last 6 chars */
-                    if (suf[0]=='r'&&suf[1]=='a'&&suf[2]=='n'&&suf[3]=='d'&&
-                        suf[4]=='o'&&suf[5]=='m') is_rand = 1; /* "*random" */
-                }
-                if (is_rand) {
-                    nf->used = 1; nf->is_output = 0; nf->is_random = 1;
-                    nf->data = 0; nf->size = 0; nf->pos = 0; nf->cap = 0;
-                    _bare_copy_name(nf->name, a0, a1);
-                    *out = 3 + slot; return 1;
-                }
+            if (is_rand) {                             /* readable PRNG device */
+                nf->used = 1; nf->is_output = 0; nf->is_random = 1;
+                nf->data = 0; nf->size = 0; nf->pos = 0; nf->cap = 0;
+                _bare_copy_name(nf->name, "/dev/urandom");
+                *out = 3 + slot; return 1;
             }
+            _bare_dbg_path("[sc] open path=", path);
             {
-                char pbuf[96];
-                _bare_copy_name(pbuf, a0, a1);
-                /* Probe the REAL file size first via fat32_find_file so the
-                 * read buffer is sized to fit the whole file, not a fixed
-                 * guess. fat32_read_file(name, buf, max_size, &bytes_read)
-                 * silently caps its copy at max_size with no truncation
-                 * signal (file_size < max_size ? file_size : max_size, see
-                 * fat32_read_file above) — passing a too-small max_size is a
-                 * correctness bug, not a defense. So max_size here is always
-                 * derived from the probed size, never a hardcoded constant.
-                 * Falls back to "/"+basename for both the probe and the read
-                 * when clang hands a dir-qualified path the flat FAT layout
-                 * does not carry. */
+                /* Probe the REAL file size first so the read buffer is sized to
+                 * fit the whole file: fat32_read_file silently caps its copy at
+                 * max_size with no truncation signal. */
                 uint32_t pcluster = 0, psize = 0;
-                int found = (fat32_find_file(pbuf, &pcluster, &psize) == 0);
-                char fb[96];
-                const char *read_name = pbuf;
-                if (!found) {
-                    const char *b = pbuf;
-                    for (const char *p = pbuf; *p; p++) if (*p == '/') b = p + 1;
-                    if (b != pbuf) {
-                        fb[0] = '/'; int k = 0;
-                        for (; b[k] && k < 94; k++) fb[k + 1] = b[k];
-                        fb[k + 1] = '\0';
-                        found = (fat32_find_file(fb, &pcluster, &psize) == 0);
-                        if (found) read_name = fb;
-                    }
-                }
-                if (!found) {
+                if (!_bare_find(30, a2, path, &pcluster, &psize)) {
                     serial_puts("[sc] open ENOENT (NVMe miss)\r\n");
                     *out = -2; return 1;               /* -ENOENT */
                 }
@@ -16316,7 +16401,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                     *out = -12; return 1;              /* -ENOMEM */
                 }
                 uint32_t br = 0;
-                int rc = fat32_read_file(read_name, inbuf, cap, &br);
+                int rc = fat32_read_file(path, inbuf, cap, &br);
                 if (rc != 0) {
                     nvme_free_aligned(inbuf);
                     serial_puts("[sc] open ENOENT (NVMe read failed after probe)\r\n");
@@ -16336,12 +16421,12 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                     *out = -5; return 1;               /* -EIO */
                 }
                 _bare_in_taken = 1;
-                nf->used = 1; nf->is_output = 0;
+                nf->used = 1; nf->is_output = 0; nf->is_random = 0;
                 nf->data = inbuf; nf->cap = cap;
                 nf->size = br; nf->pos = 0;
-                _bare_copy_name(nf->name, a0, a1);
+                _bare_copy_name(nf->name, path);
                 serial_puts("[vfs] open ");
-                serial_puts(pbuf);
+                serial_puts(path);
                 serial_puts(" -> NVMe read ");
                 serial_put_dec((int64_t)br);
                 serial_puts(" bytes\r\n");
@@ -16352,6 +16437,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             struct bare_file *rf = _bare_fd_lookup(a0);
             if (!rf) { *out = 0; return 1; }           /* std fd 0 / unknown: EOF */
             if (rf->is_random) {                       /* /dev/urandom PRNG */
+                if (!_bare_user_ok(a1, a2, 1)) { *out = -14; return 1; }
                 static uint64_t rng = 0x9E3779B97F4A7C15ull;
                 uint8_t *dst = (uint8_t *)(uintptr_t)a1;
                 for (uint64_t i = 0; i < a2; i++) {
@@ -16362,12 +16448,14 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             }
             uint64_t avail = (rf->pos < rf->size) ? (rf->size - rf->pos) : 0;
             uint64_t n = (a2 < avail) ? a2 : avail;
+            if (!_bare_user_ok(a1, n, 1)) { *out = -14; return 1; }
             uint8_t *dst = (uint8_t *)(uintptr_t)a1;
             for (uint64_t i = 0; i < n; i++) dst[i] = rf->data[rf->pos + i];
             rf->pos += n;
             *out = (int64_t)n; return 1;
         }
         case 32: {  /* write — stdout/stderr to COM1; real fd => RAM output */
+            if (!_bare_user_ok(a1, a2, 0)) { *out = -14; return 1; }
             if (a0 == 1 || a0 == 2) {
                 const char *p = (const char *)(uintptr_t)a1;
                 for (uint64_t i = 0; i < a2; i++) _serial_putchar_impl(p[i]);
@@ -16376,8 +16464,12 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             struct bare_file *wf = _bare_fd_lookup(a0);
             if (wf && wf->is_output) {
                 const uint8_t *p = (const uint8_t *)(uintptr_t)a1;
+                if (wf->pos > wf->cap || a2 > wf->cap - wf->pos) {
+                    *out = -28; return 1;                      /* -ENOSPC */
+                }
                 uint64_t end = wf->pos + a2;
-                if (end > wf->cap) { *out = -28; return 1; }   /* -ENOSPC */
+                /* The buffer is reused: a gap must not show an old program's data. */
+                for (uint64_t i = wf->size; i < wf->pos; i++) wf->data[i] = 0;
                 for (uint64_t i = 0; i < a2; i++) wf->data[wf->pos + i] = p[i];
                 wf->pos = end;
                 if (end > wf->size) wf->size = end;
@@ -16391,11 +16483,18 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             *out = 0; return 1;
         }
         case 43: *out = 0; return 1;                   /* ftruncate — accept */
-        case 39: *out = 0; return 1;                   /* unlink — accept (RAM) */
+        case 39: {  /* unlink(path, len) — accept (RAM) */
+            char path[BARE_PATH_CAP];
+            int64_t n = _bare_authorize(39, a0, a1, 0, path);
+            *out = n < 0 ? n : 0; return 1;
+        }
         case 69: *out = 0; return 1;                   /* fcntl — accept (F_SETFD/SETFL etc.) */
         case 44: {  /* rename(old,oldlen,new,newlen) — rename RAM output file */
             struct bare_file *rnf = 0;
-            char ob[96]; _bare_copy_name(ob, a0, a1);
+            char ob[BARE_PATH_CAP], nb[BARE_PATH_CAP];
+            int64_t n = _bare_authorize(44, a0, a1, 0, ob);
+            if (n >= 0) n = _bare_authorize(4400, a2, a3, 0, nb);
+            if (n < 0) { *out = n; return 1; }
             for (int i = 0; i < BARE_MAX_FILES; i++) {
                 struct bare_file *bf = &_bare_files[i];
                 if (bf->used && bf->is_output) {
@@ -16405,14 +16504,14 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                     if (eq) { rnf = bf; break; }
                 }
             }
-            if (rnf) _bare_copy_name(rnf->name, a2, a3);
+            if (rnf) _bare_copy_name(rnf->name, nb);
             *out = 0; return 1;
         }
         case 34: {  /* stat/fstat. fstat(fd,0,buf,1): a0=fd(<16),a2=buf.
                      * stat(path,len,buf,0): a0=path ptr. struct stat: st_mode
                      * (u32)@16, st_size(u64)@48, total 96 bytes. */
             uint8_t *sb = (uint8_t *)(uintptr_t)a2;
-            if (!sb) { *out = -14; return 1; }
+            if (!_bare_user_ok(a2, 96, 1)) { *out = -14; return 1; }
             struct bare_file *sf = (a0 < 16) ? _bare_fd_lookup(a0) : 0;
             if (a0 < 16) {                             /* fstat(fd) */
                 for (int i = 0; i < 96; i++) sb[i] = 0;
@@ -16428,40 +16527,24 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
              * work under the loaded user cr3 — see the open handler). Non-files
              * (include dirs, output paths) fall through to -ENOENT so clang
              * creates the output afresh. */
-            _bare_dbg_path("[sc] stat path=", a0, a1);
+            char path[BARE_PATH_CAP];
+            int64_t n = _bare_authorize(34, a0, a1, 0, path);
+            if (n < 0) {
+                /* A refusal must read as "no such file". */
+                *out = (n == -14 || n == -22 || n == -36) ? n : -2; return 1;
+            }
+            _bare_dbg_path("[sc] stat path=", path);
             /* Root "/" must stat as a DIRECTORY: clang's FileManager stats the
              * parent dir of the source before looking the file up; if "/" is
              * ENOENT it reports the source missing without ever opening it. */
-            {
-                const char *ps = (const char *)(uintptr_t)a0;
-                if (a1 == 1 && ps[0] == '/') {
-                    for (int i = 0; i < 96; i++) sb[i] = 0;
-                    *(volatile uint32_t *)(void *)(sb + 16) = 040000u | 0755u; /* S_IFDIR */
-                    *out = 0; return 1;
-                }
-            }
-            /* Any other real file: stat it on-demand off FAT32/NVMe. */
-            {
-                char sp[96];
-                _bare_copy_name(sp, a0, a1);
-                uint32_t scl = 0, ssz = 0;
-                int sf = fat32_find_file(sp, &scl, &ssz);
-                if (sf != 0) {
-                    const char *b = sp;
-                    for (const char *p = sp; *p; p++) if (*p == '/') b = p + 1;
-                    if (b != sp) {
-                        char fb[96]; fb[0] = '/'; int k = 0;
-                        for (; b[k] && k < 94; k++) fb[k + 1] = b[k];
-                        fb[k + 1] = '\0';
-                        sf = fat32_find_file(fb, &scl, &ssz);
-                    }
-                }
-                if (sf == 0) {
-                    for (int i = 0; i < 96; i++) sb[i] = 0;
-                    *(volatile uint32_t *)(void *)(sb + 16) = 0100000u | 0644u; /* S_IFREG */
-                    *(volatile uint64_t *)(void *)(sb + 48) = ssz;
-                    *out = 0; return 1;
-                }
+            uint32_t scl = 0, ssz = 0;
+            int is_root = path[0] == '/' && path[1] == '\0';
+            if (is_root || _bare_find(34, 0, path, &scl, &ssz)) {
+                for (int i = 0; i < 96; i++) sb[i] = 0;
+                *(volatile uint32_t *)(void *)(sb + 16) =
+                    is_root ? (040000u | 0755u) : (0100000u | 0644u);
+                *(volatile uint64_t *)(void *)(sb + 48) = ssz;
+                *out = 0; return 1;
             }
             *out = -2; return 1;                       /* -ENOENT (output path: create) */
         }
@@ -16477,13 +16560,17 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
         }
         case 47: {  /* getcwd(buf, size) -> "/" */
             char *cb = (char *)(uintptr_t)a0;
-            if (cb && a1 >= 2) { cb[0] = '/'; cb[1] = '\0'; *out = 1; return 1; }
+            if (a1 >= 2) {
+                if (!_bare_user_ok(a0, 2, 1)) { *out = -14; return 1; }
+                cb[0] = '/'; cb[1] = '\0'; *out = 1; return 1;
+            }
             *out = -34; return 1;                      /* -ERANGE */
         }
         case 50: {  /* clock_gettime(clk, timespec*) — LLVM aborts if this fails.
                      * Monotonic fake time (advances per call); not real-time,
                      * but satisfies timing/entropy consumers. */
             uint64_t *ts = (uint64_t *)(uintptr_t)a1;   /* {tv_sec, tv_nsec} */
+            if (ts && !_bare_user_ok(a1, 16, 1)) { *out = -14; return 1; }
             static uint64_t fake_ns = 1000000000ull;
             fake_ns += 1000000ull;                      /* +1ms per call */
             if (ts) { ts[0] = fake_ns / 1000000000ull; ts[1] = fake_ns % 1000000000ull; }
@@ -16509,7 +16596,8 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
 static uint64_t _user_heap_bump(uint64_t len) {
     uint64_t aligned = (len + 0xFFF) & ~((uint64_t)0xFFF);
     if (aligned == 0) aligned = 0x1000;
-    if (_user_heap_cur == 0 || _user_heap_cur + aligned > _user_heap_end) return 0;
+    if (aligned < len || _user_heap_cur == 0 ||
+        aligned > _user_heap_end - _user_heap_cur) return 0;
     uint64_t p = _user_heap_cur;
     _user_heap_cur += aligned;
     return p;
