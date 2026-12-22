@@ -7321,10 +7321,12 @@ RuntimeValue rt_arm64_enter_recorded_user_live(void)
     uint64_t root = arm64_recorded_user_root;
     if (!arm64_user_as_find(root) || !entry || !sp) {
         serial_puts("[arm64-user] live virtual invalid handoff\r\n");
+        arm64_handoff_preflight_receipt(4U);
         return (RuntimeValue)-22;
     }
     if (!arm64_user_as_virtual_entry_preflight(root, entry, sp)) {
         serial_puts("[arm64-user] live virtual preflight failed\r\n");
+        arm64_handoff_preflight_receipt(5U);
         return (RuntimeValue)-14;
     }
     return (RuntimeValue)arm64_enter_user_virtual(
