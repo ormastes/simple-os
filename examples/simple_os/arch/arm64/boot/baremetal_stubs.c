@@ -6080,8 +6080,6 @@ static uint64_t arm64_recorded_user_sp = 0;
 static uint64_t arm64_recorded_user_root = 0;
 static uint64_t arm64_last_elf_virtual_entry = 0;
 static uint64_t arm64_last_elf_direct_entry = 0;
-uint64_t arm64_user_entry_arg0 = 0;
-uint64_t arm64_user_entry_arg1 = 0;
 static uint8_t arm64_user_stdout_bytes[ARM64_USER_STDOUT_MAX];
 static uint32_t arm64_user_stdout_len = 0;
 

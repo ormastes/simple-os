@@ -2938,6 +2938,13 @@ static void arm64_enter_user_virtual(uint64_t root, uint64_t entry, uint64_t sp)
         "msr elr_el1, %4\n\t"
         "msr spsr_el1, xzr\n\t"
         "isb\n\t"
+        /* No kernel value may reach EL0. */
+        ".irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30\n\t"
+        "mov x\\r, xzr\n\t"
+        ".endr\n\t"
+        ".irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n\t"
+        "fmov d\\r, xzr\n\t"
+        ".endr\n\t"
         "eret\n\t"
         :
         : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE), "r"(root), "r"(sp), "r"(entry)

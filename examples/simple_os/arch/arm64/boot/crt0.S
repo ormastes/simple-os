@@ -266,6 +266,17 @@ _start:
  * =================================================================== */
 
     /* The .asciz strings above end on an arbitrary byte; realign for code. */
+/* A program starts with argc/argv on its stack and nothing in registers, so no
+ * kernel value (page-table root, SCTLR, FP state) reaches EL0. */
+    .macro clear_user_registers
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+    mov     x\r, xzr
+    .endr
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmov    d\r, xzr            /* also clears the upper half */
+    .endr
+    .endm
+
     .balign 4
     .globl arm64_enter_user_virtual
     .type arm64_enter_user_virtual, @function
@@ -304,6 +315,7 @@ arm64_enter_user_virtual:
     msr     elr_el1, x1
     msr     spsr_el1, xzr
     isb
+    clear_user_registers
     eret
 
     .size arm64_enter_user_virtual, . - arm64_enter_user_virtual
@@ -645,6 +657,7 @@ arm64_enter_el0:
     msr     elr_el1, x1
     msr     spsr_el1, xzr
     isb
+    clear_user_registers
     eret
     .size arm64_enter_el0, .-arm64_enter_el0
 
