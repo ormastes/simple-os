@@ -1,3 +1,7 @@
+/* Boot code runs with the MMU off, where RAM is Device memory and any unaligned
+ * access faults even with SCTLR_EL1.A clear. Clang -O2 merges byte loads such as
+ * the FAT32 BPB fields into unaligned ones, so forbid that in every build lane. */
+#pragma clang attribute push(__attribute__((target("strict-align"))), apply_to = function)
 #include <stdint.h>
 #include <stddef.h>
 
@@ -3470,3 +3474,5 @@ void cap_init_task_record(RuntimeValue task, RuntimeValue full)
 #define CRYPTO_HAS_SERIAL_PUTHEX
 #define CRYPTO_ARRAY_HDR_TYPE(arr) ((arr)->type)
 #include "../../shared/crypto_common.h"
+
+#pragma clang attribute pop
