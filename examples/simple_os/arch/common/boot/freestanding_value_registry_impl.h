@@ -7,6 +7,8 @@
 
 #include "freestanding_value_registry.h"
 
+#include "../object_header.h"
+
 typedef struct { uintptr_t ptr; size_t bytes; } SimpleOsFvAllocation;
 /* A registry is a chain of SIMPLEOS_FV_REGISTRY_CAP-entry chunks: the first is
  * static, later ones come from SIMPLEOS_FV_ALLOC. It used to be ONE fixed
@@ -98,7 +100,7 @@ int simpleos_fv_register_enum(void *ptr, size_t bytes)
 
 static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return (SimpleOsFreestandingWideValueV1 *)0;
+    if (!HAS_HEADER(value)) return (SimpleOsFreestandingWideValueV1 *)0;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return 0;
     /* Identified by the box's own magic/abi/kind header, NOT by membership in
@@ -113,7 +115,7 @@ static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
 RuntimeValue rt_value_u64(RuntimeValue bits)
 {
     SimpleOsFreestandingWideValueV1 *box =
-        (SimpleOsFreestandingWideValueV1 *)SIMPLEOS_FV_ALLOC(sizeof(*box));
+        (SimpleOsFreestandingWideValueV1 *)rt_object_alloc(sizeof(*box));
     /* Do NOT register into simpleos_fv_wide. That table is a fixed 4096-entry,
      * never-freed array, and rt_value_u64 boxes EVERY u64 the kernel creates --
      * LBAs, byte counts, file handles -- so any real workload exhausts it. The
@@ -186,7 +188,7 @@ int8_t rt_struct_receiver_valid(RuntimeValue receiver,
 
 RuntimeValue rt_unwrap_or_trap(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return value;
+    if (!HAS_HEADER(value)) return value;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return value;
     /* Identify the enum by its heap header, NOT by membership in
@@ -236,7 +238,7 @@ RuntimeValue rt_enum_check_variant(RuntimeValue value,
                                    RuntimeValue expected_enum_id,
                                    RuntimeValue expected_discriminant)
 {
-    if (!IS_HEAP(value)) return 0;
+    if (!HAS_HEADER(value)) return 0;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return 0;
     SimpleOsFreestandingEnumV1 *e = (SimpleOsFreestandingEnumV1 *)raw;
@@ -257,7 +259,7 @@ RuntimeValue rt_is_present(RuntimeValue value)
      * values are present. The weak zero body made every `to_i64() ?? -1` in
      * DBFS checkpoint decoding choose -1 even for a valid Some. */
     if (IS_NIL(value)) return 0;
-    if (!IS_HEAP(value)) return 1;
+    if (!HAS_HEADER(value)) return 1;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return 1;
     SimpleOsFreestandingEnumV1 *e = (SimpleOsFreestandingEnumV1 *)raw;

@@ -17,6 +17,7 @@ typedef int64_t RuntimeValue;
 #define DECODE_INT(v)  ((int64_t)((uint64_t)(v) >> 3))
 #define IS_INT(v)      (((uint64_t)(v) & TAG_MASK) == TAG_INT)
 #define IS_HEAP(v)     (((uint64_t)(v) & TAG_MASK) == TAG_HEAP)
+#include "../../common/object_header.h"
 #define NIL_VALUE      ((RuntimeValue)TAG_SPECIAL)
 
 typedef struct {
@@ -94,7 +95,7 @@ static uint8_t _ed_rv_byte(RuntimeValue rv)
 static uint8_t *_ed_rv_to_bytes(RuntimeValue rv, uint32_t *out_len)
 {
     *out_len = 0;
-    if (!IS_HEAP(rv)) return NULL;
+    if (!HAS_HEADER(rv)) return NULL;
     RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(rv);
     if (!arr || CRYPTO_ARRAY_HDR_TYPE(&arr->hdr) != HEAP_ARRAY) return NULL;
     uint32_t len = arr->len;
