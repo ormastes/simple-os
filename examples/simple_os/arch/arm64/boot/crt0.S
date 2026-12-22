@@ -705,7 +705,7 @@ arm64_resume_from_el0:
  *
  * Handles lower-EL AArch64 SVC traps. The handler saves a minimal complete
  * GPR frame, dispatches through the C syscall shim, writes the returned value
- * back to the saved user x0, advances ELR past the SVC instruction, and erets.
+ * back to the saved user x0, and resumes at the hardware return address.
  * Other lower-EL synchronous exceptions still fall through to the fatal
  * diagnostic handler.
  * =================================================================== */
@@ -744,7 +744,7 @@ _lower_el_aarch64_sync_handler:
      * kernel text address with the guest's registers — the run-20260926
      * "kernel jumps to user_sp" control-flow fault. */
     mrs     x10, elr_el1
-    add     x10, x10, #4
+    /* AArch64 SVC already sets ELR_EL1 to the instruction after SVC. */
     str     x10, [sp, #256]
     mrs     x11, spsr_el1
     str     x11, [sp, #264]
