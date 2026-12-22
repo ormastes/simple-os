@@ -1,54 +1,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-typedef int64_t RuntimeValue;
-
-#define TAG_MASK    0x7ULL
-#define TAG_INT     0x0ULL
-#define TAG_HEAP    0x1ULL
-#define TAG_SPECIAL 0x3ULL
-
-#define ENCODE_INT(v)  ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | TAG_INT))
-#define ENCODE_PTR(p)  ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
-#define DECODE_PTR(v)  ((void*)((uint64_t)(v) & ~TAG_MASK))
-#define DECODE_INT(v)  ((int64_t)((uint64_t)(v) >> 3))
-#define IS_INT(v)      (((uint64_t)(v) & TAG_MASK) == TAG_INT)
-#define IS_HEAP(v)     (((uint64_t)(v) & TAG_MASK) == TAG_HEAP)
-#define NIL_VALUE      ((RuntimeValue)TAG_SPECIAL)
-
-typedef struct {
-    uint32_t type;
-    uint32_t size;
-} HeapHeader;
-
-typedef struct {
-    HeapHeader   hdr;
-    uint64_t     len;
-    uint64_t     cap;
-    RuntimeValue *items;
-} RuntimeArray;
-
-#define HEAP_ARRAY 2
-
 extern void *malloc(size_t size);
 extern void free(void *ptr);
-
-static inline RuntimeValue *runtime_array_inline_items(RuntimeArray *a)
-{
-    return (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
-}
-
-static inline RuntimeValue *runtime_array_items(RuntimeArray *a)
-{
-    if (!a) return NULL;
-    return a->items ? a->items : runtime_array_inline_items(a);
-}
-
-static inline uint8_t _rv_byte(RuntimeValue v)
-{
-    int64_t byte_val = IS_INT(v) ? DECODE_INT(v) : (int64_t)v;
-    return (uint8_t)(byte_val & 0xFF);
-}
 
 int ring_core_0_17_14__CRYPTO_memcmp(const void *a, const void *b, size_t n)
 {

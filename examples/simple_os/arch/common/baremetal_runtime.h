@@ -120,6 +120,7 @@ _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16 to match compiler-emitted string objects");
 
 #if defined(__x86_64__)
+#include "x86_64_array_layout.h"
 /* The layout x86_64 codegen and baremetal_stubs.c use: 64-bit len and cap and
  * an items POINTER. Reading such an array through the inline-items layout below
  * takes the capacity as element 0 and the pointer as element 1. */
@@ -129,7 +130,7 @@ typedef struct {
     uint64_t      cap;
     RuntimeValue *items;
 } RuntimeArray;
-_Static_assert(offsetof(RuntimeArray, items) == 24, "x86_64 array items pointer must sit at offset 24");
+SIMPLEOS_CHECK_ARRAY_LAYOUT(RuntimeArray);
 #else
 typedef struct {
     HeapHeader   hdr;

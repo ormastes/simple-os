@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stddef.h>
+#include "../../common/x86_64_array_layout.h"
 
 typedef long long spl_i64;
 
@@ -22,6 +23,7 @@ typedef struct {
     uint64_t cap;
     spl_i64 *items;
 } X86RuntimeArray;
+SIMPLEOS_CHECK_ARRAY_LAYOUT(X86RuntimeArray);
 
 extern void *malloc(size_t size);
 

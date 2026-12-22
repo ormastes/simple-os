@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stddef.h>
+#include "../../common/x86_64_array_layout.h"
 
 typedef int64_t RuntimeValue;
 
@@ -31,6 +32,7 @@ typedef struct {
     uint64_t     cap;
     RuntimeValue *items;
 } RuntimeArray;
+SIMPLEOS_CHECK_ARRAY_LAYOUT(RuntimeArray);
 
 #define HEAP_ARRAY 2
 #define CRYPTO_ARRAY_HDR_TYPE(hdr_ptr) ((hdr_ptr)->type)
