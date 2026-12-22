@@ -82,6 +82,8 @@ extern RuntimeValue rt_array_new(RuntimeValue cap);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
 extern RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx);
 extern RuntimeValue rt_array_len(RuntimeValue arr);
+extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val);
+RuntimeValue rt_slice_text_bytes(RuntimeValue value, int64_t start, int64_t end, int64_t step);
 extern RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
 extern RuntimeValue rt_enum_new(RuntimeValue eid, RuntimeValue disc, RuntimeValue payload);
 extern RuntimeValue rt_print(RuntimeValue val);
@@ -226,7 +228,7 @@ RuntimeValue rt_value_clone(RuntimeValue v) {
         RuntimeArray *a = (RuntimeArray *)h;
         RuntimeValue new_arr = rt_array_new(ENCODE_INT(a->cap));
         for (uint32_t i = 0; i < a->len; i++) {
-            rt_array_push(new_arr, a->items[i]);
+            rt_array_push(new_arr, runtime_array_element(a, (uint64_t)i));
         }
         return new_arr;
     }
@@ -337,14 +339,6 @@ RuntimeValue rt_volatile_read_u16(RuntimeValue addr) {
     return (RuntimeValue)(uint64_t)*(volatile uint16_t *)(uintptr_t)(uint64_t)addr;
 }
 
-RuntimeValue rt_volatile_read_u32(RuntimeValue addr) {
-    return (RuntimeValue)(uint64_t)*(volatile uint32_t *)(uintptr_t)(uint64_t)addr;
-}
-
-RuntimeValue rt_volatile_read_u64(RuntimeValue addr) {
-    return (RuntimeValue)*(volatile uint64_t *)(uintptr_t)(uint64_t)addr;
-}
-
 RuntimeValue rt_volatile_write_u8(RuntimeValue addr, RuntimeValue val) {
     *(volatile uint8_t *)(uintptr_t)(uint64_t)addr = (uint8_t)(uint64_t)val;
     return NIL_VALUE;
@@ -357,11 +351,6 @@ RuntimeValue rt_volatile_write_u16(RuntimeValue addr, RuntimeValue val) {
 
 RuntimeValue rt_volatile_write_u32(RuntimeValue addr, RuntimeValue val) {
     *(volatile uint32_t *)(uintptr_t)(uint64_t)addr = (uint32_t)(uint64_t)val;
-    return NIL_VALUE;
-}
-
-RuntimeValue rt_volatile_write_u64(RuntimeValue addr, RuntimeValue val) {
-    *(volatile uint64_t *)(uintptr_t)(uint64_t)addr = (uint64_t)val;
     return NIL_VALUE;
 }
 
@@ -407,51 +396,6 @@ RuntimeValue rt_ptr_to_value(RuntimeValue ptr) {
 
 
 /* ---- rt_tuple_* (tuple as thin wrapper around array) ---- */
-
-RuntimeValue rt_tuple_new(RuntimeValue len_rv) {
-    int64_t len = (int64_t)len_rv;
-    serial_puts("[tup] new len="); serial_puthex((uint8_t)(len & 0xFF)); serial_puts("\r\n");
-    if (len <= 0) len = 0;
-    RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
-    if (!a) return NIL_VALUE;
-    runtime_heap_header_init(&a->hdr, HEAP_ARRAY);
-    a->hdr.size = (uint32_t)(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
-    a->len = (uint32_t)len;
-    a->cap = (uint32_t)len;
-    for (uint32_t i = 0; i < (uint32_t)len; i++) a->items[i] = NIL_VALUE;
-    RuntimeValue result = ENCODE_PTR(a);
-    serial_puts("[tup] new -> 0x"); serial_puthex((uint8_t)((result >> 8) & 0xFF)); serial_puthex((uint8_t)(result & 0xFF)); serial_puts("\r\n");
-    return result;
-}
-
-RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index) {
-    serial_puts("[tup] get tuple=0x"); serial_puthex((uint8_t)((tuple >> 8) & 0xFF)); serial_puthex((uint8_t)(tuple & 0xFF));
-    serial_puts(" idx="); serial_puthex((uint8_t)(index & 0xFF)); serial_puts("\r\n");
-    RuntimeArray *a = _decode_arr(tuple);
-    int64_t i = (int64_t)index;
-    if (!a || i < 0 || (uint32_t)i >= a->len) {
-        serial_puts("[tup] get -> NIL (a="); serial_puthex(a ? 1 : 0); serial_puts(")\r\n");
-        return NIL_VALUE;
-    }
-    RuntimeValue val = a->items[i];
-    serial_puts("[tup] get -> 0x"); serial_puthex((uint8_t)((val >> 8) & 0xFF)); serial_puthex((uint8_t)(val & 0xFF)); serial_puts("\r\n");
-    return val;
-}
-
-RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue value) {
-    serial_puts("[tup] set idx="); serial_puthex((uint8_t)(index & 0xFF));
-    serial_puts(" val=0x"); serial_puthex((uint8_t)((value >> 8) & 0xFF)); serial_puthex((uint8_t)(value & 0xFF)); serial_puts("\r\n");
-    RuntimeArray *a = _decode_arr(tuple);
-    int64_t i = (int64_t)index;
-    if (!a || i < 0 || (uint32_t)i >= a->len) return 0;
-    a->items[i] = value;
-    return 1;
-}
-
-RuntimeValue rt_tuple_len(RuntimeValue tuple) {
-    RuntimeArray *a = _decode_arr(tuple);
-    return a ? (RuntimeValue)(int64_t)a->len : 0;
-}
 
 
 /* ---- rt_error_* (error constructors — return tagged enum or NIL) ---- */
@@ -1215,7 +1159,7 @@ RuntimeValue rt_future_all(RuntimeValue futures) { (void)futures; return NIL_VAL
 RuntimeValue rt_future_race(RuntimeValue futures) { (void)futures; return NIL_VALUE; }
 
 
-/* ---- rt_random_* (xorshift64 PRNG — no OS entropy on baremetal) ---- */
+/* ---- rt_random_* (seedable xorshift64 PRNG, never for secrets) ---- */
 
 static uint64_t _prng_state = 0x12345678DEADBEEFULL;
 
@@ -1262,47 +1206,35 @@ RuntimeValue rt_random_randint(RuntimeValue min, RuntimeValue max) {
     return ENCODE_INT(lo + (int64_t)r);
 }
 
+/* `length` random bytes as 2*length lowercase hex digits, or NIL. Callers use it
+ * for tokens and salts, so it draws from the entropy source, not the PRNG. */
+extern int simpleos_entropy_read(uint8_t *out, uint64_t count);
 RuntimeValue rt_random_hex(RuntimeValue len_rv) {
     static const char hex[] = "0123456789abcdef";
     int64_t len = (int64_t)len_rv;
-    if (len <= 0 || len > 1024) len = 16;
-    RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
-    if (!s) return NIL_VALUE;
-    runtime_heap_header_init(&s->hdr, HEAP_STRING);
-    s->hdr.size = (uint32_t)(sizeof(RuntimeString) + (size_t)len + 1);
-    s->len = (uint32_t)len;
-    for (int64_t i = 0; i < len; i++) {
-        s->data[i] = hex[_prng_next() & 0xF];
+    if (len < 0 || len > (1 << 20)) return NIL_VALUE;
+    uint8_t *raw = (uint8_t *)malloc((size_t)len + 1);
+    char *text = (char *)malloc((size_t)len * 2 + 1);
+    RuntimeValue result = NIL_VALUE;
+    if (raw && text && simpleos_entropy_read(raw, (uint64_t)len)) {
+        for (int64_t i = 0; i < len; i++) {
+            text[i * 2] = hex[raw[i] >> 4];
+            text[i * 2 + 1] = hex[raw[i] & 0xF];
+            raw[i] = 0;
+        }
+        text[len * 2] = 0;
+        result = rt_string_from_cstr(text);
     }
-    s->data[len] = '\0';
-    return ENCODE_PTR(s);
+    free(raw);
+    free(text);
+    return result;
 }
 
 
 /* ---- rt_rdrand (x86 hardware random) ---- */
 
-RuntimeValue rt_rdrand(void) {
-#if defined(__x86_64__)
-    uint64_t val;
-    unsigned char ok;
-    __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
-    if (ok) return ENCODE_INT((int64_t)val);
-#endif
-    /* Fallback to PRNG */
-    return ENCODE_INT((int64_t)_prng_next());
-}
-
 
 /* ---- rt_memory_barrier (full memory fence) ---- */
-
-RuntimeValue rt_memory_barrier(void) {
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("mfence" ::: "memory");
-#else
-    __asm__ volatile("" ::: "memory");
-#endif
-    return NIL_VALUE;
-}
 
 
 /* ---- rt_cpu_count (always 1 on baremetal unless SMP init) ---- */
@@ -1339,7 +1271,7 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
     RuntimeArray *a = _decode_arr(haystack);
     if (a) {
         for (uint32_t i = 0; i < a->len; i++) {
-            if (rt_native_eq(a->items[i], needle)) return 1;
+            if (rt_native_eq(runtime_array_element(a, (uint64_t)i), needle)) return 1;
         }
         return 0;
     }
@@ -1388,6 +1320,8 @@ static int64_t _rv_to_index(RuntimeValue v) {
     return (int64_t)v;
 }
 
+/* Bounds count from the end when negative, as in the hosted runtime. A slice of
+ * a packed [u8] is packed: compiled byte code reads it as raw bytes. */
 RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue end, RuntimeValue step) {
     int64_t s = _rv_to_index(start);
     int64_t e = _rv_to_index(end);
@@ -1397,36 +1331,40 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
     RuntimeArray *a = _decode_arr(collection);
     if (a) {
         int64_t len = (int64_t)a->len;
+        if (s < 0) s += len;
+        if (e < 0) e += len;
         if (s < 0) s = 0;
+        if (s > len) s = len;
+        if (e < 0) e = 0;
         if (e > len) e = len;
-        if (stride != 1) {
-            if (stride > 0 && s >= e) return rt_array_new(ENCODE_INT(0));
-            if (stride < 0 && s <= e) return rt_array_new(ENCODE_INT(0));
-        } else if (s >= e) {
-            return rt_array_new(ENCODE_INT(0));
-        }
-        RuntimeValue result = rt_array_new(ENCODE_INT(e > s ? e - s : 0));
-        for (int64_t i = s; (stride > 0) ? (i < e) : (i > e); i += stride) {
-            rt_array_push(result, a->items[i]);
-        }
+        int64_t count = 0;
+        if (stride > 0 && s < e) count = (e - s - 1) / stride + 1;
+        if (stride < 0 && s > e) count = (s - e - 1) / -stride + 1;
+        int packed = (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) != 0;
+        RuntimeValue result = packed ? rt_bytes_alloc_packed_cap(ENCODE_INT(count))
+                                     : rt_array_new(ENCODE_INT(count));
+        for (int64_t i = s; count > 0; count--, i += stride)
+            rt_array_push(result, i < len ? runtime_array_element(a, (uint64_t)i) : NIL_VALUE);
         return result;
     }
 
-    RuntimeString *str = _decode_str(collection);
-    if (str) {
-        int64_t len = (int64_t)str->len;
-        if (s < 0) s = 0;
-        if (e > len) e = len;
-        if (stride != 1) {
-            return rt_string_from_cstr("");
-        }
-        if (s >= e) {
-            return rt_string_from_cstr("");
-        }
-        return rt_string_new((RuntimeValue)(uintptr_t)(str->data + s), (RuntimeValue)(e - s));
-    }
+    if (stride != 1) return _decode_str(collection) ? rt_string_from_cstr("") : NIL_VALUE;
+    return rt_slice_text_bytes(collection, start, end, step);
+}
 
-    return NIL_VALUE;
+/* `s.substring(a, b)`: byte offsets, clamped, never counted from the end. */
+RuntimeValue rt_slice_text_bytes(RuntimeValue value, int64_t start, int64_t end, int64_t step) {
+    RuntimeString *str = _decode_str(value);
+    if (!str) return _decode_arr(value) ? rt_slice(value, start, end, step) : NIL_VALUE;
+    int64_t len = (int64_t)str->len;
+    int64_t finish = end < 0 ? 0 : (end > len ? len : end);
+    int64_t begin = start < 0 ? 0 : (start > finish ? finish : start);
+    if (step != 1) finish = begin;
+    return rt_string_new((RuntimeValue)(uintptr_t)(str->data + begin), (RuntimeValue)(finish - begin));
+}
+
+RuntimeValue rt_string_slice_fresh(RuntimeValue value, int64_t start, int64_t end, int64_t step) {
+    return rt_slice_text_bytes(value, start, end, step);
 }
 
 
@@ -1507,25 +1445,27 @@ RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + a->len + 1);
     s->len = a->len;
     for (uint32_t i = 0; i < a->len; i++) {
-        s->data[i] = (char)(int64_t)DECODE_INT(a->items[i]);
+        s->data[i] = (char)(int64_t)DECODE_INT(runtime_array_element(a, (uint64_t)i));
     }
     s->data[a->len] = '\0';
     return ENCODE_PTR(s);
 }
 
 RuntimeValue rt_uuid_v4(void) {
+    uint8_t raw[16];
+    if (!simpleos_entropy_read(raw, sizeof(raw))) return NIL_VALUE;
     static const char hex[] = "0123456789abcdef";
     /* 8-4-4-4-12 format */
     char buf[37];
     int pos = 0;
     for (int i = 0; i < 32; i++) {
         if (i == 8 || i == 12 || i == 16 || i == 20) buf[pos++] = '-';
-        buf[pos++] = hex[_prng_next() & 0xF];
+        buf[pos++] = hex[(raw[i / 2] >> ((i & 1) * 4)) & 0xF];
     }
     buf[pos] = '\0';
     /* Fix version (4) and variant (8/9/a/b) */
     buf[14] = '4';
-    buf[19] = hex[8 + (_prng_next() & 0x3)];
+    buf[19] = hex[8 + (raw[8] & 0x3)];
     return rt_string_from_cstr(buf);
 }
 
@@ -1591,10 +1531,6 @@ RuntimeValue rt_time_now_micros(void) {
     if (_boot_tsc == 0) _boot_tsc = _rdtsc();
     uint64_t elapsed = _rdtsc() - _boot_tsc;
     return ENCODE_INT((int64_t)(elapsed / 2000));
-}
-
-RuntimeValue rt_time_now_unix_micros(void) {
-    return rt_time_now_micros();
 }
 
 RuntimeValue rt_time_now_unix_millis(void) {
@@ -1814,11 +1750,9 @@ NOP4(rt_cli_run_with_timeout)
 /* --- Host env/set --- */
 NOP1(rt_current_dir)
 NOP1(rt_env_current_dir)
-NOP1(rt_env_get)
 NOP0(rt_env_home_dir)
 NOP0(rt_env_os)
 NOP0(rt_env_path_separator)
-NOP2(rt_env_set)
 NOP1(rt_command_run)
 NOP2(rt_set_current_dir)
 NOP1(rt_set_debug_mode)
@@ -1826,21 +1760,13 @@ NOP2(rt_set_env)
 NOP1(rt_set_macro_trace)
 
 /* --- Host file I/O --- */
-NOP1(rt_file_copy)
 NOP2(rt_file_copy_to)
 NOP1(rt_file_create)
-NOP1(rt_file_exists)
-NOP1(rt_file_is_dir)
-NOP1(rt_file_is_file)
 NOP2(rt_file_lock)
 NOP2(rt_file_metadata)
-NOP2(rt_file_move)
-NOP1(rt_file_rename)
 NOP2(rt_file_symlink)
 NOP1(rt_file_unlock)
 NOP2(rt_mkdir)
-NOP1(rt_dir_create)
-NOP2(rt_dir_list)
 NOP1(rt_read_stdin)
 NOP1(rt_read_line)
 NOP2(rt_read_file)
@@ -1907,10 +1833,10 @@ static RuntimeValue rt_serial_write_value(RuntimeValue data) {
     }
     return ENCODE_INT(0);
 }
-RuntimeValue rt_stdout_write(RuntimeValue data) { return rt_serial_write_value(data); }
-NOP1(rt_stdout_flush)
-RuntimeValue rt_stderr_write(RuntimeValue data) { return rt_serial_write_value(data); }
-NOP1(rt_stderr_flush)
+__attribute__((weak)) RuntimeValue rt_stdout_write(RuntimeValue data) { return rt_serial_write_value(data); }
+__attribute__((weak)) NOP1(rt_stdout_flush)
+__attribute__((weak)) RuntimeValue rt_stderr_write(RuntimeValue data) { return rt_serial_write_value(data); }
+__attribute__((weak)) NOP1(rt_stderr_flush)
 NOP1(rt_terminal_clear)
 NOP3(rt_terminal_set_cursor)
 NOP1(rt_terminal_size)
@@ -1933,8 +1859,6 @@ NOP2(rt_path_relative_to)
 NOP1(rt_path_stem)
 
 /* --- Host process --- */
-NOP2(rt_process_kill)
-NOP1(rt_process_wait)
 NOP2(rt_fork_exec)
 NOP2(rt_fork_exec_capture)
 NOP3(rt_fork_exec_with_env)
@@ -1966,10 +1890,6 @@ NOP1(rt_condition_notify_all)
 NOP1(rt_context_new)
 NOP2(rt_context_get)
 NOP3(rt_context_set)
-NOP1(rt_mutex_new)
-NOP1(rt_mutex_lock)
-NOP1(rt_mutex_unlock)
-NOP1(rt_mutex_try_lock)
 NOP1(rt_semaphore_new)
 NOP1(rt_semaphore_acquire)
 NOP1(rt_semaphore_release)
@@ -1979,7 +1899,6 @@ NOP3(rt_par_map)
 NOP4(rt_par_reduce)
 NOP2(rt_par_execute)
 NOP1(rt_thread_new)
-NOP1(rt_thread_join)
 NOP1(rt_thread_detach)
 NOP1(rt_thread_is_alive)
 NOP1(rt_thread_id)
@@ -2015,10 +1934,6 @@ NOP1(rt_executor_poll)
 NOP1(rt_executor_wake)
 
 /* --- Host testing (BDD, coverage, contracts, hooks) --- */
-NOP2(rt_bdd_describe_start)
-NOP0(rt_bdd_describe_end)
-NOP2(rt_bdd_it_start)
-NOP1(rt_bdd_it_end)
 NOP1(rt_bdd_before_each)
 NOP1(rt_bdd_after_each)
 NOP2(rt_bdd_expect_eq)
@@ -2068,13 +1983,7 @@ NOP2(rt_test_expect)
 NOP1(rt_test_fail)
 
 /* --- Host network (HTTP, TCP, TLS, FTP, SSH, SFTP, WebSocket) --- */
-NOP3(rt_http_get)
-NOP4(rt_http_post)
-NOP4(rt_http_put)
-NOP3(rt_http_delete)
-NOP4(rt_http_patch)
 NOP2(rt_http_head)
-NOP4(rt_http_request)
 NOP5(rt_http_request_with_body)
 NOP3(rt_http_request_with_headers)
 NOP2(rt_http_request_async)
@@ -2292,7 +2201,6 @@ NOP2(rt_lyon_transform_matrix)
 NOP1(rt_lyon_transform_identity)
 NOP2(rt_lyon_transform_apply)
 NOP1(rt_font_load)
-NOP2(rt_font_load_from_memory)
 NOP3(rt_font_render)
 NOP3(rt_font_measure)
 NOP1(rt_font_height)
@@ -3069,7 +2977,6 @@ NOP2(rt_ffi_object_call)
 NOP1(rt_ffi_object_free)
 
 /* --- Host crypto --- */
-NOP2(rt_hmac_sha256)
 NOP3(rt_encrypt_aes)
 NOP3(rt_decrypt_aes)
 NOP2(rt_password_hash)
@@ -3573,7 +3480,6 @@ NOP2(rt_i18n_severity_name)
 NOP2(rt_image_channels)
 NOP2(rt_image_free)
 NOP2(rt_image_get_pixel)
-NOP2(rt_interp_call)
 NOP2(rt_io_file_delete)
 NOP2(rt_io_file_exists)
 NOP2(rt_io_file_set_permissions)
@@ -4099,14 +4005,40 @@ extern RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val);
  * buffer. Falls back to the previous empty-array behaviour for a non-positive
  * or out-of-range request. */
 RuntimeValue rt_byte_array_new(RuntimeValue capacity) {
-    RuntimeValue rv = rt_bytes_alloc_packed_cap(capacity);
+    RuntimeValue rv = rt_bytes_alloc_packed_cap(ENCODE_INT(capacity));
     if (rv == (RuntimeValue)3 /* NIL */) return rt_bytes_alloc_packed_empty();
     return rv;
 }
-RuntimeValue rt_bytes_alloc(RuntimeValue size) { return rt_bytes_alloc_packed(size); }
-RuntimeValue rt_bytes_u32_le_at(void) { return ENCODE_INT(0); }
-RuntimeValue rt_bytes_u64_le_at(void) { return ENCODE_INT(0); }
-RuntimeValue rt_bytes_u8_set(void) { return TRUE_VALUE; }
+RuntimeValue rt_bytes_alloc(int64_t size) { return rt_bytes_alloc_packed(ENCODE_INT(size)); }
+/* Typed element access on [u8] and [u32]. Arguments and results are raw
+ * integers; an array holds raw bytes when packed and tagged slots otherwise. */
+static uint64_t _typed_le(RuntimeValue array, int64_t index, int count, int *ok) {
+    RuntimeArray *a = _decode_arr(array);
+    *ok = a && index >= 0 && (uint64_t)index + (uint64_t)count <= a->len;
+    uint64_t value = 0;
+    for (int i = 0; *ok && i < count; i++)
+        value |= ((uint64_t)DECODE_INT(runtime_array_element(a, (uint64_t)index + i)) & 0xFF) << (i * 8);
+    return value;
+}
+static int8_t _typed_set(RuntimeValue array, int64_t index, uint64_t value) {
+    RuntimeArray *a = _decode_arr(array);
+    if (!a || index < 0 || (uint64_t)index >= a->len) return 0;
+    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[index] = (uint8_t)value;
+    else a->items[index] = ENCODE_INT(value);
+    return 1;
+}
+int64_t rt_bytes_u32_le_at(RuntimeValue a, int64_t i) { int ok; return (int64_t)_typed_le(a, i, 4, &ok); }
+int64_t rt_bytes_u64_le_at(RuntimeValue a, int64_t i) { int ok; return (int64_t)_typed_le(a, i, 8, &ok); }
+int8_t rt_bytes_u8_set(RuntimeValue a, int64_t i, int64_t v) { return _typed_set(a, i, (uint64_t)v & 0xFF); }
+int64_t rt_typed_bytes_u64_le_unchecked(RuntimeValue a, int64_t i) { return rt_bytes_u64_le_at(a, i); }
+int64_t rt_typed_bytes_u8_unchecked(RuntimeValue a, int64_t i) { int ok; return (int64_t)_typed_le(a, i, 1, &ok); }
+int8_t rt_typed_words_u32_set(RuntimeValue a, int64_t i, int64_t v) { return _typed_set(a, i, (uint64_t)v & 0xFFFFFFFFULL); }
+int8_t rt_typed_bytes_u8_push(RuntimeValue array, int64_t value) {
+    return rt_array_push(array, ENCODE_INT((uint64_t)value & 0xFF));
+}
+int8_t rt_typed_words_u32_push(RuntimeValue array, int64_t value) {
+    return rt_array_push(array, ENCODE_INT((uint64_t)value & 0xFFFFFFFFULL));
+}
 RuntimeValue rt_cpu_present_pixels(void) { return NIL_VALUE; }
 RuntimeValue rt_driver_poll_data(void) { return NIL_VALUE; }
 RuntimeValue rt_driver_poll_data_len(void) { return ENCODE_INT(0); }
@@ -4187,16 +4119,6 @@ RuntimeValue rt_text_count_codepoints(RuntimeValue value) { return rt_string_len
 RuntimeValue rt_text_to_lower_ascii(RuntimeValue value) { return value; }
 RuntimeValue rt_text_to_upper_ascii(RuntimeValue value) { return value; }
 RuntimeValue rt_time_now_unix(void) { return ENCODE_INT(0); }
-RuntimeValue rt_typed_bytes_u64_le_unchecked(void) { return ENCODE_INT(0); }
-RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value) {
-    return rt_array_push(array, ENCODE_INT(((uint64_t)value) & 0xFF)) ? TRUE_VALUE : FALSE_VALUE;
-}
-RuntimeValue rt_typed_bytes_u8_unchecked(void) { return ENCODE_INT(0); }
-RuntimeValue rt_typed_words_u32_at(void) { return ENCODE_INT(0); }
-RuntimeValue rt_typed_words_u32_push(RuntimeValue array, RuntimeValue value) {
-    return rt_array_push(array, ENCODE_INT(DECODE_INT(value) & 0xFFFFFFFFULL)) ? TRUE_VALUE : FALSE_VALUE;
-}
-RuntimeValue rt_typed_words_u32_set(void) { return TRUE_VALUE; }
 RuntimeValue rt_utf8_count_codepoints(RuntimeValue value) { return rt_string_len(value); }
 RuntimeValue rt_utf8_find_invalid(void) { return ENCODE_INT(-1); }
 RuntimeValue rt_utf8_validate(void) { return TRUE_VALUE; }

@@ -19,15 +19,17 @@ typedef int64_t RuntimeValue;
 #define NIL_VALUE      ((RuntimeValue)TAG_SPECIAL)
 
 typedef struct {
-    uint32_t type;
+    uint8_t  type;
+    uint8_t  gc_flags;
+    uint16_t reserved;
     uint32_t size;
 } HeapHeader;
 
 typedef struct {
     HeapHeader   hdr;
-    uint32_t     len;
-    uint32_t     cap;
-    RuntimeValue items[];
+    uint64_t     len;
+    uint64_t     cap;
+    RuntimeValue *items;
 } RuntimeArray;
 
 #define HEAP_ARRAY 2
@@ -61,6 +63,8 @@ extern int64_t rt_tls13_ring_ed25519_verify_raw(const uint8_t *msg, uint32_t msg
 #define rt_ed25519_sign tls13_ed25519_helper_rt_ed25519_sign
 #define rt_ed25519_verify tls13_ed25519_helper_rt_ed25519_verify
 #define rt_ed25519_self_test tls13_ed25519_helper_rt_ed25519_self_test
+#define rt_ed25519_keypair_pk tls13_ed25519_helper_rt_ed25519_keypair_pk
+#define rt_ed25519_sign_seed tls13_ed25519_helper_rt_ed25519_sign_seed
 #include "../../shared/crypto_common.h"
 #undef rt_sha512_K
 #undef rt_sha512_H
@@ -76,6 +80,8 @@ extern int64_t rt_tls13_ring_ed25519_verify_raw(const uint8_t *msg, uint32_t msg
 #undef rt_ed25519_sign
 #undef rt_ed25519_verify
 #undef rt_ed25519_self_test
+#undef rt_ed25519_keypair_pk
+#undef rt_ed25519_sign_seed
 #undef RV_INT
 
 static uint8_t _ed_rv_byte(RuntimeValue rv)
@@ -92,7 +98,8 @@ static uint8_t *_ed_rv_to_bytes(RuntimeValue rv, uint32_t *out_len)
     uint32_t len = arr->len;
     uint8_t *buf = (uint8_t *)malloc(len > 0 ? len : 1);
     if (!buf) return NULL;
-    for (uint32_t i = 0; i < len; i++) buf[i] = _ed_rv_byte(arr->items[i]);
+    for (uint32_t i = 0; i < len; i++) 
+        buf[i] = (arr->hdr.gc_flags & 0x08) ? ((const uint8_t *)arr->items)[i] : _ed_rv_byte(arr->items[i]);
     *out_len = len;
     return buf;
 }

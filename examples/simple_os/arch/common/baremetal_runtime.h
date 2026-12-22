@@ -119,12 +119,32 @@ typedef struct {
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8: codegen inlines .len() as an i64 load there");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16 to match compiler-emitted string objects");
 
+#if defined(__x86_64__)
+/* The layout x86_64 codegen and baremetal_stubs.c use: 64-bit len and cap and
+ * an items POINTER. Reading such an array through the inline-items layout below
+ * takes the capacity as element 0 and the pointer as element 1. */
+typedef struct {
+    HeapHeader    hdr;
+    uint64_t      len;
+    uint64_t      cap;
+    RuntimeValue *items;
+} RuntimeArray;
+_Static_assert(offsetof(RuntimeArray, items) == 24, "x86_64 array items pointer must sit at offset 24");
+#else
 typedef struct {
     HeapHeader   hdr;
     uint32_t     len;
     uint32_t     cap;
     RuntimeValue items[];
 } RuntimeArray;
+#endif
+
+/* One element as a tagged value; a packed [u8] stores raw bytes. */
+static inline RuntimeValue runtime_array_element(const RuntimeArray *array, uint64_t index) {
+    if (array->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED)
+        return ENCODE_INT(((const uint8_t *)array->items)[index]);
+    return array->items[index];
+}
 
 typedef struct {
     HeapHeader    hdr;

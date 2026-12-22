@@ -6636,27 +6636,27 @@ static void sc_muladd(uint8_t out[32], const uint8_t a[32], const uint8_t b[32],
 
 /* ---------- ring crypto stubs (baremetal fallback — return -1 to trigger software path) ---------- */
 
-int64_t rt_tls13_ring_ed25519_keypair_raw(const uint8_t seed[32], uint8_t pk[32], uint8_t sk[64])
+__attribute__((weak)) int64_t rt_tls13_ring_ed25519_keypair_raw(const uint8_t seed[32], uint8_t pk[32], uint8_t sk[64])
 {
     (void)seed; (void)pk; (void)sk;
     return -1;
 }
 
-int64_t rt_tls13_ring_ed25519_sign_raw(const uint8_t *msg, uint32_t msg_len,
+__attribute__((weak)) int64_t rt_tls13_ring_ed25519_sign_raw(const uint8_t *msg, uint32_t msg_len,
                                         const uint8_t sk[64], uint8_t sig[64])
 {
     (void)msg; (void)msg_len; (void)sk; (void)sig;
     return -1;
 }
 
-int64_t rt_tls13_ring_ed25519_verify_raw(const uint8_t *msg, uint32_t msg_len,
+__attribute__((weak)) int64_t rt_tls13_ring_ed25519_verify_raw(const uint8_t *msg, uint32_t msg_len,
                                           const uint8_t pk[32], const uint8_t sig[64])
 {
     (void)msg; (void)msg_len; (void)pk; (void)sig;
     return -1;
 }
 
-int64_t rt_tls13_ring_x25519_shared_secret_into_raw(const uint8_t scalar[32],
+__attribute__((weak)) int64_t rt_tls13_ring_x25519_shared_secret_into_raw(const uint8_t scalar[32],
                                                       const uint8_t point[32],
                                                       uint8_t out[32])
 {
@@ -7081,41 +7081,19 @@ int64_t rt_test_tuple(void)
     return (DECODE_INT(v0) == 42 && DECODE_INT(v1) == 99) ? 0 : -1;
 }
 
-/* rt_random_bytes(count): generate random bytes entirely in C.
- * Bypasses Simple CSPRNG which has ChaCha20 arithmetic bugs in baremetal. */
-RuntimeValue rt_random_bytes_c(int64_t count)
-{
-    if (count < 0 || count > 65536) count = 0;
-    RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue));
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)(sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue));
-    a->len = (uint32_t)count;
-    a->cap = (uint32_t)count;
-    a->items = runtime_array_inline_items(a);
-    /* Use xorshift seeded from TSC */
-    static uint64_t _rng = 0;
-    if (_rng == 0) {
-#ifdef __x86_64__
-        uint32_t lo, hi;
-        __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-        _rng = ((uint64_t)hi << 32) | lo;
-#endif
-        if (_rng == 0) _rng = 0xDEADBEEF12345678ULL;
-    }
-    for (int64_t i = 0; i < count; i++) {
-        _rng ^= _rng << 13; _rng ^= _rng >> 7; _rng ^= _rng << 17;
-        a->items[i] = ENCODE_INT(_rng & 0xFF);
-    }
-    return ENCODE_PTR(a);
-}
-
+/* ---- Entropy --------------------------------------------------------------
+ * One source for every caller that needs unpredictable bytes: RDSEED, then
+ * RDRAND, each only when CPUID reports it and only when the carry flag says the
+ * value is valid. There is no fallback. A clock, counter or fixed state is not
+ * entropy, so without a source every function below fails: the array and text
+ * functions return NIL, the two that return a bare integer have no way to report
+ * failure and stop the kernel. */
 static int _cpu_has_rdrand(void)
 {
 #ifdef __x86_64__
     uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
     __asm__ volatile("cpuid"
-                     : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                     : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx)
                      :
                      : "memory");
     return (ecx & (1u << 30)) != 0;
@@ -7124,41 +7102,103 @@ static int _cpu_has_rdrand(void)
 #endif
 }
 
-/* rt_rdrand: use x86 hardware RDRAND when CPUID reports it.
- * The TSC/xorshift branch is a boot-survivability fallback only; TLS keeps
- * production readiness blocked unless the platform entropy gate is promoted. */
-static uint64_t _xorshift_state = 0;
-int64_t rt_rdrand(void)
+static int _cpu_has_rdseed(void)
 {
 #ifdef __x86_64__
-    if (_cpu_has_rdrand()) {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            uint64_t value = 0;
-            unsigned char ok = 0;
-            __asm__ volatile("rdrand %0; setc %1" : "=r"(value), "=qm"(ok));
-            if (ok) {
-                return (int64_t)value;
-            }
-        }
-    }
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx) : : "memory");
+    if (eax < 7) return 0;
+    eax = 7; ecx = 0;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx) : : "memory");
+    return (ebx & (1u << 18)) != 0;
+#else
+    return 0;
 #endif
-    if (_xorshift_state == 0) {
-#ifdef __x86_64__
-        uint32_t lo, hi;
-        __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-        _xorshift_state = ((uint64_t)hi << 32) | lo;
-#endif
-        if (_xorshift_state == 0) _xorshift_state = 0x12345678DEADBEEFULL;
-    }
-    _xorshift_state ^= _xorshift_state << 13;
-    _xorshift_state ^= _xorshift_state >> 7;
-    _xorshift_state ^= _xorshift_state << 17;
-    return (int64_t)_xorshift_state;
 }
 
+/* One 64-bit word, or 0 for failure. All-zero and all-one words are refused:
+ * some CPUs return all ones with the carry flag set after a resume. */
+static int _entropy_word(int has_seed, int has_rand, uint64_t *out)
+{
+#ifdef __x86_64__
+    uint64_t value = 0;
+    unsigned char ok = 0;
+    /* RDSEED runs dry under load; RDRAND's documented bound is 10 retries. */
+    for (int attempt = 0; has_seed && attempt < 64; attempt++) {
+        __asm__ volatile("rdseed %0; setc %1" : "=r"(value), "=qm"(ok) : : "cc");
+        if (ok && value != 0 && value != ~0ULL) { *out = value; return 1; }
+        __asm__ volatile("pause");
+    }
+    for (int attempt = 0; has_rand && attempt < 10; attempt++) {
+        __asm__ volatile("rdrand %0; setc %1" : "=r"(value), "=qm"(ok) : : "cc");
+        if (ok && value != 0 && value != ~0ULL) { *out = value; return 1; }
+    }
+#else
+    (void)has_seed; (void)has_rand; (void)out;
+#endif
+    return 0;
+}
+
+/* Fill `out` with `count` bytes. Returns 0 and leaves only zeros behind when no
+ * source works or the source is stuck on one value. */
+int simpleos_entropy_read(uint8_t *out, uint64_t count)
+{
+    int has_seed = _cpu_has_rdseed();
+    int has_rand = _cpu_has_rdrand();
+    uint64_t word = 0, previous = 0;
+    int ok = _entropy_word(has_seed, has_rand, &previous);
+    for (uint64_t i = 0; ok && i < count; i += 8) {
+        ok = _entropy_word(has_seed, has_rand, &word) && word != previous;
+        previous = word;
+        for (uint64_t k = 0; ok && k < 8 && i + k < count; k++)
+            out[i + k] = (uint8_t)(word >> (k * 8));
+    }
+    if (!ok) {
+        volatile uint8_t *wipe = out;
+        for (uint64_t i = 0; i < count; i++) wipe[i] = 0;
+    }
+    return ok;
+}
+
+/* `count` fresh bytes as a packed [u8], or NIL. Same contract as the hosted
+ * runtime: at most 1 MiB, never a zero-filled stand-in. */
+RuntimeValue rt_entropy_fill(uint64_t count)
+{
+    if (count > (1u << 20)) return NIL_VALUE;
+    RuntimeValue result = _rt_bytes_new(NULL, (uint32_t)count);
+    if (result == NIL_VALUE) return NIL_VALUE;
+    RuntimeArray *array = (RuntimeArray *)DECODE_PTR(result);
+    if (!simpleos_entropy_read((uint8_t *)array->items, count)) {
+        free(array);
+        return NIL_VALUE;
+    }
+    return result;
+}
+
+RuntimeValue rt_random_bytes_c(int64_t count)
+{
+    return count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
+}
+
+int64_t rt_rdrand(void)
+{
+    uint64_t value = 0;
+    if (!simpleos_entropy_read((uint8_t *)&value, sizeof(value))) {
+        serial_puts("[PANIC] no hardware entropy source (RDSEED/RDRAND)\r\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+    return (int64_t)value;
+}
+
+int64_t rt_random_i64(void)
+{
+    return rt_rdrand();
+}
+
+/* Diagnostic only: says that an instruction exists, not that a draw worked. */
 int64_t rt_entropy_hardware_ready(void)
 {
-    return _cpu_has_rdrand() ? 1 : 0;
+    return (_cpu_has_rdrand() || _cpu_has_rdseed()) ? 1 : 0;
 }
 
 uint64_t rt_x86_read_cr0(void)
@@ -7189,26 +7229,6 @@ uint64_t rt_x86_read_efer(void)
     uint32_t lo = 0;
     uint32_t hi = 0;
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
-    return ((uint64_t)hi << 32) | lo;
-#else
-    return 0;
-#endif
-}
-
-uint64_t rt_x86_rdrand_or_rdtsc(void)
-{
-#ifdef __x86_64__
-    if (_cpu_has_rdrand()) {
-        for (int attempt = 0; attempt < 10; attempt++) {
-            uint64_t value = 0;
-            unsigned char ok = 0;
-            __asm__ volatile("rdrand %0; setc %1" : "=r"(value), "=qm"(ok));
-            if (ok) return value;
-        }
-    }
-    uint32_t lo = 0;
-    uint32_t hi = 0;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
 #else
     return 0;
@@ -14446,7 +14466,6 @@ S2(rt_result_unwrap_or)
 
 S1(rt_weak_ref)
 S1(rt_weak_deref)
-S1(rt_closure_new)
 S2(rt_closure_call)
 S1(rt_closure_bind)
 
@@ -14862,39 +14881,10 @@ RuntimeValue rt_disable_interrupts(void) { return rt_disable_interrupts_real(); 
 RuntimeValue rt_invlpg(RuntimeValue a) { return rt_invlpg_real(a); }
 RuntimeValue rt_rdtsc(void) { return rt_rdtsc_real(); }
 
-/* RDRAND — see rt_rdrand() defined earlier (CPUID-gated hardware path with
- * TSC/xorshift boot-survivability fallback for QEMU qemu64). */
-
-/* Generate random bytes as a [u8] array — C implementation for baremetal.
- * The Simple random_bytes() uses ChaCha20 which relies on unreliable
- * array operations in baremetal Cranelift. */
 RuntimeValue rt_random_bytes(RuntimeValue count_rv)
 {
     int64_t count = DECODE_INT(count_rv);
-    if (count <= 0 || count > 256) count = 32;
-
-    RuntimeArray *arr = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue));
-    if (!arr) return NIL_VALUE;
-    arr->hdr.type = HEAP_ARRAY;
-    arr->hdr.size = (uint32_t)(sizeof(RuntimeArray) + count * sizeof(RuntimeValue));
-    arr->len = (uint32_t)count;
-    arr->cap = (uint32_t)count;
-    arr->items = runtime_array_inline_items(arr);
-
-    for (int64_t i = 0; i < count; i++) {
-        uint64_t val;
-        uint8_t ok = 0;
-        __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
-        if (!ok) {
-            uint32_t lo, hi;
-            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-            val = ((uint64_t)hi << 32) | lo;
-            val ^= (uint64_t)i * 0x9E3779B97F4A7C15ULL; /* mix */
-        }
-        arr->items[i] = ENCODE_INT((int64_t)(val & 0xFF));
-    }
-
-    return ENCODE_PTR(arr);
+    return count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
 }
 RuntimeValue rt_lgdt(RuntimeValue a) { return rt_lgdt_real(a); }
 RuntimeValue rt_lidt(RuntimeValue a) { return rt_lidt_real(a); }

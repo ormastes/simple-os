@@ -594,7 +594,7 @@ RuntimeValue array_get(RuntimeValue arr, RuntimeValue i)
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     int64_t idx = (int64_t)i;
     if (idx < 0 || (uint32_t)idx >= a->len) return NIL_VALUE;
-    return a->items[idx];
+    return runtime_array_element(a, (uint64_t)idx);
 }
 
 RuntimeValue array_set(RuntimeValue arr, RuntimeValue i, RuntimeValue v)
@@ -604,7 +604,8 @@ RuntimeValue array_set(RuntimeValue arr, RuntimeValue i, RuntimeValue v)
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     int64_t idx = (int64_t)i;
     if (idx < 0 || (uint32_t)idx >= a->len) return NIL_VALUE;
-    a->items[idx] = v;
+    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[idx] = (uint8_t)DECODE_INT(v);
+    else a->items[idx] = v;
     return v;
 }
 
@@ -743,7 +744,7 @@ RuntimeValue spl_write_bytes(RuntimeValue ptr, RuntimeValue off,
         RuntimeArray *arr = (RuntimeArray *)hdr;
         if (count > (int64_t)arr->len) count = (int64_t)arr->len;
         for (int64_t i = 0; i < count; i++) {
-            dst[i] = (uint8_t)(DECODE_INT(arr->items[i]) & 0xFF);
+            dst[i] = (uint8_t)(DECODE_INT(runtime_array_element(arr, (uint64_t)i)) & 0xFF);
         }
     } else if (hdr->type == HEAP_STRING) {
         RuntimeString *str = (RuntimeString *)hdr;
@@ -968,7 +969,8 @@ RuntimeValue sort_values(RuntimeValue arr)
     /* Simple insertion sort on a RuntimeArray of tagged integers */
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len <= 1) return arr;
+    if (!a || a->hdr.type != HEAP_ARRAY || a->len <= 1 ||
+        (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED)) return arr;
 
     for (uint32_t i = 1; i < a->len; i++) {
         RuntimeValue key = a->items[i];
