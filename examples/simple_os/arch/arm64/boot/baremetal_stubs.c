@@ -9259,27 +9259,21 @@ int8_t rt_array_set_len_known(int64_t array, int64_t len)
     return 1;
 }
 
+/* Copies count elements. Returns count; a range that does not fit copies nothing
+ * and gives -1 and a message. The two ranges may overlap. */
 int64_t rt_array_write_span(int64_t dst, int64_t src, int64_t dst_off, int64_t src_off, int64_t count)
 {
-    RuntimeArray *da = _arm64_as_arr(dst);
-    RuntimeArray *sa = _arm64_as_arr(src);
-    if (!da || !sa || !_arm64_arr_has_items(da) || !_arm64_arr_has_items(sa) || dst_off < 0 || src_off < 0 || count <= 0) return dst;
-    if ((uint64_t)dst_off >= (uint64_t)da->len || (uint64_t)src_off >= (uint64_t)sa->len) return dst;
-    uint64_t n = (uint64_t)count;
-    uint64_t avail_dst = (uint64_t)da->len - (uint64_t)dst_off;
-    uint64_t avail_src = (uint64_t)sa->len - (uint64_t)src_off;
-    if (n > avail_dst) n = avail_dst;
-    if (n > avail_src) n = avail_src;
-    if (da == sa && dst_off > src_off) {
-        for (uint64_t i = n; i > 0; i--) {
-            da->items[(uint64_t)dst_off + i - 1] = sa->items[(uint64_t)src_off + i - 1];
-        }
-    } else {
-        for (uint64_t i = 0; i < n; i++) {
-            da->items[(uint64_t)dst_off + i] = sa->items[(uint64_t)src_off + i];
-        }
+    if (count <= 0) return 0;
+    RuntimeArray *d = _arm64_as_arr(dst);
+    RuntimeArray *s = _arm64_as_arr(src);
+    /* Compared with len - count, so that no offset or count can wrap. */
+    if (!d || !s || !_arm64_arr_has_items(d) || !_arm64_arr_has_items(s) || dst_off < 0 || src_off < 0 || (uint64_t)count > d->len || (uint64_t)count > s->len ||
+        (uint64_t)dst_off > d->len - (uint64_t)count || (uint64_t)src_off > s->len - (uint64_t)count) {
+        serial_puts("[rt-array] write_span refused\r\n");
+        return -1;
     }
-    return dst;
+    __builtin_memmove(d->items + dst_off, s->items + src_off, (size_t)count * sizeof(RuntimeValue));
+    return count;
 }
 
 int64_t rt_array_join_any(int64_t arr, int64_t sep)
