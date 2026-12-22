@@ -887,7 +887,10 @@ S2(rt_string_index_of) S2(rt_string_last_index_of)
 S2(rt_string_substr) S2(rt_string_split)
 S1(rt_string_trim) S1(rt_string_trim_start) S1(rt_string_trim_end)
 S1(rt_string_to_upper) S1(rt_string_to_lower)
-S2(rt_string_replace) S3(rt_string_replace_all) S2(rt_string_repeat)
+/* 0x100000 is the longest text rt_string_new accepts here. */
+#define TEXT_REPLACE_MAX 0x100000u
+#include "../../common/boot/baremetal_text_replace.h"
+S2(rt_string_repeat)
 S2(rt_string_pad_start) S2(rt_string_pad_end)
 S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
