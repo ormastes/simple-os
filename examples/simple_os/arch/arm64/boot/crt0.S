@@ -265,6 +265,8 @@ _start:
  * x3 = user MAIR_EL1, x4 = user TCR_EL1.
  * =================================================================== */
 
+    /* The .asciz strings above end on an arbitrary byte; realign for code. */
+    .balign 4
     .globl arm64_enter_user_virtual
     .type arm64_enter_user_virtual, @function
 arm64_enter_user_virtual:
