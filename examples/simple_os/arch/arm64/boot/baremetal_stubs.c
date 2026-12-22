@@ -1437,9 +1437,14 @@ static int rt_native_eq_mixed_text(RuntimeValue a, RuntimeValue b)
     return -1;
 }
 
-RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
+/* Array nesting past this limit, including a cycle, compares unequal. Enum
+ * payloads loop instead: a long equal enum chain is equal and uses no stack. */
+#define ARM_EQ_MAX_DEPTH 256
+static RuntimeValue arm_native_eq(RuntimeValue a, RuntimeValue b, int depth)
 {
+again:
     if (a == b) return 1;
+    if (depth >= ARM_EQ_MAX_DEPTH) return 0;
     if (IS_HEAP(a) && IS_HEAP(b)) {
         HeapHeader *ha = (HeapHeader *)DECODE_PTR(a);
         HeapHeader *hb = (HeapHeader *)DECODE_PTR(b);
@@ -1456,7 +1461,9 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
             if (ea->enum_id != eb->enum_id || ea->discriminant != eb->discriminant) return 0;
-            return rt_native_eq(ea->payload, eb->payload);
+            a = ea->payload;
+            b = eb->payload;
+            goto again;
         }
         if (ha && hb && ha->type == HEAP_ARRAY && hb->type == HEAP_ARRAY) {
             RuntimeArray *aa = (RuntimeArray *)ha;
@@ -1464,7 +1471,7 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
             if (aa->len != ab->len) return 0;
             if (aa->len > 0 && (!_arm64_arr_has_items(aa) || !_arm64_arr_has_items(ab))) return 0;
             for (uint64_t i = 0; i < aa->len; i++) {
-                if (!rt_native_eq(aa->items[i], ab->items[i])) return 0;
+                if (!arm_native_eq(aa->items[i], ab->items[i], depth + 1)) return 0;
             }
             return 1;
         }
@@ -1480,6 +1487,8 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
     }
     return 0;
 }
+
+RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b) { return arm_native_eq(a, b, 0); }
 
 RuntimeValue rt_native_neq(RuntimeValue a, RuntimeValue b)
 {
