@@ -16,6 +16,7 @@ extern void *malloc(size bytes);
 extern void *calloc(size count, size bytes);
 extern void *realloc(void *p, size bytes);
 extern i64 rt_array_new(i64 cap);
+extern i64 rt_array_new_with_cap(i64 cap);
 extern i64 rt_tuple_new(i64 len);
 extern i64 rt_array_push(i64 array, i64 value);
 extern i64 rt_array_repeat(i64 value, i64 count);
@@ -217,6 +218,13 @@ static int fill_wrap(void) { rt_array_repeat(INT(7), 1LL << 61); return 50; }
 /* These byte counts are small modulo 64 bits as well. */
 static int new_wrap(void) { rt_array_new((1LL << 61) + 2); return 50; }
 static int tuple_wrap(void) { rt_tuple_new((1LL << 61) + 2); return 50; }
+static int cap_wrap(void) { rt_array_new_with_cap((1LL << 61) + 2); return 50; }
+/* A length below zero is a mistake of the caller, not an empty value. */
+static int less_array(void) { rt_array_new(-5); return 50; }
+static int less_cap(void) { rt_array_new_with_cap(-5); return 50; }
+static int less_tuple(void) { rt_tuple_new(-5); return 50; }
+static int less_text(void) { rt_string_new((i64)(size)"abc", -5); return 50; }
+static int less_bytes(void) { rt_byte_array_new_len(-5); return 50; }
 static int bytes(void)
 {
     i64 a = rt_byte_array_new_len(BYTES);
@@ -255,5 +263,6 @@ static int buffer(void) { return whole(AT(allocate_buffer(INT(BIG))), BIG); }
 #define ENTRY(name) ALIGN void check_##name(void) { begin(); leave(name()); }
 ENTRY(alloc) ENTRY(zeroed) ENTRY(too_big) ENTRY(wide) ENTRY(negative) ENTRY(product) ENTRY(wrap) ENTRY(full)
 ENTRY(grow) ENTRY(pushes) ENTRY(push_full) ENTRY(fill) ENTRY(fill_full) ENTRY(fill_wrap)
-ENTRY(new_wrap) ENTRY(tuple_wrap)
+ENTRY(new_wrap) ENTRY(tuple_wrap) ENTRY(cap_wrap)
+ENTRY(less_array) ENTRY(less_cap) ENTRY(less_tuple) ENTRY(less_text) ENTRY(less_bytes)
 ENTRY(bytes) ENTRY(bytes_full) ENTRY(text) ENTRY(text_full) ENTRY(box) ENTRY(buffer)

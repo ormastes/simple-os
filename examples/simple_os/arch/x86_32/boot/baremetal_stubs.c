@@ -241,7 +241,7 @@ __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
 {
     (void)bytes;
     serial_puts("[PANIC] heap exhausted\r\n");
-    for(;;) outb(0xF4, 0);
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 void *malloc(size_t sz)
@@ -473,8 +473,9 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     /* Parameters are raw (untagged) per the Rust runtime ABI.
        len_val is the raw byte count, data is a raw pointer. */
-    int32_t len = len_val;
-    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    int64_t len = (int64_t)len_val;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
+    if (len > 0x100000) return NIL_VALUE;
     /* len == 0 is valid: every empty text is one shared object, as in the hosted
        runtime. Text is immutable and never reclaimed here. The pointer, not the
        64-bit value, is shared: i686 has no inline 8-byte atomic. Two CPUs racing
@@ -1862,19 +1863,41 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     return ENCODE_PTR(a);
 }
 
-/* The bool-returning push ABI cannot publish a moved heap handle, so a full
- * array stops: callers do not look at the answer, and would lose the element. */
-int8_t rt_array_push(RuntimeValue arr, RuntimeValue val)
+/* Compiled code takes the answer as the array: a full one moves. */
+RuntimeValue rt_array_push(RuntimeValue arr, RuntimeValue val)
 {
-    if (!IS_HEAP(arr)) return 0;
+    if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return 0;
+    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     if (a->len >= a->cap) {
-        serial_puts("[PANIC] array full, x86_32 arrays do not grow\r\n");
-        rt_heap_exhausted(sizeof(RuntimeArray) + ((size_t)a->cap + 1) * sizeof(RuntimeValue));
+        uint32_t old_cap = a->cap;
+        uint32_t new_cap = old_cap ? old_cap * 2 : 64;
+        size_t new_size = sizeof(RuntimeArray) + (size_t)new_cap * sizeof(RuntimeValue);
+        RuntimeArray *grown = (RuntimeArray *)realloc(a, new_size);
+        grown->hdr.size = (uint32_t)new_size;
+        grown->cap = new_cap;
+        for (uint32_t i = old_cap; i < new_cap; i++) grown->items[i] = NIL_VALUE;
+        a = grown;
     }
     a->items[a->len++] = val;
-    return 1;
+    return ENCODE_PTR(a);
+}
+
+RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
+{
+    RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : 0;
+    if (!s || s->hdr.type != HEAP_STRING) return NIL_VALUE;
+    int64_t count = (int64_t)count_val; /* raw, as compiled code passes it */
+    if (count <= 0 || s->len == 0) return rt_string_new(0, 0);
+    if ((uint64_t)count > sizeof(_heap) / s->len) rt_heap_exhausted((size_t)-1);
+    uint32_t total = s->len * (uint32_t)count;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
+    r->len = total;
+    for (uint32_t i = 0; i < (uint32_t)count; i++) __builtin_memcpy(r->data + i * s->len, s->data, s->len);
+    r->data[total] = '\0';
+    return ENCODE_PTR(r);
 }
 
 RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
@@ -1960,7 +1983,6 @@ S2(rt_string_index_of) S2(rt_string_last_index_of)
 S2(rt_string_substr) S2(rt_string_split)
 S1(rt_string_trim) S1(rt_string_trim_start) S1(rt_string_trim_end)
 S1(rt_string_to_upper) S1(rt_string_to_lower)
-S2(rt_string_repeat)
 S2(rt_string_pad_start) S2(rt_string_pad_end)
 S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)

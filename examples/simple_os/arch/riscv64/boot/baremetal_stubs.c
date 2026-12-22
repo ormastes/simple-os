@@ -399,6 +399,7 @@ static void serial_put_hex(uint32_t value)
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     uintptr_t len = (uintptr_t)len_val;
+    if ((int64_t)len_val < 0) rt_heap_exhausted((size_t)-1);
     if (len > 4096U) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + len + 1U);
     if (!s) return NIL_VALUE;
@@ -944,7 +945,7 @@ int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
 RuntimeValue rt_byte_array_new_len(RuntimeValue len)
 {
     int64_t n = (int64_t)len;
-    if (n < 0) return NIL_VALUE;
+    if (n < 0) rt_heap_exhausted((size_t)-1);
     /* Tagged: rt_array_new would read a raw length divisible by 8 as 1/8 of it. */
     RuntimeValue arr = rt_array_new(ENCODE_INT(n));
     if (arr == NIL_VALUE) return NIL_VALUE;

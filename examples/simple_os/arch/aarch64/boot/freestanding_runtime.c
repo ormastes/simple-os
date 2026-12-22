@@ -280,7 +280,8 @@ static void rt_write_decimal(char *buf, spl_u64 *len, spl_u64 value) {
 
 spl_i64 rt_string_new(spl_i64 bytes_value, spl_i64 len_value) {
     const spl_u8 *bytes = (const spl_u8 *)(spl_u64)bytes_value;
-    spl_u64 len = len_value < 0 ? 0 : (spl_u64)len_value;
+    if (len_value < 0) rt_heap_exhausted((spl_u64)len_value);
+    spl_u64 len = (spl_u64)len_value;
     RtString *out = (RtString *)rt_alloc((spl_i64)(sizeof(RtString) + len + 1));
     if (!out) {
         return rt_nil();
@@ -657,6 +658,7 @@ spl_i64 rt_len(spl_i64 value) {
 }
 
 spl_i64 rt_array_new(spl_i64 capacity_value) {
+    if (capacity_value < 0) rt_heap_exhausted((spl_u64)capacity_value);
     spl_u64 capacity = capacity_value <= 4 ? 4 : (spl_u64)capacity_value;
     RtArray *array;
     array = (RtArray *)rt_alloc(rt_slots_size(sizeof(RtArray), capacity));
@@ -991,7 +993,8 @@ spl_i64 rt_array_repeat(spl_i64 value, spl_i64 count_value) {
 }
 
 spl_i64 rt_tuple_new(spl_i64 len_value) {
-    spl_u64 len = len_value < 0 ? 0 : (spl_u64)len_value;
+    if (len_value < 0) rt_heap_exhausted((spl_u64)len_value);
+    spl_u64 len = (spl_u64)len_value;
     RtTuple *tuple = (RtTuple *)rt_alloc(rt_slots_size(sizeof(RtTuple), len));
     if (!tuple) {
         return rt_nil();

@@ -605,7 +605,8 @@ char *strcat(char *dst, const char *src)
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     int64_t len = len_val;
-    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
+    if (len > 0x100000) return NIL_VALUE;
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
@@ -2387,7 +2388,7 @@ RuntimeValue rt_array_new(RuntimeValue cap_val) {
     /* Freestanding extern ABI passes integer args RAW (see the mmio note
      * above): cap_val is a plain i64. */
     int64_t cap = (int64_t)cap_val;
-    if (cap <= 0) cap = 64;
+    if (cap < 0) rt_heap_exhausted((size_t)-1);
     if (cap < 64) cap = 64;
     if (cap > 0x100000) cap = 0x100000;
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
@@ -2442,7 +2443,8 @@ RuntimeValue rt_array_new_with_cap(RuntimeValue cap_val) {
     /* Same RAW-integer ABI contract as rt_array_new: cap_val is a plain i64,
      * not a tagged RuntimeValue. */
     int64_t cap = (int64_t)cap_val;
-    if (cap <= 0) cap = 1;
+    if (cap < 0) rt_heap_exhausted((size_t)-1);
+    if (cap == 0) cap = 1;
     if (cap > 0x100000) cap = 0x100000;
     size_t alloc_size = (size_t)cap * sizeof(RuntimeValue);
     if (alloc_size >= 256u * 1024u) {
@@ -7963,7 +7965,7 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle)
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 {
     int64_t len = (int64_t)len_rv;
-    if (len < 0) len = 0;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = _arm64_array_alloc((size_t)len);
     if (!a) return NIL_VALUE;
     a->len = (uint32_t)len;
@@ -8424,7 +8426,7 @@ RuntimeValue rt_pop(RuntimeValue receiver)
  * array result; sffi_vulkan.spl / hosted rt_byte_array_new_len contract). */
 RuntimeValue rt_byte_array_new_len(RuntimeValue len)
 {
-    if (len < 0) return NIL_VALUE;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
     size_t count = (size_t)len;
     size_t alloc_size = sizeof(RuntimeArray) + count * sizeof(RuntimeValue);
     if (alloc_size >= 256u * 1024u) {
@@ -9198,7 +9200,7 @@ void rt_array_free(int64_t arr)
 
 int64_t rt_bytes_alloc(int64_t len)
 {
-    if (len < 0) len = 0;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
     return (int64_t)rt_array_repeat((RuntimeValue)0, (RuntimeValue)len);
 }
 

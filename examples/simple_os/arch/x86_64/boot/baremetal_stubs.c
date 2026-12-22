@@ -813,7 +813,7 @@ __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
     serial_puts(" limit=");
     serial_put_hex((uint64_t)sizeof(_heap));
     serial_puts("\r\n");
-    for (;;) outb(0xF4, 0);
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 void *malloc(size_t sz)
@@ -1046,7 +1046,8 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     /* Parameters are raw (untagged) per the Rust runtime ABI.
        len_val is the raw byte count, data is a raw pointer. */
     int64_t len = len_val;
-    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
+    if (len > 0x100000) return NIL_VALUE;
     /* len == 0 is valid: every empty text is one shared object, as in the hosted
        runtime. Text is immutable and never reclaimed here, so a poll loop that
        evaluates "" would otherwise exhaust the heap while idle. The object must
@@ -10175,7 +10176,7 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
 RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
     int64_t cap = (int64_t)simpleos_raw_or_encoded_int(cap_val);
-    if (cap <= 0) cap = 16; /* default capacity */
+    if (cap < 0) rt_heap_exhausted((size_t)-1);
     if (cap < 16) cap = 16;
     if (cap > 0x100000) cap = 0x100000; /* safety limit */
     size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
@@ -13540,7 +13541,7 @@ RuntimeValue rt_arm_array_len_u32(RuntimeValue arr)
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 {
     int64_t len = (int64_t)len_rv;
-    if (len <= 0) len = 0;
+    if (len < 0 || (uint64_t)len > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY;
@@ -15761,7 +15762,8 @@ int64_t rt_ssh_ch_reset(void)
 RuntimeValue rt_build_byte_range(RuntimeValue count_rv)
 {
     int64_t count = (int64_t)count_rv;  /* raw i64, not tagged */
-    if (count < 0 || count > 65536) return NIL_VALUE;
+    if (count < 0) rt_heap_exhausted((size_t)-1);
+    if (count > 65536) return NIL_VALUE;
     size_t alloc = sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue);
     RuntimeArray *a = (RuntimeArray *)malloc(alloc);
     if (!a) return NIL_VALUE;
@@ -15779,7 +15781,7 @@ RuntimeValue rt_build_byte_range(RuntimeValue count_rv)
  * Workaround for push growth bug — pre-allocate capacity so push never reallocs. */
 RuntimeValue rt_array_new_with_cap(int64_t cap)
 {
-    if (cap < 0) cap = 16;
+    if (cap < 0 || (uint64_t)cap > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY;
