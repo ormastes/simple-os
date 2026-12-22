@@ -44,10 +44,14 @@ SECTIONS {
         __simple_sandbox_end = .;
     } > RAM
 
-    /* Initialized read-write data + GOT (must precede NOLOAD .bss so the flat
-     * binary image does not materialize hundreds of megabytes of .bss zeros) */
+    /* Initialized read-write data */
     .data : ALIGN(4K) {
         *(.data*)
+    } > RAM
+
+    /* The GOT must precede NOLOAD .bss: crt0.S copies only the image below
+     * _kernel_load_end, and a later GOT would put .bss in the file as zeros. */
+    .got : ALIGN(8) {
         *(.got*)
     } > RAM
 
