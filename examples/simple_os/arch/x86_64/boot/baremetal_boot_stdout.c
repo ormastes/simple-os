@@ -48,13 +48,13 @@ void serial_putchar(char c)
 
 #include "../../common/baremetal_min_stdout.h"
 
-RuntimeValue rt_port_outb(RuntimeValue port, RuntimeValue val)
+__attribute__((weak)) RuntimeValue rt_port_outb(RuntimeValue port, RuntimeValue val)
 {
     outb((uint16_t)(uint64_t)port, (uint8_t)(uint64_t)val);
     return ENCODE_INT(0);
 }
 
-RuntimeValue rt_port_inb(RuntimeValue port)
+__attribute__((weak)) RuntimeValue rt_port_inb(RuntimeValue port)
 {
     return (RuntimeValue)(uint64_t)inb((uint16_t)(uint64_t)port);
 }
@@ -70,7 +70,7 @@ __attribute__((noreturn)) static void halt_forever(void)
 extern void spl_start(void) __attribute__((weak));
 extern void __simple_call_module_inits(void) __attribute__((weak));
 
-void _start(void)
+__attribute__((weak)) void _start(void)
 {
     __asm__ volatile("cli");
     outb(0x21u, 0xFFu);

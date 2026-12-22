@@ -4,6 +4,7 @@
  *
  * Arrays here use the layout compiled code inlines: u64 len @8, u64 cap @16,
  * items POINTER @24, tagged int slots. */
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +55,11 @@ static uint8_t *bytes(RuntimeValue v) { return A(v)->items; }
 
 /* used by the extracted rt_extras.c bodies */
 RuntimeValue rt_array_new(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 0, 0); A(v)->len = 0; return v; }
-int8_t rt_array_push(RuntimeValue v, RuntimeValue x) { slots(v)[A(v)->len++] = x; return 1; }
+RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 1, 0); A(v)->len = 0; return v; }
+int8_t rt_array_push(RuntimeValue v, RuntimeValue x) {
+    if (A(v)->gc_flags & PACKED) bytes(v)[A(v)->len++] = (uint8_t)(x >> 3); else slots(v)[A(v)->len++] = x;
+    return 1;
+}
 RuntimeValue rt_array_copy(RuntimeValue v) {
     int p = A(v)->gc_flags & PACKED; RuntimeValue r = arr((int)A(v)->len, p, 0);
     memcpy(A(r)->items, A(v)->items, A(v)->len * (p ? 1 : 8)); return r;
@@ -85,7 +90,7 @@ static void test_contains(void) {
     }
     CHECK(rt_contains(arr(0, 0, 0), INT(0)) == 0);
     CHECK(rt_contains(str("simpleos"), str("leo")) == 1);
-    /* rt_extras.c tuples share HEAP_ARRAY but keep slots inline @16. */
+    /* A tuple is an array too. */
     RuntimeValue t = rt_tuple_new(3);
     rt_tuple_set(t, 0, INT(7)); rt_tuple_set(t, 1, str("mid")); rt_tuple_set(t, 2, str("cpu"));
     CHECK(rt_contains(t, INT(7)) == 1);
@@ -101,7 +106,7 @@ static void test_siblings(void) {
     RuntimeValue p = arr(4, 1, 0);
     memcpy(bytes(p), "abcd", 4);
     s = rt_slice(p, 2, 4, 1);
-    CHECK(A(s)->len == 2 && slots(s)[0] == INT('c') && slots(s)[1] == INT('d'));
+    CHECK(A(s)->len == 2 && (A(s)->gc_flags & PACKED) && memcmp(bytes(s), "cd", 2) == 0); /* stays packed */
     RuntimeValue b = arr(3, 0, 0);
     slots(b)[0] = INT('x'); slots(b)[1] = INT('y'); slots(b)[2] = INT('z');
     RuntimeValue tx = rt_bytes_to_text(b);
@@ -109,6 +114,9 @@ static void test_siblings(void) {
     RuntimeValue c = rt_value_clone(a);
     CHECK(c != a && A(c)->len == 5 && slots(c)[0] == INT(100) && slots(c)[4] == INT(104));
 }
+
+static jmp_buf stopped;
+__attribute__((noreturn)) void rt_array_range_fail(void) { longjmp(stopped, 1); }
 
 static void test_write_span(void) {
     /* FontAtlasPixels.write_glyph_rows: a [u32] glyph row into the atlas. */
@@ -158,9 +166,10 @@ static void test_fill_span(void) {
     CHECK(bytes(p)[1] == 0xAA && bytes(p)[2] == 0 && bytes(p)[5] == 0 && bytes(p)[6] == 0xAA);
     CHECK(rt_array_fill_span(w, 1, 2, 9) == 2);
     CHECK(slots(w)[0] == 0 && slots(w)[1] == INT(9) && slots(w)[2] == INT(9) && slots(w)[3] == 0);
-    serial[0] = 0;
-    CHECK(rt_array_fill_span(w, 3, 2, 1) == -1 && slots(w)[3] == 0);
-    CHECK(strstr(serial, "fill_span") != NULL);
+    /* a range that does not fit stops, and writes nothing */
+    if (setjmp(stopped) == 0) { rt_array_fill_span(w, 3, 2, 1); CHECK(!"fill_span went on"); }
+    CHECK(slots(w)[3] == 0);
+    CHECK(rt_array_fill_span(3, 0, 1, 1) == -1);
     CHECK(rt_array_fill_span(w, 0, 0, 1) == 0);
 }
 

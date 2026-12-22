@@ -18,7 +18,8 @@ extern spl_i64 rt_array_get(spl_i64 collection, spl_i64 index_value);
 extern spl_i64 rt_array_data_ptr(spl_i64 collection);
 #endif
 
-#define AES256_GCM_MAX_INPUT 4096ULL
+/* A sanity limit, far above an SSH packet (35000 bytes) or a TLS record. */
+#define AES256_GCM_MAX_INPUT 0x1000000ULL
 
 #include "rv64_crypto_array_abi.h"
 
@@ -35,16 +36,27 @@ static int rt_copy_bytes_in(spl_i64 array_value, spl_u8 *out, spl_u64 cap, spl_u
     return 1;
 }
 
-static spl_i64 rt_copy_bytes_out(const spl_u8 *in, spl_u64 len) {
+#ifndef rt_crypto_out_new
+/* A new byte array of `len` bytes, or 0 when there is no memory for it. */
+static spl_i64 rt_crypto_out_new(spl_u64 len) {
     spl_i64 out = rt_crypto_byte_array_new_len((spl_i64)len);
-    spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-    if (!data) {
-        return rt_empty_bytes();
+    return rt_array_data_ptr(out) ? out : 0;
+}
+
+static void rt_crypto_out_set(spl_i64 out, spl_u64 index, spl_u8 value) {
+    ((spl_i64 *)(spl_u64)rt_array_data_ptr(out))[index] = rt_int((spl_i64)value);
+}
+#endif
+
+/* Read up to 16 bytes at `off`, padded with zeros; returns how many there were. */
+static spl_u64 rt_load_block(spl_i64 array_value, spl_u64 off, spl_u64 len, spl_u8 block[16]) {
+    spl_u64 take = (len - off) < 16ULL ? (len - off) : 16ULL;
+    for (spl_u64 i = 0ULL; i < 16ULL; i = i + 1ULL) {
+        block[i] = i < take
+            ? (spl_u8)((spl_u64)rt_index_arg(rt_crypto_array_get(array_value, (spl_i64)(off + i))) & 0xffULL)
+            : 0U;
     }
-    for (spl_u64 i = 0ULL; i < len; i = i + 1ULL) {
-        data[i] = rt_int((spl_i64)in[i]);
-    }
-    return out;
+    return take;
 }
 
 static void rv_memzero_u8(spl_u8 *dst, spl_u64 len) {
@@ -117,6 +129,14 @@ static void aes_sub_bytes(spl_u8 state[16]) {
     }
 }
 
+/* Clear key material through a volatile pointer, so the stores stay. */
+static void gcm_wipe(void *data, spl_u64 len) {
+    volatile spl_u8 *p = (volatile spl_u8 *)data;
+    for (spl_u64 i = 0ULL; i < len; i = i + 1ULL) {
+        p[i] = 0U;
+    }
+}
+
 static void aes_shift_rows(spl_u8 state[16]) {
     spl_u8 tmp[16];
     tmp[0] = state[0];  tmp[1] = state[5];  tmp[2] = state[10]; tmp[3] = state[15];
@@ -124,6 +144,7 @@ static void aes_shift_rows(spl_u8 state[16]) {
     tmp[8] = state[8];  tmp[9] = state[13]; tmp[10] = state[2]; tmp[11] = state[7];
     tmp[12] = state[12]; tmp[13] = state[1]; tmp[14] = state[6]; tmp[15] = state[11];
     rv_memcpy_u8(state, tmp, 16ULL);
+    gcm_wipe(tmp, 16ULL);
 }
 
 static void aes_mix_columns(spl_u8 state[16]) {
@@ -175,13 +196,12 @@ static void aes256_key_expansion(const spl_u8 key[32], spl_u8 out[240]) {
             bytes = bytes + 1U;
         }
     }
+    gcm_wipe(temp, 4ULL);
 }
 
-static void aes256_encrypt_block_raw(const spl_u8 key[32], const spl_u8 in[16], spl_u8 out[16]) {
-    spl_u8 round_keys[240];
+static void aes256_encrypt_block_raw(const spl_u8 round_keys[240], const spl_u8 in[16], spl_u8 out[16]) {
     spl_u8 state[16];
     rv_memcpy_u8(state, in, 16ULL);
-    aes256_key_expansion(key, round_keys);
     aes_add_round_key(state, round_keys, 0U);
     for (spl_u32 round = 1U; round < 14U; round = round + 1U) {
         aes_sub_bytes(state);
@@ -193,6 +213,7 @@ static void aes256_encrypt_block_raw(const spl_u8 key[32], const spl_u8 in[16], 
     aes_shift_rows(state);
     aes_add_round_key(state, round_keys, 14U);
     rv_memcpy_u8(out, state, 16ULL);
+    gcm_wipe(state, 16ULL);
 }
 
 static void gcm_inc32(spl_u8 counter[16]) {
@@ -211,6 +232,7 @@ static void gcm_inc32(spl_u8 counter[16]) {
 static void gcm_gf_mul(const spl_u8 x[16], const spl_u8 y[16], spl_u8 out[16]) {
     spl_u8 z[16];
     spl_u8 v[16];
+    spl_u8 next[16];
     rv_memzero_u8(z, 16ULL);
     rv_memcpy_u8(v, y, 16ULL);
     for (spl_u32 i = 0U; i < 128U; i = i + 1U) {
@@ -222,7 +244,6 @@ static void gcm_gf_mul(const spl_u8 x[16], const spl_u8 y[16], spl_u8 out[16]) {
             }
         }
         spl_u8 lsb = (spl_u8)(v[15] & 1U);
-        spl_u8 next[16];
         next[0] = (spl_u8)((v[0] >> 1) & 0x7fU);
         if (lsb != 0U) {
             next[0] = (spl_u8)(next[0] ^ 0xe1U);
@@ -233,163 +254,142 @@ static void gcm_gf_mul(const spl_u8 x[16], const spl_u8 y[16], spl_u8 out[16]) {
         rv_memcpy_u8(v, next, 16ULL);
     }
     rv_memcpy_u8(out, z, 16ULL);
+    gcm_wipe(z, 16ULL); gcm_wipe(v, 16ULL); gcm_wipe(next, 16ULL);
 }
 
-static void gcm_ghash(const spl_u8 h[16], const spl_u8 *aad, spl_u64 aad_len,
-                      const spl_u8 *ciphertext, spl_u64 ct_len, spl_u8 out[16]) {
+/* The state of one GCM operation. The input is read, and the output written,
+ * one block at a time, so the length of a message is not limited here and no
+ * message is ever on the stack. */
+typedef struct {
+    spl_u8 round_keys[240];
+    spl_u8 h[16];
     spl_u8 y[16];
-    rv_memzero_u8(y, 16ULL);
+    spl_u8 counter[16];
+    spl_u8 ej0[16];
+} GcmState;
 
-    for (spl_u64 off = 0ULL; off < aad_len; off = off + 16ULL) {
-        spl_u8 block[16];
-        rv_memzero_u8(block, 16ULL);
-        spl_u64 take = (aad_len - off) < 16ULL ? (aad_len - off) : 16ULL;
-        rv_memcpy_u8(block, aad + off, take);
-        for (spl_u32 i = 0U; i < 16U; i = i + 1U) {
-            block[i] = (spl_u8)(block[i] ^ y[i]);
-        }
-        gcm_gf_mul(block, h, y);
+static void gcm_absorb(GcmState *st, const spl_u8 block[16]) {
+    spl_u8 mixed[16];
+    for (spl_u32 i = 0U; i < 16U; i = i + 1U) {
+        mixed[i] = (spl_u8)(block[i] ^ st->y[i]);
     }
+    gcm_gf_mul(mixed, st->h, st->y);
+    gcm_wipe(mixed, 16ULL);
+}
 
-    for (spl_u64 off = 0ULL; off < ct_len; off = off + 16ULL) {
-        spl_u8 block[16];
-        rv_memzero_u8(block, 16ULL);
-        spl_u64 take = (ct_len - off) < 16ULL ? (ct_len - off) : 16ULL;
-        rv_memcpy_u8(block, ciphertext + off, take);
-        for (spl_u32 i = 0U; i < 16U; i = i + 1U) {
-            block[i] = (spl_u8)(block[i] ^ y[i]);
-        }
-        gcm_gf_mul(block, h, y);
+static void gcm_absorb_array(GcmState *st, spl_i64 array_value, spl_u64 len) {
+    spl_u8 block[16];
+    for (spl_u64 off = 0ULL; off < len; off = off + 16ULL) {
+        rt_load_block(array_value, off, len, block);
+        gcm_absorb(st, block);
     }
+}
 
-    spl_u8 len_block[16];
-    spl_u64 aad_bits = aad_len * 8ULL;
-    spl_u64 ct_bits = ct_len * 8ULL;
-    rv_memzero_u8(len_block, 16ULL);
+static void gcm_start(GcmState *st, const spl_u8 key[32], const spl_u8 nonce[12]) {
+    rv_memzero_u8(st->y, 16ULL);
+    aes256_key_expansion(key, st->round_keys);
+    aes256_encrypt_block_raw(st->round_keys, st->y, st->h);
+    rv_memcpy_u8(st->counter, nonce, 12ULL);
+    st->counter[12] = 0U; st->counter[13] = 0U; st->counter[14] = 0U; st->counter[15] = 1U;
+    aes256_encrypt_block_raw(st->round_keys, st->counter, st->ej0);
+}
+
+static void gcm_next_stream(GcmState *st, spl_u8 stream[16]) {
+    gcm_inc32(st->counter);
+    aes256_encrypt_block_raw(st->round_keys, st->counter, stream);
+}
+
+static void gcm_finish(GcmState *st, spl_u64 aad_len, spl_u64 text_len, spl_u8 tag[16]) {
+    spl_u8 lengths[16];
     for (int i = 0; i < 8; i = i + 1) {
-        len_block[i] = (spl_u8)(aad_bits >> (56 - i * 8));
-        len_block[8 + i] = (spl_u8)(ct_bits >> (56 - i * 8));
+        lengths[i] = (spl_u8)((aad_len * 8ULL) >> (56 - i * 8));
+        lengths[8 + i] = (spl_u8)((text_len * 8ULL) >> (56 - i * 8));
     }
+    gcm_absorb(st, lengths);
     for (spl_u32 i = 0U; i < 16U; i = i + 1U) {
-        len_block[i] = (spl_u8)(len_block[i] ^ y[i]);
+        tag[i] = (spl_u8)(st->y[i] ^ st->ej0[i]);
     }
-    gcm_gf_mul(len_block, h, out);
 }
 
-static int aes256_gcm_encrypt_raw(const spl_u8 key[32], const spl_u8 nonce[12],
-                                  const spl_u8 *plaintext, spl_u64 pt_len,
-                                  const spl_u8 *aad, spl_u64 aad_len,
-                                  spl_u8 *ciphertext_out, spl_u8 tag_out[16]) {
-    spl_u8 zero[16];
-    spl_u8 h[16];
-    spl_u8 j0[16];
-    spl_u8 s[16];
-    spl_u8 ej0[16];
-    rv_memzero_u8(zero, 16ULL);
-    aes256_encrypt_block_raw(key, zero, h);
-    rv_memcpy_u8(j0, nonce, 12ULL);
-    j0[12] = 0U; j0[13] = 0U; j0[14] = 0U; j0[15] = 1U;
-
-    spl_u8 counter[16];
-    rv_memcpy_u8(counter, j0, 16ULL);
-    gcm_inc32(counter);
-    for (spl_u64 off = 0ULL; off < pt_len; off = off + 16ULL) {
-        spl_u8 stream[16];
-        aes256_encrypt_block_raw(key, counter, stream);
-        spl_u64 take = (pt_len - off) < 16ULL ? (pt_len - off) : 16ULL;
-        for (spl_u64 i = 0ULL; i < take; i = i + 1ULL) {
-            ciphertext_out[off + i] = (spl_u8)(plaintext[off + i] ^ stream[i]);
-        }
-        gcm_inc32(counter);
-    }
-
-    gcm_ghash(h, aad, aad_len, ciphertext_out, pt_len, s);
-    aes256_encrypt_block_raw(key, j0, ej0);
-    for (spl_u32 i = 0U; i < 16U; i = i + 1U) {
-        tag_out[i] = (spl_u8)(s[i] ^ ej0[i]);
-    }
-    return 0;
-}
-
-static int aes256_gcm_decrypt_raw(const spl_u8 key[32], const spl_u8 nonce[12],
-                                  const spl_u8 *ciphertext, spl_u64 ct_len,
-                                  const spl_u8 *aad, spl_u64 aad_len,
-                                  const spl_u8 tag[16], spl_u8 *plaintext_out) {
-    spl_u8 zero[16];
-    spl_u8 h[16];
-    spl_u8 j0[16];
-    spl_u8 s[16];
-    spl_u8 ej0[16];
-    spl_u8 expected[16];
-    rv_memzero_u8(zero, 16ULL);
-    aes256_encrypt_block_raw(key, zero, h);
-    rv_memcpy_u8(j0, nonce, 12ULL);
-    j0[12] = 0U; j0[13] = 0U; j0[14] = 0U; j0[15] = 1U;
-
-    gcm_ghash(h, aad, aad_len, ciphertext, ct_len, s);
-    aes256_encrypt_block_raw(key, j0, ej0);
-    for (spl_u32 i = 0U; i < 16U; i = i + 1U) {
-        expected[i] = (spl_u8)(s[i] ^ ej0[i]);
-    }
-    if (!rv_memeq_u8(expected, tag, 16ULL)) {
-        return -1;
-    }
-
-    spl_u8 counter[16];
-    rv_memcpy_u8(counter, j0, 16ULL);
-    gcm_inc32(counter);
-    for (spl_u64 off = 0ULL; off < ct_len; off = off + 16ULL) {
-        spl_u8 stream[16];
-        aes256_encrypt_block_raw(key, counter, stream);
-        spl_u64 take = (ct_len - off) < 16ULL ? (ct_len - off) : 16ULL;
-        for (spl_u64 i = 0ULL; i < take; i = i + 1ULL) {
-            plaintext_out[off + i] = (spl_u8)(ciphertext[off + i] ^ stream[i]);
-        }
-        gcm_inc32(counter);
-    }
-    return 0;
-}
-
+/* ciphertext || tag, or an empty array when an argument is refused. */
 spl_i64 rt_tls13_aes256_gcm_encrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 plaintext_value, spl_i64 aad_value) {
-    spl_u8 key[32];
-    spl_u8 nonce[12];
-    spl_u8 plaintext[AES256_GCM_MAX_INPUT];
-    spl_u8 aad[AES256_GCM_MAX_INPUT];
-    spl_u8 out[AES256_GCM_MAX_INPUT + 16ULL];
-    spl_u64 key_len = 0ULL, nonce_len = 0ULL, pt_len = 0ULL, aad_len = 0ULL;
+    spl_u8 key[32], nonce[12], block[16], stream[16], tag[16];
+    spl_u64 key_len = 0ULL, nonce_len = 0ULL;
+    spl_u64 pt_len = (spl_u64)rt_array_len(plaintext_value);
+    spl_u64 aad_len = (spl_u64)rt_array_len(aad_value);
+    GcmState st;
     if (!rt_copy_bytes_in(key_value, key, 32ULL, &key_len) ||
         !rt_copy_bytes_in(nonce_value, nonce, 12ULL, &nonce_len) ||
-        !rt_copy_bytes_in(plaintext_value, plaintext, AES256_GCM_MAX_INPUT, &pt_len) ||
-        !rt_copy_bytes_in(aad_value, aad, AES256_GCM_MAX_INPUT, &aad_len) ||
-        key_len != 32ULL || nonce_len != 12ULL) {
+        key_len != 32ULL || nonce_len != 12ULL ||
+        pt_len > AES256_GCM_MAX_INPUT || aad_len > AES256_GCM_MAX_INPUT) {
+        gcm_wipe(key, 32ULL);
         return rt_empty_bytes();
     }
-    if (aes256_gcm_encrypt_raw(key, nonce, plaintext, pt_len, aad, aad_len, out, out + pt_len) != 0) {
+    spl_i64 out = rt_crypto_out_new(pt_len + 16ULL);
+    if (!out) {
+        gcm_wipe(key, 32ULL);
         return rt_empty_bytes();
     }
-    return rt_copy_bytes_out(out, pt_len + 16ULL);
+    gcm_start(&st, key, nonce);
+    gcm_absorb_array(&st, aad_value, aad_len);
+    for (spl_u64 off = 0ULL; off < pt_len; off = off + 16ULL) {
+        spl_u64 take = rt_load_block(plaintext_value, off, pt_len, block);
+        gcm_next_stream(&st, stream);
+        for (spl_u64 i = 0ULL; i < 16ULL; i = i + 1ULL) {
+            block[i] = i < take ? (spl_u8)(block[i] ^ stream[i]) : 0U;
+            if (i < take) {
+                rt_crypto_out_set(out, off + i, block[i]);
+            }
+        }
+        gcm_absorb(&st, block);
+    }
+    gcm_finish(&st, aad_len, pt_len, tag);
+    for (spl_u64 i = 0ULL; i < 16ULL; i = i + 1ULL) {
+        rt_crypto_out_set(out, pt_len + i, tag[i]);
+    }
+    gcm_wipe(&st, sizeof st);
+    gcm_wipe(key, 32ULL);
+    gcm_wipe(stream, 16ULL);
+    return out;
 }
 
+/* [1] || plaintext, [0] when the tag is wrong, or an empty array when an
+ * argument is refused. Nothing is decrypted before the tag is accepted. */
 spl_i64 rt_tls13_aes256_gcm_decrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 ciphertext_value, spl_i64 aad_value, spl_i64 tag_value) {
-    spl_u8 key[32];
-    spl_u8 nonce[12];
-    spl_u8 ciphertext[AES256_GCM_MAX_INPUT];
-    spl_u8 aad[AES256_GCM_MAX_INPUT];
-    spl_u8 tag[16];
-    spl_u8 out[AES256_GCM_MAX_INPUT + 1ULL];
-    spl_u64 key_len = 0ULL, nonce_len = 0ULL, ct_len = 0ULL, aad_len = 0ULL, tag_len = 0ULL;
+    spl_u8 key[32], nonce[12], tag[16], expected[16], block[16], stream[16];
+    spl_u64 key_len = 0ULL, nonce_len = 0ULL, tag_len = 0ULL;
+    spl_u64 ct_len = (spl_u64)rt_array_len(ciphertext_value);
+    spl_u64 aad_len = (spl_u64)rt_array_len(aad_value);
+    GcmState st;
     if (!rt_copy_bytes_in(key_value, key, 32ULL, &key_len) ||
         !rt_copy_bytes_in(nonce_value, nonce, 12ULL, &nonce_len) ||
-        !rt_copy_bytes_in(ciphertext_value, ciphertext, AES256_GCM_MAX_INPUT, &ct_len) ||
-        !rt_copy_bytes_in(aad_value, aad, AES256_GCM_MAX_INPUT, &aad_len) ||
         !rt_copy_bytes_in(tag_value, tag, 16ULL, &tag_len) ||
-        key_len != 32ULL || nonce_len != 12ULL || tag_len != 16ULL) {
+        key_len != 32ULL || nonce_len != 12ULL || tag_len != 16ULL ||
+        ct_len > AES256_GCM_MAX_INPUT || aad_len > AES256_GCM_MAX_INPUT) {
+        gcm_wipe(key, 32ULL);
         return rt_empty_bytes();
     }
-    if (aes256_gcm_decrypt_raw(key, nonce, ciphertext, ct_len, aad, aad_len, tag, out + 1ULL) != 0) {
-        out[0] = 0U;
-        return rt_copy_bytes_out(out, 1ULL);
+    gcm_start(&st, key, nonce);
+    gcm_absorb_array(&st, aad_value, aad_len);
+    gcm_absorb_array(&st, ciphertext_value, ct_len);
+    gcm_finish(&st, aad_len, ct_len, expected);
+    int accepted = rv_memeq_u8(expected, tag, 16ULL);
+    spl_i64 out = rt_crypto_out_new(accepted ? ct_len + 1ULL : 1ULL);
+    if (out && accepted) {
+        rt_crypto_out_set(out, 0ULL, 1U);
+        for (spl_u64 off = 0ULL; off < ct_len; off = off + 16ULL) {
+            spl_u64 take = rt_load_block(ciphertext_value, off, ct_len, block);
+            gcm_next_stream(&st, stream);
+            for (spl_u64 i = 0ULL; i < take; i = i + 1ULL) {
+                rt_crypto_out_set(out, off + i + 1ULL, (spl_u8)(block[i] ^ stream[i]));
+            }
+        }
+    } else if (out) {
+        rt_crypto_out_set(out, 0ULL, 0U);
     }
-    out[0] = 1U;
-    return rt_copy_bytes_out(out, ct_len + 1ULL);
+    gcm_wipe(&st, sizeof st);
+    gcm_wipe(key, 32ULL);
+    gcm_wipe(expected, 16ULL);
+    gcm_wipe(stream, 16ULL);
+    return out ? out : rt_empty_bytes();
 }

@@ -111,13 +111,6 @@ RuntimeValue arc_box_dec_weak(RuntimeValue box)
     return NIL_VALUE;
 }
 
-RuntimeValue arc_box_drop_value(RuntimeValue box)
-{
-    /* No-op on bump allocator — memory is never freed */
-    (void)box;
-    return NIL_VALUE;
-}
-
 RuntimeValue arc_box_strong_count(RuntimeValue box)
 {
     if (!IS_HEAP(box)) return ENCODE_INT(0);
@@ -150,7 +143,6 @@ RuntimeValue rc_box_inc_strong(RuntimeValue box)   { return arc_box_inc_strong(b
 RuntimeValue rc_box_dec_strong(RuntimeValue box)   { return arc_box_dec_strong(box); }
 RuntimeValue rc_box_inc_weak(RuntimeValue box)     { return arc_box_inc_weak(box); }
 RuntimeValue rc_box_dec_weak(RuntimeValue box)     { return arc_box_dec_weak(box); }
-RuntimeValue rc_box_drop_value(RuntimeValue box)   { return arc_box_drop_value(box); }
 RuntimeValue rc_box_strong_count(RuntimeValue box) { return arc_box_strong_count(box); }
 RuntimeValue rc_box_weak_count(RuntimeValue box)   { return arc_box_weak_count(box); }
 RuntimeValue rc_box_size(RuntimeValue box)         { return arc_box_size(box); }
@@ -334,18 +326,6 @@ RuntimeValue float_to_bits(RuntimeValue val)   { return f64_to_bits(val); }
 RuntimeValue bits_to_float(RuntimeValue bits)  { return f64_from_bits(bits); }
 RuntimeValue spl_bits_to_f64(RuntimeValue bits){ return f64_from_bits(bits); }
 RuntimeValue spl_f64_to_bits(RuntimeValue val) { return f64_to_bits(val); }
-
-RuntimeValue is_nan_bits(RuntimeValue bits)
-{
-    /* Check if IEEE 754 double bits represent NaN.
-     * NaN: exponent all 1s (bits 52-62) and mantissa non-zero. */
-    uint64_t fbits = (uint64_t)DECODE_INT(bits);
-    uint64_t exp = (fbits >> 52) & 0x7FF;
-    uint64_t mantissa = fbits & 0x000FFFFFFFFFFFFFULL;
-    if (exp == 0x7FF && mantissa != 0)
-        return TRUE_VALUE;
-    return FALSE_VALUE;
-}
 
 /* ===================================================================
  * 3. String/array primitives
@@ -593,8 +573,8 @@ RuntimeValue array_get(RuntimeValue arr, RuntimeValue i)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     int64_t idx = (int64_t)i;
-    if (idx < 0 || (uint32_t)idx >= a->len) return NIL_VALUE;
-    return a->items[idx];
+    if (idx < 0 || (uint64_t)idx >= a->len) return NIL_VALUE;
+    return runtime_array_element(a, (uint64_t)idx);
 }
 
 RuntimeValue array_set(RuntimeValue arr, RuntimeValue i, RuntimeValue v)
@@ -603,8 +583,9 @@ RuntimeValue array_set(RuntimeValue arr, RuntimeValue i, RuntimeValue v)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     int64_t idx = (int64_t)i;
-    if (idx < 0 || (uint32_t)idx >= a->len) return NIL_VALUE;
-    a->items[idx] = v;
+    if (idx < 0 || (uint64_t)idx >= a->len) return NIL_VALUE;
+    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[idx] = (uint8_t)DECODE_INT(v);
+    else a->items[idx] = v;
     return v;
 }
 
@@ -647,13 +628,6 @@ RuntimeValue allocate_buffer(RuntimeValue size)
 RuntimeValue spl_alloc_buffer(RuntimeValue size)
 {
     return allocate_buffer(size);
-}
-
-RuntimeValue spl_free_buffer(RuntimeValue ptr)
-{
-    /* No-op on bump allocator */
-    (void)ptr;
-    return NIL_VALUE;
 }
 
 RuntimeValue spl_read_u8(RuntimeValue ptr, RuntimeValue off)
@@ -743,7 +717,7 @@ RuntimeValue spl_write_bytes(RuntimeValue ptr, RuntimeValue off,
         RuntimeArray *arr = (RuntimeArray *)hdr;
         if (count > (int64_t)arr->len) count = (int64_t)arr->len;
         for (int64_t i = 0; i < count; i++) {
-            dst[i] = (uint8_t)(DECODE_INT(arr->items[i]) & 0xFF);
+            dst[i] = (uint8_t)(DECODE_INT(runtime_array_element(arr, (uint64_t)i)) & 0xFF);
         }
     } else if (hdr->type == HEAP_STRING) {
         RuntimeString *str = (RuntimeString *)hdr;
@@ -830,130 +804,9 @@ RuntimeValue unsafe_addr_of(RuntimeValue v)
  * 5. Synchronization stubs (no-ops for single-threaded baremetal)
  * =================================================================== */
 
-RuntimeValue spl_mutex_create(void)
-{
-    /* Return a dummy non-nil handle so callers don't think it failed */
-    return ENCODE_INT(1);
-}
-
-RuntimeValue spl_mutex_lock(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_mutex_try_lock(RuntimeValue m)
-{
-    (void)m;
-    return TRUE_VALUE; /* always succeeds */
-}
-
-RuntimeValue spl_mutex_unlock(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_mutex_destroy(RuntimeValue m)
-{
-    (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_create(void)
-{
-    return ENCODE_INT(1); /* dummy handle */
-}
-
-RuntimeValue spl_condvar_wait(RuntimeValue c, RuntimeValue m)
-{
-    (void)c; (void)m;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_wait_timeout(RuntimeValue c, RuntimeValue m, RuntimeValue ms)
-{
-    (void)c; (void)m; (void)ms;
-    return FALSE_VALUE; /* timed out — no actual wait */
-}
-
-RuntimeValue spl_condvar_signal(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_broadcast(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_condvar_destroy(RuntimeValue c)
-{
-    (void)c;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_create(RuntimeValue fn, RuntimeValue arg)
-{
-    (void)fn; (void)arg;
-    return NIL_VALUE; /* no threads on baremetal */
-}
-
-RuntimeValue spl_thread_join(RuntimeValue t)
-{
-    (void)t;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_detach(RuntimeValue t)
-{
-    (void)t;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_yield(void)
-{
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_sleep(RuntimeValue ms)
-{
-    (void)ms;
-    return NIL_VALUE;
-}
-
-RuntimeValue spl_thread_current_id(void)
-{
-    return ENCODE_INT(0);
-}
-
-RuntimeValue spl_thread_cpu_count(void)
-{
-    return ENCODE_INT(1);
-}
-
-RuntimeValue spl_thread_pool_spawn_worker(RuntimeValue fn, RuntimeValue arg)
-{
-    (void)fn; (void)arg;
-    return NIL_VALUE;
-}
-
 /* ===================================================================
  * 6. Miscellaneous
  * =================================================================== */
-
-RuntimeValue clock_ms(void)
-{
-    /* No timer driver yet — return 0 */
-    return ENCODE_INT(0);
-}
-
-RuntimeValue current_time_micros(void)
-{
-    return ENCODE_INT(0);
-}
 
 RuntimeValue type_id_of(RuntimeValue v)
 {
@@ -968,7 +821,8 @@ RuntimeValue sort_values(RuntimeValue arr)
     /* Simple insertion sort on a RuntimeArray of tagged integers */
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len <= 1) return arr;
+    if (!a || a->hdr.type != HEAP_ARRAY || a->len <= 1 ||
+        (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED)) return arr;
 
     for (uint32_t i = 1; i < a->len; i++) {
         RuntimeValue key = a->items[i];

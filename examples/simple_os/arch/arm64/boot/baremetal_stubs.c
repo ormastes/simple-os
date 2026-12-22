@@ -1159,10 +1159,13 @@ RuntimeValue rt_time_now_unix_micros(void)
     uint64_t cntfrq = 0;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cntvct));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
-    if (cntfrq == 0) return ENCODE_INT(0);
+    if (cntfrq == 0) {  /* standing still, it would switch off every deadline */
+        serial_puts("FATAL: this machine has no clock with a known frequency\r\n");
+        for (;;) __asm__ volatile("wfe");
+    }
     uint64_t micros = (cntvct / cntfrq) * 1000000ULL
                     + ((cntvct % cntfrq) * 1000000ULL) / cntfrq;
-    return ENCODE_INT((int64_t)(micros & 0x7FFFFFFFFFFFFFFFULL));
+    return (RuntimeValue)micros;  /* raw, like every -> i64 result */
 }
 
 /* --- value-as-int (from x86_64 rt_extras.c) --- */
@@ -3352,7 +3355,7 @@ void rt_write_cr3_raw(uint64_t value)
 
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
-S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
+S0(rt_time_now_nanos) S0(rt_time_monotonic)
 S1(rt_sleep_ms) S1(rt_timer_create) S1(rt_timer_cancel)
 
 S2(rt_net_connect) S1(rt_net_listen) S2(rt_net_send) S1(rt_net_recv) S1(rt_net_close)
@@ -3449,7 +3452,13 @@ RuntimeValue rt_gc_stats(void) { return NIL_VALUE; }
 S1(rt_thread_create) S1(rt_thread_join)
 RuntimeValue rt_thread_yield(void) { return NIL_VALUE; }
 RuntimeValue rt_thread_current(void) { return ENCODE_INT(0); }
-RuntimeValue rt_thread_sleep(RuntimeValue a) { (void)a; return NIL_VALUE; }
+int64_t rt_time_now_ms(void) { return (int64_t)rt_time_now_unix_micros() / 1000; }
+void rt_thread_sleep(int64_t millis)
+{
+    if (millis <= 0) return;
+    int64_t start = rt_time_now_ms();
+    while (rt_time_now_ms() - start < millis) __asm__ volatile("yield");
+}
 
 /* Boxed RuntimeValue mutex (was a FATAL S-stub: module inits -- e.g. the
  * scheduler_types identity allocator and friends -- create these before
@@ -9635,3 +9644,34 @@ int64_t rt_utf8_find_invalid(int64_t value)
 }
 
 #pragma clang attribute pop
+
+/* Return the value through a barrier the optimiser cannot see through.
+ * std.common.crypto.constant_time decides on this value, so a stub that
+ * returned 0 would make every comparison of secrets succeed. */
+long long rt_black_box(long long value)
+{
+    __asm__ volatile("" : "+r"(value) : : "memory");
+    return value;
+}
+
+/* ---- entropy: the RNDR instruction (FEAT_RNG) ---- */
+
+int64_t rt_entropy_hardware_ready(void)
+{
+    uint64_t features;
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(features));
+    return (features >> 60) != 0;
+}
+
+/* RNDR sets Z when it has no random number. After ten refusals, or on a CPU
+ * without RNDR, the kernel stops: there is no weaker source to fall back to. */
+uint64_t rt_rndr(void)
+{
+    for (int attempt = 0; rt_entropy_hardware_ready() && attempt < 10; attempt++) {
+        uint64_t value, ok;
+        __asm__ volatile("mrs %0, s3_3_c2_c4_0; cset %1, ne" : "=r"(value), "=r"(ok) :: "cc");
+        if (ok) return value;
+    }
+    serial_puts("FATAL: no hardware random numbers\r\n");
+    for (;;) __asm__ volatile("wfe");
+}

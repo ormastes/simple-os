@@ -3918,3 +3918,12 @@ spl_i64 rt_char_from_code(spl_i64 code) {
 spl_i64 char_from_code(spl_i64 code) {
     return rt_char_from_code(code);
 }
+
+/* Return the value through a barrier the optimiser cannot see through.
+ * std.common.crypto.constant_time decides on this value, so a stub that
+ * returned 0 would make every comparison of secrets succeed. */
+long long rt_black_box(long long value)
+{
+    __asm__ volatile("" : "+r"(value) : : "memory");
+    return value;
+}
