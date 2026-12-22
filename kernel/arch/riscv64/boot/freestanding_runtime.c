@@ -542,6 +542,36 @@ spl_i64 rt_typed_words_u64_push(spl_i64 collection, spl_i64 value) {
     return rt_array_push(collection, value);
 }
 
+/* Overwrite count elements from off and return the count. Every store is
+ * volatile and a fence follows, so wiping a secret cannot be optimised away.
+ * A bad handle or a range outside the array writes nothing and returns -1. */
+spl_i64 rt_array_fill_span(spl_i64 collection, spl_i64 off, spl_i64 count, spl_i64 value) {
+    RtArray *array = rt_as_array(collection);
+    if (count <= 0) {
+        return 0;
+    }
+    if (!array || off < 0 || (spl_u64)count > array->len ||
+        (spl_u64)off > array->len - (spl_u64)count) {
+        return -1;
+    }
+    volatile spl_i64 *slots = (volatile spl_i64 *)array->data + off;
+    for (spl_i64 i = 0; i < count; i = i + 1) {
+        slots[i] = rt_int(value);
+    }
+    __sync_synchronize();
+    return count;
+}
+
+/* Change the length within the allocated capacity; 1 when done, else 0. */
+spl_u8 rt_array_set_len_known(spl_i64 collection, spl_i64 len) {
+    RtArray *array = rt_as_array(collection);
+    if (!array || len < 0 || (spl_u64)len > array->capacity) {
+        return 0;
+    }
+    array->len = len;
+    return 1;
+}
+
 spl_i64 rt_array_data_ptr(spl_i64 collection) {
     RtArray *array = rt_as_array(collection);
     if (!array || !array->data) {
