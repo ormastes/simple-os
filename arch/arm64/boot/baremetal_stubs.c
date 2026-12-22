@@ -2717,6 +2717,8 @@ static int arm64_user_as_kernel_window_prepare(uint64_t root)
     if (!arm64_user_as_map_identity_el1(root, uart, rw_el1_nx)) return 0;
     if (!arm64_user_as_map_identity_el1(root, stack_top - 1ULL, rw_el1_nx)) return 0;
     if (!arm64_user_as_map_identity_el1(root, current_sp, rw_el1_nx)) return 0;
+    /* The SVC handler runs on this stack with translation on; it may reach the next page. */
+    if (!arm64_user_as_map_identity_el1(root, current_sp - 4096ULL, rw_el1_nx)) return 0;
     return 1;
 }
 
