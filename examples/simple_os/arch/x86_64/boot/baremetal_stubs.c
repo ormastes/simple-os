@@ -7313,9 +7313,8 @@ int64_t rt_ipc_send_bytes(uint64_t port, uint64_t method, RuntimeValue data_rv)
 {
     if (!IS_HEAP(data_rv)) return -22;
     RuntimeArray *arr = (RuntimeArray *)(uintptr_t)DECODE_PTR(data_rv);
-    if (!arr) return -22;
+    if (!arr || arr->hdr.object_type != HEAP_ARRAY) return -22;
     uint32_t payload_len = arr->len;
-    RuntimeValue *items = runtime_array_items(arr);
     uint32_t len = payload_len + 4;
     uint8_t *buf = NULL;
     if (len > 0) {
@@ -7326,7 +7325,7 @@ int64_t rt_ipc_send_bytes(uint64_t port, uint64_t method, RuntimeValue data_rv)
         buf[2] = (uint8_t)((method >> 16) & 0xFF);
         buf[3] = (uint8_t)((method >> 24) & 0xFF);
         for (uint32_t i = 0; i < payload_len; i++) {
-            buf[i + 4] = _rv_byte(items[i]);
+            buf[i + 4] = _rt_bytes_get(arr, i);
         }
     }
     int64_t rc = _ipc_send_handler(port, method, 0, (uint64_t)(uintptr_t)buf, len);
@@ -7593,8 +7592,6 @@ int64_t rt_net_send_bytes(int64_t sock_fd, RuntimeValue data_rv)
         _sockets[fd].state != TCP_ESTABLISHED) {
         serial_puts("[tcp-send] EBADF fd=");
         serial_put_dec(fd);
-        serial_puts(" state=");
-        serial_put_dec(_sockets[fd].state);
         serial_puts("\r\n");
         return ENCODE_INT(-9);
     }
@@ -7604,23 +7601,16 @@ int64_t rt_net_send_bytes(int64_t sock_fd, RuntimeValue data_rv)
         return ENCODE_INT(-22);
     }
     RuntimeArray *arr = (RuntimeArray *)(uintptr_t)DECODE_PTR(data_rv);
-    if (!arr || arr->len == 0) return ENCODE_INT(0);
-    RuntimeValue *items = runtime_array_items(arr);
+    if (!arr || arr->hdr.object_type != HEAP_ARRAY) return ENCODE_INT(-22);
+    if (arr->len == 0) return ENCODE_INT(0);
 
-    /* Copy items to contiguous buffer (items are tagged RuntimeValues) */
+    /* A [u8] holds one byte per element, other arrays one tagged slot. */
     uint32_t data_len = (uint32_t)arr->len;
     uint8_t *buf = (uint8_t *)malloc(data_len);
     if (!buf) return ENCODE_INT(-12);
-    uint32_t preview = data_len < 64 ? data_len : 64;
     for (uint32_t i = 0; i < data_len; i++) {
-        buf[i] = _rv_byte(items[i]);
+        buf[i] = _rt_bytes_get(arr, i);
     }
-    serial_puts("[tcp-send] first-bytes=");
-    for (uint32_t i = 0; i < preview; i++) {
-        if (i) serial_puts(" ");
-        serial_put_hex(buf[i]);
-    }
-    serial_puts("\r\n");
 
     /* Send in chunks */
     uint32_t sent = 0;
@@ -7684,7 +7674,6 @@ RuntimeValue rt_net_recv_bytes(int64_t sock_fd, int64_t max_len)
     a->items = runtime_array_inline_items(a);
 
     struct tcp_socket *s = &_sockets[fd];
-    uint32_t preview = read_len < 8 ? read_len : 8;
     for (uint32_t i = 0; i < read_len; i++) {
         uint8_t byte = s->rxbuf[s->rx_tail];
         s->rx_tail = (s->rx_tail + 1) % TCP_RXBUF_SIZE;
@@ -7694,11 +7683,6 @@ RuntimeValue rt_net_recv_bytes(int64_t sock_fd, int64_t max_len)
     serial_put_dec(read_len);
     serial_puts(" bytes from fd=");
     serial_put_dec(fd);
-    serial_puts(" first-bytes=");
-    for (uint32_t i = 0; i < preview; i++) {
-        if (i) serial_puts(" ");
-        serial_put_hex((uint8_t)DECODE_INT(runtime_array_items(a)[i]));
-    }
     serial_puts("\r\n");
     return ENCODE_PTR(a);
 }
