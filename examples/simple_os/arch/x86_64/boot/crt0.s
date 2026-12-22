@@ -388,7 +388,8 @@ _fault_handler:
     je .harden_text_probe_fault
     movq %rsp, %rdi
     movq %rbp, %rsi
-    cld
+    pushq $2                     /* the CPU keeps DF and AC of a program */
+    popfq
     andq $-16, %rsp
     call simpleos_fault
 

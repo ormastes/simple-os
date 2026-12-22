@@ -80,7 +80,7 @@ static inline void io_wait(void)
  * first `syscall` (its exit) #UD'd into the recoverable-fault march. Programs
  * EFER.SCE, STAR (per the 5+1-entry GDT in crt0.s: kernel CS 0x08, user
  * 32-bit CS 0x18 | RPL3 = 0x1B), LSTAR = kernel_syscall_entry_asm, and
- * SFMASK = 0x200 (clear IF on entry). Returns the LSTAR target. */
+ * SFMASK (flags to clear on entry). Returns the LSTAR target. */
 uint64_t get_kernel_syscall_entry_addr(void);
 
 uint64_t rt_x86_install_syscall_entry_raw(void)
@@ -89,7 +89,9 @@ uint64_t rt_x86_install_syscall_entry_raw(void)
     rt_write_msr(0xC0000080u, efer | 1u);
     rt_write_msr(0xC0000081u, ((uint64_t)0x1B << 48) | ((uint64_t)0x08 << 32));
     rt_write_msr(0xC0000082u, get_kernel_syscall_entry_addr());
-    rt_write_msr(0xC0000084u, 0x200u);
+    /* Cleared on entry: AC, NT, DF, IF, TF. With the DF of the caller the string
+     * instructions of the kernel would run backwards. */
+    rt_write_msr(0xC0000084u, 0x44700u);
     return get_kernel_syscall_entry_addr();
 }
 
