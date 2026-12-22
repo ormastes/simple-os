@@ -386,7 +386,7 @@ _alignment_handler:
  *
  * Handles lower-EL AArch64 SVC traps. The handler saves a minimal complete
  * GPR frame, dispatches through the C syscall shim, writes the returned value
- * back to the saved user x0, advances ELR past the SVC instruction, and erets.
+ * back to the saved user x0, and resumes at the hardware return address.
  * Other lower-EL synchronous exceptions still fall through to the fatal
  * diagnostic handler.
  * =================================================================== */
@@ -426,11 +426,7 @@ _lower_el_aarch64_sync_handler:
     bl      rt_arm64_handle_user_svc
     str     x0, [sp, #0]           /* syscall return value -> user x0 */
 
-    mrs     x9, elr_el1
-    add     x9, x9, #4
-    msr     elr_el1, x9
-    isb
-
+    /* AArch64 SVC already sets ELR_EL1 to the instruction after SVC. */
     ldp     x0,  x1,  [sp, #0]
     ldp     x2,  x3,  [sp, #16]
     ldp     x4,  x5,  [sp, #32]

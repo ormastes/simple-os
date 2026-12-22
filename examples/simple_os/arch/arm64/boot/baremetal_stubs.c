@@ -6080,15 +6080,13 @@ static uint64_t arm64_recorded_user_sp = 0;
 static uint64_t arm64_recorded_user_root = 0;
 static uint64_t arm64_last_elf_virtual_entry = 0;
 static uint64_t arm64_last_elf_direct_entry = 0;
-uint64_t arm64_user_entry_arg0 = 0;
-uint64_t arm64_user_entry_arg1 = 0;
 static uint8_t arm64_user_stdout_bytes[ARM64_USER_STDOUT_MAX];
 static uint32_t arm64_user_stdout_len = 0;
 
 /* Kernel resume frame for the payload ring-3 handoff (arm64_enter_el0 /
  * arm64_resume_from_el0 in crt0.S). Layout: [0] sp, [1] lr, [2..11] x19..x28,
- * [12] armed. */
-uint64_t arm64_resume_ctx[13];
+ * [12] armed, [13] x29, [14..21] d8..d15. */
+uint64_t arm64_resume_ctx[22];
 
 /* Physical page pool for the ring-3 payload launcher: image PT_LOAD copies,
  * the user stack, and the anonymous mmap heap all bump-allocate from this
