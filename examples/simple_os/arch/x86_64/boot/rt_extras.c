@@ -1154,7 +1154,7 @@ RuntimeValue rt_platform_name(void) {
     return rt_string_from_cstr("x86_64-baremetal-simpleos");
 }
 
-/* ---- rt_method_not_found / rt_contains / rt_unwrap_or_self ---- */
+/* ---- rt_method_not_found / rt_contains ---- */
 
 RuntimeValue rt_method_not_found(RuntimeValue name) {
     serial_puts("FATAL: method not found: ");
@@ -1193,13 +1193,6 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
         }
     }
     return 0;
-}
-
-/* Only an Option (enum id 1) is unwrapped; None becomes nil. */
-RuntimeValue rt_unwrap_or_self(RuntimeValue val) {
-    if (!IS_HEAP(val)) return val;
-    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(val);
-    return e && e->hdr.type == HEAP_ENUM && e->enum_id == 1 ? e->payload : val;
 }
 
 RuntimeValue rt_range(RuntimeValue start, RuntimeValue end) {

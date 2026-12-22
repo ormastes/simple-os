@@ -19328,6 +19328,18 @@ int8_t rt_is_none_variant(RuntimeValue value)
     return e && e->hdr.object_type == HEAP_ENUM && (e->hdr.reserved & ENUM_IS_NONE) != 0;
 }
 
+/* rt_unwrap_or_self(value) → Option payload; any other value, including a user
+ * enum or a Result, is returned unchanged (hosted: runtime_native.c).
+ * Owned here (not rt_extras.c) because the self-hosted kernel link takes this
+ * file without rt_extras.c (sfnt_fvar_option_match_nil_baremetal_2026-08-04). */
+RuntimeValue rt_unwrap_or_self(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return value;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.object_type != HEAP_ENUM || e->enum_id != 1u) return value;
+    return e->payload;
+}
+
 /* ---- text ---- */
 
 /* Length of the valid UTF-8 prefix. Refuses overlong forms, surrogates and
