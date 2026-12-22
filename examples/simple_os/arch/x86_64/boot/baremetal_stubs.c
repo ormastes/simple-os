@@ -19566,27 +19566,6 @@ __attribute__((noreturn)) void rt_array_range_fail(void)
     for (;;) __asm__ volatile("cli; hlt");
 }
 
-/* Overwrite dst[off .. off+count] and return the count. Every store is
- * volatile and a fence follows, so wiping a secret cannot be optimised away.
- * A value that is not an array answers -1. */
-int64_t rt_array_fill_span(RuntimeValue dst, int64_t off, int64_t count, int64_t value)
-{
-    if (count <= 0) return 0;
-    RuntimeArray *a = runtime_array_from_abi(dst);
-    if (!a) return -1;
-    if (off < 0 || (uint64_t)count > a->len || (uint64_t)off > a->len - (uint64_t)count)
-        rt_array_range_fail();
-    if (a->hdr.gc_flags & BYTE_PACKED) {
-        volatile uint8_t *bytes = (volatile uint8_t *)runtime_array_items(a) + off;
-        for (int64_t i = 0; i < count; i++) bytes[i] = (uint8_t)value;
-    } else {
-        volatile RuntimeValue *slots = (volatile RuntimeValue *)runtime_array_items(a) + off;
-        for (int64_t i = 0; i < count; i++) slots[i] = ENCODE_INT(value);
-    }
-    __sync_synchronize();
-    return count;
-}
-
 /* Change the length within the allocated capacity; 1 when done, else 0. */
 int8_t rt_array_set_len_known(RuntimeValue array, int64_t len)
 {
@@ -19594,31 +19573,6 @@ int8_t rt_array_set_len_known(RuntimeValue array, int64_t len)
     if (!a || len < 0 || (uint64_t)len > a->cap) return 0;
     a->len = (uint64_t)len;
     return 1;
-}
-
-/* A zero-filled packed [u8] of `len` bytes. */
-RuntimeValue rt_byte_array_new_len(uint64_t len)
-{
-    if (len > (uint64_t)INT64_MAX >> 3) return NIL_VALUE;
-    return rt_bytes_alloc_packed(ENCODE_INT(len));
-}
-
-/* A copy with its own storage; a packed [u8] stays packed. */
-RuntimeValue rt_array_copy(RuntimeValue array)
-{
-    RuntimeArray *a = runtime_array_from_abi(array);
-    if (!a) return array;
-    size_t width = a->hdr.gc_flags & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
-    size_t bytes = (size_t)a->len * width;
-    size_t reserve = bytes ? bytes : sizeof(RuntimeValue);
-    RuntimeArray *copy = (RuntimeArray *)malloc(sizeof(RuntimeArray) + reserve);
-    if (!copy) return NIL_VALUE;
-    *copy = *a;
-    copy->hdr.size = (uint32_t)(sizeof(RuntimeArray) + reserve);
-    copy->cap = reserve / width;
-    copy->items = runtime_array_inline_items(copy);
-    memcpy(copy->items, runtime_array_items(a), bytes);
-    return ENCODE_PTR(copy);
 }
 
 /* `value as i64` where the compiler does not know the type of `value`: a text
