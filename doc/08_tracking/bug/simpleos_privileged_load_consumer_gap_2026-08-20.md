@@ -1,6 +1,6 @@
 # SimpleOS privileged executable load consumer gap
 
-Status: partially implemented, release-blocking for execution
+Status: CLOSED
 
 The loader now owns a bounded four-slot map/release capsule. Its pure planning
 model rejects unsupported targets, ABI mismatch, W+X segments, ELF page

@@ -51,7 +51,10 @@
  *   _kernel_syscall_stack_top     - top of the global kernel stack
  *   _kernel_syscall_scratch_rsp   - scratch slot for caller rsp
  *   _kernel_end                   - linker-provided top of kernel image
+ *   _kernel_start, _kernel_text_end - (weak) kernel text bounds
  */
+    .weak _kernel_start
+    .weak _kernel_text_end
 
     .section .text
     .globl kernel_syscall_entry_asm
@@ -63,6 +66,11 @@ kernel_syscall_entry_asm:
      * lands, replace with per-CPU GS-base scratch (see comment at top). */
     movq    %rsp, _kernel_syscall_scratch_rsp(%rip)
     movq    _kernel_syscall_stack_top(%rip), %rsp
+    /* Publish the caller RIP for the duration of the dispatch so the kernel
+     * can tell a ring-0 caller (in-kernel desktop shell/WM) from a ring-3
+     * one when it copies a name buffer (rt_x86_syscall_caller_is_kernel).
+     * Cleared again right after the dispatcher returns. */
+    movq    %rcx, _kernel_syscall_caller_rip(%rip)
 
     /* Preserve SYSRET state and call the scalar C dispatcher:
      *   rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5)
@@ -83,6 +91,7 @@ kernel_syscall_entry_asm:
     movq    %rax, %rdi      /* C arg0: syscall number */
     call    rt_syscall_dispatch
     /* rax now holds the int64_t return value from the dispatcher. */
+    movq    $0, _kernel_syscall_caller_rip(%rip)
 
     addq    $16, %rsp       /* discard a5 and alignment pad */
     popq    %r11            /* restore caller RFLAGS */
@@ -145,6 +154,11 @@ _kernel_syscall_stack_end:
     .align 8
     .globl _kernel_syscall_scratch_rsp
 _kernel_syscall_scratch_rsp:
+    .skip 8
+
+    .align 8
+    .globl _kernel_syscall_caller_rip
+_kernel_syscall_caller_rip:
     .skip 8
 
     .section .data
