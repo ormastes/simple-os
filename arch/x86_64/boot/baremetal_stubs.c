@@ -755,6 +755,9 @@ RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
 
     uint32_t la = sa ? sa->len : 0;
     uint32_t lb = sb ? sb->len : 0;
+    /* Zero-alloc identity fast paths on the non-freeing bump heap. */
+    if (la == 0 && sb) return b;
+    if (lb == 0 && sa) return a;
     uint32_t total = la + lb;
 
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
