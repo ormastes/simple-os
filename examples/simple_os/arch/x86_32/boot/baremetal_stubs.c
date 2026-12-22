@@ -463,7 +463,16 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     /* Parameters are raw (untagged) per the Rust runtime ABI.
        len_val is the raw byte count, data is a raw pointer. */
     int32_t len = len_val;
-    if (len <= 0 || len > 0x100000) return NIL_VALUE;
+    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    /* len == 0 is valid: every empty text is one shared object, as in the hosted
+       runtime. Text is immutable and never reclaimed here. The pointer, not the
+       64-bit value, is shared: i686 has no inline 8-byte atomic. Two CPUs racing
+       on first use at worst leave one extra object. */
+    static RuntimeString *shared_empty;
+    if (len == 0) {
+        RuntimeString *seen = __atomic_load_n(&shared_empty, __ATOMIC_ACQUIRE);
+        if (seen) return ENCODE_PTR(seen);
+    }
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -471,25 +480,21 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     s->len = (uint32_t)len;
     /* data is a raw pointer cast to i32 */
     const char *src = (const char *)(uintptr_t)data;
-    if (src) __builtin_memcpy(s->data, src, (size_t)len);
+    if (src && len > 0) __builtin_memcpy(s->data, src, (size_t)len);
     s->data[len] = '\0';
+    if (len == 0) __atomic_store_n(&shared_empty, s, __ATOMIC_RELEASE);
     return ENCODE_PTR(s);
 }
 
-/* Interned string-literal ctor: codegen emits rt_string_new_literal for every
- * multi-byte literal (hosted interns by data ptr). The freestanding kernel has
- * no intern table, so forward to rt_string_new with the same raw (untagged)
- * i32 args. Matches riscv64/x86_64; pure-Simple twin:
- * src/runtime/simple_core/core_string.spl rt_string_new_literal. */
-RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
-{
-    return rt_string_new(data, len_val);
-}
+/* The heap is 4 MiB, so keep the cache small. */
+#define TEXT_LITERAL_CACHE_SIZE 1024u
+#include "../../common/boot/baremetal_text_literal_cache.h"
 
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
     size_t len = strlen(cstr);
+    if (len == 0) return rt_string_new(0, 0);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
