@@ -1108,8 +1108,8 @@ RuntimeValue rt_rdrand(void) {
     __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
     if (ok) return ENCODE_INT((int64_t)val);
 #endif
-    /* Fallback to PRNG */
-    return ENCODE_INT((int64_t)_prng_next());
+    serial_puts("[PANIC] no hardware entropy source (RDRAND)\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 

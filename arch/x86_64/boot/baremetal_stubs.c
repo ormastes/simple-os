@@ -6398,6 +6398,7 @@ int64_t rt_test_tuple(void)
 
 /* rt_random_bytes(count): generate random bytes entirely in C.
  * Bypasses Simple CSPRNG which has ChaCha20 arithmetic bugs in baremetal. */
+int64_t rt_rdrand(void);
 RuntimeValue rt_random_bytes_c(int64_t count)
 {
     if (count < 0 || count > 65536) count = 0;
@@ -6408,19 +6409,8 @@ RuntimeValue rt_random_bytes_c(int64_t count)
     a->len = (uint32_t)count;
     a->cap = (uint32_t)count;
     a->items = runtime_array_inline_items(a);
-    /* Use xorshift seeded from TSC */
-    static uint64_t _rng = 0;
-    if (_rng == 0) {
-#ifdef __x86_64__
-        uint32_t lo, hi;
-        __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-        _rng = ((uint64_t)hi << 32) | lo;
-#endif
-        if (_rng == 0) _rng = 0xDEADBEEF12345678ULL;
-    }
     for (int64_t i = 0; i < count; i++) {
-        _rng ^= _rng << 13; _rng ^= _rng >> 7; _rng ^= _rng << 17;
-        a->items[i] = ENCODE_INT(_rng & 0xFF);
+        a->items[i] = ENCODE_INT(rt_rdrand() & 0xFF);
     }
     return ENCODE_PTR(a);
 }
@@ -6440,9 +6430,7 @@ static int _cpu_has_rdrand(void)
 }
 
 /* rt_rdrand: use x86 hardware RDRAND when CPUID reports it.
- * The TSC/xorshift branch is a boot-survivability fallback only; TLS keeps
- * production readiness blocked unless the platform entropy gate is promoted. */
-static uint64_t _xorshift_state = 0;
+ * Without it the kernel stops: keys come from here. */
 int64_t rt_rdrand(void)
 {
 #ifdef __x86_64__
@@ -6457,18 +6445,8 @@ int64_t rt_rdrand(void)
         }
     }
 #endif
-    if (_xorshift_state == 0) {
-#ifdef __x86_64__
-        uint32_t lo, hi;
-        __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-        _xorshift_state = ((uint64_t)hi << 32) | lo;
-#endif
-        if (_xorshift_state == 0) _xorshift_state = 0x12345678DEADBEEFULL;
-    }
-    _xorshift_state ^= _xorshift_state << 13;
-    _xorshift_state ^= _xorshift_state >> 7;
-    _xorshift_state ^= _xorshift_state << 17;
-    return (int64_t)_xorshift_state;
+    serial_puts("[PANIC] no hardware entropy source (RDRAND)\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 int64_t rt_entropy_hardware_ready(void)
@@ -13528,8 +13506,7 @@ RuntimeValue rt_disable_interrupts(void) { return rt_disable_interrupts_real(); 
 RuntimeValue rt_invlpg(RuntimeValue a) { return rt_invlpg_real(a); }
 RuntimeValue rt_rdtsc(void) { return rt_rdtsc_real(); }
 
-/* RDRAND — see rt_rdrand() defined earlier (CPUID-gated hardware path with
- * TSC/xorshift boot-survivability fallback for QEMU qemu64). */
+/* RDRAND: see rt_rdrand() above. */
 
 /* Generate random bytes as a [u8] array — C implementation for baremetal.
  * The Simple random_bytes() uses ChaCha20 which relies on unreliable
@@ -13548,16 +13525,7 @@ RuntimeValue rt_random_bytes(RuntimeValue count_rv)
     arr->items = runtime_array_inline_items(arr);
 
     for (int64_t i = 0; i < count; i++) {
-        uint64_t val;
-        uint8_t ok = 0;
-        __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok));
-        if (!ok) {
-            uint32_t lo, hi;
-            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-            val = ((uint64_t)hi << 32) | lo;
-            val ^= (uint64_t)i * 0x9E3779B97F4A7C15ULL; /* mix */
-        }
-        arr->items[i] = ENCODE_INT((int64_t)(val & 0xFF));
+        arr->items[i] = ENCODE_INT(rt_rdrand() & 0xFF);
     }
 
     return ENCODE_PTR(arr);
