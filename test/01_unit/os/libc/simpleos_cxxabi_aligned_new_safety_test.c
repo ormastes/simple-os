@@ -39,8 +39,8 @@ int main(int argc, char **argv)
     pid_t child = fork();
     if (child < 0) return 2;
     if (child == 0) {
-        (void)_ZnwmSt11align_val_t(64U, 64U);
-        return 3; /* over-aligned new must never return */
+        (void)_ZnwmSt11align_val_t((size_t)-1, 64U);
+        _exit(0); /* new without exceptions must never return NULL */
     }
     int status = 0;
     if (waitpid(child, &status, 0) != child) return 4;
@@ -53,7 +53,10 @@ int main(int argc, char **argv)
     ptr = _ZnwmSt11align_val_tRKSt9nothrow_t(1U, 16U, NULL);
     if (!ptr || ((uintptr_t)ptr & 15U) != 0) return 7;
     _ZdlPvSt11align_val_tRKSt9nothrow_t(ptr, 16U, NULL);
-    if (_ZnamSt11align_val_tRKSt9nothrow_t(1U, 64U, NULL) != NULL) return 8;
+    ptr = _ZnamSt11align_val_tRKSt9nothrow_t(1U, 64U, NULL);
+    if (!ptr || ((uintptr_t)ptr & 63U) != 0) return 8;
+    _ZdaPvSt11align_val_tRKSt9nothrow_t(ptr, 64U, NULL);
+    if (_ZnamSt11align_val_tRKSt9nothrow_t((size_t)-1, 64U, NULL) != NULL) return 11;
 
     ptr = _ZnwmSt11align_val_t(1U, 16U);
     if (!ptr) return 9;

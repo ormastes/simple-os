@@ -176,6 +176,44 @@ int main(void)
     while (count > 0) simpleos_test_free(held[--count]);
     CHECK(walk(&live) > 0 && live == 0);
 
+    /* a failed growth leaves the heap as it was: no memory, or no room in the
+     * region table (then nothing is mapped either) */
+    {
+        unsigned char *p = simpleos_test_malloc(3000), *q = simpleos_test_malloc(24);
+        CHECK(p && q);
+        for (int k = 0; k < 3000; k++) p[k] = (unsigned char)k;
+        size_t live_before, live_after, used = arena_used;
+        long blocks_before = walk(&live_before);
+        CHECK(simpleos_test_malloc(sizeof arena) == NULL && simpleos_test_realloc(p, sizeof arena) == NULL);
+        CHECK(simpleos_malloc_aligned(4096, sizeof arena) == NULL);
+        int count_before = region_count;
+        region_count = MAX_REGIONS;
+        arena_limit = sizeof arena * 2;     /* would succeed */
+        CHECK(simpleos_test_malloc(sizeof arena) == NULL);
+        void *small = simpleos_test_malloc(16);
+        CHECK(small != NULL);               /* free blocks still serve */
+        simpleos_test_free(small);
+        arena_limit = sizeof arena;
+        region_count = count_before;
+        CHECK(arena_used == used && walk(&live_after) == blocks_before && live_after == live_before);
+        for (int k = 0; k < 3000; k++) CHECK(p[k] == (unsigned char)k);
+        simpleos_test_free(p); simpleos_test_free(q);
+    }
+
+    /* every alignment and size: aligned, inside its block, all of it joins again */
+    for (size_t align = 16; align <= 65536; align *= 2)
+        for (size_t size = 1; size < 20000; size += size / 3 + 1) {
+            unsigned char *p = simpleos_malloc_aligned(align, size), *q = simpleos_malloc_aligned(align, 1);
+            CHECK(p && q && ((uintptr_t)p & (align - 1)) == 0 && ((uintptr_t)q & (align - 1)) == 0);
+            memset(p, 1, size); q[0] = 2;
+            CHECK(walk(&live) > 0 && BLOCK_SIZE(BLOCK(p)) >= size + HEADER_SIZE);
+            CHECK((p = simpleos_test_realloc(p, size + 100)) != NULL && p[size - 1] == 1 && q[0] == 2);
+            simpleos_test_free(p); simpleos_test_free(q);
+            CHECK(walk(&live) > 0 && live == 0);
+        }
+    CHECK(simpleos_malloc_aligned((size_t)1 << 63, 1) == NULL && simpleos_malloc_aligned(4096, (size_t)-1) == NULL);
+    CHECK(simpleos_malloc_aligned(4096, (size_t)-5000) == NULL && simpleos_malloc_aligned(4096, 0) == NULL);
+
     /* a free list that points at itself ends the program, it does not spin */
     for (int k = 0; k < CLASSES; k++)
         if (lists[k]) { lists[k]->next = lists[k]; lists[k]->prev = lists[k]; }

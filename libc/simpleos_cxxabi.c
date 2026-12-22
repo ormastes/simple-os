@@ -175,16 +175,32 @@ void *_ZnamRKSt9nothrow_t(unsigned long size, const void *tag) {
     return malloc(size);
 }
 
+/* Each result is an ordinary block; every delete is a free(). */
+void *simpleos_malloc_aligned(unsigned long align, unsigned long size);
+
+void *_ZnwmSt11align_val_t(unsigned long size, unsigned long align) {
+    void *ptr = simpleos_malloc_aligned(align, size == 0 ? 1 : size);
+    if (!ptr) _Exit(134);   /* no exceptions here, as in _Znwm */
+    return ptr;
+}
+
+void *_ZnamSt11align_val_t(unsigned long size, unsigned long align) {
+    return _ZnwmSt11align_val_t(size, align);
+}
+
+void _ZdlPvSt11align_val_t(void *ptr, unsigned long align) { (void)align; free(ptr); }
+void _ZdaPvSt11align_val_t(void *ptr, unsigned long align) { (void)align; free(ptr); }
+void _ZdlPvmSt11align_val_t(void *ptr, unsigned long size, unsigned long align) { (void)size; (void)align; free(ptr); }
+void _ZdaPvmSt11align_val_t(void *ptr, unsigned long size, unsigned long align) { (void)size; (void)align; free(ptr); }
+
 void *_ZnwmSt11align_val_tRKSt9nothrow_t(unsigned long size, unsigned long align, const void *tag) {
-    (void)align; (void)tag;
-    if (size == 0) size = 1;
-    return malloc(size);
+    (void)tag;
+    return simpleos_malloc_aligned(align, size == 0 ? 1 : size);
 }
 
 void *_ZnamSt11align_val_tRKSt9nothrow_t(unsigned long size, unsigned long align, const void *tag) {
-    (void)align; (void)tag;
-    if (size == 0) size = 1;
-    return malloc(size);
+    (void)tag;
+    return simpleos_malloc_aligned(align, size == 0 ? 1 : size);
 }
 
 void _ZdlPvRKSt9nothrow_t(void *ptr, const void *tag) {

@@ -233,6 +233,29 @@ static void *_malloc_locked(size_t payload) {
     return NODE(block);
 }
 
+/* For alignments above 16: takes a block with room to spare and gives the part
+ * before the aligned place back. The result is an ordinary block. */
+static void *_aligned_locked(size_t align, size_t payload) {
+    size_t size = _block_size(payload);
+    if (size == 0 || align > (size_t)-1 - MIN_ALLOC || size > (size_t)-1 - align - MIN_ALLOC) return NULL;
+    size_t with_room = size + align + MIN_ALLOC;
+    block_header *block = _find(with_room);
+    if (block) _unlink(block);
+    else if ((block = _new_region(with_room)) == NULL) return NULL;
+    size_t whole = BLOCK_SIZE(block);
+    uintptr_t start = (uintptr_t)NODE(block);
+    size_t front = ((start + align - 1) & ~(uintptr_t)(align - 1)) - start;
+    if (front != 0 && front < MIN_ALLOC) front += align;
+    if (front == 0) {
+        _take(block, whole, size);
+        return NODE(block);
+    }
+    block_header *aligned = (block_header *)((char *)block + front);
+    _take(aligned, whole - front, size);
+    _publish(block, front);
+    return NODE(aligned);
+}
+
 static block_header *_live_block(void *pointer) {
     if ((uintptr_t)pointer < HEADER_SIZE || !_block_ok(BLOCK(pointer))) _stop("not a block", pointer);
     if (!BLOCK_INUSE(BLOCK(pointer))) _stop("double free", pointer);
@@ -292,6 +315,14 @@ static void _allocator_unlock(void) {
 void *malloc(size_t size) {
     _allocator_lock();
     void *result = _malloc_locked(size);
+    _allocator_unlock();
+    return result;
+}
+
+/* `align` is a power of two; checked by the callers in simpleos_alloc.c. */
+void *simpleos_malloc_aligned(size_t align, size_t size) {
+    _allocator_lock();
+    void *result = align <= 16 ? _malloc_locked(size) : _aligned_locked(align, size);
     _allocator_unlock();
     return result;
 }

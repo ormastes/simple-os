@@ -8,9 +8,10 @@ sh scripts/qemu/ring3_program.shs --simple <checkout of ormastes/simple> --rev <
 ```
 
 - It is also the link test: it fails when the runtime starts to use a function the libc does not have, and lists all of them.
-- The program lies at 0x40000000, above the kernel image (0x08000000 up to about 0x2a400000). Do not link lower.
+- The program lies at 0x40000000, above the kernel image (0x08000000 up to about 0x2a400000). Until the kernel is fixed, a program linked lower runs in ring 0 after a system call. This base keeps our own programs right; it is no protection against a foreign ELF: `doc/08_tracking/bug/x86_64_syscall_returns_in_ring0_by_address_2026-12-23.md`.
 - The runtime is built with `-femulated-tls`: nothing sets the FS base of a program, and a program has one thread.
 - A wrong or double `free` ends the program with `malloc: ...` and exit code 134. `malloc` answers NULL at the memory limit. Freed memory stays with the program.
-- Not there yet: child processes with captured output (`rt_process_*` answer exit code -1 and the reason), alignment above 16 bytes, paths below a directory descriptor (ENOSYS), sockets in bare-exec mode (ENOSYS).
+- Of all programs only the ring-3 proof has been booted with this malloc. In-guest clang and the Rust programs have not: `doc/08_tracking/todo/libc_new_malloc_existing_programs_2026-12-23.md`.
+- Not there yet: child processes with captured output (`rt_process_*` answer exit code -1 and the reason), paths below a directory descriptor (ENOSYS), sockets in bare-exec mode (ENOSYS).
 
 Boot it and read its answers: `test/03_system/os/ring3_proof/ring3_proof.shs` does this for `examples/simple_os/userspace/ring3_proof` (ring, struct equality, Ed25519, event scopes, memory limit, a privileged instruction).
