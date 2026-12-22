@@ -125,7 +125,7 @@ static inline uint32_t sm_insert_index(int32_t result)
 
 static inline SortedMap *decode_btreemap(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return (SortedMap *)0;
+    if (!HAS_HEADER(v)) return (SortedMap *)0;
     SortedMap *m = (SortedMap *)DECODE_PTR(v);
     if (!m || m->hdr.type != HEAP_BTREEMAP) return (SortedMap *)0;
     return m;
@@ -133,7 +133,7 @@ static inline SortedMap *decode_btreemap(RuntimeValue v)
 
 static inline SortedMap *decode_btreeset(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return (SortedMap *)0;
+    if (!HAS_HEADER(v)) return (SortedMap *)0;
     SortedMap *m = (SortedMap *)DECODE_PTR(v);
     if (!m || m->hdr.type != HEAP_BTREESET) return (SortedMap *)0;
     return m;
@@ -200,7 +200,7 @@ static RuntimeValue sm_make_array(const RuntimeValue *items, uint32_t count)
 
 RuntimeValue __rt_btreemap_new(void)
 {
-    SortedMap *m = (SortedMap *)malloc(sizeof(SortedMap));
+    SortedMap *m = (SortedMap *)rt_object_alloc(sizeof(SortedMap));
     if (!m) return NIL_VALUE;
     runtime_heap_header_init(&m->hdr, HEAP_BTREEMAP);
     m->hdr.size = (uint32_t)sizeof(SortedMap);
@@ -349,7 +349,7 @@ RuntimeValue __rt_btreemap_drop(RV map)
 
 RuntimeValue __rt_btreeset_new(void)
 {
-    SortedMap *m = (SortedMap *)malloc(sizeof(SortedMap));
+    SortedMap *m = (SortedMap *)rt_object_alloc(sizeof(SortedMap));
     if (!m) return NIL_VALUE;
     runtime_heap_header_init(&m->hdr, HEAP_BTREESET);
     m->hdr.size = (uint32_t)sizeof(SortedMap);

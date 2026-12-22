@@ -109,7 +109,7 @@ static RuntimeValue *alloc_slots(uint32_t cap)
 /* Decode a RuntimeValue to a HashMap*, validating the heap tag and type. */
 static HashMap *decode_hashmap(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return (HashMap *)0;
+    if (!HAS_HEADER(v)) return (HashMap *)0;
     HashMap *m = (HashMap *)DECODE_PTR(v);
     if (!m) return (HashMap *)0;
     if (m->hdr.type != HEAP_HASHMAP && m->hdr.type != HEAP_HASHSET)
@@ -203,7 +203,7 @@ static inline void maybe_grow(HashMap *m)
 
 RuntimeValue __rt_hashmap_new(void)
 {
-    HashMap *m = (HashMap *)malloc(sizeof(HashMap));
+    HashMap *m = (HashMap *)rt_object_alloc(sizeof(HashMap));
     if (!m) return NIL_VALUE;
 
     runtime_heap_header_init(&m->hdr, HEAP_HASHMAP);
@@ -336,7 +336,7 @@ RuntimeValue __rt_hashmap_entries(RuntimeValue map)
 
 RuntimeValue __rt_hashset_new(void)
 {
-    HashMap *m = (HashMap *)malloc(sizeof(HashMap));
+    HashMap *m = (HashMap *)rt_object_alloc(sizeof(HashMap));
     if (!m) return NIL_VALUE;
 
     runtime_heap_header_init(&m->hdr, HEAP_HASHSET);

@@ -22,8 +22,10 @@ typedef struct{BaremetalHeapHeader hdr;uint32_t len;char data[];} BaremetalRunti
 typedef RuntimeString BaremetalRuntimeString;
 #endif
 
+#include "object_header.h"
+
 static RuntimeValue baremetal_serial_write_value(RuntimeValue data){
-    if (IS_HEAP(data)) {
+    if (HAS_HEADER(data)) {
         BaremetalRuntimeString *s = (BaremetalRuntimeString *)DECODE_PTR(data);
         if (s && s->hdr.type == HEAP_STRING && s->len < 0x100000u) {
             for (uint32_t i = 0; i < s->len; i++) serial_putchar(s->data[i]);

@@ -77,7 +77,7 @@ extern RuntimeValue rt_print(RuntimeValue val);
 
 /* Helper: decode to RuntimeString */
 static RuntimeString *_decode_str(RuntimeValue v) {
-    if (!IS_HEAP(v)) return (RuntimeString *)0;
+    if (!HAS_HEADER(v)) return (RuntimeString *)0;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(v);
     if (!s || s->hdr.type != HEAP_STRING) return (RuntimeString *)0;
     return s;
@@ -85,7 +85,7 @@ static RuntimeString *_decode_str(RuntimeValue v) {
 
 /* Helper: decode to RuntimeArray */
 static RuntimeArray *_decode_arr(RuntimeValue v) {
-    if (!IS_HEAP(v)) return (RuntimeArray *)0;
+    if (!HAS_HEADER(v)) return (RuntimeArray *)0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(v);
     if (!a || a->hdr.type != HEAP_ARRAY) return (RuntimeArray *)0;
     return a;
@@ -159,19 +159,19 @@ RuntimeValue rt_value_is_bool(RuntimeValue v) {
 }
 
 RuntimeValue rt_value_is_string(RuntimeValue v) {
-    if (!IS_HEAP(v)) return 0;
+    if (!HAS_HEADER(v)) return 0;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     return (h && h->type == HEAP_STRING) ? 1 : 0;
 }
 
 RuntimeValue rt_value_is_array(RuntimeValue v) {
-    if (!IS_HEAP(v)) return 0;
+    if (!HAS_HEADER(v)) return 0;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     return (h && h->type == HEAP_ARRAY) ? 1 : 0;
 }
 
 RuntimeValue rt_value_is_dict(RuntimeValue v) {
-    if (!IS_HEAP(v)) return 0;
+    if (!HAS_HEADER(v)) return 0;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     return (h && h->type == HEAP_MAP) ? 1 : 0;
 }
@@ -180,7 +180,7 @@ RuntimeValue rt_value_type(RuntimeValue v) {
     if (IS_NIL(v))   return rt_string_from_cstr("nil");
     if (IS_INT(v))   return rt_string_from_cstr("int");
     if (IS_FLOAT(v)) return rt_string_from_cstr("float");
-    if (IS_HEAP(v)) {
+    if (HAS_HEADER(v)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
         if (h) {
             if (h->type == HEAP_STRING) return rt_string_from_cstr("string");
@@ -198,7 +198,7 @@ RuntimeValue rt_value_string(RuntimeValue v) {
 
 RuntimeValue rt_value_clone(RuntimeValue v) {
     /* Simple value clone — primitives are value types, heap objects shallow copy */
-    if (!IS_HEAP(v)) return v;
+    if (!HAS_HEADER(v)) return v;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return v;
     if (h->type == HEAP_STRING) {
@@ -364,7 +364,7 @@ RuntimeValue rt_ptr_to_value(RuntimeValue ptr) {
 
 RuntimeValue rt_error_throw(RuntimeValue msg) {
     serial_puts("RUNTIME ERROR: ");
-    if (IS_HEAP(msg)) {
+    if (HAS_HEADER(msg)) {
         RuntimeString *s = _decode_str(msg);
         if (s) {
             for (uint32_t i = 0; i < s->len; i++) serial_putchar(s->data[i]);
@@ -460,7 +460,7 @@ RuntimeValue rt_math_tanh(RuntimeValue x_raw) {
 /* ---- rt_object_field_* (struct field access by index) ---- */
 
 RuntimeValue rt_object_field_get(RuntimeValue object, RuntimeValue field_index) {
-    if (!IS_HEAP(object)) return NIL_VALUE;
+    if (!HAS_HEADER(object)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(object);
     if (!h || h->type != HEAP_OBJECT) return NIL_VALUE;
     /* Object layout: HeapHeader + uint32_t field_count + RuntimeValue fields[] */
@@ -474,7 +474,7 @@ RuntimeValue rt_object_field_get(RuntimeValue object, RuntimeValue field_index) 
 }
 
 RuntimeValue rt_object_field_set(RuntimeValue object, RuntimeValue field_index, RuntimeValue value) {
-    if (!IS_HEAP(object)) return 0;
+    if (!HAS_HEADER(object)) return 0;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(object);
     if (!h || h->type != HEAP_OBJECT) return 0;
     uint32_t *count_ptr = (uint32_t *)(h + 1);
@@ -546,7 +546,7 @@ _Static_assert(offsetof(RuntimeClosure, captures) == sizeof(HeapHeader) + 16,
 
 /* Reject a handle that is not a closure rather than reading a foreign field. */
 static RuntimeClosure *_as_closure(RuntimeValue value) {
-    if (!IS_HEAP(value)) return (RuntimeClosure *)0;
+    if (!HAS_HEADER(value)) return (RuntimeClosure *)0;
     RuntimeClosure *c = (RuntimeClosure *)DECODE_PTR(value);
     if (!c || c->hdr.type != HEAP_CLOSURE) return (RuntimeClosure *)0;
     return c;
@@ -557,7 +557,7 @@ RuntimeValue rt_closure_new(RuntimeValue func_ptr, uint32_t capture_count) {
     if (!func_ptr || count < 0) return NIL_VALUE;
     /* Bounded like every other allocation in this file. */
     if (count > 4096) return NIL_VALUE;
-    RuntimeClosure *c = (RuntimeClosure *)malloc(
+    RuntimeClosure *c = (RuntimeClosure *)rt_object_alloc(
         sizeof(RuntimeClosure) + (size_t)count * sizeof(RuntimeValue));
     if (!c) return NIL_VALUE;
     runtime_heap_header_init(&c->hdr, HEAP_CLOSURE);
@@ -612,7 +612,7 @@ typedef struct {
 } RuntimeStringBuilder;
 
 RuntimeValue rt_string_builder_new(void) {
-    RuntimeStringBuilder *b = (RuntimeStringBuilder *)malloc(sizeof(RuntimeStringBuilder));
+    RuntimeStringBuilder *b = (RuntimeStringBuilder *)rt_object_alloc(sizeof(RuntimeStringBuilder));
     if (!b) return NIL_VALUE;
     /* DISTINCT heap type so a builder handle can never be read back as a
      * RuntimeString by rt_string_len / rt_string_data. */
@@ -627,18 +627,18 @@ RuntimeValue rt_string_builder_new(void) {
 }
 
 RuntimeValue rt_string_builder_len(RuntimeValue builder) {
-    if (!IS_HEAP(builder)) return 0;
+    if (!HAS_HEADER(builder)) return 0;
     RuntimeStringBuilder *b = (RuntimeStringBuilder *)DECODE_PTR(builder);
     if (!b || b->hdr.type != HEAP_STRING_BUILDER) return 0;
     return (RuntimeValue)(int64_t)b->len;
 }
 
 RuntimeValue rt_string_builder_push(RuntimeValue builder, RuntimeValue string) {
-    if (!IS_HEAP(builder)) return builder;
+    if (!HAS_HEADER(builder)) return builder;
     RuntimeStringBuilder *b = (RuntimeStringBuilder *)DECODE_PTR(builder);
     if (!b || b->hdr.type != HEAP_STRING_BUILDER) return builder;
 
-    RuntimeString *s = IS_HEAP(string) ? (RuntimeString *)DECODE_PTR(string) : (RuntimeString *)0;
+    RuntimeString *s = HAS_HEADER(string) ? (RuntimeString *)DECODE_PTR(string) : (RuntimeString *)0;
     if (!s || s->hdr.type != HEAP_STRING) return builder;
     uint32_t add = (uint32_t)s->len;
     const char *src = s->data;
@@ -662,7 +662,7 @@ RuntimeValue rt_string_builder_push(RuntimeValue builder, RuntimeValue string) {
 }
 
 RuntimeValue rt_string_builder_finish(RuntimeValue builder) {
-    if (!IS_HEAP(builder)) return rt_string_new((RuntimeValue)(uintptr_t)"", 0);
+    if (!HAS_HEADER(builder)) return rt_string_new((RuntimeValue)(uintptr_t)"", 0);
     RuntimeStringBuilder *b = (RuntimeStringBuilder *)DECODE_PTR(builder);
     if (!b || b->hdr.type != HEAP_STRING_BUILDER) {
         return rt_string_new((RuntimeValue)(uintptr_t)"", 0);
@@ -685,7 +685,7 @@ typedef struct {
 
 RuntimeValue rt_generator_new(RuntimeValue slot_count) {
     uint32_t sc = (uint32_t)(int64_t)slot_count;
-    RuntimeGenerator *g = (RuntimeGenerator *)malloc(sizeof(RuntimeGenerator) + sc * sizeof(RuntimeValue));
+    RuntimeGenerator *g = (RuntimeGenerator *)rt_object_alloc(sizeof(RuntimeGenerator) + sc * sizeof(RuntimeValue));
     if (!g) return NIL_VALUE;
     runtime_heap_header_init(&g->hdr, HEAP_GENERATOR);
     g->hdr.size = (uint32_t)(sizeof(RuntimeGenerator) + sc * sizeof(RuntimeValue));
@@ -698,7 +698,7 @@ RuntimeValue rt_generator_new(RuntimeValue slot_count) {
 }
 
 static RuntimeGenerator *_decode_gen(RuntimeValue v) {
-    if (!IS_HEAP(v)) return (RuntimeGenerator *)0;
+    if (!HAS_HEADER(v)) return (RuntimeGenerator *)0;
     RuntimeGenerator *g = (RuntimeGenerator *)DECODE_PTR(v);
     if (!g || g->hdr.type != HEAP_GENERATOR) return (RuntimeGenerator *)0;
     return g;
@@ -883,7 +883,7 @@ typedef struct {
 #define HEAP_WEAK   11
 
 RuntimeValue rt_shared_new(RuntimeValue value) {
-    SharedBox *b = (SharedBox *)malloc(sizeof(SharedBox));
+    SharedBox *b = (SharedBox *)rt_object_alloc(sizeof(SharedBox));
     if (!b) return NIL_VALUE;
     runtime_heap_header_init(&b->hdr, HEAP_SHARED);
     b->hdr.size = (uint32_t)sizeof(SharedBox);
@@ -894,14 +894,14 @@ RuntimeValue rt_shared_new(RuntimeValue value) {
 }
 
 RuntimeValue rt_shared_get(RuntimeValue shared) {
-    if (!IS_HEAP(shared)) return NIL_VALUE;
+    if (!HAS_HEADER(shared)) return NIL_VALUE;
     SharedBox *b = (SharedBox *)DECODE_PTR(shared);
     if (!b || b->hdr.type != HEAP_SHARED) return NIL_VALUE;
     return b->value;
 }
 
 RuntimeValue rt_shared_clone(RuntimeValue shared) {
-    if (!IS_HEAP(shared)) return shared;
+    if (!HAS_HEADER(shared)) return shared;
     SharedBox *b = (SharedBox *)DECODE_PTR(shared);
     if (!b || b->hdr.type != HEAP_SHARED) return shared;
     b->ref_count++;
@@ -909,14 +909,14 @@ RuntimeValue rt_shared_clone(RuntimeValue shared) {
 }
 
 RuntimeValue rt_shared_ref_count(RuntimeValue shared) {
-    if (!IS_HEAP(shared)) return ENCODE_INT(0);
+    if (!HAS_HEADER(shared)) return ENCODE_INT(0);
     SharedBox *b = (SharedBox *)DECODE_PTR(shared);
     if (!b || b->hdr.type != HEAP_SHARED) return ENCODE_INT(0);
     return ENCODE_INT((int64_t)b->ref_count);
 }
 
 RuntimeValue rt_shared_release(RuntimeValue shared) {
-    if (!IS_HEAP(shared)) return NIL_VALUE;
+    if (!HAS_HEADER(shared)) return NIL_VALUE;
     SharedBox *b = (SharedBox *)DECODE_PTR(shared);
     if (!b || b->hdr.type != HEAP_SHARED) return NIL_VALUE;
     if (b->ref_count > 0) b->ref_count--;
@@ -925,11 +925,11 @@ RuntimeValue rt_shared_release(RuntimeValue shared) {
 
 RuntimeValue rt_shared_downgrade(RuntimeValue shared) {
     /* Create a weak reference — on baremetal, just store the pointer */
-    if (!IS_HEAP(shared)) return NIL_VALUE;
+    if (!HAS_HEADER(shared)) return NIL_VALUE;
     SharedBox *b = (SharedBox *)DECODE_PTR(shared);
     if (!b) return NIL_VALUE;
     /* Store the SharedBox pointer as a "weak" ref */
-    SharedBox *w = (SharedBox *)malloc(sizeof(SharedBox));
+    SharedBox *w = (SharedBox *)rt_object_alloc(sizeof(SharedBox));
     if (!w) return NIL_VALUE;
     runtime_heap_header_init(&w->hdr, HEAP_WEAK);
     w->hdr.size = (uint32_t)sizeof(SharedBox);
@@ -939,7 +939,7 @@ RuntimeValue rt_shared_downgrade(RuntimeValue shared) {
 }
 
 RuntimeValue rt_unique_new(RuntimeValue value) {
-    SharedBox *b = (SharedBox *)malloc(sizeof(SharedBox));
+    SharedBox *b = (SharedBox *)rt_object_alloc(sizeof(SharedBox));
     if (!b) return NIL_VALUE;
     runtime_heap_header_init(&b->hdr, HEAP_UNIQUE);
     b->hdr.size = (uint32_t)sizeof(SharedBox);
@@ -949,14 +949,14 @@ RuntimeValue rt_unique_new(RuntimeValue value) {
 }
 
 RuntimeValue rt_unique_get(RuntimeValue unique) {
-    if (!IS_HEAP(unique)) return NIL_VALUE;
+    if (!HAS_HEADER(unique)) return NIL_VALUE;
     SharedBox *b = (SharedBox *)DECODE_PTR(unique);
     if (!b || b->hdr.type != HEAP_UNIQUE) return NIL_VALUE;
     return b->value;
 }
 
 RuntimeValue rt_unique_set(RuntimeValue unique, RuntimeValue value) {
-    if (!IS_HEAP(unique)) return NIL_VALUE;
+    if (!HAS_HEADER(unique)) return NIL_VALUE;
     SharedBox *b = (SharedBox *)DECODE_PTR(unique);
     if (!b || b->hdr.type != HEAP_UNIQUE) return NIL_VALUE;
     b->value = value;
@@ -969,14 +969,14 @@ RuntimeValue rt_weak_new(RuntimeValue shared_value, RuntimeValue shared_addr) {
 }
 
 RuntimeValue rt_weak_upgrade(RuntimeValue weak) {
-    if (!IS_HEAP(weak)) return NIL_VALUE;
+    if (!HAS_HEADER(weak)) return NIL_VALUE;
     SharedBox *w = (SharedBox *)DECODE_PTR(weak);
     if (!w || w->hdr.type != HEAP_WEAK) return NIL_VALUE;
     return w->value;
 }
 
 RuntimeValue rt_weak_is_valid(RuntimeValue weak) {
-    if (!IS_HEAP(weak)) return 0;
+    if (!HAS_HEADER(weak)) return 0;
     SharedBox *w = (SharedBox *)DECODE_PTR(weak);
     if (!w || w->hdr.type != HEAP_WEAK) return 0;
     return !IS_NIL(w->value) ? 1 : 0;
@@ -998,7 +998,7 @@ RuntimeValue rt_rwlock_write(RuntimeValue lock) {
 }
 
 RuntimeValue rt_rwlock_set(RuntimeValue lock, RuntimeValue value) {
-    if (!IS_HEAP(lock)) return NIL_VALUE;
+    if (!HAS_HEADER(lock)) return NIL_VALUE;
     SharedBox *b = (SharedBox *)DECODE_PTR(lock);
     if (!b) return NIL_VALUE;
     b->value = value;
@@ -1024,7 +1024,7 @@ typedef struct {
 #define HEAP_FUTURE 12
 
 RuntimeValue rt_future_new(void) {
-    RuntimeFuture *f = (RuntimeFuture *)malloc(sizeof(RuntimeFuture));
+    RuntimeFuture *f = (RuntimeFuture *)rt_object_alloc(sizeof(RuntimeFuture));
     if (!f) return NIL_VALUE;
     runtime_heap_header_init(&f->hdr, HEAP_FUTURE);
     f->hdr.size = (uint32_t)sizeof(RuntimeFuture);
@@ -1034,7 +1034,7 @@ RuntimeValue rt_future_new(void) {
 }
 
 RuntimeValue rt_future_resolve(RuntimeValue future, RuntimeValue value) {
-    if (!IS_HEAP(future)) return NIL_VALUE;
+    if (!HAS_HEADER(future)) return NIL_VALUE;
     RuntimeFuture *f = (RuntimeFuture *)DECODE_PTR(future);
     if (!f || f->hdr.type != HEAP_FUTURE) return NIL_VALUE;
     f->state = 1;
@@ -1043,7 +1043,7 @@ RuntimeValue rt_future_resolve(RuntimeValue future, RuntimeValue value) {
 }
 
 RuntimeValue rt_future_reject(RuntimeValue future, RuntimeValue error) {
-    if (!IS_HEAP(future)) return NIL_VALUE;
+    if (!HAS_HEADER(future)) return NIL_VALUE;
     RuntimeFuture *f = (RuntimeFuture *)DECODE_PTR(future);
     if (!f || f->hdr.type != HEAP_FUTURE) return NIL_VALUE;
     f->state = 2;
@@ -1052,14 +1052,14 @@ RuntimeValue rt_future_reject(RuntimeValue future, RuntimeValue error) {
 }
 
 RuntimeValue rt_future_is_ready(RuntimeValue future) {
-    if (!IS_HEAP(future)) return 0;
+    if (!HAS_HEADER(future)) return 0;
     RuntimeFuture *f = (RuntimeFuture *)DECODE_PTR(future);
     if (!f || f->hdr.type != HEAP_FUTURE) return 0;
     return f->state != 0 ? 1 : 0;
 }
 
 RuntimeValue rt_future_get_result(RuntimeValue future) {
-    if (!IS_HEAP(future)) return NIL_VALUE;
+    if (!HAS_HEADER(future)) return NIL_VALUE;
     RuntimeFuture *f = (RuntimeFuture *)DECODE_PTR(future);
     if (!f || f->hdr.type != HEAP_FUTURE) return NIL_VALUE;
     return f->result;
@@ -1169,7 +1169,10 @@ RuntimeValue rt_method_not_found(RuntimeValue name) {
     return NIL_VALUE;
 }
 
+extern int64_t rt_map_has(RuntimeValue map, RuntimeValue key);
+
 RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle) {
+    if (rt_map_has(haystack, needle)) return 1;
     /* Array contains check */
     RuntimeArray *a = _decode_arr(haystack);
     if (a) {
@@ -1328,7 +1331,7 @@ RuntimeValue rt_bytes_from_raw(RuntimeValue ptr, RuntimeValue len) {
 RuntimeValue rt_bytes_to_text(RuntimeValue arr_rv) {
     RuntimeArray *a = _decode_arr(arr_rv);
     if (!a || a->len == 0) return rt_string_from_cstr("");
-    RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + a->len + 1);
+    RuntimeString *s = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + a->len + 1);
     if (!s) return NIL_VALUE;
     runtime_heap_header_init(&s->hdr, HEAP_STRING);
     s->hdr.size = (uint32_t)(sizeof(RuntimeString) + a->len + 1);
@@ -1503,7 +1506,7 @@ _Bool rt_file_exists(const uint8_t *path_ptr, uint64_t path_len) {
  * path. This replaces the old NOP1 stubs so std.io.Stdout / std.io.Stderr
  * and host/sys_simple.rt_stdout_write callers actually produce output. */
 static RuntimeValue rt_serial_write_value(RuntimeValue data) {
-    if (IS_HEAP(data)) {
+    if (HAS_HEADER(data)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(data);
         if (h && h->type == HEAP_STRING) {
             RuntimeString *s = (RuntimeString *)h;
