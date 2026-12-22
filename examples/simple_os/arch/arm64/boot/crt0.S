@@ -257,7 +257,7 @@ _start:
 /* ===================================================================
  * Blocking EL0 entry trampoline.
  *
- * AAPCS64 requires x19-x30 to survive this call. The 128-byte frame also
+ * AAPCS64 requires x19-x30 and d8-d15 to survive this call. The 224-byte frame also
  * retains the kernel translation state needed when syscall 0 returns through
  * arm64_user_exit_resume (stack-chained on sp_el1 for nested EL0 calls).
  *
@@ -265,16 +265,42 @@ _start:
  * x3 = user MAIR_EL1, x4 = user TCR_EL1.
  * =================================================================== */
 
+    /* The .asciz strings above end on an arbitrary byte; realign for code. */
+/* A program starts with argc/argv on its stack and nothing in registers, so no
+ * kernel value (page-table root, SCTLR, FP state) reaches EL0. */
+    .macro clear_user_registers
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+    mov     x\r, xzr
+    .endr
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmov    d\r, xzr            /* also clears the upper half */
+    .endr
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+    msr     tpidr_el0, xzr
+    .endm
+
+    .balign 4
     .globl arm64_enter_user_virtual
     .type arm64_enter_user_virtual, @function
 arm64_enter_user_virtual:
-    sub     sp, sp, #128
+    sub     sp, sp, #224
     stp     x19, x20, [sp, #0]
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
+    stp     d8, d9, [sp, #128]
+    stp     d10, d11, [sp, #144]
+    stp     d12, d13, [sp, #160]
+    stp     d14, d15, [sp, #176]
+    /* An outer program's stack and thread pointers, and the interrupt mask. */
+    mrs     x9, sp_el0
+    mrs     x10, tpidr_el0
+    stp     x9, x10, [sp, #192]
+    mrs     x9, daif
+    str     x9, [sp, #208]
     mrs     x9, ttbr0_el1
     mrs     x10, sctlr_el1
     stp     x9, x10, [sp, #96]
@@ -302,6 +328,7 @@ arm64_enter_user_virtual:
     msr     elr_el1, x1
     msr     spsr_el1, xzr
     isb
+    clear_user_registers
     eret
 
     .size arm64_enter_user_virtual, . - arm64_enter_user_virtual
@@ -332,7 +359,16 @@ arm64_user_exit_resume:
     ldp     x25, x26, [sp, #48]
     ldp     x27, x28, [sp, #64]
     ldp     x29, x30, [sp, #80]
-    add     sp, sp, #128
+    ldp     d8, d9, [sp, #128]
+    ldp     d10, d11, [sp, #144]
+    ldp     d12, d13, [sp, #160]
+    ldp     d14, d15, [sp, #176]
+    ldp     x9, x10, [sp, #192]
+    msr     sp_el0, x9
+    msr     tpidr_el0, x10
+    ldr     x9, [sp, #208]
+    add     sp, sp, #224
+    msr     daif, x9
     ret
 
     .size arm64_user_exit_resume, . - arm64_user_exit_resume
@@ -573,11 +609,8 @@ _alignment_handler:
     eret
 
 .Lnot_align_fault:
-    /* Restore registers, then branch to the fault printer. (This used to
-     * fall through, but arm64_enter_el0 is now laid down immediately after
-     * this block, so the fall-through re-entered arm64_enter_el0 and
-     * re-faulted forever — a non-alignment fault here became an infinite
-     * loop instead of a named FAULT report.) */
+    /* Restore registers, then branch to the fault printer. Do not
+     * fall through: other code follows this block. */
     ldp     x0,  x1,  [sp, #0]
     ldp     x2,  x3,  [sp, #16]
     ldp     x4,  x5,  [sp, #32]
@@ -598,80 +631,11 @@ _alignment_handler:
     b       _fault_handler
 
 /* ===================================================================
- * EL0 enter with kernel resume frame — payload ring-3 handoff (lane-C1).
- *
- * arm64_enter_el0(root, entry, user_sp) installs the user address space and
- * erets into EL0, but first records the kernel resume context (SP, LR, and
- * the callee-saved x19-x28) in arm64_resume_ctx (owned by baremetal_stubs.c).
- * When the payload later SVCs exit(0), rt_arm64_handle_user_svc calls
- * arm64_resume_from_el0(code), which unwinds straight back to the C caller
- * of arm64_enter_el0 with x0 = the payload's exit code — the same longjmp
- * savepoint shape as the x86 lane's rt_x86_exec_token_install path, and the
- * "nested kernel resume frame" the user_entry bridge documents as required.
- *
- * arm64_resume_ctx layout (uint64_t[13], baremetal_stubs.c):
- *   [0] resume_sp  [1] resume_lr  [2..11] x19..x28  [12] armed
- * =================================================================== */
-
-    .globl arm64_enter_el0
-    .type arm64_enter_el0, @function
-arm64_enter_el0:
-    adrp    x9, arm64_resume_ctx
-    add     x9, x9, :lo12:arm64_resume_ctx
-    mov     x10, sp
-    str     x10, [x9, #0]
-    str     x30, [x9, #8]
-    stp     x19, x20, [x9, #16]
-    stp     x21, x22, [x9, #32]
-    stp     x23, x24, [x9, #48]
-    stp     x25, x26, [x9, #64]
-    stp     x27, x28, [x9, #80]
-    mov     x10, #1
-    str     x10, [x9, #96]
-    /* Install the user translation and enter EL0 (same sequence as
-     * arm64_enter_user_virtual; MAIR/TCR were programmed by the caller). */
-    msr     ttbr0_el1, x0
-    dsb     sy
-    tlbi    vmalle1
-    dsb     sy
-    isb
-    mrs     x3, sctlr_el1
-    orr     x3, x3, #1
-    msr     sctlr_el1, x3
-    isb
-    msr     sp_el0, x2
-    msr     elr_el1, x1
-    msr     spsr_el1, xzr
-    isb
-    eret
-    .size arm64_enter_el0, .-arm64_enter_el0
-
-    .globl arm64_resume_from_el0
-    .type arm64_resume_from_el0, @function
-arm64_resume_from_el0:
-    /* x0 = payload exit code; never returns to the exception frame. */
-    adrp    x9, arm64_resume_ctx
-    add     x9, x9, :lo12:arm64_resume_ctx
-    mov     x11, x0
-    ldp     x19, x20, [x9, #16]
-    ldp     x21, x22, [x9, #32]
-    ldp     x23, x24, [x9, #48]
-    ldp     x25, x26, [x9, #64]
-    ldp     x27, x28, [x9, #80]
-    ldr     x30, [x9, #8]
-    ldr     x12, [x9, #0]
-    str     xzr, [x9, #96]
-    mov     sp, x12
-    mov     x0, x11
-    ret
-    .size arm64_resume_from_el0, .-arm64_resume_from_el0
-
-/* ===================================================================
  * Lower EL AArch64 synchronous handler
  *
  * Handles lower-EL AArch64 SVC traps. The handler saves a minimal complete
  * GPR frame, dispatches through the C syscall shim, writes the returned value
- * back to the saved user x0, advances ELR past the SVC instruction, and erets.
+ * back to the saved user x0, and resumes at the hardware return address.
  * Other lower-EL synchronous exceptions still fall through to the fatal
  * diagnostic handler.
  * =================================================================== */
@@ -710,7 +674,7 @@ _lower_el_aarch64_sync_handler:
      * kernel text address with the guest's registers — the run-20260926
      * "kernel jumps to user_sp" control-flow fault. */
     mrs     x10, elr_el1
-    add     x10, x10, #4
+    /* AArch64 SVC already sets ELR_EL1 to the instruction after SVC. */
     str     x10, [sp, #256]
     mrs     x11, spsr_el1
     str     x11, [sp, #264]
@@ -725,6 +689,20 @@ _lower_el_aarch64_sync_handler:
     msr     sctlr_el1, x11
     isb
 
+    /* The C owner uses the vector registers. Keep the program's v0-v31 and FP
+     * state, so it loses nothing and sees no kernel value. The kernel runs with
+     * default FP settings. Translation is off here, so no stack page beyond the
+     * preflighted ones has to be mapped. */
+    mrs     x9, fpcr
+    mrs     x10, fpsr
+    sub     sp, sp, #528
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str     q\r, [sp, #(16 * \r + 16)]
+    .endr
+    stp     x9, x10, [sp]
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+
     mrs     x6, elr_el1
     mov     x5, x4                 /* syscall arg4 */
     mov     x4, x3                 /* syscall arg3 */
@@ -733,8 +711,16 @@ _lower_el_aarch64_sync_handler:
     mov     x1, x0                 /* syscall arg0 */
     mov     x0, x8                 /* syscall id */
     bl      rt_arm64_handle_user_svc
+
+    ldp     x10, x11, [sp]
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr     q\r, [sp, #(16 * \r + 16)]
+    .endr
+    add     sp, sp, #528
     ldr     x9, [sp, #64]          /* saved user x8 / syscall id */
     cbz     x9, .Llower_el_user_exit
+    msr     fpcr, x10
+    msr     fpsr, x11
     str     x0, [sp, #0]           /* syscall return value -> user x0 */
 
     /* Restore the user SCTLR (saved at [sp,#248]) before the eret: the shim
@@ -777,7 +763,7 @@ _lower_el_aarch64_sync_handler:
 
 .Llower_el_user_exit:
     /* Exit never returns to EL0. Discard the exception frame and resume the
-     * blocking kernel call through its 128-byte AAPCS/system-register frame. */
+     * blocking kernel call through its 224-byte AAPCS/system-register frame. */
     add     sp, sp, #272
     b       arm64_user_exit_resume
 

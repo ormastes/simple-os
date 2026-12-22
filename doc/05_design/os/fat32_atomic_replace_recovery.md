@@ -45,8 +45,14 @@ cursor record.  End-of-chain publishes `DONE`.  The new chain and journal
 extent are forbidden reclamation targets.
 
 `recover_before_publish` validates both banks independently and chooses the
-highest valid generation.  No valid bank means a pristine provisioned journal
-only if both headers are all-zero; otherwise capability/mount fails.  DONE is
+highest valid generation.  Volume setup writes an empty DONE record
+(generation 0, no images) to bank 1, so the first replacement, which writes
+bank 0, has a valid bank to fall back to.  Mount writes the same record once if
+bank 0 is blank and bank 1 is blank or holds only part of that record.  Any
+other pair without a valid bank fails capability/mount.  An unreadable bank
+also fails mount, unless its header CRC is valid and the other bank is valid and
+newer.  If the setup record cannot be written or flushed, the volume mounts
+without the capability.  DONE is
 a no-op.  COMMITTED reapplies images then reclaims.  RECLAIM first reapplies
 images, then resumes the cursor.  Recovery must finish before root-dir cache is
 loaded or must reload it afterward; publishing a cache assembled before replay
@@ -80,7 +86,8 @@ helpers `Given_provisioned_replace_journal`, `When_replace_crashes_after`,
   ordered distinct images; every crash point recovers exactly new after valid
   COMMITTED, and exactly old before it.
 - `FAR-003`: corrupt/torn newest header, payload, and individual image selects
-  the older valid bank; two invalid nonzero banks fail closed.
+  the older valid bank; two invalid nonzero banks fail closed.  This includes a
+  torn first header, which selects the empty setup record.
 - `FAR-004`: reset recovery repeatedly at every replay/reclaim boundary;
   convergence is identical and no cluster is double-freed or cross-freed.
 - `FAR-005`: old chain lengths 0, 1, and many are fully reclaimed using the
