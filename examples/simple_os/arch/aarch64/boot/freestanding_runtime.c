@@ -834,6 +834,50 @@ spl_i64 rt_typed_words_u64_push(spl_i64 collection, spl_i64 value) {
     return rt_array_push(collection, value);
 }
 
+static void uart_put_byte(spl_u8 byte);
+
+/* The hosted runtime prints this and exits; a kernel stops. */
+__attribute__((noreturn)) void rt_array_range_fail(void) {
+    for (const char *p = "[PANIC] fill_span out of range\r\n"; *p; p = p + 1) {
+        uart_put_byte((spl_u8)*p);
+    }
+    for (;;) {
+        __asm__ volatile("wfi");
+    }
+}
+
+/* Overwrite count elements from off and return the count. Every store is
+ * volatile and a fence follows, so wiping a secret cannot be optimised away.
+ * A value that is not an array answers -1. */
+spl_i64 rt_array_fill_span(spl_i64 collection, spl_i64 off, spl_i64 count, spl_i64 value) {
+    RtArray *array = rt_as_array(collection);
+    if (count <= 0) {
+        return 0;
+    }
+    if (!array) {
+        return -1;
+    }
+    if (off < 0 || (spl_u64)count > array->len || (spl_u64)off > array->len - (spl_u64)count) {
+        rt_array_range_fail();
+    }
+    volatile spl_i64 *slots = (volatile spl_i64 *)array->data + off;
+    for (spl_i64 i = 0; i < count; i = i + 1) {
+        slots[i] = rt_int(value);
+    }
+    __sync_synchronize();
+    return count;
+}
+
+/* Change the length within the allocated capacity; 1 when done, else 0. */
+spl_u8 rt_array_set_len_known(spl_i64 collection, spl_i64 len) {
+    RtArray *array = rt_as_array(collection);
+    if (!array || len < 0 || (spl_u64)len > array->capacity) {
+        return 0;
+    }
+    array->len = (spl_u32)len;
+    return 1;
+}
+
 spl_i64 rt_array_data_ptr(spl_i64 collection) {
     RtArray *array = rt_as_array(collection);
     if (!array) {

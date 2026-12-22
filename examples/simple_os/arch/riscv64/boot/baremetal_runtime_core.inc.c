@@ -3450,15 +3450,31 @@ int64_t rt_array_repeat(int64_t value, int64_t count)
     return (int64_t)arr;
 }
 
+/* The hosted runtime prints this and exits; a kernel stops. */
+__attribute__((noreturn)) void rt_array_range_fail(void)
+{
+    serial_puts("[PANIC] fill_span out of range\r\n");
+    for (;;) __asm__ volatile("wfi");
+}
+
 int64_t rt_array_fill_span(int64_t dst, int64_t off, int64_t count, int64_t value)
 {
+    if (count <= 0) return 0;
     RuntimeArray *a = simpleos_as_array(dst);
-    if (!a || off < 0 || count < 0) return -1;
-    if (count == 0) return 0;
-    if ((uint64_t)off + (uint64_t)count > a->len) return -1;
-    RuntimeValue *items = runtime_array_items(a);
-    for (int64_t i = 0; i < count; i++) items[off + i] = value;
-    return 0;
+    if (!a) return -1;
+    if (off < 0 || (uint64_t)count > a->len || (uint64_t)off > a->len - (uint64_t)count) rt_array_range_fail();
+    volatile RuntimeValue *slots = (volatile RuntimeValue *)runtime_array_items(a) + off;
+    for (int64_t i = 0; i < count; i++) slots[i] = ENCODE_INT(value);
+    __sync_synchronize();
+    return count;
+}
+
+int8_t rt_array_set_len_known(int64_t array, int64_t len)
+{
+    RuntimeArray *a = simpleos_as_array(array);
+    if (!a || len < 0 || (uint64_t)len > a->cap) return 0;
+    a->len = len;
+    return 1;
 }
 
 static int64_t simpleos_typed_word_at(int64_t arr, int64_t idx)
