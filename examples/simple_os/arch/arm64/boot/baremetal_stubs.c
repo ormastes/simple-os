@@ -268,9 +268,24 @@ static LargeFreeNode *g_frame_free_head = (LargeFreeNode *)0;
 static size_t g_heap_reused_bytes = 0;
 static size_t g_heap_freed_bytes = 0;
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    serial_puts("[PANIC] heap exhausted requested=");
+    serial_put_dec((int64_t)bytes);
+    serial_puts(" used=");
+    serial_put_dec((int64_t)_heap_off);
+    serial_puts(" total=");
+    serial_put_dec((int64_t)sizeof(_heap));
+    serial_puts(" init_lr=0x");
+    serial_puthex((uint64_t)g_array_ctor_caller_lr);
+    serial_puts("\r\n");
+    for(;;) __asm__ volatile("wfe");
+}
+
 static void *_heap_alloc_lr(size_t sz, uintptr_t lr)
 {
-    if (sz > sizeof(_heap) || sz > (size_t)-16) return (void *)0;
+    if (sz > sizeof(_heap)) rt_heap_exhausted(sz);
     sz = (sz + 15) & ~(size_t)15;
     if (sz == 0) sz = 16;
     if (sz >= LARGE_ALLOC_MIN) {
@@ -313,18 +328,7 @@ static void *_heap_alloc_lr(size_t sz, uintptr_t lr)
             return (void *)best;
         }
         size_t total_need = sizeof(LargeAllocHdr) + sz;
-        if (_heap_off + total_need > sizeof(_heap)) {
-            serial_puts("[PANIC] heap exhausted requested=");
-            serial_put_dec((int64_t)sz);
-            serial_puts(" used=");
-            serial_put_dec((int64_t)_heap_off);
-            serial_puts(" total=");
-            serial_put_dec((int64_t)sizeof(_heap));
-            serial_puts(" init_lr=0x");
-            serial_puthex((uint64_t)g_array_ctor_caller_lr);
-            serial_puts("\r\n");
-            for(;;) __asm__ volatile("wfe");
-        }
+        if (total_need > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
         LargeAllocHdr *hdr = (LargeAllocHdr *)(void *)&_heap[_heap_off];
         _heap_off += total_need;
         hdr->size = sz;
@@ -332,18 +336,7 @@ static void *_heap_alloc_lr(size_t sz, uintptr_t lr)
         _heap_alloc_profile(sz, _heap_off, lr);
         return (void *)(hdr + 1);
     }
-    if (_heap_off + sz > sizeof(_heap)) {
-        serial_puts("[PANIC] heap exhausted requested=");
-        serial_put_dec((int64_t)sz);
-        serial_puts(" used=");
-        serial_put_dec((int64_t)_heap_off);
-        serial_puts(" total=");
-        serial_put_dec((int64_t)sizeof(_heap));
-        serial_puts(" init_lr=0x");
-        serial_puthex((uint64_t)g_array_ctor_caller_lr);
-        serial_puts("\r\n");
-        for(;;) __asm__ volatile("wfe");
-    }
+    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
     void *p = &_heap[_heap_off];
     _heap_off += sz;
     _heap_alloc_profile(sz, _heap_off, lr);
@@ -439,7 +432,7 @@ void *realloc(void *p, size_t sz)
 
 void *calloc(size_t n, size_t sz)
 {
-    if (sz != 0 && n > ((size_t)-1) / sz) return (void *)0;
+    if (sz != 0 && n > ((size_t)-1) / sz) rt_heap_exhausted((size_t)-1);
     size_t total = n * sz;
     void *p = _heap_alloc_lr(total, (uintptr_t)__builtin_return_address(0));
     if (p) __builtin_memset(p, 0, total);
@@ -455,7 +448,6 @@ RuntimeValue rt_alloc(RuntimeValue sz)
      * to 1/8 (e.g. a 3 MB framebuffer became ~384 KB, corrupting the heap). */
     size_t bytes = (size_t)(uint64_t)sz;
     if (bytes == 0) return 0;
-    if (bytes > 0x1000000) bytes = 0x1000000;
     void *p = malloc(bytes);
     if (!p) return 0;
     __builtin_memset(p, 0, bytes);
@@ -466,7 +458,6 @@ RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
 {
     /* RAW size — see rt_alloc above (no tag-decode heuristic). */
     size_t bytes = (size_t)(uint64_t)sz;
-    if (bytes > 0x1000000) bytes = 0x1000000;
     void *p = malloc(bytes);
     if (!p) return NIL_VALUE;
     __builtin_memset(p, 0, bytes);
@@ -2272,9 +2263,9 @@ RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeVa
 
 RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val) {
     RuntimeString *s = decode_string(str); if (!s || s->len == 0) return str;
-    int64_t count = DECODE_INT(count_val); if (count <= 0) return rt_string_from_cstr(""); if (count == 1) return str;
-    if ((uint64_t)count * s->len > 0x100000) count = (int64_t)(0x100000 / s->len);
-    uint32_t result_len = s->len * (uint32_t)count;
+    int64_t count = count_val; /* raw, as compiled code passes it */ if (count <= 0) return rt_string_from_cstr(""); if (count == 1) return str;
+    if ((uint64_t)count > sizeof(_heap) / s->len) rt_heap_exhausted((size_t)-1);
+    size_t result_len = s->len * (size_t)count;
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + result_len + 1);
     if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1); r->len = result_len;
     for (int64_t i = 0; i < count; i++) __builtin_memcpy(r->data + i * s->len, s->data, s->len);
@@ -2362,9 +2353,7 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
 }
 
 static RuntimeArray *_arm64_array_alloc(size_t cap) {
-    if (cap > 0x1000000u || cap > (((size_t)-1) - sizeof(RuntimeArray)) / sizeof(RuntimeValue)) {
-        return (RuntimeArray *)0;
-    }
+    if (cap > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
 #ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
     RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray));
     if (!a) return (RuntimeArray *)0;
@@ -2414,10 +2403,7 @@ RuntimeValue rt_array_push(RuntimeValue arr, RuntimeValue val) {
     if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     if (a->len >= a->cap) {
         uint64_t old_cap = (uint64_t)a->cap;
-        if (old_cap >= 0x8000000ULL) return ENCODE_PTR(a);
         uint64_t new_cap = old_cap ? old_cap * 2ULL : 64ULL;
-        if (new_cap > 0x1000000ULL) new_cap = 0x1000000ULL;
-        if (new_cap <= old_cap) return ENCODE_PTR(a);
         size_t new_bytes = (size_t)new_cap * sizeof(RuntimeValue);
         if (new_bytes >= 256u * 1024u) {
             serial_puts("[heap] push-grow new_bytes=");
@@ -2812,7 +2798,6 @@ RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n)
      * rt_arm64_user_copyin returned EFAULT — stat(id 34) failed -14. */
     int64_t count = (int64_t)n;
     if (count < 0) count = 0;
-    if (count > 0x1000000) count = 0x1000000; /* 16M elements, rt_byte_array_new_len cap */
     /* Callers pass an already-tagged RuntimeValue element (e.g., rt_value_int_wide,
      * FALSE_VALUE=0x13, TRUE_VALUE=0x0b, or heap pointer); store verbatim. */
     RuntimeValue elem = v;
@@ -8439,7 +8424,7 @@ RuntimeValue rt_pop(RuntimeValue receiver)
  * array result; sffi_vulkan.spl / hosted rt_byte_array_new_len contract). */
 RuntimeValue rt_byte_array_new_len(RuntimeValue len)
 {
-    if (len < 0 || len > 0x1000000) return NIL_VALUE;
+    if (len < 0) return NIL_VALUE;
     size_t count = (size_t)len;
     size_t alloc_size = sizeof(RuntimeArray) + count * sizeof(RuntimeValue);
     if (alloc_size >= 256u * 1024u) {

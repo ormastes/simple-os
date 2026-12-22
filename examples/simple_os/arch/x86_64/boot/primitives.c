@@ -52,7 +52,6 @@ RuntimeValue arc_box_init(RuntimeValue size)
 {
     int64_t sz = DECODE_INT(size);
     if (sz < 0) sz = 0;
-    if (sz > 0x100000) sz = 0x100000; /* safety limit: 1 MB */
     ArcBox *box = (ArcBox *)malloc(sizeof(ArcBox) + (unsigned long)sz);
     if (!box) return NIL_VALUE;
     box->strong = 1;
@@ -616,7 +615,6 @@ RuntimeValue allocate_buffer(RuntimeValue size)
 {
     int64_t sz = DECODE_INT(size);
     if (sz <= 0) sz = 64;
-    if (sz > 0x1000000) sz = 0x1000000; /* 16 MB safety limit */
     void *p = malloc((unsigned long)sz);
     if (!p) return NIL_VALUE;
     /* Zero-init */
@@ -678,7 +676,6 @@ RuntimeValue spl_read_bytes(RuntimeValue ptr, RuntimeValue off, RuntimeValue len
     int64_t offset = DECODE_INT(off);
     int64_t count = DECODE_INT(len);
     if (count <= 0) return rt_array_new(ENCODE_INT(1));
-    if (count > 0x100000) count = 0x100000; /* safety limit */
 
     RuntimeValue arr = rt_array_new(ENCODE_INT(count));
     uint8_t *src = base + offset;
