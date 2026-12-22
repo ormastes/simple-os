@@ -188,12 +188,29 @@ void rt_println_value(spl_i64 value) {
     (void)write(1, "\n", 1);
 }
 
-void rt_print_str(spl_i64 value) {
-    rt_print_value(value);
+/* Compiled code passes these a text as (address, length), not a tagged value. */
+static void rt_write_text_fd(int fd, const char *text, spl_i64 len) {
+    if (text && len > 0) {
+        (void)write(fd, text, (size_t)len);
+    }
 }
 
-void rt_println_str(spl_i64 value) {
-    rt_println_value(value);
+void rt_print_str(const char *text, spl_i64 len) {
+    rt_write_text_fd(1, text, len);
+}
+
+void rt_println_str(const char *text, spl_i64 len) {
+    rt_write_text_fd(1, text, len);
+    (void)write(1, "\n", 1);
+}
+
+void rt_eprint_str(const char *text, spl_i64 len) {
+    rt_write_text_fd(2, text, len);
+}
+
+void rt_eprintln_str(const char *text, spl_i64 len) {
+    rt_write_text_fd(2, text, len);
+    (void)write(2, "\n", 1);
 }
 
 void rt_print(const char *value) {
