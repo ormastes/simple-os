@@ -3450,11 +3450,19 @@ int64_t rt_array_repeat(int64_t value, int64_t count)
     return (int64_t)arr;
 }
 
+/* The hosted runtime prints this and exits; a kernel stops. */
+__attribute__((noreturn)) void rt_array_range_fail(void)
+{
+    serial_puts("[PANIC] fill_span out of range\r\n");
+    for (;;) __asm__ volatile("wfi");
+}
+
 int64_t rt_array_fill_span(int64_t dst, int64_t off, int64_t count, int64_t value)
 {
     if (count <= 0) return 0;
     RuntimeArray *a = simpleos_as_array(dst);
-    if (!a || off < 0 || (uint64_t)count > a->len || (uint64_t)off > a->len - (uint64_t)count) return -1;
+    if (!a) return -1;
+    if (off < 0 || (uint64_t)count > a->len || (uint64_t)off > a->len - (uint64_t)count) rt_array_range_fail();
     volatile RuntimeValue *slots = (volatile RuntimeValue *)runtime_array_items(a) + off;
     for (int64_t i = 0; i < count; i++) slots[i] = ENCODE_INT(value);
     __sync_synchronize();

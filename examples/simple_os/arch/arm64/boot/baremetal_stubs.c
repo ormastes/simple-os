@@ -9220,13 +9220,21 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count)
     return 1;
 }
 
+/* The hosted runtime prints this and exits; a kernel stops. */
+__attribute__((noreturn)) void rt_array_range_fail(void)
+{
+    serial_puts("[PANIC] fill_span out of range\r\n");
+    for (;;) __asm__ volatile("wfi");
+}
+
 __attribute__((weak))
 int64_t rt_array_fill_span(int64_t dst, int64_t dst_off, int64_t count, int64_t val)
 {
     if (count <= 0) return 0;
     RuntimeArray *da = _arm64_as_arr(dst);
-    if (!da || !_arm64_arr_has_items(da) || dst_off < 0 || (uint64_t)count > da->len ||
-        (uint64_t)dst_off > da->len - (uint64_t)count) return -1;
+    if (!da || !_arm64_arr_has_items(da)) return -1;
+    if (dst_off < 0 || (uint64_t)count > da->len || (uint64_t)dst_off > da->len - (uint64_t)count)
+        rt_array_range_fail();
     volatile RuntimeValue *slots = (volatile RuntimeValue *)da->items + dst_off;
     RuntimeValue slot = rt_value_int((RuntimeValue)val);
     for (int64_t i = 0; i < count; i++) slots[i] = slot;

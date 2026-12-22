@@ -8334,8 +8334,8 @@ RuntimeValue rt_string_to_int(RuntimeValue s)
     /* Match the hosted lenient decimal prefix parser used by DBFS checkpoint
      * headers. The previous body returned zero for every valid generation. */
     uint32_t i = 0;
-    while (i < text->len && (text->data[i] == ' ' || text->data[i] == '\t' ||
-           text->data[i] == '\n' || text->data[i] == '\r')) i++;
+    while (i < text->len && (text->data[i] == ' ' ||
+           (text->data[i] >= '\t' && text->data[i] <= '\r'))) i++;
     int negative = 0;
     if (i < text->len && (text->data[i] == '-' || text->data[i] == '+')) {
         negative = text->data[i] == '-';
@@ -18950,3 +18950,103 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
  * change nothing without also replacing rt_font_load_bytes with a real
  * TrueType loader -- a separate, much larger piece of work. Leaving it
  * unimplemented. */
+
+
+/* ------------------------------------------------------------------------
+ * Array storage primitives that compiled library code calls directly.
+ * Offsets, counts and the fill value arrive as raw integers. The contracts
+ * are those of src/runtime/runtime_native.c in ormastes/simple.
+ * ------------------------------------------------------------------------ */
+
+/* The hosted runtime prints this and exits; a kernel stops. */
+__attribute__((noreturn)) void rt_array_range_fail(void)
+{
+    serial_puts("[PANIC] fill_span out of range\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* Overwrite dst[off .. off+count] and return the count. Every store is
+ * volatile and a fence follows, so wiping a secret cannot be optimised away.
+ * A value that is not an array answers -1. */
+int64_t rt_array_fill_span(RuntimeValue dst, int64_t off, int64_t count, int64_t value)
+{
+    if (count <= 0) return 0;
+    RuntimeArray *a = runtime_array_from_abi(dst);
+    if (!a) return -1;
+    if (off < 0 || (uint64_t)count > a->len || (uint64_t)off > a->len - (uint64_t)count)
+        rt_array_range_fail();
+    if (a->hdr.gc_flags & BYTE_PACKED) {
+        volatile uint8_t *bytes = (volatile uint8_t *)runtime_array_items(a) + off;
+        for (int64_t i = 0; i < count; i++) bytes[i] = (uint8_t)value;
+    } else {
+        volatile RuntimeValue *slots = (volatile RuntimeValue *)runtime_array_items(a) + off;
+        for (int64_t i = 0; i < count; i++) slots[i] = ENCODE_INT(value);
+    }
+    __sync_synchronize();
+    return count;
+}
+
+/* Change the length within the allocated capacity; 1 when done, else 0. */
+int8_t rt_array_set_len_known(RuntimeValue array, int64_t len)
+{
+    RuntimeArray *a = runtime_array_from_abi(array);
+    if (!a || len < 0 || (uint64_t)len > a->cap) return 0;
+    a->len = (uint64_t)len;
+    return 1;
+}
+
+/* A zero-filled packed [u8] of `len` bytes. */
+RuntimeValue rt_byte_array_new_len(uint64_t len)
+{
+    if (len > (uint64_t)INT64_MAX >> 3) return NIL_VALUE;
+    return rt_bytes_alloc_packed(ENCODE_INT(len));
+}
+
+/* A copy with its own storage; a packed [u8] stays packed. */
+RuntimeValue rt_array_copy(RuntimeValue array)
+{
+    RuntimeArray *a = runtime_array_from_abi(array);
+    if (!a) return array;
+    size_t width = a->hdr.gc_flags & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    size_t bytes = (size_t)a->len * width;
+    size_t reserve = bytes ? bytes : sizeof(RuntimeValue);
+    RuntimeArray *copy = (RuntimeArray *)malloc(sizeof(RuntimeArray) + reserve);
+    if (!copy) return NIL_VALUE;
+    *copy = *a;
+    copy->hdr.size = (uint32_t)(sizeof(RuntimeArray) + reserve);
+    copy->cap = reserve / width;
+    copy->items = runtime_array_inline_items(copy);
+    memcpy(copy->items, runtime_array_items(a), bytes);
+    return ENCODE_PTR(copy);
+}
+
+/* `value as i64` where the compiler does not know the type of `value`: a text
+ * of one character gives its code point, longer text is read as a decimal
+ * number, a float is truncated. */
+int64_t rt_any_cast_int(RuntimeValue value)
+{
+    if (IS_INT(value)) return value >> 3;
+    if (value == TRUE_VALUE) return 1;
+    if (value == FALSE_VALUE) return 0;
+    if (IS_FLOAT(value)) {
+        union { uint64_t bits; double number; } f = { .bits = (uint64_t)value & ~TAG_MASK };
+        return (int64_t)f.number;
+    }
+    if (IS_HEAP(value)) {
+        const RuntimeString *s = (const RuntimeString *)DECODE_PTR(value);
+        if (s && s->hdr.object_type == HEAP_STRING) {
+            uint8_t lead = s->len ? (uint8_t)s->data[0] : 0;
+            uint64_t width = lead >= 240 && lead <= 244 ? 4 : lead >= 224 && lead <= 239 ? 3
+                           : lead >= 194 && lead <= 223 ? 2 : 1;
+            return s->len == width ? rt_string_char_code_at(value, 0) : rt_string_to_int(value);
+        }
+    }
+    return value;
+}
+
+/* This runtime has no packed [f64], so compiled code reaches this only after
+ * reading a wrong storage flag. */
+void rt_typed_f64_store_type_trap(void)
+{
+    rt_panic(rt_string_from_cstr("f64 array store: the value is not a float"));
+}
