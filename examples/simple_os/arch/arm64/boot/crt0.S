@@ -257,7 +257,7 @@ _start:
 /* ===================================================================
  * Blocking EL0 entry trampoline.
  *
- * AAPCS64 requires x19-x30 to survive this call. The 128-byte frame also
+ * AAPCS64 requires x19-x30 and d8-d15 to survive this call. The 192-byte frame also
  * retains the kernel translation state needed when syscall 0 returns through
  * arm64_user_exit_resume (stack-chained on sp_el1 for nested EL0 calls).
  *
@@ -281,13 +281,17 @@ _start:
     .globl arm64_enter_user_virtual
     .type arm64_enter_user_virtual, @function
 arm64_enter_user_virtual:
-    sub     sp, sp, #128
+    sub     sp, sp, #192
     stp     x19, x20, [sp, #0]
     stp     x21, x22, [sp, #16]
     stp     x23, x24, [sp, #32]
     stp     x25, x26, [sp, #48]
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
+    stp     d8, d9, [sp, #128]
+    stp     d10, d11, [sp, #144]
+    stp     d12, d13, [sp, #160]
+    stp     d14, d15, [sp, #176]
     mrs     x9, ttbr0_el1
     mrs     x10, sctlr_el1
     stp     x9, x10, [sp, #96]
@@ -346,7 +350,11 @@ arm64_user_exit_resume:
     ldp     x25, x26, [sp, #48]
     ldp     x27, x28, [sp, #64]
     ldp     x29, x30, [sp, #80]
-    add     sp, sp, #128
+    ldp     d8, d9, [sp, #128]
+    ldp     d10, d11, [sp, #144]
+    ldp     d12, d13, [sp, #160]
+    ldp     d14, d15, [sp, #176]
+    add     sp, sp, #192
     ret
 
     .size arm64_user_exit_resume, . - arm64_user_exit_resume
@@ -623,8 +631,9 @@ _alignment_handler:
  * savepoint shape as the x86 lane's rt_x86_exec_token_install path, and the
  * "nested kernel resume frame" the user_entry bridge documents as required.
  *
- * arm64_resume_ctx layout (uint64_t[13], baremetal_stubs.c):
+ * arm64_resume_ctx layout (uint64_t[22], baremetal_stubs.c):
  *   [0] resume_sp  [1] resume_lr  [2..11] x19..x28  [12] armed
+ *   [13] x29  [14..21] d8..d15
  * =================================================================== */
 
     .globl arm64_enter_el0
@@ -640,6 +649,11 @@ arm64_enter_el0:
     stp     x23, x24, [x9, #48]
     stp     x25, x26, [x9, #64]
     stp     x27, x28, [x9, #80]
+    str     x29, [x9, #104]
+    stp     d8, d9, [x9, #112]
+    stp     d10, d11, [x9, #128]
+    stp     d12, d13, [x9, #144]
+    stp     d14, d15, [x9, #160]
     mov     x10, #1
     str     x10, [x9, #96]
     /* Install the user translation and enter EL0 (same sequence as
@@ -673,6 +687,11 @@ arm64_resume_from_el0:
     ldp     x23, x24, [x9, #48]
     ldp     x25, x26, [x9, #64]
     ldp     x27, x28, [x9, #80]
+    ldr     x29, [x9, #104]
+    ldp     d8, d9, [x9, #112]
+    ldp     d10, d11, [x9, #128]
+    ldp     d12, d13, [x9, #144]
+    ldp     d14, d15, [x9, #160]
     ldr     x30, [x9, #8]
     ldr     x12, [x9, #0]
     str     xzr, [x9, #96]
