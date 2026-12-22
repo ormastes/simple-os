@@ -416,6 +416,19 @@ _lower_el_aarch64_sync_handler:
     cmp     x9, #0x15              /* EC=0x15: SVC from AArch64 */
     b.ne    _fault_handler
 
+    /* The C owner uses the vector registers. Keep the program's v0-v31 and FP
+     * state, so it loses nothing and sees no kernel value. The kernel runs with
+     * default FP settings. */
+    mrs     x9, fpcr
+    mrs     x10, fpsr
+    sub     sp, sp, #528
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str     q\r, [sp, #(16 * \r + 16)]
+    .endr
+    stp     x9, x10, [sp]
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+
     mrs     x6, elr_el1
     mov     x5, x4                 /* syscall arg4 */
     mov     x4, x3                 /* syscall arg3 */
@@ -424,6 +437,14 @@ _lower_el_aarch64_sync_handler:
     mov     x1, x0                 /* syscall arg0 */
     mov     x0, x8                 /* syscall id */
     bl      rt_arm64_handle_user_svc
+
+    ldp     x10, x11, [sp]
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr     q\r, [sp, #(16 * \r + 16)]
+    .endr
+    add     sp, sp, #528
+    msr     fpcr, x10
+    msr     fpsr, x11
     str     x0, [sp, #0]           /* syscall return value -> user x0 */
 
     /* AArch64 SVC already sets ELR_EL1 to the instruction after SVC. */

@@ -759,6 +759,20 @@ _lower_el_aarch64_sync_handler:
     msr     sctlr_el1, x11
     isb
 
+    /* The C owner uses the vector registers. Keep the program's v0-v31 and FP
+     * state, so it loses nothing and sees no kernel value. The kernel runs with
+     * default FP settings. Translation is off here, so no stack page beyond the
+     * preflighted ones has to be mapped. */
+    mrs     x9, fpcr
+    mrs     x10, fpsr
+    sub     sp, sp, #528
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str     q\r, [sp, #(16 * \r + 16)]
+    .endr
+    stp     x9, x10, [sp]
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+
     mrs     x6, elr_el1
     mov     x5, x4                 /* syscall arg4 */
     mov     x4, x3                 /* syscall arg3 */
@@ -767,8 +781,16 @@ _lower_el_aarch64_sync_handler:
     mov     x1, x0                 /* syscall arg0 */
     mov     x0, x8                 /* syscall id */
     bl      rt_arm64_handle_user_svc
+
+    ldp     x10, x11, [sp]
+    .irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldr     q\r, [sp, #(16 * \r + 16)]
+    .endr
+    add     sp, sp, #528
     ldr     x9, [sp, #64]          /* saved user x8 / syscall id */
     cbz     x9, .Llower_el_user_exit
+    msr     fpcr, x10
+    msr     fpsr, x11
     str     x0, [sp, #0]           /* syscall return value -> user x0 */
 
     /* Restore the user SCTLR (saved at [sp,#248]) before the eret: the shim
@@ -811,7 +833,7 @@ _lower_el_aarch64_sync_handler:
 
 .Llower_el_user_exit:
     /* Exit never returns to EL0. Discard the exception frame and resume the
-     * blocking kernel call through its 128-byte AAPCS/system-register frame. */
+     * blocking kernel call through its 192-byte AAPCS/system-register frame. */
     add     sp, sp, #272
     b       arm64_user_exit_resume
 
