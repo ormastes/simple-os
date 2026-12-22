@@ -111,13 +111,6 @@ RuntimeValue arc_box_dec_weak(RuntimeValue box)
     return NIL_VALUE;
 }
 
-RuntimeValue arc_box_drop_value(RuntimeValue box)
-{
-    /* No-op on bump allocator — memory is never freed */
-    (void)box;
-    return NIL_VALUE;
-}
-
 RuntimeValue arc_box_strong_count(RuntimeValue box)
 {
     if (!IS_HEAP(box)) return ENCODE_INT(0);
@@ -150,7 +143,6 @@ RuntimeValue rc_box_inc_strong(RuntimeValue box)   { return arc_box_inc_strong(b
 RuntimeValue rc_box_dec_strong(RuntimeValue box)   { return arc_box_dec_strong(box); }
 RuntimeValue rc_box_inc_weak(RuntimeValue box)     { return arc_box_inc_weak(box); }
 RuntimeValue rc_box_dec_weak(RuntimeValue box)     { return arc_box_dec_weak(box); }
-RuntimeValue rc_box_drop_value(RuntimeValue box)   { return arc_box_drop_value(box); }
 RuntimeValue rc_box_strong_count(RuntimeValue box) { return arc_box_strong_count(box); }
 RuntimeValue rc_box_weak_count(RuntimeValue box)   { return arc_box_weak_count(box); }
 RuntimeValue rc_box_size(RuntimeValue box)         { return arc_box_size(box); }
@@ -334,18 +326,6 @@ RuntimeValue float_to_bits(RuntimeValue val)   { return f64_to_bits(val); }
 RuntimeValue bits_to_float(RuntimeValue bits)  { return f64_from_bits(bits); }
 RuntimeValue spl_bits_to_f64(RuntimeValue bits){ return f64_from_bits(bits); }
 RuntimeValue spl_f64_to_bits(RuntimeValue val) { return f64_to_bits(val); }
-
-RuntimeValue is_nan_bits(RuntimeValue bits)
-{
-    /* Check if IEEE 754 double bits represent NaN.
-     * NaN: exponent all 1s (bits 52-62) and mantissa non-zero. */
-    uint64_t fbits = (uint64_t)DECODE_INT(bits);
-    uint64_t exp = (fbits >> 52) & 0x7FF;
-    uint64_t mantissa = fbits & 0x000FFFFFFFFFFFFFULL;
-    if (exp == 0x7FF && mantissa != 0)
-        return TRUE_VALUE;
-    return FALSE_VALUE;
-}
 
 /* ===================================================================
  * 3. String/array primitives
@@ -650,7 +630,6 @@ RuntimeValue spl_alloc_buffer(RuntimeValue size)
     return allocate_buffer(size);
 }
 
-
 RuntimeValue spl_read_u8(RuntimeValue ptr, RuntimeValue off)
 {
     if (!IS_HEAP(ptr)) return ENCODE_INT(0);
@@ -825,30 +804,9 @@ RuntimeValue unsafe_addr_of(RuntimeValue v)
  * 5. Synchronization stubs (no-ops for single-threaded baremetal)
  * =================================================================== */
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /* ===================================================================
  * 6. Miscellaneous
  * =================================================================== */
-
-
 
 RuntimeValue type_id_of(RuntimeValue v)
 {
