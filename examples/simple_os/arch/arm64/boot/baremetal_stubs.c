@@ -1785,7 +1785,7 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         /* File syscalls (open/read/write/stat/close) are handled by the C
          * handlers below, NOT the Simple strong shims: the strong-shim
          * execution parks the guest after a syscall (run-20260926_045921 —
-         * the CPU parks at arm64_enter_el0 after a strong-shim stat), while
+         * the CPU parks at the EL0 entry after a strong-shim stat), while
          * the C-only mmap path round-trips fine. stat is path-metadata;
          * a3=1 selects fd-mode (the guest libc's fstat), answered from the
          * fd table so LLVM sees the real size (R5b: a zeroed fstat made
@@ -6032,7 +6032,7 @@ static uint64_t arm64_elf64_load_phoff(RuntimeValue bytes, uint32_t wanted)
 #define ARM64_UAS_REGION_SIZE 0x00200000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
 #define ARM64_UAS_MAX_SPACES 16U
-#define ARM64_USER_ENTRY_FRAME_BYTES 192ULL
+#define ARM64_USER_ENTRY_FRAME_BYTES 224ULL
 #define ARM64_LOWER_EL_FRAME_BYTES 272ULL
 #define ARM64_MAX_RECORDED_HANDOFFS 64U
 #define ARM64_PTE_VALID (1ULL << 0)
@@ -6082,11 +6082,6 @@ static uint64_t arm64_last_elf_virtual_entry = 0;
 static uint64_t arm64_last_elf_direct_entry = 0;
 static uint8_t arm64_user_stdout_bytes[ARM64_USER_STDOUT_MAX];
 static uint32_t arm64_user_stdout_len = 0;
-
-/* Kernel resume frame for the payload ring-3 handoff (arm64_enter_el0 /
- * arm64_resume_from_el0 in crt0.S). Layout: [0] sp, [1] lr, [2..11] x19..x28,
- * [12] armed, [13] x29, [14..21] d8..d15. */
-uint64_t arm64_resume_ctx[22];
 
 /* Physical page pool for the ring-3 payload launcher: image PT_LOAD copies,
  * the user stack, and the anonymous mmap heap all bump-allocate from this
@@ -6494,7 +6489,7 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
  * EL0 file-syscall handlers (C, clang-bringup lane, R4).
  *
  * The Simple strong shims (spl_handle_file_*) park the guest after a
- * syscall (run-20260926_045921: the CPU parks at arm64_enter_el0 after a
+ * syscall (run-20260926_045921: the CPU parks at the EL0 entry after a
  * strong-shim stat; the Simple->C strong-shim execution is the trigger —
  * the C-only mmap path round-trips fine). These C handlers mirror the
  * proven C-only mmap path instead: raw user-VA access through
@@ -7215,10 +7210,6 @@ RuntimeValue rt_arm64_probe_recorded_user_handoff_for_pid(RuntimeValue pid_val)
     return rt_arm64_probe_recorded_user_handoff();
 }
 
-/* Defined in crt0.S: unwind to the arm64_enter_el0 caller with x0 = the
- * payload's exit code; never returns. */
-extern void arm64_resume_from_el0(uint64_t exit_code) __attribute__((noreturn));
-
 uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
                                   uint64_t a2, uint64_t a3, uint64_t a4,
                                   uint64_t elr, uint64_t esr)
@@ -7226,12 +7217,6 @@ uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
     (void)elr;
     (void)esr;
     if (id == 0) {
-        if (arm64_resume_ctx[12]) {
-            /* Payload ring-3 handoff: resume the kernel frame recorded by
-             * arm64_enter_el0 instead of ending the whole boot. */
-            serial_puts("[arm64-user] svc exit; resume kernel\r\n");
-            arm64_resume_from_el0(a0);
-        }
         serial_puts("[arm-fs-exec] user-svc-exit:ok code=");
         serial_put_dec((int64_t)a0);
         serial_puts("\r\n");
@@ -7301,13 +7286,11 @@ RuntimeValue rt_arm64_enter_recorded_user_live_for_pid(RuntimeValue pid_val)
  * so this validates the ELF straight out of that region, copies each PT_LOAD
  * page into freshly allocated physical frames (per-page permission union, BSS
  * zero-fill), maps an 8 MiB user stack carrying the SysV argc/argv/envp/auxv
- * frame, and erets into EL0 via arm64_enter_el0 (crt0.S), which records the
- * kernel resume frame so the payload's exit(0) SVC returns here with its exit
+ * frame, and erets into EL0 via arm64_enter_user_virtual (crt0.S), which keeps
+ * the kernel state on its stack so the payload's exit(0) SVC returns here with its exit
  * code. This deliberately bypasses the fail-closed authenticated spawn seam
  * (fs_exec_prepare_spawn -> -13) for the bring-up lane only; production
  * execution must go through fs_exec_adopt_authenticated_v1. */
-extern uint64_t arm64_enter_el0(uint64_t root, uint64_t entry, uint64_t user_sp);
-
 static uint16_t arm64_payload_u16(const uint8_t *p, uint64_t off)
 {
     return (uint16_t)(p[off] | ((uint16_t)p[off + 1ULL] << 8));
@@ -7509,12 +7492,9 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
         serial_puts("[payload] FAIL handoff preflight\r\n");
         return -5;
     }
-    /* Program the translation regime for the user AS (same values the probe
-     * path installs) before the eret in arm64_enter_el0. */
-    __asm__ volatile("msr mair_el1, %0\n\tmsr tcr_el1, %1\n\tdsb sy\n\tisb"
-        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE) : "memory");
     serial_puts("[payload] eret to EL0\r\n");
-    uint64_t code = arm64_enter_el0(root, entry, user_sp);
+    uint64_t code = arm64_enter_user_virtual(root, entry, user_sp,
+        ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     serial_puts("[payload] payload exited code=");
     serial_put_dec((int64_t)code);
     serial_puts("\r\n");
