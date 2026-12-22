@@ -134,6 +134,11 @@ of its own lists. riscv64, arm32 and x86_32 need it before any release can work.
 
 ## The older copies in the top-level `arch/`
 
+**Update:** a88ebf0 (on main in c4b122b) removed the sources in
+`arch/x86_64/boot` that nothing builds, among them `baremetal_stubs.c`. The
+x86_64 rows below describe 994e389. The copies for the other architectures are
+still there.
+
 The kernels built by `scripts/qemu/x86_64_image.shs` use
 `examples/simple_os/arch`. The top-level `arch/` holds older copies of the same
 runtimes. **They cannot simply be deleted:** `.github/workflows/release.yml`

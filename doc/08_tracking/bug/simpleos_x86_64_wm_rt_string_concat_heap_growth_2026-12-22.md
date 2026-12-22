@@ -4,11 +4,13 @@ Status: OPEN (P3) — reopened 2026-12-23.
 
 ## Why it is open again
 
-- The change b2a2476 is in `arch/x86_64/boot/baremetal_stubs.c`. Kernels are
+- The change b2a2476 was in `arch/x86_64/boot/baremetal_stubs.c`. Kernels are
   built from `examples/simple_os/arch/x86_64/boot/baremetal_stubs.c`
   (`scripts/qemu/x86_64_image.shs`), and `rt_string_concat` there still makes a
   new text for an empty operand. The test below checks its own
   copy of the function (`test_concat`), not a kernel file.
+- a88ebf0 has since removed `arch/x86_64/boot/baremetal_stubs.c`, and the
+  change with it. No file on main contains it.
 - Do not copy the change. The compiler counts the result of `+` on texts as a
   new object and frees it after use. A function that returns its operand would
   then free a text that the caller still holds. Today nothing breaks, because
