@@ -1072,7 +1072,8 @@ RuntimeValue rt_future_await(RuntimeValue future) {
 
 /* ---- rt_random_* (seedable xorshift64 PRNG, never for secrets) ---- */
 
-static uint64_t _prng_state = 0x12345678DEADBEEFULL;
+extern int64_t rt_rdrand(void);
+static uint64_t _prng_state = 0;    /* 0: not seeded yet */
 
 RuntimeValue rt_random_seed(RuntimeValue seed) {
     _prng_state = (uint64_t)seed;
@@ -1081,6 +1082,7 @@ RuntimeValue rt_random_seed(RuntimeValue seed) {
 }
 
 RuntimeValue rt_random_getstate(void) {
+    if (_prng_state == 0) _prng_state = (uint64_t)rt_rdrand();
     return (RuntimeValue)(int64_t)_prng_state;
 }
 
@@ -1091,6 +1093,7 @@ RuntimeValue rt_random_setstate(RuntimeValue state) {
 }
 
 static uint64_t _prng_next(void) {
+    if (_prng_state == 0) _prng_state = (uint64_t)rt_rdrand();
     uint64_t x = _prng_state;
     x ^= x << 13;
     x ^= x >> 7;
