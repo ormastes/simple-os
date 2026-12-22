@@ -737,6 +737,12 @@ uint64_t rt_baremetal_heap_start(void)
     return (uint64_t)(uintptr_t)_heap;
 }
 
+/* Bytes of the static heap in use, for the [wm-perf] frame receipt. */
+int64_t rt_x86_64_heap_used_bytes(void)
+{
+    return (int64_t)_heap_off;
+}
+
 uint64_t rt_baremetal_heap_reserved_end(void)
 {
     return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
