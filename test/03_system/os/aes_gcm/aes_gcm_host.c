@@ -37,7 +37,7 @@ static int same(i64 v, size_t from, const uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; i++) if (at(v, from + i) != p[i]) return 0;
     return 1;
 }
-static int bad;
+static int bad, print_tag;
 static void check(const char *what, size_t n, size_t aad, int ok) {
     if (!ok) { bad++; printf("BAD %s len=%zu aad=%zu\n", what, n, aad); }
 }
@@ -52,6 +52,7 @@ static void one(size_t n, size_t an) {
     if (n) EVP_EncryptUpdate(c, ct, &l, pt, n);
     EVP_EncryptFinal_ex(c, ct + n, &l); EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag); EVP_CIPHER_CTX_free(c);
     memcpy(ct + n, tag, 16);
+    if (print_tag) { for (int i = 0; i < 16; i++) printf("%02x", tag[i]); puts(""); return; }
     i64 k = make(key, 32), v = make(iv, 12), a = make(aad, an), t = make(tag, 16), body = make(ct, n);
     i64 enc = rt_tls13_aes256_gcm_encrypt(k, v, make(pt, n), a);
     check("encrypt", n, an, arr(enc)->len == n + 16 && same(enc, 0, ct, n + 16));
@@ -77,7 +78,9 @@ static void one(size_t n, size_t an) {
     check("short key", n, an, arr(rt_tls13_aes256_gcm_encrypt(make(key, 31), v, body, a))->len == 0);
     check("long nonce", n, an, arr(rt_tls13_aes256_gcm_encrypt(k, make(ct, n + 13), body, a))->len == 0);
 }
-int main(void) {
+/* With a length as argument: print the tag that OpenSSL computes for it. */
+int main(int argc, char **argv) {
+    if (argc > 1) { print_tag = 1; one((size_t)atoi(argv[1]), 4); return 0; }
     static const size_t sizes[] = {0, 1, 15, 16, 17, 4095, 4096, 4097, 32768, 35000};
     int n = 0;
     for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {

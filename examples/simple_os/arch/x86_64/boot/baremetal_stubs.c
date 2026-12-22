@@ -13349,7 +13349,7 @@ RuntimeValue rt_array_len(RuntimeValue arr)
 {
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return 0;
+    if (!a || a->hdr.object_type != HEAP_ARRAY) return 0;
     return (RuntimeValue)a->len;
 }
 
