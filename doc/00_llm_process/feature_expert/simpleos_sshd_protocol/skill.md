@@ -15,8 +15,9 @@ Do not copy commit `e75f73ce22f` of ormastes/simple (the old `src/os` copy of
 sshd) into this repository: it adds a second password format and a fallback
 that compares plaintext.
 All sessions of a daemon share one `SshLoginGuard`; everything before the login
-has one time limit. Without a role an account gets SFTP inside its home and
-nothing else, whatever its name. The role `ssh-shell` permits a terminal and a
+has one time limit. Without a role an account can log in and do nothing, whatever its
+name: `ssh-sftp` permits SFTP inside its home, so an FTP-only account has none.
+An existing accounts file needs that role added. The role `ssh-shell` permits a terminal and a
 shell, `ssh-exec` permits commands; roles are read at login. SimpleOS has no
 user separation: a program gets the account's name and home in its environment
 but is not confined to them, so either role is full trust.

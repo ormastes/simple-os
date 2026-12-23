@@ -19,7 +19,7 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
 <library checkout> <simple compiler> <work folder> <output>`. Test of the program:
 `linux_program.shs <output>` in the same folder.
 
-- **Not released yet.** Before that: a role for SFTP, file access that checks and uses a
+- **Not released yet.** Before that: file access that checks and uses a
   path in one step, and its own file layer instead of the one of the tests.
 - **Not for an open network yet:** memory grows with every login, see
   `doc/08_tracking/bug/sshd_memory_grows_with_connections_2026-12-23.md`. An address
@@ -31,8 +31,8 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   the library.
 - The accounts file is the one of ftpd (`std.common.account`), mode 0600;
   `authorized_keys` holds key blobs in base64url without padding. `ftpd account` prints
-  one with a password; its role `ftp` means nothing here. Every enabled account with a
-  key or password that is in the file has SFTP inside its home, also one meant for FTP only.
+  one with a password and the role `ftp`, which permits nothing here: SFTP inside the
+  home needs the role `ssh-sftp`. An account may have both.
 - The server refuses to run as root and changes no user: files belong to the user of
   the server. For port 22 give it the capability `cap_net_bind_service`, or redirect the port.
 - No shell and no command is started: `shell` and `exec` end with 126, or are refused
