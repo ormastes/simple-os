@@ -97,9 +97,12 @@ cosmos_secondary_start:
     beq     .Lsecondary_release
     cmp     r3, #4                  /* COSMOS_SMP_CANCELLED */
     beq     .Lpark
+    cmp     r3, #0                  /* Only publish READY (1) from EMPTY (0) */
+    bne     .Lsecondary_wfe
     mov     r3, #1                  /* COSMOS_SMP_READY */
     str     r3, [r2]
     dsb     sy
+.Lsecondary_wfe:
     wfe
     b       .Lsecondary_wait
 .Lsecondary_release:
@@ -196,7 +199,7 @@ cosmos_abort_stack_top:
 cosmos_secondary_boot_stack:
     .space  1024
 cosmos_secondary_boot_stack_top:
-    .align  2
+    .balign 32
     .global cosmos_secondary_release_entry
 cosmos_secondary_release_entry:
     .space  4
@@ -212,3 +215,4 @@ cosmos_secondary_release_ack:
     .global cosmos_secondary_release_state
 cosmos_secondary_release_state:
     .space  4
+    .balign 32
