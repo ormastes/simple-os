@@ -1,6 +1,7 @@
 /* The kernel's own pages inside a program's address space, tried for real.
  * One attempt per boot, because the kernel stops at an unexpected fault:
- *   PROBE_EXIT   a program runs and leaves; page pool and arenas stay in RAM
+ *   PROBE_EXIT   a program runs and leaves; page pool and arenas stay in RAM;
+ *                no byte of the kernel is read for a program; mmap has an end
  *   PROBE_JUMP   a program jumps into kernel code
  *   PROBE_WRITE  the kernel writes to its own code while translation is on
  *   PROBE_PROTECT a program asks for a page to become read-only
@@ -114,6 +115,12 @@ void spl_start(void)
 #ifdef PROBE_JUMP
     say_address("PAGES expect fault at ", (uintptr_t)kernel_victim);
 #endif
+    /* The kernel's pages are mapped here too, but not for the program. Neither
+     * byte is 0, which is the answer for a refused address. */
+    int own = rt_copy_user_byte(0x1000) == *(const uint8_t *)user_begin;
+    int kernels = rt_copy_user_byte((uintptr_t)kernel_victim) != 0;
+    serial_puts(own ? "PAGES program byte is read\r\n" : "PAGES program byte is lost\r\n");
+    serial_puts(kernels ? "PAGES kernel byte was read\r\n" : "PAGES kernel byte is refused\r\n");
     uint64_t status = arm64_enter_user_virtual(root, 0x1000, 0x10ff0,
                                                ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
     serial_puts("PAGES program left with ");
@@ -131,6 +138,15 @@ void spl_start(void)
         bounded = arm64_user_page_alloc() && !arm64_user_page_alloc();
     }
     serial_puts(bounded ? "PAGES pool ends inside RAM\r\n" : "PAGES pool runs past RAM\r\n");
+    /* mmap hands out 0x20000000 up to 0x40000000, where the kernel's RAM starts. */
+    arm64_recorded_user_root = root;
+    arm64_user_page_pool_off = 0;
+    int64_t start = arm64_user_mmap(1);
+    arm64_user_heap_va = 0x40000000 - 4096;
+    int64_t across = arm64_user_mmap(8192), last = arm64_user_mmap(4096), after = arm64_user_mmap(1);
+    serial_puts(start == 0x20000000 ? "PAGES mmap starts above the program\r\n" : "PAGES mmap starts in the program\r\n");
+    serial_puts(across == -12 && last == 0x40000000 - 4096 && after == -12 ?
+        "PAGES mmap ends below the kernel\r\n" : "PAGES mmap runs into the kernel\r\n");
 #endif
     power_off();
 }
