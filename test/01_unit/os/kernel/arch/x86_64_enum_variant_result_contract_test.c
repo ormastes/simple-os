@@ -1,11 +1,11 @@
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "freestanding_value_registry.h"
 
-void serial_puts(const char *message)
-{
-    (void)message;
-}
+/* The provider links these for integers; no value here is one. */
+RuntimeValue rt_value_int(RuntimeValue value) { (void)value; abort(); }
+RuntimeValue rt_value_as_int(RuntimeValue value) { (void)value; abort(); }
 
 static SimpleOsFreestandingEnumV1 make_enum(uint32_t enum_id,
                                              uint32_t discriminant)
