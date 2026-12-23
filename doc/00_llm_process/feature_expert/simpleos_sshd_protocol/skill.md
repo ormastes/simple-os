@@ -29,6 +29,10 @@ known answer also proves them. Remove the limit when
 `password_checks_probe_entry.spl` (x86_64) prints PASS on a booted image: 100
 checks, the same used heap after the first and the last.
 
+The files of SFTP are a value (`apps/sshd/sftp_files.spl`): the VFS on SimpleOS,
+`hosted/sshd/linux_sftp_files.spl` on a Linux host. The latter opens step by step
+below a held home (std `fs.confined_home`), so there the next paragraph does not apply.
+
 SFTP confinement (`account/sftp_jail.spl`) is a path filter in the server, not
 a right of the kernel: file operations run with the rights of the kernel. The
 VFS has `stat_no_follow` but no open relative to a directory and no open

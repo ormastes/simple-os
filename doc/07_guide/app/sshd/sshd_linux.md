@@ -19,8 +19,7 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
 <library checkout> <simple compiler> <work folder> <output>`. Test of the program:
 `linux_program.shs <output>` in the same folder.
 
-- **Not released yet.** Before that: file access that checks and uses a
-  path in one step, and its own file layer instead of the one of the tests.
+- **Not released yet.** Before that: the build script moves out of `test/`.
 - **Not for an open network yet:** memory grows with every login, see
   `doc/08_tracking/bug/sshd_memory_grows_with_connections_2026-12-23.md`. An address
   other than loopback gives a warning at every start.
@@ -45,6 +44,13 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   `limits.max_auth_attempts`
   have no effect: sshd has its own login limits, the others follow from the buffers of a
   session. The keys of `tls` are refused.
-- SFTP checks a path and then uses it, in two steps. Who can change folders in a home as
-  another local user can win that race: homes must be writable by the user of the server only.
+- SFTP reaches files only through the opened home folder, step by step and never through a
+  link (`std.nogc_sync_mut.fs.confined_home`). A folder that is exchanged for a link during
+  a transfer leads nowhere. Links in a home are listed, their text can be read, and they can
+  be renamed and removed; nothing goes through them, also not when they stay inside the home.
+- SFTP creates no links: `ln` gets the status "operation unsupported".
+- SFTP does not list a folder with more than 1024 entries, does not append, and shows
+  neither owner nor times (owner and group read 0). `chmod` takes the permission bits only,
+  of a file or folder that the server can read. It refuses names with a backslash, a control
+  byte, or only dots and spaces.
 - IPv6 addresses in `listen` are refused: the native runtime has no IPv6 yet.
