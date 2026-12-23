@@ -82,15 +82,69 @@ const char *rt_interp_cstr(int64_t v)
 }
 int64_t rt_array_len(uintptr_t a) { return ((const Array *)(a & ~7u))->len; }
 void rt_panic(const char *m, int64_t n) { (void)m; (void)n; line("[core] panic"); line("[core] end"); for (;;) { } }
+int64_t __simple_intrinsic_bounds_check(int64_t i, int64_t n) { if (i < 0 || i >= n) rt_panic("", 0); return i; }
+int64_t probe_stop(void) { return 0; }
 #else
-void rt_panic(const char *m, int64_t n);
+/* Which stop to try is an address that the linker gets on its command line. */
+extern char probe_stop_id[] __attribute__((weak));
+int64_t probe_stop(void) { return (int64_t)(uintptr_t)probe_stop_id; }
+uint64_t rt_string_new(uint64_t data, uint64_t len);
+uint64_t rt_assert(uint64_t condition);
+void rt_panic(const char *text, int64_t len);
+uint64_t rt_assert_eq(uint64_t a, uint64_t b);
+uint64_t rt_assert_ne(uint64_t a, uint64_t b);
+void rt_abort(uint64_t message);
 #endif
+static char zeros[5000];
+#if defined(__i386__)
+/* Timer ticks that write to the serial line: none may show up inside a message. */
+static volatile uint32_t ticks;
+static uint32_t idt[2 * 256];
+static void port(uint16_t p, uint8_t v) { __asm__ volatile("outb %%al, %%dx" : : "a"(v), "d"(p)); }
+__attribute__((used)) void probe_tick(void) { ticks++; put('!'); port(0x20, 0x20); }
+__attribute__((naked)) static void tick(void) { __asm__("pusha; cld; call probe_tick; popa; iret"); }
+static void start_ticks(void)
+{
+    struct { uint16_t limit; uint32_t base; } __attribute__((packed)) table = { sizeof(idt) - 1, (uint32_t)idt };
+    uint16_t cs;
+    __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+    idt[2 * 32] = ((uint32_t)cs << 16) | ((uint32_t)tick & 0xffffu);
+    idt[2 * 32 + 1] = ((uint32_t)tick & 0xffff0000u) | 0x8e00u;
+    port(0x20, 0x11); port(0x21, 32); port(0x21, 4); port(0x21, 1); port(0x21, 0xfe);
+    port(0xa1, 0xff);
+    port(0x43, 0x34); port(0x40, 1193 & 255); port(0x40, 1193 >> 8); /* 1000 a second */
+    __asm__ volatile("lidt %0; sti" : : "m"(table));
+    while (ticks < 3) { }
+    line("");
+}
+#else
+static void start_ticks(void) { }
+#endif
+/* The stops that no compiled program asks for. Calls that must return come first. */
+void probe_c_stop(int64_t id)
+{
+#if !defined(__riscv)
+    rt_assert(1); rt_assert(8); rt_assert(11);
+    rt_assert_eq(24, 24); rt_assert_ne(24, 32);
+    line("[core] passed");
+    if (id == 5) rt_abort(rt_string_new((uint32_t)(uintptr_t)"no disk", 7));
+    if (id == 6) rt_assert(0);
+    if (id == 7) rt_assert(19);
+    if (id == 8) rt_assert(3);
+    if (id == 9) rt_assert_eq(24, 32);
+    if (id == 10) rt_assert_ne(24, 24);
+    for (uint32_t i = 0; i < sizeof(zeros); i++) zeros[i] = '0';
+    if (id == 11) rt_panic(zeros, (int64_t)(((uint64_t)0xdeadbeefu << 32) | 9u));
+    if (id == 12) { start_ticks(); rt_panic(zeros, 4000); }
+#endif
+    (void)id;
+}
+void probe_went_on(void) { line("[core] went on"); line("[core] end"); for (;;) { } }
 
 #if defined(__arm__)
 /* The compiler passes a text or an array as one register. The next one is undefined;
  * here it is not zero. */
 #define DIRTY(x) (0xdeadbeef00000000u | (uint32_t)(x))
-uint64_t rt_string_new(uint64_t data, uint64_t len);
 uint64_t rt_array_new_with_cap(uint64_t cap);
 int64_t rt_string_char_count(uint64_t s);
 int64_t rt_string_parse_int(uint64_t s);
@@ -156,4 +210,3 @@ static void arm32_checks(void)
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }
 int64_t rt_value_int_wide(int64_t v) { return v << 3; }
 int64_t rt_array_free(uint32_t a) { (void)a; return 0; }
-int64_t __simple_intrinsic_bounds_check(int64_t i, int64_t n) { if (i < 0 || i >= n) rt_panic("", 0); return i; }
