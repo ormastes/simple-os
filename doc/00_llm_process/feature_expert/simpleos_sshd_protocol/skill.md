@@ -161,8 +161,6 @@ the event loop. The library's password pool takes the checks out of the loop.
 
 Open points:
 - A program never learns of the client's EOF: `SshProgramLauncher` has no call for it.
-- The decrypted packet of a password login is not wiped (`ssh_cipher_live.spl`,
-  the buffers `result` and `payload`); only the payload in the session is.
 - `ssh_kex_core.spl` and `ssh_kex_crypto.spl` both have the exchange hash and the
   key derivation; one copy must go.
 - `x86_64_sshd_autostart` has no credential provider.
