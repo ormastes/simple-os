@@ -16814,6 +16814,25 @@ int64_t rt_x86_tss_init(void) {
     return 0;
 }
 
+/* The lowest word of the system call stack (syscall_entry.s). A call that ran
+ * past the stack has overwritten it; the memory below belongs to others. */
+extern uint64_t _kernel_syscall_stack_base[];
+
+/* Every system call that a program makes comes here (syscall_entry.s). */
+int64_t simpleos_syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                                   uint64_t a3, uint64_t a4, uint64_t a5) {
+    const uint64_t mark = 0x57AC6E4DULL;
+    _kernel_syscall_stack_base[0] = mark;
+    int64_t result = rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
+    if (_kernel_syscall_stack_base[0] != mark) {
+        _serial_puts_impl("[PANIC] the kernel stack overflowed in system call ");
+        serial_put_dec((int64_t)num);
+        _serial_puts_impl("\r\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+    return result;
+}
+
 /* ----------------------------------------------------------------------------
  * rt_syscall_dispatch — called from syscall_entry.s trampoline
  *

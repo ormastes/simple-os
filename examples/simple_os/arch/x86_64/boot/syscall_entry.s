@@ -19,7 +19,7 @@
  *      CPU today; per-CPU GS-base scratch can be wired in later without
  *      changing the C-side ABI).
  *   2. Adapts the SYSCALL register convention to the System V C ABI.
- *   3. Calls rt_syscall_dispatch(num, a0..a5) which returns int64_t in rax.
+ *   3. Calls simpleos_syscall_from_user(num, a0..a5), which returns int64_t in rax.
  *   4. Returns via SYSRETQ, always to ring 3.
  *
  * Only user programs come here. Kernel code calls the dispatcher through
@@ -32,7 +32,7 @@
  *                                   address of the trampoline
  *
  * Symbols referenced:
- *   rt_syscall_dispatch           - C-side scalar dispatcher
+ *   simpleos_syscall_from_user    - C-side scalar dispatcher
  *                                   (baremetal_stubs.c)
  *   _kernel_syscall_stack_top     - top of the global kernel stack
  *   _kernel_syscall_scratch_rsp   - scratch slot for caller rsp
@@ -52,7 +52,7 @@ kernel_syscall_entry_asm:
     movq    $0, _kernel_syscall_from_kernel(%rip)
 
     /* Preserve SYSRET state and call the scalar C dispatcher:
-     *   rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5)
+     *   simpleos_syscall_from_user(num, a0, a1, a2, a3, a4, a5)
      * Hardware gives us:
      *   rax=num, rdi=a0, rsi=a1, rdx=a2, r10=a3, r8=a4, r9=a5
      * System V C wants:
@@ -68,7 +68,7 @@ kernel_syscall_entry_asm:
     movq    %rsi, %rdx      /* C arg2: a1 */
     movq    %rdi, %rsi      /* C arg1: a0 */
     movq    %rax, %rdi      /* C arg0: syscall number */
-    call    rt_syscall_dispatch
+    call    simpleos_syscall_from_user
     /* rax now holds the int64_t return value from the dispatcher. */
 
     addq    $16, %rsp       /* discard a5 and alignment pad */
