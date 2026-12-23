@@ -23,6 +23,8 @@ MEMORY {
     RAM (rwx) : ORIGIN = 0x40000000, LENGTH = 1024M
 }
 
+__arm64_ram_end = ORIGIN(RAM) + LENGTH(RAM);
+
 SECTIONS {
     /* Code section — entry point must be first */
     .text : ALIGN(4K) {
@@ -34,6 +36,7 @@ SECTIONS {
 
     /* Read-only data */
     .rodata : ALIGN(4K) {
+        __arm64_rodata_start = .;
         *(.rodata*)
     } > RAM
 
@@ -46,6 +49,7 @@ SECTIONS {
 
     /* Initialized read-write data */
     .data : ALIGN(4K) {
+        __arm64_data_start = .;
         *(.data*)
     } > RAM
 

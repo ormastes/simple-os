@@ -10,14 +10,12 @@ OUTPUT_FORMAT("elf64-littleaarch64")
 ENTRY(_start)
 
 MEMORY {
-    /* 768 MiB: the entry-closure image is ~236 MiB of text/rodata/data plus a
-     * 512 MiB C heap (see baremetal_stubs.c _heap) and the 8 MiB stack — the
-     * old 254 MiB cap overflowed the moment the heap grew (linker would place
-     * sections past the region end and ld.lld rejects the overflow). QEMU
-     * gives this guest 2 GiB, so 0x40200000+768 MiB = 0x70200000 stays well
-     * inside RAM. */
-    RAM (rwx) : ORIGIN = 0x40200000, LENGTH = 768M
+    /* QEMU virt with 2 GiB at 0x40000000; the first 2 MiB hold the device tree.
+     * LENGTH reaches the end of RAM: __arm64_ram_end bounds the page pool. */
+    RAM (rwx) : ORIGIN = 0x40200000, LENGTH = 2046M
 }
+
+__arm64_ram_end = ORIGIN(RAM) + LENGTH(RAM);
 
 SECTIONS {
     .text : ALIGN(4K) {
@@ -28,6 +26,7 @@ SECTIONS {
     } > RAM
 
     .rodata : ALIGN(4K) {
+        __arm64_rodata_start = .;
         *(.rodata*)
     } > RAM
 
@@ -39,6 +38,7 @@ SECTIONS {
     } > RAM
 
     .data : ALIGN(4K) {
+        __arm64_data_start = .;
         *(.data*)
     } > RAM
 

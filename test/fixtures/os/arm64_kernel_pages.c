@@ -1,0 +1,100 @@
+/* The kernel's own pages inside a program's address space, tried for real.
+ * One attempt per boot, because the kernel stops at an unexpected fault:
+ *   PROBE_EXIT   a program runs and leaves; page pool and arenas stay in RAM
+ *   PROBE_JUMP   a program jumps into kernel code
+ *   PROBE_WRITE  the kernel writes to its own code while translation is on
+ * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
+#include STUBS_FILE
+
+extern char _kernel_end[];
+
+/* Reached by a program only if it may run kernel code. */
+extern const unsigned char kernel_victim[], kernel_store[], user_begin[], user_end[];
+extern void kernel_store_to(volatile uint32_t *target, uint32_t value);
+__asm__(
+    ".pushsection .text.kernel_pages,\"ax\"\n.balign 4\n"
+    "kernel_victim:\nmov x0, #77\nmov x8, #0\nsvc #0\nb .\n"
+    ".globl kernel_store_to\nkernel_store_to:\nkernel_store:\nstr w1, [x0]\ndsb sy\nret\n"
+    ".popsection\n"
+    ".pushsection .rodata.user,\"a\"\n.balign 4\nuser_begin:\n"
+#ifdef PROBE_JUMP
+    "ldr x9, 1f\nbr x9\n.balign 8\n1: .quad kernel_victim\n"
+#else
+    "mov x0, #7\nmov x8, #0\nsvc #0\nb .\n"
+#endif
+    "user_end:\n.popsection\n");
+
+static void say_address(const char *what, uint64_t value)
+{
+    serial_puts(what);
+    serial_put_hex(value);
+    serial_puts("\r\n");
+}
+
+static void power_off(void)
+{
+    register uint64_t off __asm__("x0") = 0x84000008U; /* PSCI SYSTEM_OFF */
+    __asm__ volatile("hvc #0" : "+r"(off) : : "memory");
+}
+
+static uint64_t program_new(void)
+{
+    uint64_t root = rt_arm64_user_as_create();
+    if (!root) return 0;
+    uint64_t code = root + ARM64_UAS_TABLE_BYTES;
+    arm64_zero_page(code);
+    arm64_zero_page(code + 4096);
+    __builtin_memcpy((void *)(uintptr_t)code, user_begin,
+        (size_t)((uintptr_t)user_end - (uintptr_t)user_begin));
+    arm64_sync_icache_range(code, 4096);
+    if (!rt_arm64_user_as_map_page(root, 0x1000, code, ARM64_VM_USER) ||
+        !rt_arm64_user_as_map_page(root, 0x10000, code + 4096,
+            ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE)) return 0;
+    rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
+    return rt_arm64_probe_recorded_user_handoff() == 1 ? root : 0;
+}
+
+void spl_start(void)
+{
+    uint64_t root = program_new();
+    if (!root) {
+        serial_puts("PAGES program could not be prepared\r\n");
+        power_off();
+        return;
+    }
+#ifdef PROBE_WRITE
+    say_address("PAGES expect fault at ", (uintptr_t)kernel_store);
+    uint64_t sctlr;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    /* The same registers arm64_enter_user_virtual loads. */
+    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\nmsr ttbr0_el1, %2\ndsb sy\n"
+        "tlbi vmalle1\ndsb sy\nisb\nmsr sctlr_el1, %3\nisb"
+        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE), "r"(root), "r"(sctlr | 1ULL) : "memory");
+    kernel_store_to((volatile uint32_t *)(uintptr_t)kernel_victim, 0xd503201fU);
+    __asm__ volatile("msr sctlr_el1, %0\nisb" : : "r"(sctlr) : "memory");
+    serial_puts(*(volatile uint32_t *)(uintptr_t)kernel_victim == 0xd503201fU ?
+        "PAGES kernel code was written\r\n" : "PAGES write lost\r\n");
+#else
+#ifdef PROBE_JUMP
+    say_address("PAGES expect fault at ", (uintptr_t)kernel_victim);
+#endif
+    uint64_t status = arm64_enter_user_virtual(root, 0x1000, 0x10ff0,
+                                               ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
+    serial_puts("PAGES program left with ");
+    serial_put_dec((int64_t)status);
+    serial_puts("\r\n");
+    /* One page past the end of RAM must not be handed out, the last one must. */
+    uint64_t first = arm64_user_page_alloc();
+    uint64_t room = EXPECTED_RAM_END > first ? EXPECTED_RAM_END - first : 0;
+    int bounded = root >= (uintptr_t)_kernel_end && first > root && room >= 8192;
+    if (bounded && room < ARM64_USER_PAGE_POOL_BYTES) {
+        arm64_user_page_pool_off = room - 4096;
+        bounded = arm64_user_page_alloc() == EXPECTED_RAM_END - 4096 && !arm64_user_page_alloc();
+    } else if (bounded) {
+        arm64_user_page_pool_off = ARM64_USER_PAGE_POOL_BYTES - 4096;
+        bounded = arm64_user_page_alloc() && !arm64_user_page_alloc();
+    }
+    serial_puts(bounded ? "PAGES pool ends inside RAM\r\n" : "PAGES pool runs past RAM\r\n");
+#endif
+    power_off();
+}
