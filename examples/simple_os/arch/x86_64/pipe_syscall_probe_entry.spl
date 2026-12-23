@@ -1,0 +1,137 @@
+# A ring-3 program makes a pipe (62), writes two bytes (32), reads them (31) and
+# reads the empty pipe 258 times, which has to wait each time and to cost the
+# kernel little heap. The kernel then closes the write end, which has to wake it. Built and judged by
+# test/03_system/os/pipe_syscall/pipe_syscall.shs. Like the authority probe it
+# installs no exec token, so the calls reach the kernel's own handlers.
+extern fn serial_println(msg: text)
+extern fn pmm_alloc_page_raw() -> u64
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_x86_ring3_exit_rc() -> i64
+extern fn rt_x86_64_heap_used_bytes() -> i64
+extern fn _get_kernel_start() -> u64
+
+use os.kernel.abi.syscall_shim.{shim_init}
+use os.kernel.abi.syscall_shim_file.{spl_handle_file_close}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
+use os.kernel.boot.mmio.{mmio_read64}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
+use os.kernel.fd_table.{fd_table_init, fd_activate_task}
+use os.kernel.pipe_compat.{pipe_init}
+use os.kernel.memory.pmm.{pmm_init_identity_range, g_pmm}
+use os.kernel.memory.vmm.{vmm_init}
+use os.kernel.memory.vmm_address_space.{
+    create_user_address_space, vmm_map_page_in, vmm_copy_bytes_to_phys,
+    vmm_clone_kernel_low_private
+}
+use os.kernel.types.memory_types.{VmFlags, VirtAddr, PhysAddr}
+use os.kernel.types.task_types.{TaskContext, TaskId, TaskPriority, TaskState}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.arch.x86_64.context.{arch_x86_64_enter_user_task}
+
+fn _call(code: [u8], number: u8, slot: u8) -> [u8]:
+    """mov eax, number; syscall; mov [r12 + slot], rax"""
+    code + [0xB8, number, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x49, 0x89, 0x44, 0x24, slot]
+
+fn _transfer(code: [u8], fd_slot: u8, buffer_slot: u8) -> [u8]:
+    """mov edi, [r12 + fd_slot]; lea rsi, [r12 + buffer_slot]; mov edx, 2"""
+    code + [0x41, 0x8B, 0x7C, 0x24, fd_slot, 0x49, 0x8D, 0x74, 0x24, buffer_slot, 0xBA, 0x02, 0x00, 0x00, 0x00]
+
+fn _program() -> [u8]:
+    # The two descriptors are at 64, the bytes to send at 72, those read at 80.
+    var code: [u8] = [
+        0x49, 0xBC, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x00,  # mov r12, answers
+        0x66, 0x41, 0xC7, 0x44, 0x24, 0x48, 0x68, 0x69,              # mov word [r12 + 72], "hi"
+        0x49, 0x8D, 0x7C, 0x24, 0x40                                 # lea rdi, [r12 + 64]
+    ]
+    code = _call(code, 62u8, 0u8)
+    code = code + [0x8C, 0xC8, 0x49, 0x89, 0x44, 0x24, 0x20]         # mov eax, cs; mov [r12 + 32], rax
+    code = _transfer(code, 0x44u8, 0x48u8)
+    code = _call(code, 32u8, 8u8)
+    code = _transfer(code, 0x40u8, 0x50u8)
+    code = _call(code, 31u8, 16u8)
+    code = _transfer(code, 0x40u8, 0x58u8)
+    code = _call(code, 31u8, 24u8)
+    code = code + [0x41, 0xBF, 0x01, 0x01, 0x00, 0x00]               # mov r15d, 257
+    val again = code.len()
+    code = _transfer(code, 0x40u8, 0x58u8)
+    code = _call(code, 31u8, 24u8)
+    val back = 256 - (code.len() - again + 5)
+    code = code + [0x41, 0xFF, 0xCF, 0x75, back.to_u8()]             # dec r15d; jnz again
+    code = code + [0x8C, 0xC8, 0x49, 0x89, 0x44, 0x24, 0x28]         # mov eax, cs; mov [r12 + 40], rax
+    code + [0x0F, 0x0B, 0xEB, 0xFE]                                  # ud2 ends the program: status 139
+
+fn _state(scheduler: Scheduler, id: TaskId) -> text:
+    var sched = scheduler
+    val found = sched.get_task(id)
+    if not found.?:
+        return "gone"
+    match found.unwrap().state:
+        case TaskState.Ready: "ready"
+        case TaskState.Running: "running"
+        case TaskState.Blocked(reason): "blocked"
+        _: "other"
+
+fn _run(scheduler: Scheduler, task: TaskId):
+    val space = create_user_address_space()
+    if not vmm_clone_kernel_low_private(space.phys_root):
+        serial_println("[pipe] no address space")
+        return
+    val code_phys = pmm_alloc_page_raw()
+    val stack_phys = pmm_alloc_page_raw()
+    val code = _program()
+    vmm_copy_bytes_to_phys(code_phys, code, 0, code.len().to_u64())
+    val code_mapped = vmm_map_page_in(space, VirtAddr(addr: 0x8000000000), PhysAddr(addr: code_phys), VmFlags.user_rx())
+    val stack_mapped = vmm_map_page_in(space, VirtAddr(addr: 0x8000100000), PhysAddr(addr: stack_phys), VmFlags.user_rw())
+    if not code_mapped or not stack_mapped:
+        serial_println("[pipe] no program")
+        return
+    val ctx = TaskContext(
+        rax: 0, rbx: 0, rcx: 0, rdx: 0,
+        rsi: 0, rdi: 0, rbp: 0, rsp: 0x8000100FF0,
+        r8: 0, r9: 0, r10: 0, r11: 0,
+        r12: 0, r13: 0, r14: 0, r15: 0,
+        rip: 0x8000000000,
+        rflags: 0x2,
+        cs: 0x2b,
+        ss: 0x23,
+        fpu_state: 0
+    )
+    serial_println("[pipe] start")
+    val heap_before = rt_x86_64_heap_used_bytes()
+    arch_x86_64_enter_user_task(ctx, space.phys_root)
+    # Blocking the task anew on each read took over 40 KiB, 10 MiB in all.
+    val heap = if rt_x86_64_heap_used_bytes() - heap_before < 0x200000: "small" else: "large"
+    val got = rt_x86_ring3_exit_rc()
+    val made = mmio_read64(stack_phys).to_i64()
+    val sent = mmio_read64(stack_phys + 8).to_i64()
+    val received = mmio_read64(stack_phys + 16).to_i64()
+    val empty = mmio_read64(stack_phys + 24).to_i64()
+    val cs_first = mmio_read64(stack_phys + 32)
+    val cs_last = mmio_read64(stack_phys + 40)
+    val waiting = _state(scheduler, task)
+    val closed = spl_handle_file_close(mmio_read64(stack_phys + 64) >> 32, 0, 0, 0, 0, 0)
+    val woken = _state(scheduler, task)
+    val bytes = mmio_read64(stack_phys + 80) & 0xFFFF
+    serial_println("[pipe] exit={got} pipe={made} write={sent} read={received} bytes={bytes} empty={empty} waiting={waiting} heap={heap} close={closed} woken={woken} cs_first={cs_first} cs_last={cs_last}")
+
+fn _start():
+    arch_x86_64_early_init()
+    if not pmm_init_identity_range(0x80000000, _get_kernel_start(), boot_kernel_end()):
+        serial_println("[pipe] no memory")
+        return
+    vmm_init(g_pmm, 0)
+    rt_x86_tss_init()
+    var scheduler = Scheduler.new()
+    val task = scheduler.create_task(0x8000000000, TaskPriority.Normal, CapabilitySet.full())
+    scheduler.schedule()
+    shim_init(scheduler, IpcManager.new(), KernelLog.new(8))
+    fd_table_init()
+    pipe_init()
+    fd_activate_task(task.id)
+    _run(scheduler, task)
+    serial_println("[pipe] end")
+    while true:
+        pass_dn

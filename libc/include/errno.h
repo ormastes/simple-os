@@ -56,6 +56,7 @@ extern int errno;
 #define ELOOP       40   /* Too many symbolic links */
 #define ENOMSG      42   /* No message of desired type */
 #define EILSEQ      84   /* Illegal byte sequence */
+#define ERESTART    85   /* Repeat the call; read() and write() do so themselves */
 #define EOVERFLOW   75   /* Value too large for defined data type */
 
 /* Network error codes (extended) — numbering matches

@@ -1,25 +1,23 @@
 # POSIX Pipes — ring-buffer pipes with notification-based blocking
 #
 # Pipes use a shared ring buffer between reader and writer FDs.
-# Blocking is implemented via kernel notifications (syscalls 24-26):
+# Blocking is implemented via kernel notifications:
 #   - Reader blocks on data_ready_notif when buffer is empty
 #   - Writer blocks on space_avail_notif when buffer is full
+# This code runs inside a system call of the program, so it uses the kernel's
+# notification table directly. It cannot wait: no other task runs meanwhile. A
+# read or write that must wait returns -ERESTART, the handler blocks the task
+# and libc repeats the call.
 #
 # Design:
 #   posix_pipe() allocates two FDs and a PipeState entry.
 #   The FD table entry's ipc_port field stores the pipe index.
 
-use os.kernel.errno.{EINVAL, EMFILE, ENOSYS}
+use os.kernel.errno.{EINVAL, EMFILE, ENFILE, ERESTART}
 use os.kernel.fd_table.{fd_alloc, fd_set, fd_close, fd_is_valid, fd_get_refcount, fd_get_status_flags, fd_set_poll_notification, fd_update_ready, fd_update_ready_by_backend, fd_get_type, fd_get_backend_handle}
-use os.userlib.syscall_raw.{syscall}
+use os.kernel.ipc.notif_global.{g_notification_table, notification_wake_global}
+use os.kernel.ipc.notification.{notification_create, notification_destroy}
 use os.kernel.boot.mmio.{mmio_write32, mmio_write8, mmio_read8}
-
-# Syscall numbers for notifications
-val _SYS_NOTIF_CREATE: u64 = 24
-val _SYS_NOTIF_SIGNAL: u64 = 25
-val _SYS_NOTIF_WAIT: u64 = 26
-val _SYS_NOTIF_POLL: u64 = 27
-val _SYS_NOTIF_DESTROY: u64 = 28
 
 # Pipe buffer configuration
 val PIPE_BUF_SIZE: u64 = 4096
@@ -100,21 +98,13 @@ pub fn posix_pipe(fds_out_read: u64, fds_out_write: u64) -> i32:
     val pidx = pipe_idx as u64
 
     # Create notifications for blocking
-    val data_notif = syscall(_SYS_NOTIF_CREATE, 0, 0, 0, 0, 0)
-    if data_notif < 0:
-        _pipe_active[pidx] = false
-        return -38
-    val space_notif = syscall(_SYS_NOTIF_CREATE, 0, 0, 0, 0, 0)
-    if space_notif < 0:
-        syscall(_SYS_NOTIF_DESTROY, data_notif as u64, 0, 0, 0, 0)
-        _pipe_active[pidx] = false
-        return -38
-
-    _pipe_data_notif[pidx] = data_notif as u64
-    _pipe_space_notif[pidx] = space_notif as u64
-
-    # Signal space_avail immediately (buffer starts empty = fully available)
-    syscall(_SYS_NOTIF_SIGNAL, space_notif as u64, 0, 0, 0, 0)
+    val data_notif = notification_create(g_notification_table)
+    val space_notif = notification_create(g_notification_table)
+    _pipe_data_notif[pidx] = data_notif
+    _pipe_space_notif[pidx] = space_notif
+    if data_notif == 0 or space_notif == 0:
+        _pipe_free(pidx)
+        return 0 - ENFILE
 
     # Allocate FDs
     val read_fd = fd_alloc()
@@ -126,7 +116,7 @@ pub fn posix_pipe(fds_out_read: u64, fds_out_write: u64) -> i32:
     if read_set < 0:
         _pipe_free(pidx)
         return read_set
-    fd_set_poll_notification(read_fd, _POLLIN, data_notif as u64)
+    fd_set_poll_notification(read_fd, _POLLIN, data_notif)
 
     val write_fd = fd_alloc()
     if write_fd < 0:
@@ -139,7 +129,7 @@ pub fn posix_pipe(fds_out_read: u64, fds_out_write: u64) -> i32:
         fd_close(read_fd)
         _pipe_free(pidx)
         return write_set
-    fd_set_poll_notification(write_fd, _POLLOUT, space_notif as u64)
+    fd_set_poll_notification(write_fd, _POLLOUT, space_notif)
     fd_update_ready(write_fd, _POLLOUT, 0 as i16)
 
     # Write FDs to output addresses
@@ -149,9 +139,10 @@ pub fn posix_pipe(fds_out_read: u64, fds_out_write: u64) -> i32:
     0
 
 pub fn pipe_read(fd: i32, buf_addr: u64, count: u64) -> i64:
-    """Read from a pipe. Blocks if empty, returns 0 on EOF (write end closed).
+    """Read from a pipe; returns 0 on EOF (write end closed).
 
-    Returns bytes read on success, or -errno on error.
+    Returns bytes read on success, or -errno on error: -ERESTART when the pipe is
+    empty and the caller has to wait.
     """
     if not fd_is_valid(fd):
         return -9
@@ -162,14 +153,12 @@ pub fn pipe_read(fd: i32, buf_addr: u64, count: u64) -> i64:
     if not _pipe_active[pidx]:
         return -9
 
-    # Block until data is available or write end is closed
-    while _pipe_count[pidx] == 0:
+    if _pipe_count[pidx] == 0:
         if _pipe_write_closed[pidx]:
             return 0  # EOF: write end closed, no more data
         if (fd_get_status_flags(fd) & 2048) != 0:
             return 0 - _PIPE_EAGAIN as i64
-        # Wait on data notification
-        syscall(_SYS_NOTIF_WAIT, _pipe_data_notif[pidx], 0, 0, 0, 0)
+        return 0 - ERESTART as i64
 
     # Read up to `count` bytes from the ring buffer
     var bytes_read: u64 = 0
@@ -186,14 +175,15 @@ pub fn pipe_read(fd: i32, buf_addr: u64, count: u64) -> i64:
         fd_update_ready_by_backend(3, pidx, _POLLOUT, 0 as i16)
         if _pipe_count[pidx] == 0:
             fd_update_ready_by_backend(2, pidx, 0 as i16, _POLLIN)
-        syscall(_SYS_NOTIF_SIGNAL, _pipe_space_notif[pidx], 0, 0, 0, 0)
+        notification_wake_global(_pipe_space_notif[pidx])
 
     bytes_read as i64
 
 pub fn pipe_write(fd: i32, buf_addr: u64, count: u64) -> i64:
-    """Write to a pipe. Blocks if full, returns -EPIPE if read end closed.
+    """Write to a pipe; returns -EPIPE if read end closed.
 
-    Returns bytes written on success, or -errno on error.
+    Returns bytes written, which may be fewer than `count` when the pipe is full,
+    or -errno on error: -ERESTART when nothing fits and the caller has to wait.
     """
     if not fd_is_valid(fd):
         return -9
@@ -211,17 +201,13 @@ pub fn pipe_write(fd: i32, buf_addr: u64, count: u64) -> i64:
     var bytes_written: u64 = 0
 
     while bytes_written < count:
-        # Block until space is available
-        while _pipe_count[pidx] >= PIPE_BUF_SIZE:
-            if _pipe_read_closed[pidx]:
-                if bytes_written > 0:
-                    return bytes_written as i64
-                return 0 - _PIPE_EPIPE as i64
+        # Full: report what was written so far, or that the caller must wait
+        if _pipe_count[pidx] >= PIPE_BUF_SIZE:
+            if bytes_written > 0:
+                break
             if (fd_get_status_flags(fd) & 2048) != 0:
-                if bytes_written > 0:
-                    return bytes_written as i64
                 return 0 - _PIPE_EAGAIN as i64
-            syscall(_SYS_NOTIF_WAIT, _pipe_space_notif[pidx], 0, 0, 0, 0)
+            return 0 - ERESTART as i64
 
         # Write bytes into ring buffer
         while bytes_written < count and _pipe_count[pidx] < PIPE_BUF_SIZE:
@@ -237,7 +223,7 @@ pub fn pipe_write(fd: i32, buf_addr: u64, count: u64) -> i64:
         fd_update_ready_by_backend(2, pidx, _POLLIN, 0 as i16)
         if _pipe_count[pidx] >= PIPE_BUF_SIZE:
             fd_update_ready_by_backend(3, pidx, 0 as i16, _POLLOUT)
-        syscall(_SYS_NOTIF_SIGNAL, _pipe_data_notif[pidx], 0, 0, 0, 0)
+        notification_wake_global(_pipe_data_notif[pidx])
 
     bytes_written as i64
 
@@ -255,7 +241,7 @@ pub fn pipe_close_read(fd: i32) -> i32:
 
         # Wake any blocked writers (they'll see EPIPE)
         fd_update_ready_by_backend(3, pidx, _POLLERR | _POLLHUP, _POLLOUT)
-        syscall(_SYS_NOTIF_SIGNAL, _pipe_space_notif[pidx], 0, 0, 0, 0)
+        notification_wake_global(_pipe_space_notif[pidx])
 
         # If both ends closed, free the pipe
         if _pipe_write_closed[pidx]:
@@ -277,7 +263,7 @@ pub fn pipe_close_write(fd: i32) -> i32:
 
         # Wake any blocked readers (they'll see EOF)
         fd_update_ready_by_backend(2, pidx, _POLLIN | _POLLHUP, 0 as i16)
-        syscall(_SYS_NOTIF_SIGNAL, _pipe_data_notif[pidx], 0, 0, 0, 0)
+        notification_wake_global(_pipe_data_notif[pidx])
 
         # If both ends closed, free the pipe
         if _pipe_read_closed[pidx]:
@@ -294,10 +280,10 @@ fn _pipe_free(pidx: u64):
     if pidx >= MAX_PIPES:
         return
     if _pipe_data_notif[pidx] != 0:
-        syscall(_SYS_NOTIF_DESTROY, _pipe_data_notif[pidx], 0, 0, 0, 0)
+        notification_destroy(g_notification_table, _pipe_data_notif[pidx])
         _pipe_data_notif[pidx] = 0
     if _pipe_space_notif[pidx] != 0:
-        syscall(_SYS_NOTIF_DESTROY, _pipe_space_notif[pidx], 0, 0, 0, 0)
+        notification_destroy(g_notification_table, _pipe_space_notif[pidx])
         _pipe_space_notif[pidx] = 0
     _pipe_active[pidx] = false
 
