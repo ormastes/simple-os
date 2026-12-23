@@ -6104,7 +6104,9 @@ static uint64_t arm64_user_pool_capacity(void)
 static uint64_t arm64_user_page_pool_off = 0;
 /* Per-launch anonymous mmap cursor (bump, no free). Sits above the image's
  * link range and below the kernel identity window in the user tables. */
-static uint64_t arm64_user_heap_va = 0;
+#define ARM64_USER_HEAP_BASE  0x20000000ULL
+#define ARM64_USER_HEAP_LIMIT 0x40000000ULL /* RAM, and the kernel in it, starts here */
+static uint64_t arm64_user_heap_va = ARM64_USER_HEAP_BASE;
 
 static uint64_t arm64_user_page_alloc(void)
 {
@@ -6359,6 +6361,7 @@ static int64_t arm64_user_mmap(uint64_t len)
     uint64_t bytes = (len + 4095ULL) & ~4095ULL;
     if (bytes == 0) return -38;
     uint64_t va = arm64_user_heap_va;
+    if (bytes > ARM64_USER_HEAP_LIMIT - va) return -12; /* ENOMEM */
     for (uint64_t off = 0; off < bytes; off += 4096ULL) {
         uint64_t phys = arm64_user_page_alloc();
         if (!phys) return -12; /* ENOMEM */
@@ -6371,18 +6374,6 @@ static int64_t arm64_user_mmap(uint64_t len)
     }
     arm64_user_heap_va = va + bytes;
     return (int64_t)va;
-}
-
-uint8_t rt_copy_user_byte(uint64_t address)
-{
-    /* Syscalls run before TTBR0 is restored, so validate and translate through
-     * the exact recorded user address-space owner before touching memory. */
-    if (!arm64_recorded_user_root || address < 4096ULL ||
-        address >= 0x0000800000000000ULL) return 0;
-    uint64_t physical = (uint64_t)rt_arm64_user_as_translate(
-        (RuntimeValue)arm64_recorded_user_root, (RuntimeValue)address);
-    if (!physical) return 0;
-    return *(const volatile uint8_t *)(uintptr_t)physical;
 }
 
 static uint64_t arm64_user_translate_checked(uint64_t root, uint64_t virt,
@@ -6406,6 +6397,18 @@ static uint64_t arm64_user_translate_checked(uint64_t root, uint64_t virt,
     if ((leaf & (1ULL << 6)) == 0ULL) return 0; /* AP[1:0] must allow EL0. */
     if (require_write && (leaf & (1ULL << 7)) != 0ULL) return 0; /* RO at EL0. */
     return (leaf & ARM64_PTE_OUTPUT_MASK) + (virt & 4095ULL);
+}
+
+/* A byte read on behalf of a program. System calls run before TTBR0 is
+ * restored, so the address goes through the recorded user tables; a page the
+ * program itself may not read (the kernel's are mapped there too) reads as 0. */
+uint8_t rt_copy_user_byte(uint64_t address)
+{
+    if (!arm64_recorded_user_root || address < 4096ULL ||
+        address >= 0x0000800000000000ULL) return 0;
+    uint64_t physical = arm64_user_translate_checked(arm64_recorded_user_root, address, 0);
+    if (!physical) return 0;
+    return *(const volatile uint8_t *)(uintptr_t)physical;
 }
 
 static int arm64_user_range_accessible(uint64_t ptr, uint64_t len,
@@ -7479,7 +7482,7 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
     uint64_t root = (uint64_t)rt_arm64_user_as_create();
     if (!root) return -3;
     arm64_user_page_pool_off = 0;
-    arm64_user_heap_va = 0x20000000ULL;
+    arm64_user_heap_va = ARM64_USER_HEAP_BASE;
 
     /* DIAGNOSTIC (one-boot, not a fix): the guest binary's __libc_init_array
      * dereferences 0xb1c8 (adrp x8,0xb000 baked into the instruction — a
