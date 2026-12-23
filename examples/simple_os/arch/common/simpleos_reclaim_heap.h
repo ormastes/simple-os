@@ -20,6 +20,10 @@ struct SimpleosHeapBlock {
 #define SIMPLEOS_HEAP_BINS 32
 #define SIMPLEOS_HEAP_ALIGNMENT 16u
 #define SIMPLEOS_HEAP_LIVE ((size_t)1)
+/* The block starts with a HeapHeader. The span is a multiple of 16, so this and
+ * three more bits are free. A move keeps it, free drops it. */
+#define SIMPLEOS_HEAP_OBJECT ((size_t)2)
+#define SIMPLEOS_HEAP_FLAGS ((size_t)15)
 
 typedef struct {
     unsigned char *storage;
@@ -34,7 +38,7 @@ _Static_assert(sizeof(SimpleosHeapBlock) % SIMPLEOS_HEAP_ALIGNMENT == 0,
 
 static inline size_t simpleos_reclaim_span(const SimpleosHeapBlock *block)
 {
-    return block->span_flags & ~(size_t)15;
+    return block->span_flags & ~SIMPLEOS_HEAP_FLAGS;
 }
 
 static inline unsigned simpleos_reclaim_bin(size_t span)
@@ -120,7 +124,7 @@ static inline void simpleos_reclaim_free(SimpleosReclaimHeap *heap, void *pointe
 {
     if (!pointer) return;
     SimpleosHeapBlock *block = (SimpleosHeapBlock *)pointer - 1;
-    block->span_flags &= ~SIMPLEOS_HEAP_LIVE;
+    block->span_flags &= ~SIMPLEOS_HEAP_FLAGS;
     SimpleosHeapBlock *next = simpleos_reclaim_next(heap, block);
     if (next && !(next->span_flags & SIMPLEOS_HEAP_LIVE)) {
         simpleos_reclaim_unlink(heap, next);
@@ -142,6 +146,20 @@ static inline void simpleos_reclaim_free(SimpleosReclaimHeap *heap, void *pointe
     }
 }
 
+/* The live block that `pointer` starts, or NULL. Any address is safe to ask
+ * about: a block counts only when its neighbour's link leads back to it. */
+static inline SimpleosHeapBlock *simpleos_reclaim_block(SimpleosReclaimHeap *heap, const void *pointer)
+{
+    uintptr_t at = (uintptr_t)pointer, start = (uintptr_t)heap->storage, end = start + heap->used;
+    if ((at & 15) || at < start + sizeof(SimpleosHeapBlock) || at >= end) return NULL;
+    SimpleosHeapBlock *block = (SimpleosHeapBlock *)at - 1;
+    size_t span = simpleos_reclaim_span(block);
+    if (!(block->span_flags & SIMPLEOS_HEAP_LIVE) || span <= sizeof(SimpleosHeapBlock) ||
+        span > end - (uintptr_t)block) return NULL;
+    SimpleosHeapBlock *next = simpleos_reclaim_next(heap, block);
+    return (next ? next->previous : heap->last) == block ? block : NULL;
+}
+
 static inline void *simpleos_reclaim_realloc(SimpleosReclaimHeap *heap,
                                             void *pointer, size_t bytes)
 {
@@ -151,12 +169,13 @@ static inline void *simpleos_reclaim_realloc(SimpleosReclaimHeap *heap,
     if (!simpleos_reclaim_needed(bytes, &needed)) return NULL;
     SimpleosHeapBlock *block = (SimpleosHeapBlock *)pointer - 1;
     size_t old_span = simpleos_reclaim_span(block);
+    size_t flags = block->span_flags & SIMPLEOS_HEAP_FLAGS;
     if (needed <= old_span) {
         if (old_span - needed >= sizeof(SimpleosHeapBlock) + 16) {
             SimpleosHeapBlock *tail = (SimpleosHeapBlock *)((unsigned char *)block + needed);
             tail->span_flags = (old_span - needed) | SIMPLEOS_HEAP_LIVE;
             tail->previous = block;
-            block->span_flags = needed | SIMPLEOS_HEAP_LIVE;
+            block->span_flags = needed | flags;
             SimpleosHeapBlock *after = simpleos_reclaim_next(heap, tail);
             if (after) after->previous = tail;
             else heap->last = tail;
@@ -167,11 +186,12 @@ static inline void *simpleos_reclaim_realloc(SimpleosReclaimHeap *heap,
     /* Preserve the common append path without allocating another live buffer. */
     if (heap->last == block && needed - old_span <= heap->capacity - heap->used) {
         heap->used += needed - old_span;
-        block->span_flags = needed | SIMPLEOS_HEAP_LIVE;
+        block->span_flags = needed | flags;
         return pointer;
     }
     void *replacement = simpleos_reclaim_alloc(heap, bytes);
     if (!replacement) return NULL; /* Failed realloc retains the original owner. */
+    ((SimpleosHeapBlock *)replacement - 1)->span_flags |= flags;
     size_t copy = old_span - sizeof(SimpleosHeapBlock);
     if (copy > bytes) copy = bytes;
     for (size_t i = 0; i < copy; ++i)

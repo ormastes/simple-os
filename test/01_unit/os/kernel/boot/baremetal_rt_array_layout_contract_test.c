@@ -54,6 +54,7 @@ static RuntimeValue *slots(RuntimeValue v) { return A(v)->items; }
 static uint8_t *bytes(RuntimeValue v) { return A(v)->items; }
 
 /* used by the extracted rt_extras.c bodies */
+int64_t rt_map_has(RuntimeValue map, RuntimeValue key) { (void)map; (void)key; return 0; } /* no dicts here */
 RuntimeValue rt_array_new(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 0, 0); A(v)->len = 0; return v; }
 RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 1, 0); A(v)->len = 0; return v; }
 int8_t rt_array_push(RuntimeValue v, RuntimeValue x) {

@@ -148,13 +148,12 @@ as something else entirely.
 
 ## 6. Fault-handler +2-RIP recovery cascades — how to read a fault storm
 
-The freestanding fault-recovery ISR (`_rich_fault_entry`,
-`examples/09_embedded/simple_os/arch/x86_64/boot/baremetal_stubs.c`) does a
-blind "RIP += 2, iretq" on *any* of the 256 IDT vectors, page faults and
-`#UD` alike. One bad pointer or one deliberate `ud2` trap can therefore
-cascade into 60-80+ "recovered" fault log entries, each one just resuming 2
-bytes into whatever garbage follows the real fault site and free-running from
-there.
+Since 2026-12-23 the x86_64 kernel stops at its first fault with one line,
+`[PANIC] kernel fault vector=.. rip=.. error=.. cr2=.. callers: ..`, and a user
+program that faults ends with status 139 (`simpleos_fault`,
+`examples/simple_os/arch/x86_64/boot/baremetal_stubs.c`). The rest of this
+section is for older logs: the handler then did a blind "RIP += 2, iretq", so one
+bad pointer gave 60-80 "recovered" faults, each one resuming in garbage.
 
 **Rules for reading such a serial log:**
 - **Fault COUNT is cascade noise, not a fix signal.** 81 vs 71 vs 66 faults

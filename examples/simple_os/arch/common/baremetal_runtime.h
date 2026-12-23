@@ -56,6 +56,8 @@ typedef int64_t RuntimeValue;
 
 #define NIL_VALUE      ((RuntimeValue)TAG_SPECIAL)
 
+#include "object_header.h"
+
 /* The values CODEGEN actually produces and consumes for a Simple `bool`.
  *
  * Source of truth: src/compiler_rust/compiler/src/codegen/llvm/instructions.rs

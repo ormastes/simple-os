@@ -35,6 +35,18 @@ simpleos_current_cs:
     ret
 .size simpleos_current_cs, . - simpleos_current_cs
 
+/* For tests of the ring: hlt faults outside ring 0, whatever the I/O
+ * privilege level (cli and in do not). Returning means the caller has ring 0,
+ * or the kernel stepped over the instruction. */
+.global simpleos_hlt
+.type simpleos_hlt, @function
+simpleos_hlt:
+    hlt
+    nop
+    nop
+    ret
+.size simpleos_hlt, . - simpleos_hlt
+
 .global simpleos_guest_arch_id
 .type simpleos_guest_arch_id, @function
 simpleos_guest_arch_id:
