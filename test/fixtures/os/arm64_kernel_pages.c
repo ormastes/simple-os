@@ -3,6 +3,8 @@
  *   PROBE_EXIT   a program runs and leaves; page pool and arenas stay in RAM
  *   PROBE_JUMP   a program jumps into kernel code
  *   PROBE_WRITE  the kernel writes to its own code while translation is on
+ *   PROBE_PROTECT a program asks for a page to become read-only
+ *   PROBE_MOVE   a mapped page moves to another frame, then rt_invlpg
  * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
 #include STUBS_FILE
 
@@ -19,6 +21,12 @@ __asm__(
     ".pushsection .rodata.user,\"a\"\n.balign 4\nuser_begin:\n"
 #ifdef PROBE_JUMP
     "ldr x9, 1f\nbr x9\n.balign 8\n1: .quad kernel_victim\n"
+#elif defined(PROBE_PROTECT)
+    /* mprotect(0x10000, 4096, PROT_READ); leaves with 7 for -95, with 8 for
+     * success, with 9 for anything else. */
+    "mov x0, #0x10000\nmov x1, #4096\nmov x2, #1\nmov x8, #12\nsvc #0\n"
+    "mov x1, #9\nmov x2, #8\ncmp x0, #0\ncsel x1, x2, x1, eq\n"
+    "mov x2, #7\ncmn x0, #95\ncsel x0, x2, x1, eq\nmov x8, #0\nsvc #0\nb .\n"
 #else
     "mov x0, #7\nmov x8, #0\nsvc #0\nb .\n"
 #endif
@@ -62,18 +70,46 @@ void spl_start(void)
         power_off();
         return;
     }
-#ifdef PROBE_WRITE
-    say_address("PAGES expect fault at ", (uintptr_t)kernel_store);
+#ifdef PROBE_MOVE
+    /* The page and the table that maps it are both mapped, so translation stays
+     * on throughout: switching it off could drop the old entry by itself. */
+    uint64_t before = arm64_user_page_alloc(), after = arm64_user_page_alloc(), table = root;
+    for (int shift = 39; shift > 12; shift -= 9)
+        table = ((uint64_t *)(uintptr_t)table)[(0x20000ULL >> shift) & 511] & ARM64_PTE_OUTPUT_MASK;
+    *(volatile uint64_t *)(uintptr_t)before = 1;
+    *(volatile uint64_t *)(uintptr_t)after = 2;
+    uint32_t kernel_data = ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE;
+    if (!before || !after || !rt_arm64_user_as_map_page(root, 0x20000, before, kernel_data) ||
+        !rt_arm64_user_as_map_page(root, 0x30000, table, kernel_data)) {
+        serial_puts("PAGES page to move could not be prepared\r\n");
+        power_off();
+        return;
+    }
+#endif
+#if defined(PROBE_WRITE) || defined(PROBE_MOVE)
     uint64_t sctlr;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+#ifdef PROBE_WRITE
+    say_address("PAGES expect fault at ", (uintptr_t)kernel_store);
+#endif
     /* The same registers arm64_enter_user_virtual loads. */
     __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\nmsr ttbr0_el1, %2\ndsb sy\n"
         "tlbi vmalle1\ndsb sy\nisb\nmsr sctlr_el1, %3\nisb"
         : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE), "r"(root), "r"(sctlr | 1ULL) : "memory");
+#ifdef PROBE_MOVE
+    volatile uint64_t *page = (volatile uint64_t *)0x20000, *entry = (volatile uint64_t *)0x30000 + 0x20;
+    uint64_t first = *page;
+    *entry = (*entry & ~ARM64_PTE_OUTPUT_MASK) | after;
+    rt_invlpg(0x20000);
+    uint64_t second = *page;
+    __asm__ volatile("msr sctlr_el1, %0\nisb" : : "r"(sctlr) : "memory");
+    serial_puts(first == 1 && second == 2 ? "PAGES moved page is seen\r\n" : "PAGES old page is still seen\r\n");
+#else
     kernel_store_to((volatile uint32_t *)(uintptr_t)kernel_victim, 0xd503201fU);
     __asm__ volatile("msr sctlr_el1, %0\nisb" : : "r"(sctlr) : "memory");
     serial_puts(*(volatile uint32_t *)(uintptr_t)kernel_victim == 0xd503201fU ?
         "PAGES kernel code was written\r\n" : "PAGES write lost\r\n");
+#endif
 #else
 #ifdef PROBE_JUMP
     say_address("PAGES expect fault at ", (uintptr_t)kernel_victim);

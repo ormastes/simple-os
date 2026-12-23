@@ -1804,14 +1804,16 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         /* Anonymous mmap (the guest libc's malloc arena): bump-allocate
          * zeroed pages in the recorded user address space. */
         case 10: return arm64_user_mmap(a1);
-        /* munmap(11)/mprotect(12): the anonymous mmap heap is a bump
-         * allocator (no free), so these are accepted as no-ops rather than
+        /* munmap(11): the anonymous mmap heap is a bump
+         * allocator (no free), so this is accepted as a no-op rather than
          * -ENOSYS. The guest lld's malloc arena calls munmap to shrink/free;
          * an -ENOSYS there corrupts the arena and the next nothrow-new traps
          * (run-20260926_101506, R4b BRK in operator new(nothrow)). The leak
          * is bounded by the 160 MiB user page pool. */
         case 11: return 0;
-        case 12: return 0;
+        /* mprotect(12) changes no page, so it must not answer success: a caller
+         * would rely on a guard page or read-only page that is not there. */
+        case 12: return -95; /* EOPNOTSUPP */
         /* The C file table owns only 3..SVC_MAX_FDS-1 (currently 15), while
          * the direct network owner issues 100..INT32_MAX-1. Keep file close
          * entirely in C; enter the Simple network owner only for its disjoint
@@ -3314,10 +3316,14 @@ RuntimeValue rt_hlt(void) { __asm__ volatile("wfe"); return NIL_VALUE; }
 RuntimeValue rt_sti(void) { __asm__ volatile("msr daifclr, #0xF"); return NIL_VALUE; }
 RuntimeValue rt_cli(void) { __asm__ volatile("msr daifset, #0xF"); return NIL_VALUE; }
 S1(rt_lgdt) S1(rt_lidt) S1(rt_ltr)
-/* x86 TLB shootdown op: no architectural equivalent is needed here (the
- * arm64 page-table walks are not cached stale across our PTE writes in this
- * bringup), so flush rather than FATAL-spin if some shared code calls it. */
-RuntimeValue rt_invlpg(RuntimeValue a) { (void)a; __asm__ volatile("dsb ish" ::: "memory"); return NIL_VALUE; }
+/* Drop the cached translation of one plain address, in every address space and
+ * on every processor. Bits 47:44 of the operand are a level hint, not address. */
+RuntimeValue rt_invlpg(RuntimeValue a)
+{
+    uint64_t page = ((uint64_t)a >> 12) & 0xFFFFFFFFFFFULL;
+    __asm__ volatile("dsb ishst\ntlbi vaae1is, %0\ndsb ish\nisb" : : "r"(page) : "memory");
+    return NIL_VALUE;
+}
 S0(rt_read_cr0) S1(rt_write_cr0) S1(rt_read_cr2) S1(rt_read_cr3) S1(rt_write_cr3)
 S0(rt_read_cr4) S1(rt_write_cr4) S1(rt_read_msr) S2(rt_write_msr) S0(rt_cpuid) S0(rt_rdtsc)
 
