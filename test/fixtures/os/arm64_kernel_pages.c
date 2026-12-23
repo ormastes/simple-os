@@ -1,0 +1,152 @@
+/* The kernel's own pages inside a program's address space, tried for real.
+ * One attempt per boot, because the kernel stops at an unexpected fault:
+ *   PROBE_EXIT   a program runs and leaves; page pool and arenas stay in RAM;
+ *                no byte of the kernel is read for a program; mmap has an end
+ *   PROBE_JUMP   a program jumps into kernel code
+ *   PROBE_WRITE  the kernel writes to its own code while translation is on
+ *   PROBE_PROTECT a program asks for a page to become read-only
+ *   PROBE_MOVE   a mapped page moves to another frame, then rt_invlpg
+ * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
+#include STUBS_FILE
+
+extern char _kernel_end[];
+
+/* Reached by a program only if it may run kernel code. */
+extern const unsigned char kernel_victim[], kernel_store[], user_begin[], user_end[];
+extern void kernel_store_to(volatile uint32_t *target, uint32_t value);
+__asm__(
+    ".pushsection .text.kernel_pages,\"ax\"\n.balign 4\n"
+    "kernel_victim:\nmov x0, #77\nmov x8, #0\nsvc #0\nb .\n"
+    ".globl kernel_store_to\nkernel_store_to:\nkernel_store:\nstr w1, [x0]\ndsb sy\nret\n"
+    ".popsection\n"
+    ".pushsection .rodata.user,\"a\"\n.balign 4\nuser_begin:\n"
+#ifdef PROBE_JUMP
+    "ldr x9, 1f\nbr x9\n.balign 8\n1: .quad kernel_victim\n"
+#elif defined(PROBE_PROTECT)
+    /* mprotect(0x10000, 4096, PROT_READ); leaves with 7 for -95, with 8 for
+     * success, with 9 for anything else. */
+    "mov x0, #0x10000\nmov x1, #4096\nmov x2, #1\nmov x8, #12\nsvc #0\n"
+    "mov x1, #9\nmov x2, #8\ncmp x0, #0\ncsel x1, x2, x1, eq\n"
+    "mov x2, #7\ncmn x0, #95\ncsel x0, x2, x1, eq\nmov x8, #0\nsvc #0\nb .\n"
+#else
+    "mov x0, #7\nmov x8, #0\nsvc #0\nb .\n"
+#endif
+    "user_end:\n.popsection\n");
+
+static void say_address(const char *what, uint64_t value)
+{
+    serial_puts(what);
+    serial_put_hex(value);
+    serial_puts("\r\n");
+}
+
+static void power_off(void)
+{
+    register uint64_t off __asm__("x0") = 0x84000008U; /* PSCI SYSTEM_OFF */
+    __asm__ volatile("hvc #0" : "+r"(off) : : "memory");
+}
+
+static uint64_t program_new(void)
+{
+    uint64_t root = rt_arm64_user_as_create();
+    if (!root) return 0;
+    uint64_t code = root + ARM64_UAS_TABLE_BYTES;
+    arm64_zero_page(code);
+    arm64_zero_page(code + 4096);
+    __builtin_memcpy((void *)(uintptr_t)code, user_begin,
+        (size_t)((uintptr_t)user_end - (uintptr_t)user_begin));
+    arm64_sync_icache_range(code, 4096);
+    if (!rt_arm64_user_as_map_page(root, 0x1000, code, ARM64_VM_USER) ||
+        !rt_arm64_user_as_map_page(root, 0x10000, code + 4096,
+            ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE)) return 0;
+    rt_arm64_record_user_handoff(0x1000, 0x10ff0, root);
+    return rt_arm64_probe_recorded_user_handoff() == 1 ? root : 0;
+}
+
+void spl_start(void)
+{
+    uint64_t root = program_new();
+    if (!root) {
+        serial_puts("PAGES program could not be prepared\r\n");
+        power_off();
+        return;
+    }
+#ifdef PROBE_MOVE
+    /* The page and the table that maps it are both mapped, so translation stays
+     * on throughout: switching it off could drop the old entry by itself. */
+    uint64_t before = arm64_user_page_alloc(), after = arm64_user_page_alloc(), table = root;
+    for (int shift = 39; shift > 12; shift -= 9)
+        table = ((uint64_t *)(uintptr_t)table)[(0x20000ULL >> shift) & 511] & ARM64_PTE_OUTPUT_MASK;
+    *(volatile uint64_t *)(uintptr_t)before = 1;
+    *(volatile uint64_t *)(uintptr_t)after = 2;
+    uint32_t kernel_data = ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE;
+    if (!before || !after || !rt_arm64_user_as_map_page(root, 0x20000, before, kernel_data) ||
+        !rt_arm64_user_as_map_page(root, 0x30000, table, kernel_data)) {
+        serial_puts("PAGES page to move could not be prepared\r\n");
+        power_off();
+        return;
+    }
+#endif
+#if defined(PROBE_WRITE) || defined(PROBE_MOVE)
+    uint64_t sctlr;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+#ifdef PROBE_WRITE
+    say_address("PAGES expect fault at ", (uintptr_t)kernel_store);
+#endif
+    /* The same registers arm64_enter_user_virtual loads. */
+    __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\nmsr ttbr0_el1, %2\ndsb sy\n"
+        "tlbi vmalle1\ndsb sy\nisb\nmsr sctlr_el1, %3\nisb"
+        : : "r"(ARM64_MAIR_VALUE), "r"(ARM64_TCR_VALUE), "r"(root), "r"(sctlr | 1ULL) : "memory");
+#ifdef PROBE_MOVE
+    volatile uint64_t *page = (volatile uint64_t *)0x20000, *entry = (volatile uint64_t *)0x30000 + 0x20;
+    uint64_t first = *page;
+    *entry = (*entry & ~ARM64_PTE_OUTPUT_MASK) | after;
+    rt_invlpg(0x20000);
+    uint64_t second = *page;
+    __asm__ volatile("msr sctlr_el1, %0\nisb" : : "r"(sctlr) : "memory");
+    serial_puts(first == 1 && second == 2 ? "PAGES moved page is seen\r\n" : "PAGES old page is still seen\r\n");
+#else
+    kernel_store_to((volatile uint32_t *)(uintptr_t)kernel_victim, 0xd503201fU);
+    __asm__ volatile("msr sctlr_el1, %0\nisb" : : "r"(sctlr) : "memory");
+    serial_puts(*(volatile uint32_t *)(uintptr_t)kernel_victim == 0xd503201fU ?
+        "PAGES kernel code was written\r\n" : "PAGES write lost\r\n");
+#endif
+#else
+#ifdef PROBE_JUMP
+    say_address("PAGES expect fault at ", (uintptr_t)kernel_victim);
+#endif
+    /* The kernel's pages are mapped here too, but not for the program. Neither
+     * byte is 0, which is the answer for a refused address. */
+    int own = rt_copy_user_byte(0x1000) == *(const uint8_t *)user_begin;
+    int kernels = rt_copy_user_byte((uintptr_t)kernel_victim) != 0;
+    serial_puts(own ? "PAGES program byte is read\r\n" : "PAGES program byte is lost\r\n");
+    serial_puts(kernels ? "PAGES kernel byte was read\r\n" : "PAGES kernel byte is refused\r\n");
+    uint64_t status = arm64_enter_user_virtual(root, 0x1000, 0x10ff0,
+                                               ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
+    serial_puts("PAGES program left with ");
+    serial_put_dec((int64_t)status);
+    serial_puts("\r\n");
+    /* One page past the end of RAM must not be handed out, the last one must. */
+    uint64_t first = arm64_user_page_alloc();
+    uint64_t room = EXPECTED_RAM_END > first ? EXPECTED_RAM_END - first : 0;
+    int bounded = root >= (uintptr_t)_kernel_end && first > root && room >= 8192;
+    if (bounded && room < ARM64_USER_PAGE_POOL_BYTES) {
+        arm64_user_page_pool_off = room - 4096;
+        bounded = arm64_user_page_alloc() == EXPECTED_RAM_END - 4096 && !arm64_user_page_alloc();
+    } else if (bounded) {
+        arm64_user_page_pool_off = ARM64_USER_PAGE_POOL_BYTES - 4096;
+        bounded = arm64_user_page_alloc() && !arm64_user_page_alloc();
+    }
+    serial_puts(bounded ? "PAGES pool ends inside RAM\r\n" : "PAGES pool runs past RAM\r\n");
+    /* mmap hands out 0x20000000 up to 0x40000000, where the kernel's RAM starts. */
+    arm64_recorded_user_root = root;
+    arm64_user_page_pool_off = 0;
+    int64_t start = arm64_user_mmap(1);
+    arm64_user_heap_va = 0x40000000 - 4096;
+    int64_t across = arm64_user_mmap(8192), last = arm64_user_mmap(4096), after = arm64_user_mmap(1);
+    serial_puts(start == 0x20000000 ? "PAGES mmap starts above the program\r\n" : "PAGES mmap starts in the program\r\n");
+    serial_puts(across == -12 && last == 0x40000000 - 4096 && after == -12 ?
+        "PAGES mmap ends below the kernel\r\n" : "PAGES mmap runs into the kernel\r\n");
+#endif
+    power_off();
+}

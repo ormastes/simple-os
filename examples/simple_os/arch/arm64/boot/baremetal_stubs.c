@@ -1804,14 +1804,16 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         /* Anonymous mmap (the guest libc's malloc arena): bump-allocate
          * zeroed pages in the recorded user address space. */
         case 10: return arm64_user_mmap(a1);
-        /* munmap(11)/mprotect(12): the anonymous mmap heap is a bump
-         * allocator (no free), so these are accepted as no-ops rather than
+        /* munmap(11): the anonymous mmap heap is a bump
+         * allocator (no free), so this is accepted as a no-op rather than
          * -ENOSYS. The guest lld's malloc arena calls munmap to shrink/free;
          * an -ENOSYS there corrupts the arena and the next nothrow-new traps
          * (run-20260926_101506, R4b BRK in operator new(nothrow)). The leak
          * is bounded by the 160 MiB user page pool. */
         case 11: return 0;
-        case 12: return 0;
+        /* mprotect(12) changes no page, so it must not answer success: a caller
+         * would rely on a guard page or read-only page that is not there. */
+        case 12: return -95; /* EOPNOTSUPP */
         /* The C file table owns only 3..SVC_MAX_FDS-1 (currently 15), while
          * the direct network owner issues 100..INT32_MAX-1. Keep file close
          * entirely in C; enter the Simple network owner only for its disjoint
@@ -3314,10 +3316,14 @@ RuntimeValue rt_hlt(void) { __asm__ volatile("wfe"); return NIL_VALUE; }
 RuntimeValue rt_sti(void) { __asm__ volatile("msr daifclr, #0xF"); return NIL_VALUE; }
 RuntimeValue rt_cli(void) { __asm__ volatile("msr daifset, #0xF"); return NIL_VALUE; }
 S1(rt_lgdt) S1(rt_lidt) S1(rt_ltr)
-/* x86 TLB shootdown op: no architectural equivalent is needed here (the
- * arm64 page-table walks are not cached stale across our PTE writes in this
- * bringup), so flush rather than FATAL-spin if some shared code calls it. */
-RuntimeValue rt_invlpg(RuntimeValue a) { (void)a; __asm__ volatile("dsb ish" ::: "memory"); return NIL_VALUE; }
+/* Drop the cached translation of one plain address, in every address space and
+ * on every processor. Bits 47:44 of the operand are a level hint, not address. */
+RuntimeValue rt_invlpg(RuntimeValue a)
+{
+    uint64_t page = ((uint64_t)a >> 12) & 0xFFFFFFFFFFFULL;
+    __asm__ volatile("dsb ishst\ntlbi vaae1is, %0\ndsb ish\nisb" : : "r"(page) : "memory");
+    return NIL_VALUE;
+}
 S0(rt_read_cr0) S1(rt_write_cr0) S1(rt_read_cr2) S1(rt_read_cr3) S1(rt_write_cr3)
 S0(rt_read_cr4) S1(rt_write_cr4) S1(rt_read_msr) S2(rt_write_msr) S0(rt_cpuid) S0(rt_rdtsc)
 
@@ -6015,13 +6021,12 @@ static uint64_t arm64_elf64_load_phoff(RuntimeValue bytes, uint32_t wanted)
     return UINT64_MAX;
 }
 
-/* The page-table arenas live in guest RAM ABOVE the kernel image: the clang
- * bring-up kernel's .bss (heap 512 MiB + payload region 128 MiB) now spans
- * 0x40200000..~0x6d000000, so the historical 0x48000000 base overlapped the
- * resident payload region itself. 16 spaces x 2 MiB at 0x71000000..0x73000000
- * sit between the kernel image end (linker cap 0x70200000) and the user page
- * pool (0x73000000), well inside the 2 GiB guest. */
-#define ARM64_UAS_REGION_BASE 0x71000000ULL
+/* The page-table arenas follow the linked image, which includes the C heap, the
+ * stack and all zero-fill; the page pool follows them up to the end of RAM that
+ * the linker script names. That end is the board's memory contract, not a probe
+ * of the RAM installed. */
+extern char _kernel_end[];
+extern char __arm64_ram_end[];
 #define ARM64_UAS_REGION_SIZE 0x00200000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
 #define ARM64_UAS_MAX_SPACES 16U
@@ -6031,6 +6036,7 @@ static uint64_t arm64_elf64_load_phoff(RuntimeValue bytes, uint32_t wanted)
 #define ARM64_PTE_AF (1ULL << 10)
 #define ARM64_PTE_SH_INNER (3ULL << 8)
 #define ARM64_PTE_AP_RW_ALL (1ULL << 6)
+#define ARM64_PTE_AP_RO_EL1 (2ULL << 6)
 #define ARM64_PTE_AP_RO_ALL (3ULL << 6)
 #define ARM64_PTE_UXN (1ULL << 54)
 #define ARM64_PTE_PXN (1ULL << 53)
@@ -6079,20 +6085,33 @@ static uint32_t arm64_user_stdout_len = 0;
  * fixed window (guest RAM above the UAS arenas). Reset per launch — a dead
  * process's pages are reusable because every page is re-zeroed on allocation
  * and each launch installs a fresh address space. */
-#define ARM64_USER_PAGE_POOL_BASE  0x73000000ULL
-#define ARM64_USER_PAGE_POOL_BYTES 0x40000000ULL /* 1 GiB (R6: guest cc1 on
-    the 1.9 MiB preprocessed C++ TU churns past 280 MiB by 40% parsed — the
-    guest bump-arena malloc never returns pages, so the high-water mark, not
-    the host's 92 MiB peak, is the budget. 0x73000000+1 GiB = 0xB3000000,
-    inside the 2 GiB guest). */
+#define ARM64_USER_PAGE_POOL_BYTES 0x40000000ULL /* at most 1 GiB: the guest's
+    malloc returns no pages, so a compiler run needs its high-water mark */
+#define ARM64_UAS_REGION_BASE \
+    (((uintptr_t)_kernel_end + ARM64_UAS_REGION_SIZE - 1) & ~(ARM64_UAS_REGION_SIZE - 1))
+#define ARM64_USER_PAGE_POOL_BASE \
+    (ARM64_UAS_REGION_BASE + ARM64_UAS_REGION_SIZE * ARM64_UAS_MAX_SPACES)
+
+static uint64_t arm64_user_pool_capacity(void)
+{
+    uint64_t base = ARM64_USER_PAGE_POOL_BASE;
+    uint64_t limit = (uintptr_t)__arm64_ram_end;
+    if (base >= limit) return 0;
+    uint64_t available = (limit - base) & ~4095ULL;
+    return available < ARM64_USER_PAGE_POOL_BYTES ? available : ARM64_USER_PAGE_POOL_BYTES;
+}
+
 static uint64_t arm64_user_page_pool_off = 0;
 /* Per-launch anonymous mmap cursor (bump, no free). Sits above the image's
  * link range and below the kernel identity window in the user tables. */
-static uint64_t arm64_user_heap_va = 0;
+#define ARM64_USER_HEAP_BASE  0x20000000ULL
+#define ARM64_USER_HEAP_LIMIT 0x40000000ULL /* RAM, and the kernel in it, starts here */
+static uint64_t arm64_user_heap_va = ARM64_USER_HEAP_BASE;
 
 static uint64_t arm64_user_page_alloc(void)
 {
-    if (arm64_user_page_pool_off + 4096ULL > ARM64_USER_PAGE_POOL_BYTES) return 0;
+    uint64_t capacity = arm64_user_pool_capacity();
+    if (capacity < 4096ULL || arm64_user_page_pool_off > capacity - 4096ULL) return 0;
     uint64_t page = ARM64_USER_PAGE_POOL_BASE + arm64_user_page_pool_off;
     arm64_user_page_pool_off += 4096ULL;
     return page;
@@ -6104,6 +6123,8 @@ extern char _vectors[];
 extern char _stack_top[];
 extern char _stack_bottom[];
 extern char _sbss[];
+extern char __arm64_rodata_start[];
+extern char __arm64_data_start[];
 extern void _lower_el_aarch64_sync_handler(void);
 extern uint64_t arm64_enter_user_virtual(uint64_t root, uint64_t entry,
                                          uint64_t sp, uint64_t mair,
@@ -6167,6 +6188,10 @@ static uint64_t arm64_user_as_pte_bits(uint32_t flags)
     if (flags & ARM64_VM_USER) {
         bits |= (flags & ARM64_VM_WRITABLE) ? ARM64_PTE_AP_RW_ALL : ARM64_PTE_AP_RO_ALL;
         if (!(flags & ARM64_VM_NO_EXECUTE)) bits |= ARM64_PTE_PXN;
+    } else {
+        /* Without UXN a program could run a page it cannot even read. */
+        bits |= ARM64_PTE_UXN;
+        if (!(flags & ARM64_VM_WRITABLE)) bits |= ARM64_PTE_AP_RO_EL1;
     }
     if (flags & ARM64_VM_NO_EXECUTE) bits |= ARM64_PTE_PXN | ARM64_PTE_UXN;
     return bits;
@@ -6179,21 +6204,26 @@ static int arm64_user_as_map_identity_el1(uint64_t root, uint64_t addr, uint32_t
         (RuntimeValue)root,
         (RuntimeValue)page,
         (RuntimeValue)page,
-        (RuntimeValue)flags
+        ENCODE_INT(flags) /* a raw multiple of 8 would be decoded once too often */
     );
 }
 
 static int arm64_user_as_kernel_window_prepare(uint64_t root)
 {
-    uint32_t rx_el1 = 0U;
+    uint64_t rodata = (uintptr_t)__arm64_rodata_start;
+    uint64_t data = (uintptr_t)__arm64_data_start;
     uint32_t rw_el1_nx = ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE;
     uint64_t uart = 0x09000000ULL;
     uint64_t kernel_page = (uint64_t)(uintptr_t)_start & ~4095ULL;
     uint64_t kernel_end = ((uint64_t)(uintptr_t)_sbss + 4095ULL) & ~4095ULL;
     uint64_t stack_top = (uint64_t)(uintptr_t)_stack_top;
 
+    if (((rodata | data) & 4095ULL) || kernel_page >= rodata ||
+        rodata > data || data > kernel_end) return 0;
     while (kernel_page < kernel_end) {
-        if (!arm64_user_as_map_identity_el1(root, kernel_page, rx_el1)) return 0;
+        uint32_t flags = kernel_page < rodata ? 0U :
+            (kernel_page < data ? ARM64_VM_NO_EXECUTE : rw_el1_nx);
+        if (!arm64_user_as_map_identity_el1(root, kernel_page, flags)) return 0;
         kernel_page += 4096ULL;
     }
     if (!arm64_user_as_map_identity_el1(root, uart, rw_el1_nx)) return 0;
@@ -6261,7 +6291,8 @@ static int arm64_user_as_virtual_entry_preflight(uint64_t root, uint64_t entry, 
 
 RuntimeValue rt_arm64_user_as_create(void)
 {
-    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES) return 0;
+    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES ||
+        ARM64_USER_PAGE_POOL_BASE > (uintptr_t)__arm64_ram_end) return 0;
     uint64_t root = ARM64_UAS_REGION_BASE + ((uint64_t)arm64_user_as_count * ARM64_UAS_REGION_SIZE);
     Arm64UserAsArena *arena = &arm64_user_as_arenas[arm64_user_as_count++];
     arena->root = root;
@@ -6330,6 +6361,7 @@ static int64_t arm64_user_mmap(uint64_t len)
     uint64_t bytes = (len + 4095ULL) & ~4095ULL;
     if (bytes == 0) return -38;
     uint64_t va = arm64_user_heap_va;
+    if (bytes > ARM64_USER_HEAP_LIMIT - va) return -12; /* ENOMEM */
     for (uint64_t off = 0; off < bytes; off += 4096ULL) {
         uint64_t phys = arm64_user_page_alloc();
         if (!phys) return -12; /* ENOMEM */
@@ -6342,20 +6374,6 @@ static int64_t arm64_user_mmap(uint64_t len)
     }
     arm64_user_heap_va = va + bytes;
     return (int64_t)va;
-}
-
-static uint64_t arm64_user_translate_checked(uint64_t root, uint64_t virt,
-                                             int require_write);
-
-uint8_t rt_copy_user_byte(uint64_t address)
-{
-    /* Syscalls run before TTBR0 is restored, so validate and translate through
-     * the exact recorded user address-space owner before touching memory. */
-    if (!arm64_recorded_user_root) return 0;
-    uint64_t physical = arm64_user_translate_checked(
-        arm64_recorded_user_root, address, 0);
-    if (!physical) return 0;
-    return *(const volatile uint8_t *)(uintptr_t)physical;
 }
 
 static uint64_t arm64_user_translate_checked(uint64_t root, uint64_t virt,
@@ -6381,6 +6399,17 @@ static uint64_t arm64_user_translate_checked(uint64_t root, uint64_t virt,
     if ((leaf & (1ULL << 6)) == 0ULL) return 0; /* AP[1:0] must allow EL0. */
     if (require_write && (leaf & (1ULL << 7)) != 0ULL) return 0; /* RO at EL0. */
     return (leaf & ARM64_PTE_OUTPUT_MASK) + (virt & 4095ULL);
+}
+
+/* A byte read on behalf of a program. System calls run before TTBR0 is
+ * restored, so the address goes through the recorded user tables; a page the
+ * program itself may not read (the kernel's are mapped there too) reads as 0. */
+uint8_t rt_copy_user_byte(uint64_t address)
+{
+    if (!arm64_recorded_user_root) return 0;
+    uint64_t physical = arm64_user_translate_checked(arm64_recorded_user_root, address, 0);
+    if (!physical) return 0;
+    return *(const volatile uint8_t *)(uintptr_t)physical;
 }
 
 static int arm64_user_range_accessible(uint64_t ptr, uint64_t len,
@@ -7454,7 +7483,7 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
     uint64_t root = (uint64_t)rt_arm64_user_as_create();
     if (!root) return -3;
     arm64_user_page_pool_off = 0;
-    arm64_user_heap_va = 0x20000000ULL;
+    arm64_user_heap_va = ARM64_USER_HEAP_BASE;
 
     /* DIAGNOSTIC (one-boot, not a fix): the guest binary's __libc_init_array
      * dereferences 0xb1c8 (adrp x8,0xb000 baked into the instruction — a

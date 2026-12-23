@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../../common/baremetal_runtime.h"
+extern RuntimeValue rt_value_as_u64(RuntimeValue value);
 
 /* ===================================================================
  * External dependencies
@@ -30,6 +31,7 @@ extern unsigned long strlen(const char *s);
 extern RuntimeValue rt_string_from_cstr(const char *cstr);
 extern RuntimeValue rt_array_new(RuntimeValue cap_val);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
+extern RuntimeValue rt_value_as_int_wide(RuntimeValue value); /* also reads a box */
 
 /* ===================================================================
  * 1. Arc/Rc box — reference-counted heap objects
@@ -150,6 +152,8 @@ RuntimeValue rc_box_size(RuntimeValue box)         { return arc_box_size(box); }
  * 2. Byte/float conversion
  * =================================================================== */
 
+extern RuntimeValue rt_value_is_int(RuntimeValue v), rt_value_as_int(RuntimeValue v), rt_value_int(RuntimeValue i);
+
 /* --- Byte packing --- */
 
 RuntimeValue bytes_to_u16_be(RuntimeValue b0, RuntimeValue b1)
@@ -191,7 +195,7 @@ RuntimeValue bytes_to_u64_be(RuntimeValue b0, RuntimeValue b1,
     uint64_t v7 = (uint64_t)DECODE_INT(b7) & 0xFF;
     uint64_t result = (v0 << 56) | (v1 << 48) | (v2 << 40) | (v3 << 32) |
                       (v4 << 24) | (v5 << 16) | (v6 << 8)  | v7;
-    return ENCODE_INT((int64_t)result);
+    return simpleos_word_value(result);
 }
 
 RuntimeValue bytes_to_u64_le(RuntimeValue b0, RuntimeValue b1,
@@ -209,7 +213,7 @@ RuntimeValue bytes_to_u64_le(RuntimeValue b0, RuntimeValue b1,
     uint64_t v7 = (uint64_t)DECODE_INT(b7) & 0xFF;
     uint64_t result = (v7 << 56) | (v6 << 48) | (v5 << 40) | (v4 << 32) |
                       (v3 << 24) | (v2 << 16) | (v1 << 8)  | v0;
-    return ENCODE_INT((int64_t)result);
+    return simpleos_word_value(result);
 }
 
 /* --- Byte unpacking (returns RuntimeArray) --- */
@@ -255,7 +259,7 @@ RuntimeValue u32_to_bytes_be(RuntimeValue v)
 
 RuntimeValue u64_to_bytes_be(RuntimeValue v)
 {
-    uint64_t val = (uint64_t)DECODE_INT(v);
+    uint64_t val = (uint64_t)rt_value_as_int_wide(v);
     uint8_t bytes[8];
     bytes[0] = (uint8_t)((val >> 56) & 0xFF);
     bytes[1] = (uint8_t)((val >> 48) & 0xFF);
@@ -270,7 +274,7 @@ RuntimeValue u64_to_bytes_be(RuntimeValue v)
 
 RuntimeValue u64_to_bytes_le(RuntimeValue v)
 {
-    uint64_t val = (uint64_t)DECODE_INT(v);
+    uint64_t val = (uint64_t)rt_value_as_int_wide(v);
     uint8_t bytes[8];
     bytes[0] = (uint8_t)(val & 0xFF);
     bytes[1] = (uint8_t)((val >> 8) & 0xFF);
@@ -310,7 +314,7 @@ RuntimeValue f32_to_bits(RuntimeValue val)
 RuntimeValue f64_from_bits(RuntimeValue bits)
 {
     /* bits is ENCODE_INT(ieee_f64_bits). Reinterpret as tagged float. */
-    uint64_t fbits = (uint64_t)DECODE_INT(bits);
+    uint64_t fbits = (uint64_t)rt_value_as_int(bits);
     return (RuntimeValue)((fbits << 3) | TAG_FLOAT);
 }
 
@@ -386,10 +390,10 @@ RuntimeValue parse_int(RuntimeValue s)
     for (; i < str->len; i++) {
         char c = str->data[i];
         if (c < '0' || c > '9') return NIL_VALUE; /* non-digit */
-        result = result * 10 + (c - '0');
+        result = (int64_t)((uint64_t)result * 10 + (uint64_t)(c - '0'));
     }
-    if (neg) result = -result;
-    return ENCODE_INT(result);
+    if (neg) result = (int64_t)(0 - (uint64_t)result);
+    return rt_value_int(result);
 }
 
 RuntimeValue string_byte_at(RuntimeValue s, RuntimeValue i)
@@ -583,8 +587,8 @@ RuntimeValue array_set(RuntimeValue arr, RuntimeValue i, RuntimeValue v)
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     int64_t idx = (int64_t)i;
     if (idx < 0 || (uint64_t)idx >= a->len) return NIL_VALUE;
-    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[idx] = (uint8_t)DECODE_INT(v);
-    else a->items[idx] = v;
+    if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[idx] = (uint8_t)rt_value_as_int(v);
+    else a->items[idx] = a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? rt_value_as_u64(v) : v;
     return v;
 }
 
@@ -628,23 +632,27 @@ RuntimeValue spl_alloc_buffer(RuntimeValue size)
     return allocate_buffer(size);
 }
 
+/* The byte at an offset, or NULL. A negative offset would reach the memory in
+ * front of the buffer. The end is not checked: ptr may point into a block or at
+ * memory that the allocator does not own, so its length is not known here. */
+static uint8_t *buffer_at(RuntimeValue ptr, RuntimeValue off)
+{
+    uint8_t *base = IS_HEAP(ptr) ? (uint8_t *)DECODE_PTR(ptr) : (uint8_t *)0;
+    return base && IS_INT(off) && DECODE_INT(off) >= 0 ? base + DECODE_INT(off) : (uint8_t *)0;
+}
+
 RuntimeValue spl_read_u8(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return ENCODE_INT(0);
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return ENCODE_INT(0);
-    int64_t offset = DECODE_INT(off);
-    return ENCODE_INT(base[offset]);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return ENCODE_INT(0);
+    return ENCODE_INT(*p);
 }
 
 RuntimeValue spl_read_i32(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return ENCODE_INT(0);
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return ENCODE_INT(0);
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return ENCODE_INT(0);
     /* Unaligned read — byte by byte for portability */
-    uint8_t *p = base + offset;
     int32_t val = (int32_t)((uint32_t)p[0] |
                             ((uint32_t)p[1] << 8) |
                             ((uint32_t)p[2] << 16) |
@@ -654,12 +662,9 @@ RuntimeValue spl_read_i32(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_read_ptr(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
     /* Read a pointer-sized value (8 bytes on x86_64) */
-    uint8_t *p = base + offset;
     uint64_t val = 0;
     for (int i = 0; i < 8; i++)
         val |= ((uint64_t)p[i]) << (i * 8);
@@ -670,45 +675,36 @@ RuntimeValue spl_read_ptr(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_read_bytes(RuntimeValue ptr, RuntimeValue off, RuntimeValue len)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
     int64_t count = DECODE_INT(len);
     if (count <= 0) return rt_array_new(ENCODE_INT(1));
 
     RuntimeValue arr = rt_array_new(ENCODE_INT(count));
-    uint8_t *src = base + offset;
     for (int64_t i = 0; i < count; i++) {
-        rt_array_push(arr, ENCODE_INT(src[i]));
+        rt_array_push(arr, ENCODE_INT(p[i]));
     }
     return arr;
 }
 
 RuntimeValue spl_write_u8(RuntimeValue ptr, RuntimeValue off, RuntimeValue val)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
-    base[offset] = (uint8_t)(DECODE_INT(val) & 0xFF);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
+    *p = (uint8_t)(DECODE_INT(val) & 0xFF);
     return NIL_VALUE;
 }
 
 RuntimeValue spl_write_bytes(RuntimeValue ptr, RuntimeValue off,
                              RuntimeValue data, RuntimeValue len)
 {
-    if (!IS_HEAP(ptr) || !HAS_HEADER(data)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *dst = buffer_at(ptr, off);
+    if (!dst || !HAS_HEADER(data)) return NIL_VALUE;
     int64_t count = DECODE_INT(len);
 
     /* data can be a RuntimeArray or RuntimeString */
     HeapHeader *hdr = OBJECT_OF(data);
     if (!hdr) return NIL_VALUE;
-
-    uint8_t *dst = base + offset;
 
     if (hdr->type == HEAP_ARRAY) {
         RuntimeArray *arr = (RuntimeArray *)hdr;
@@ -786,15 +782,14 @@ RuntimeValue ptr_sub(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_i64_is_zero(RuntimeValue v)
 {
-    int64_t val = DECODE_INT(v);
-    return val == 0 ? TRUE_VALUE : FALSE_VALUE;
+    return rt_value_is_int(v) && rt_value_as_int(v) == 0 ? TRUE_VALUE : FALSE_VALUE;
 }
 
 RuntimeValue unsafe_addr_of(RuntimeValue v)
 {
     /* Return the raw RuntimeValue bits as an integer.
      * This exposes the tagged pointer/int/float encoding. */
-    return ENCODE_INT((int64_t)(uint64_t)v);
+    return simpleos_word_value((uint64_t)v);
 }
 
 /* ===================================================================
@@ -883,13 +878,13 @@ static uint64_t xorshift64(void)
 
 RuntimeValue random_randint(RuntimeValue lo, RuntimeValue hi)
 {
-    int64_t a = DECODE_INT(lo);
-    int64_t b = DECODE_INT(hi);
+    int64_t a = rt_value_as_int(lo);
+    int64_t b = rt_value_as_int(hi);
     if (a > b) { int64_t t = a; a = b; b = t; }
-    if (a == b) return ENCODE_INT(a);
-    uint64_t range = (uint64_t)(b - a + 1);
-    uint64_t r = xorshift64() % range;
-    return ENCODE_INT(a + (int64_t)r);
+    if (a == b) return rt_value_int(a);
+    uint64_t range = (uint64_t)b - (uint64_t)a + 1;
+    uint64_t r = range ? xorshift64() % range : xorshift64();
+    return rt_value_int((int64_t)((uint64_t)a + r));
 }
 
 RuntimeValue random_uniform(void)

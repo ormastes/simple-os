@@ -62,22 +62,9 @@ static void sm_memcpy_rv(RuntimeValue *dst, const RuntimeValue *src, uint32_t n)
 
 /* --- Comparison --------------------------------------------------- */
 
-/* Compare two RuntimeValues for ordering.
- * Returns <0, 0, >0 (like strcmp).
- * We compare the raw int64_t bit-patterns so integers stay in numeric
- * order (tag bits are lowest 3, so two TAG_INT values compare correctly
- * after the shift inherent in the encoding). */
-static inline int sm_cmp(RuntimeValue a, RuntimeValue b)
-{
-    /* Fast path: raw numeric comparison on the 64-bit values.
-     * Works correctly for TAG_INT (values are shifted left 3, so
-     * ordering is preserved).  For heap/float/special tags the
-     * ordering is deterministic though not semantically meaningful
-     * beyond providing a stable total order. */
-    if (a < b) return -1;
-    if (a > b) return  1;
-    return 0;
-}
+/* <0, 0, >0 by value: numbers, boxed or not, and text by content. */
+extern RuntimeValue rt_native_cmp(RuntimeValue left, RuntimeValue right);
+static inline int sm_cmp(RuntimeValue a, RuntimeValue b) { return (int)rt_native_cmp(a, b); }
 
 /* --- Lookup: linear or binary search ------------------------------ */
 
