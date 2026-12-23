@@ -9,6 +9,8 @@
 
 SAME_TYPE(rt_print_str, void (*)(const char *, int64_t));
 SAME_TYPE(rt_println_str, void (*)(const char *, int64_t));
+/* Compiled code passes each text as a pointer. */
+SAME_TYPE(rt_string_replace, RuntimeValue (*)(uintptr_t, uintptr_t, uintptr_t));
 
 #if defined(__i386__)
 /* Text and array handles that compiled code passes as a pointer. */
@@ -33,6 +35,8 @@ SAME_TYPE(rt_x86_32_exec_token_cancel, int64_t (*)(uint32_t, uint32_t, uint32_t)
 SAME_TYPE(rt_x86_32_exec_token_take_result, int64_t (*)(uint32_t, uint32_t, uint32_t));
 SAME_TYPE(rt_x86_32_current_cr3, uint64_t (*)(void));
 #elif defined(__arm__)
+SAME_TYPE(rt_interp_cstr, const char *(*)(RuntimeValue));
+SAME_TYPE(serial_println, RuntimeValue (*)(const char *));
 SAME_TYPE(rt_arm32_context_switch, RuntimeValue (*)(uint32_t, uint32_t));
 SAME_TYPE(rt_arm32_exec_stale_reap_selftest, RuntimeValue (*)(uint32_t, uint32_t));
 SAME_TYPE(rt_arm32_context_roundtrip_probe, RuntimeValue (*)(uint32_t, uint32_t));

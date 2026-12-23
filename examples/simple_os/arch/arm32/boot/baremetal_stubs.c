@@ -183,8 +183,9 @@ void *realloc(void *p, size_t sz)
 
 void *calloc(size_t n, size_t sz)
 {
-    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
-    size_t total = n * sz;
+    size_t total;
+    /* No division: this target has no __aeabi_uidiv. */
+    if (__builtin_mul_overflow(n, sz, &total)) rt_heap_exhausted((size_t)-1);
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
     return p;
@@ -990,7 +991,8 @@ RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
     if (!s || s->hdr.type != HEAP_STRING) return NIL_VALUE;
     int64_t count = (int64_t)count_val; /* raw, as compiled code passes it */
     if (count <= 0 || s->len == 0) return rt_string_new(0, 0);
-    if ((uint64_t)count > sizeof(_heap) / s->len) rt_heap_exhausted((size_t)-1);
+    /* No division: this target has no __aeabi_uidiv. */
+    if ((uint64_t)count > sizeof(_heap) || (uint64_t)count * s->len > sizeof(_heap)) rt_heap_exhausted((size_t)-1);
     uint32_t total = s->len * (uint32_t)count;
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
     r->hdr.type = HEAP_STRING;
@@ -1936,7 +1938,7 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle)
     return 0;
 }
 
-RuntimeValue rt_simd_str_search(RuntimeValue haystack, RuntimeValue needle)
+RuntimeValue rt_simd_str_search(uintptr_t haystack, uintptr_t needle)
 {
     if (!IS_HEAP(haystack) || !IS_HEAP(needle)) return -1;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(haystack);
