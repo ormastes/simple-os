@@ -9,14 +9,11 @@ static void put(char c) { while (!(UART[5] & 0x20)) { } UART[0] = (uint8_t)c; }
 typedef struct { uint32_t type, size, len, cap, data; uint64_t items[2] __attribute__((aligned(8))); } Array;
 #define ARRAY(a, b) { 2, sizeof(Array), 2, 2, 0, { a, b } }
 #define HANDLE(x) ((x).data = (uint32_t)(uintptr_t)(x).items, (uint32_t)(uintptr_t)&(x) | 1u)
-#define WORD(x) (x)
 #else
 #if defined(__arm__)
 #define UART ((volatile uint32_t *)0x09000000u)
 static void put(char c) { while (UART[6] & 0x20) { } UART[0] = (uint8_t)c; }
-#define WORD(x) ((x) << 3)
 #else
-#define WORD(x) (x)
 static void put(char c)
 {
     uint8_t ready;
@@ -29,8 +26,8 @@ typedef struct { uint32_t type, size, len, cap; uint64_t items[2]; } Array;
 #define HANDLE(x) ((uint32_t)(uintptr_t)&(x) | 1u)
 #endif
 
-/* An [i64] item is a tagged integer; the typed word arrays hold plain words, on
- * arm32 tagged ones. */
+/* Every item is a tagged integer, in the typed word arrays too. */
+#define WORD(x) ((x) << 3)
 static Array ints __attribute__((aligned(8))) = ARRAY(11u << 3, 22u << 3);
 static Array words32 __attribute__((aligned(8))) = ARRAY(WORD(33u), WORD(44u));
 static Array words64 __attribute__((aligned(8))) = ARRAY(WORD(55u), WORD(66u));
@@ -157,7 +154,6 @@ static void arm32_checks(void)
 }
 #endif
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }
-#if defined(__arm__)
 int64_t rt_value_int_wide(int64_t v) { return v << 3; }
-#endif
+int64_t rt_array_free(uint32_t a) { (void)a; return 0; }
 int64_t __simple_intrinsic_bounds_check(int64_t i, int64_t n) { if (i < 0 || i >= n) rt_panic("", 0); return i; }
