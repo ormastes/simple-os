@@ -2261,8 +2261,8 @@ S0(rt_bdd_suite_start) S0(rt_bdd_suite_end) S0(rt_bdd_report)
 
 /* --- Misc / Debug --- */
 S1(rt_hash) S2(rt_hash_combine) S1(rt_debug_print) S1(rt_debug_dump)
-S0(rt_debug_break) S1(rt_panic) S1(rt_assert) S2(rt_assert_eq)
-S2(rt_assert_ne) S1(rt_abort)
+#include "../../common/boot/baremetal_panic.h"
+S0(rt_debug_break)
 S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
 S1(rt_typeof)
 
