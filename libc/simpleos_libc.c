@@ -290,6 +290,17 @@ FILE *stderr = &_stderr_f;
  * plain C/C++ link never pulls the Simple runtime dependency in through this
  * object. Do not move it back here. */
 
+/* A pipe that is empty (read) or full (write) answers -ERESTART: the kernel has
+ * marked this task as waiting, and the call is repeated when it runs again.
+ * No yield here: it would mark the waiting task ready. */
+static int64_t transfer_when_ready(int64_t number, int fd, const void *buf, size_t count) {
+    int64_t r;
+    do {
+        r = simpleos_syscall(number, fd, (int64_t)(uintptr_t)buf, (int64_t)count, 0, 0);
+    } while (r == -ERESTART);
+    return r;
+}
+
 ssize_t write(int fd, const void *buf, size_t count) {
     if (fd == 1 || fd == 2) {
         /* Route stdout/stderr through DebugWrite (syscall 60) for serial */
@@ -299,13 +310,13 @@ ssize_t write(int fd, const void *buf, size_t count) {
         }
         return (ssize_t)count;
     }
-    int64_t r = simpleos_syscall(32, fd, (int64_t)(uintptr_t)buf, (int64_t)count, 0, 0);
+    int64_t r = transfer_when_ready(32, fd, buf, count);
     if (r < 0) { set_errno(r); return -1; }
     return (ssize_t)r;
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
-    int64_t r = simpleos_syscall(31, fd, (int64_t)(uintptr_t)buf, (int64_t)count, 0, 0);
+    int64_t r = transfer_when_ready(31, fd, buf, count);
     if (r < 0) { set_errno(r); return -1; }
     return (ssize_t)r;
 }
