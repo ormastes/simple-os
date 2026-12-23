@@ -422,8 +422,10 @@ void *malloc(size_t sz);
  * whose gc_flags carry BYTE_PACKED. Consumers: read one element defensively
  * (packed 1-byte OR legacy tagged slot) and copy the whole array to a scratch
  * buffer defensively. */
-static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint32_t len)
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes);
+static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint64_t len)
 {
+    if (len > SIZE_MAX - sizeof(RuntimeArray)) rt_heap_exhausted(SIZE_MAX);
     size_t bytes = sizeof(RuntimeArray) + (size_t)len;
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(bytes);
     if (!a) return (RuntimeValue)3 /* NIL */;
@@ -435,7 +437,7 @@ static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint32_t len)
     a->cap = len;
     a->items = (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     uint8_t *dst = (uint8_t *)a->items;
-    for (uint32_t i = 0; i < len; i++) dst[i] = buf ? buf[i] : 0;
+    for (uint64_t i = 0; i < len; i++) dst[i] = buf ? buf[i] : 0;
     return (RuntimeValue)((uint64_t)(uintptr_t)a | 1 /* TAG_HEAP */);
 }
 
@@ -468,8 +470,7 @@ RuntimeValue rt_bytes_alloc_packed(RuntimeValue len_val)
 {
     uint64_t raw = (uint64_t)len_val;
     uint64_t len = ((raw & TAG_MASK) == TAG_INT) ? (raw >> 3) : raw;
-    if (len > 0x4000000ULL) return NIL_VALUE;
-    return _rt_bytes_new(NULL, (uint32_t)len);
+    return _rt_bytes_new(NULL, len);
 }
 
 /* Empty (len 0) packed [u8] that RESERVES `cap` bytes up front.
@@ -486,14 +487,12 @@ RuntimeValue rt_bytes_alloc_packed(RuntimeValue len_val)
  * Honouring the reservation makes that one exact allocation instead.
  *
  * len stays 0 (this is a reservation, not a fill) -- unlike rt_bytes_alloc_packed,
- * whose contract is a zero-FILLED array of that length. Same 64 MiB sanity
- * bound as rt_bytes_alloc_packed. */
+ * whose contract is a zero-FILLED array of that length. */
 RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val)
 {
     uint64_t raw = (uint64_t)cap_val;
     uint64_t cap = ((raw & TAG_MASK) == TAG_INT) ? (raw >> 3) : raw;
-    if (cap > 0x4000000ULL) return NIL_VALUE;
-    RuntimeValue rv = _rt_bytes_new(NULL, (uint32_t)cap);
+    RuntimeValue rv = _rt_bytes_new(NULL, cap);
     if (rv == NIL_VALUE) return rv;
     RuntimeArray *a = (RuntimeArray *)(uintptr_t)((uint64_t)rv & ~7ULL);
     a->len = 0;          /* cap stays at the reserved size */
@@ -505,8 +504,7 @@ RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap_val)
  * per byte (bug simpleos_x86_64_desktop_degraded_no_disk cause 5). */
 RuntimeValue rt_byte_array_new_len(uint64_t len)
 {
-    if (len > 0x4000000ULL) return NIL_VALUE;
-    return _rt_bytes_new(NULL, (uint32_t)len);
+    return _rt_bytes_new(NULL, len);
 }
 
 int64_t rt_array_bytes_basis_len(RuntimeValue v)
@@ -847,6 +845,20 @@ static void *simpleos_heap_realloc_last(void *p, size_t old_sz, size_t new_sz)
     return realloc(p, new_sz);
 }
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    serial_puts("[PANIC] heap exhausted\r\n");
+    serial_puts("[PANIC] heap_off=");
+    serial_put_hex((uint64_t)_heap_off);
+    serial_puts(" req=");
+    serial_put_hex((uint64_t)bytes);
+    serial_puts(" limit=");
+    serial_put_hex((uint64_t)sizeof(_heap));
+    serial_puts("\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
 void *malloc(size_t sz)
 {
     void *caller = __builtin_return_address(0);
@@ -866,17 +878,7 @@ void *malloc(size_t sz)
         serial_puts("\r\n");
     }
     void *p = simpleos_reclaim_alloc(&_heap_state, sz);
-    if (!p) {
-        serial_puts("[PANIC] heap exhausted\r\n");
-        serial_puts("[PANIC] heap_off=");
-        serial_put_hex((uint64_t)_heap_off);
-        serial_puts(" req=");
-        serial_put_hex((uint64_t)sz);
-        serial_puts(" limit=");
-        serial_put_hex((uint64_t)sizeof(_heap));
-        serial_puts("\r\n");
-        for(;;) outb(0xF4, 0);
-    }
+    if (!p) rt_heap_exhausted(sz);
     if (trace) {
         serial_puts("[heap] alloc off_after=");
         serial_put_hex((uint64_t)_heap_off);
@@ -917,19 +919,13 @@ int rt_object_has_header(const void *object)
 void *realloc(void *p, size_t sz)
 {
     void *n = simpleos_reclaim_realloc(&_heap_state, p, sz);
-    if (!n && sz != 0) {
-        serial_puts("[PANIC] heap realloc exhausted\r\n");
-        for (;;) outb(0xF4, 0);
-    }
+    if (!n && sz != 0) rt_heap_exhausted(sz);
     return n;
 }
 
 void *calloc(size_t n, size_t sz)
 {
-    if (n != 0 && sz > SIZE_MAX / n) {
-        serial_puts("[PANIC] heap calloc overflow\r\n");
-        for (;;) outb(0xF4, 0);
-    }
+    if (n != 0 && sz > SIZE_MAX / n) rt_heap_exhausted(SIZE_MAX);
     size_t total = n * sz;
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
@@ -943,8 +939,6 @@ RuntimeValue rt_alloc(RuntimeValue sz)
      * Other runtime functions that need heap pointers use ENCODE_PTR themselves. */
     size_t bytes = (size_t)sz;
     if (bytes == 0) return 0;
-    /* Debug: log allocations of PciDevice-sized (96) or similar struct sizes */
-    if (bytes > 0x1000000) bytes = 0x1000000;
     void *p = malloc(bytes);
     if (!p) return 0;
     __builtin_memset(p, 0, bytes);  /* zero to avoid garbage in uninitialized fields */
@@ -955,7 +949,6 @@ RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
 {
     size_t bytes = (size_t)sz;
     if (bytes == 0) return 0;
-    if (bytes > 0x1000000) bytes = 0x1000000;
     void *p = malloc(bytes);
     if (!p) return 0;
     __builtin_memset(p, 0, bytes);
@@ -1109,7 +1102,8 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     /* Parameters are raw (untagged) per the Rust runtime ABI.
        len_val is the raw byte count, data is a raw pointer. */
     int64_t len = len_val;
-    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
+    if (len > 0x100000) return NIL_VALUE;
     /* len == 0 is valid: every empty text is one shared object, as in the hosted
        runtime. Text is immutable and never reclaimed here, so a poll loop that
        evaluates "" would otherwise exhaust the heap while idle. The object must
@@ -8601,7 +8595,7 @@ RuntimeValue rt_array_repeat(RuntimeValue v, RuntimeValue n)
 {
     int64_t count = (int64_t)n; /* raw i64 per the codegen ABI ([I64, I64]), like the Rust runtime */
     if (count <= 0) return rt_array_new(ENCODE_INT(0));
-    if (count > 0x8000000) return NIL_VALUE;
+    if ((uint64_t)count > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted(SIZE_MAX);
     size_t alloc_size = sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue);
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(alloc_size);
     if (!a) return NIL_VALUE;
@@ -9797,11 +9791,11 @@ RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
 {
     RuntimeString *s = decode_string(str);
     if (!s || s->len == 0) return str;
-    int64_t count = rt_value_as_int(count_val);
+    int64_t count = count_val; /* raw, as compiled code passes it */
     if (count <= 0) return rt_string_from_cstr("");
     if (count == 1) return str;
-    if ((uint64_t)count * s->len > 0x100000) count = (int64_t)(0x100000 / s->len);
-    uint32_t result_len = s->len * (uint32_t)count;
+    if ((uint64_t)count > sizeof(_heap) / s->len) rt_heap_exhausted(SIZE_MAX);
+    size_t result_len = s->len * (size_t)count;
     RuntimeString *r = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + result_len + 1);
     if (!r) return str;
     r->hdr.type = HEAP_STRING;
@@ -10269,7 +10263,7 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
 RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
     int64_t cap = (int64_t)simpleos_raw_or_encoded_int(cap_val);
-    if (cap <= 0) cap = 16; /* default capacity */
+    if (cap < 0) rt_heap_exhausted((size_t)-1);
     if (cap < 16) cap = 16;
     if (cap > 0x100000) cap = 0x100000; /* safety limit */
     size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
@@ -10323,7 +10317,7 @@ static void _rt_array_push_grow_failed(RuntimeArray *a, uint64_t want)
     serial_puts(" want=");
     serial_put_hex(want);
     serial_puts("\r\n");
-    for(;;) outb(0xF4, 0);
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
@@ -13635,7 +13629,7 @@ RuntimeValue rt_arm_array_len_u32(RuntimeValue arr)
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 {
     int64_t len = (int64_t)len_rv;
-    if (len <= 0) len = 0;
+    if (len < 0 || (uint64_t)len > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY;
@@ -15600,7 +15594,8 @@ int64_t rt_ssh_ch_reset(void)
 RuntimeValue rt_build_byte_range(RuntimeValue count_rv)
 {
     int64_t count = (int64_t)count_rv;  /* raw i64, not tagged */
-    if (count < 0 || count > 65536) return NIL_VALUE;
+    if (count < 0) rt_heap_exhausted((size_t)-1);
+    if (count > 65536) return NIL_VALUE;
     size_t alloc = sizeof(RuntimeArray) + (size_t)count * sizeof(RuntimeValue);
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(alloc);
     if (!a) return NIL_VALUE;
@@ -15618,7 +15613,7 @@ RuntimeValue rt_build_byte_range(RuntimeValue count_rv)
  * Workaround for push growth bug — pre-allocate capacity so push never reallocs. */
 RuntimeValue rt_array_new_with_cap(int64_t cap)
 {
-    if (cap < 0) cap = 16;
+    if (cap < 0 || (uint64_t)cap > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY;

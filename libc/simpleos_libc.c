@@ -575,8 +575,12 @@ int puts(const char *s) {
 }
 
 int fputs(const char *s, FILE *stream) {
-    size_t len = strlen(s);
-    write(stream->fd, s, len);
+    size_t len = strlen(s), done = 0;
+    while (done < len) { /* one write() moves at most 1 MiB */
+        ssize_t n = write(stream->fd, s + done, len - done);
+        if (n <= 0) { stream->error = 1; return -1; /* EOF */ }
+        done += (size_t)n;
+    }
     return (int)len;
 }
 

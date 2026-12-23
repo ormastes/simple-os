@@ -316,6 +316,11 @@ RuntimeValue rt_volatile_write_u32(RuntimeValue addr, RuntimeValue val) {
  * descriptors were all wrong by a factor of 8. */
 
 
+/* Had no definition: the desktop link bound it to a weak body returning 0. */
+RuntimeValue rt_ptr_read_u8(RuntimeValue addr, RuntimeValue offset) {
+    return (RuntimeValue)*(volatile uint8_t *)((uintptr_t)addr + (uintptr_t)offset);
+}
+
 RuntimeValue rt_ptr_read_i16(RuntimeValue addr, RuntimeValue offset) {
     return (RuntimeValue)(int64_t)*(volatile int16_t *)((uintptr_t)addr + (uintptr_t)offset);
 }

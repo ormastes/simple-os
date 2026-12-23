@@ -127,14 +127,15 @@ extern RuntimeValue spl_start(void);
 extern char _stack_top[];
 
 static void serial_puts(const char *s);
-static int g_rv_heap_exhausted_reported = 0;
-static void rv_report_heap_exhausted(void)
+/* The one place where this kernel ends for want of memory; never NULL. Weak:
+ * the runtimes of one kernel each have a heap and all bring this function. */
+__attribute__((weak, noreturn)) void rt_heap_exhausted(size_t bytes)
 {
-    if (g_rv_heap_exhausted_reported) return;
-    g_rv_heap_exhausted_reported = 1;
-    serial_puts("[rv64] FATAL bump heap exhausted (low half) - rv_alloc returned NULL\r\n");
+    (void)bytes;
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for (;;) __asm__ volatile("wfi");
 }
-#define RV_HEAP_EXHAUSTED_REPORT() rv_report_heap_exhausted()
+#define RV_HEAP_EXHAUSTED_REPORT() rt_heap_exhausted(size)
 static size_t g_rv_heap_tick = 0;
 static void rv_heap_progress(size_t off)
 {
@@ -239,7 +240,8 @@ void free(void *ptr)
 
 void *calloc(size_t n, size_t size)
 {
-    size_t total = n * size;
+    size_t total = 0;
+    if (!rv_size_mul(n, size, &total)) rt_heap_exhausted((size_t)-1);
     /* Route through malloc(), not rv_alloc() directly: malloc() carries the
      * one-shot "bump heap exhausted" report. Calling rv_alloc() here bypassed
      * it, so every allocation made through calloc/realloc/rt_alloc -- which is
@@ -305,8 +307,10 @@ void *memcpy(void *dst, const void *src, size_t n)
 void *realloc(void *ptr, size_t size)
 {
     void *next = malloc(size);
-    if (!next || !ptr) return next;
-    return memcpy(next, ptr, size);
+    if (!ptr) return next;
+    /* The old size is not recorded, but the old block ends before the new one. */
+    size_t old = (size_t)((unsigned char *)next - (unsigned char *)ptr);
+    return memcpy(next, ptr, old < size ? old : size);
 }
 
 int memcmp(const void *a, const void *b, size_t n)
@@ -395,6 +399,7 @@ static void serial_put_hex(uint32_t value)
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     uintptr_t len = (uintptr_t)len_val;
+    if ((int64_t)len_val < 0) rt_heap_exhausted((size_t)-1);
     if (len > 4096U) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + len + 1U);
     if (!s) return NIL_VALUE;
@@ -439,9 +444,7 @@ RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
  * EXISTING runtime symbol, not a new one. CIRBuilder.indent_str calls it, so
  * the build-and-run row's link failed with
  * `ld.lld: error: undefined symbol: rt_string_repeat` once rt_exit was
- * supplied. Signature (i64, i64) -> i64 is taken from codegen's own runtime
- * symbol table, i.e. the tagged RuntimeValue convention that every other
- * string entry point in this file already uses.
+ * supplied. The count is a raw integer: both compilers pass it unboxed.
  *
  * Built on the exact rt_string_concat idiom above (rv_alloc + HEAP_STRING
  * header + ENCODE_PTR), not copied from a sibling arch. A non-positive count
@@ -453,11 +456,11 @@ RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
 {
     RuntimeString *src = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : 0;
     uintptr_t unit = src ? src->len : 0;
-    int64_t n = IS_INT(count_val) ? DECODE_INT(count_val) : (int64_t)count_val;
+    int64_t n = (int64_t)count_val; /* raw, as compiled code passes it */
     if (n <= 0 || unit == 0) return rt_string_from_cstr("");
 
     uintptr_t count = (uintptr_t)n;
-    if (unit > ((uintptr_t)-1 - 1U - sizeof(RuntimeString)) / count) return NIL_VALUE;
+    if (unit > ((uintptr_t)-1 - 1U - sizeof(RuntimeString)) / count) rt_heap_exhausted((size_t)-1);
     uintptr_t total = unit * count;
 
     RuntimeString *out = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + total + 1U);
@@ -514,9 +517,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue value)
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
     if (a->len >= a->cap) {
         uint64_t new_cap = a->cap ? a->cap * 2U : 16U;
-        /* Keep growth bounded by the 64 KiB freestanding bump heap. The
-         * array header remains stable while its item storage moves. */
-        if (new_cap > 4096U) return NIL_VALUE;
+        /* The array header remains stable while its item storage moves. */
         RuntimeValue *grown = (RuntimeValue *)rv_alloc((size_t)new_cap * sizeof(RuntimeValue));
         if (!grown) return NIL_VALUE;
         RuntimeValue *old_items = runtime_array_items(a);
@@ -534,6 +535,7 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     uint64_t cap = simpleos_raw_or_encoded_int(cap_val);
     if (cap == 0) cap = 16;
     if (cap < 16) cap = 16;
+    if (cap > RV_HEAP_SIZE / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + cap * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY;
@@ -607,6 +609,7 @@ RuntimeValue rt_arm_array_len_u32(RuntimeValue arr)
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 {
     uint64_t len = simpleos_raw_or_encoded_int(len_rv);
+    if (len > RV_HEAP_SIZE / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = (RuntimeArray *)rv_alloc(sizeof(RuntimeArray) + len * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY;
@@ -944,8 +947,9 @@ int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
 RuntimeValue rt_byte_array_new_len(RuntimeValue len)
 {
     int64_t n = (int64_t)len;
-    if (n < 0 || n > 0x1000000) return NIL_VALUE;
-    RuntimeValue arr = rt_array_new((RuntimeValue)n);
+    if (n < 0) rt_heap_exhausted((size_t)-1);
+    /* Tagged: rt_array_new would read a raw length divisible by 8 as 1/8 of it. */
+    RuntimeValue arr = rt_array_new(ENCODE_INT(n));
     if (arr == NIL_VALUE) return NIL_VALUE;
     for (int64_t i = 0; i < n; i++) {
         if (!rt_array_push(arr, ENCODE_INT(0))) return NIL_VALUE;
