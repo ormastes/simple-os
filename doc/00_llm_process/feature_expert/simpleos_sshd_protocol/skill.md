@@ -175,6 +175,13 @@ Open points:
 - A missing table of failed logins counts as a first start: no strict window opens,
   so who can delete the file also removes the locks.
 
+Before every landing on the SSH server, and for every new compiler, run
+`test/03_system/os/sshd_hardening/before_landing.shs <library checkout> <compiler>
+<work folder>`. It builds two programs natively and runs them: are the secrets gone
+from the buffers that owned them (`ssh_wiped_secrets_main.spl`), and does an event
+cost no more once passwords can be checked (`event_cost_main.spl`). The CI of this
+repository runs neither these nor the specs, so nothing else notices.
+
 `test/03_system/os/sshd_hardening/host_openssh.shs` runs the session code
 against the ssh and sftp clients of the host, without QEMU and without the
 SimpleOS VFS; `host_build.shs` beside it builds the server natively. `sshd_accounts_entry.spl` (x86_64) is the image for the exit test
