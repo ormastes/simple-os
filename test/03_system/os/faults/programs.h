@@ -80,6 +80,25 @@ long fault_probe_other_entries(void) {
     rt_x86_install_syscall_entry_raw();
     return !msr(0x174) && !msr(0x175) && !msr(0x176) && msr(0xC0000083) != 0;
 }
+/* Shows the program page at 0x40000000 also at 0x10000000, among the addresses
+ * of the kernel image, in the tables of this program only. */
+long fault_probe_alias(unsigned long root) {
+    static unsigned long pd[512] __attribute__((aligned(4096))), pt[512] __attribute__((aligned(4096)));
+    const unsigned long at = 0x000FFFFFFFFFF000UL;
+    unsigned long *pdpt = (unsigned long *)(*(unsigned long *)root & at);
+    unsigned long *pd1 = (unsigned long *)(pdpt[1] & at);
+    if ((pdpt[1] & 0x85) != 5 || (pd1[0] & 0x85) != 5 || (pdpt[0] & 0x81) != 1) return 0;
+    unsigned long page = *(unsigned long *)(pd1[0] & at);
+    if ((page & 5) != 5) return 0;
+    for (int i = 0; i < 512; i++) {
+        pd[i] = ((unsigned long *)(pdpt[0] & at))[i];
+        pt[i] = (0x10000000UL + 4096UL * i) | 3;
+    }
+    pt[0] = page;
+    pd[128] = (unsigned long)pt | 7;
+    pdpt[0] = (unsigned long)pd | 7;
+    return 1;
+}
 /* Puts a 32-bit code segment for programs into the GDT, or takes it out. */
 long fault_probe_segment32(long on) {
     struct table gdt;
