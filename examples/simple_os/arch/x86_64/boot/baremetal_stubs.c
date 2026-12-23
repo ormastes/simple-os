@@ -15225,9 +15225,11 @@ RuntimeValue rt_disable_interrupts_real(void)
     return NIL_VALUE;
 }
 
+/* Addresses, selectors and control registers are plain numbers here: the
+ * callers declare u64 and u16, and the compiler passes and takes those raw. */
 RuntimeValue rt_invlpg_real(RuntimeValue addr)
 {
-    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)rt_value_as_int(addr)) : "memory");
+    __asm__ volatile("invlpg (%0)" : : "r"((uintptr_t)addr) : "memory");
     return NIL_VALUE;
 }
 
@@ -15240,19 +15242,19 @@ RuntimeValue rt_rdtsc_real(void)
 
 RuntimeValue rt_lgdt_real(RuntimeValue desc)
 {
-    __asm__ volatile("lgdt (%0)" : : "r"((uintptr_t)rt_value_as_int(desc)) : "memory");
+    __asm__ volatile("lgdt (%0)" : : "r"((uintptr_t)desc) : "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_lidt_real(RuntimeValue desc)
 {
-    __asm__ volatile("lidt (%0)" : : "r"((uintptr_t)rt_value_as_int(desc)) : "memory");
+    __asm__ volatile("lidt (%0)" : : "r"((uintptr_t)desc) : "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_ltr_real(RuntimeValue sel)
 {
-    uint16_t selector = (uint16_t)rt_value_as_int(sel);
+    uint16_t selector = (uint16_t)sel;
     __asm__ volatile("ltr %0" : : "r"(selector));
     return NIL_VALUE;
 }
@@ -15262,12 +15264,12 @@ RuntimeValue rt_read_cr3_real(RuntimeValue dummy)
     (void)dummy;
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-    return simpleos_word_value(cr3);
+    return (RuntimeValue)cr3;
 }
 
 RuntimeValue rt_write_cr3_real(RuntimeValue val)
 {
-    __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)rt_value_as_int(val)) : "memory");
+    __asm__ volatile("mov %0, %%cr3" : : "r"((uint64_t)val) : "memory");
     return NIL_VALUE;
 }
 
@@ -15276,7 +15278,7 @@ RuntimeValue rt_read_cr2_real(RuntimeValue dummy)
     (void)dummy;
     uint64_t cr2;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-    return simpleos_word_value(cr2);
+    return (RuntimeValue)cr2;
 }
 
 RuntimeValue rt_hlt(void) { return rt_hlt_real(); }
@@ -15325,7 +15327,7 @@ RuntimeValue rt_read_cr2(RuntimeValue a) { return rt_read_cr2_real(a); }
  */
 RuntimeValue rt_install_idt(RuntimeValue entries_addr_rv)
 {
-    uint64_t base = (uint64_t)rt_value_as_int(entries_addr_rv);
+    uint64_t base = (uint64_t)entries_addr_rv;
     /* Build packed 10-byte IDTR: [limit:u16][base:u64] */
     struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idtr;
     idtr.limit = 4095;   /* 256 * 16 - 1 */

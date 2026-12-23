@@ -194,6 +194,12 @@ RuntimeValue rt_value_unbox_int(RuntimeValue value)
     return value;
 }
 
+/* The name compiled code calls for the same read. */
+RuntimeValue rt_value_as_int_wide(RuntimeValue value)
+{
+    return IS_NIL(value) ? 0 : rt_value_unbox_int(value); /* nil reads as 0, as on the host */
+}
+
 void *rt_struct_alloc(int64_t size)
 {
     if (size <= 0) return 0;

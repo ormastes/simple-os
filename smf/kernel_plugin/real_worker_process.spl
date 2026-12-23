@@ -2,6 +2,8 @@ use os.smf.kernel_plugin.real_worker_codec.*
 use os.smf.kernel_plugin.worker_protocol.*
 use std.nogc_sync_mut.io.process_ops.{
     browser_renderer_spawn_sandboxed,
+    PipedProcessOwnedTransferV2, process_validate_piped_owned_transfer_v2,
+    process_read_stdout_ref_v1, process_write_stdin_some_ref_v1,
     process_close_piped, process_is_piped_alive, process_kill,
     process_read_stdout, process_spawn_piped, process_write_stdin_some
 }
@@ -30,6 +32,9 @@ pub class KpfRealWorkerProcessV1:
     var closed: bool
     var clean_protocol_close: bool
     var output_high_water_bytes: i64
+    # Supervisor retains cleanup authority through EOF, protocol faults and close.
+    owned_transfer: PipedProcessOwnedTransferV2? = None
+    var io_error: text = ""
 
 impl KpfRealWorkerProcessV1:
     pub static fn spawn(command: text, args: [text], maximum_frame_bytes: i64,
@@ -62,13 +67,30 @@ impl KpfRealWorkerProcessV1:
             browser_renderer_spawn_sandboxed(command, args)
         else:
             process_spawn_piped(command, args)
+        KpfRealWorkerProcessV1.initialize(process_handle, maximum_frame_bytes,
+            maximum_write_bytes_per_poll, isolated, None)
+
+    # Adoption attests stream ownership only. The supervisor checks placement
+    # independently and remains responsible for cancellation and retirement.
+    pub static fn from_owned(transfer: PipedProcessOwnedTransferV2,
+            maximum_frame_bytes: i64, maximum_write_bytes_per_poll: i64) -> Result<KpfRealWorkerProcessV1, text>:
+        if (maximum_frame_bytes <= 0 or maximum_frame_bytes > KPF_REAL_WORKER_MAX_FRAME_BYTES_V1 or
+                maximum_write_bytes_per_poll <= 0):
+            return Err("kpf_invalid_worker_limits")
+        val _validated = process_validate_piped_owned_transfer_v2(transfer)?
+        return Ok(KpfRealWorkerProcessV1.initialize(-1, maximum_frame_bytes,
+            maximum_write_bytes_per_poll, false, Some(transfer)))
+
+    static fn initialize(process_handle: i64, maximum_frame_bytes: i64,
+            maximum_write_bytes_per_poll: i64, isolated: bool,
+            owned_transfer: PipedProcessOwnedTransferV2?) -> KpfRealWorkerProcessV1:
         KpfRealWorkerProcessV1(process_handle: process_handle,
             maximum_frame_bytes: maximum_frame_bytes,
             maximum_pending_bytes: kpf_real_worker_max_line_bytes_v1(maximum_frame_bytes) * 2,
             maximum_write_bytes_per_poll: maximum_write_bytes_per_poll,
             read_pending: "", write_pending: "", write_offset: 0, deadline_ns: 0,
             isolated: isolated,
-            alive: process_handle > 0, terminated: false, closed: false,
+            owned_transfer: owned_transfer, alive: process_handle > 0 or owned_transfer.?, terminated: false, closed: false,
             clean_protocol_close: false, output_high_water_bytes: 0)
 
     me arm_deadline(deadline_ns: i64):
@@ -90,8 +112,18 @@ impl KpfRealWorkerProcessV1:
     me flush_write() -> KpfWorkerOutcome:
         if self.write_pending == "": return KpfWorkerOutcome.Accepted
         if not self.observe_alive(): return KpfWorkerOutcome.WorkerCrashed
-        val written = process_write_stdin_some(self.process_handle, self.write_pending,
-            self.write_offset, self.maximum_write_bytes_per_poll)
+        var written: i64 = -1
+        match self.owned_transfer:
+            Some(transfer):
+                val result = process_write_stdin_some_ref_v1(transfer.reference,
+                    self.write_pending, self.write_offset, self.maximum_write_bytes_per_poll)
+                if result.is_err():
+                    self.io_error = result.unwrap_err()
+                else:
+                    written = result.unwrap()
+            None:
+                written = process_write_stdin_some(self.process_handle, self.write_pending,
+                    self.write_offset, self.maximum_write_bytes_per_poll)
         if written < 0:
             self.mark_crashed()
             return KpfWorkerOutcome.WorkerCrashed
@@ -111,7 +143,20 @@ impl KpfRealWorkerProcessV1:
         val write_state = self.flush_write()
         if write_state == KpfWorkerOutcome.WorkerCrashed:
             return (write_state, empty)
-        val chunk = process_read_stdout(self.process_handle)
+        var chunk = ""
+        match self.owned_transfer:
+            Some(transfer):
+                if not self.alive: return (KpfWorkerOutcome.WorkerCrashed, empty)
+                # Drain complete frames before a subsequent read can signal EOF.
+                if self.read_pending.find("\n") < 0:
+                    val result = process_read_stdout_ref_v1(transfer.reference)
+                    if result.is_err():
+                        self.io_error = result.unwrap_err()
+                        self.mark_crashed()
+                        return (KpfWorkerOutcome.WorkerCrashed, empty)
+                    chunk = result.unwrap() ?? ""
+            None:
+                chunk = process_read_stdout(self.process_handle)
         if chunk.len() > self.maximum_pending_bytes - self.read_pending.len():
             self.terminate()
             return (KpfWorkerOutcome.FrameTooLarge, empty)
@@ -128,12 +173,15 @@ impl KpfRealWorkerProcessV1:
         if decoded.outcome != KpfWorkerOutcome.Accepted:
             self.terminate()
             return (decoded.outcome, empty)
-        if decoded.frame.kind == KpfWorkerFrameKind.Closed:
-            self.clean_protocol_close = true
         (KpfWorkerOutcome.Accepted, decoded.frame)
+
+    me mark_protocol_closed():
+        self.clean_protocol_close = true
 
     me observe_alive() -> bool:
         if not self.alive: return false
+        # The owner probe may contact the broker. Only use stream state here.
+        if self.owned_transfer.?: return true
         if not process_is_piped_alive(self.process_handle):
             self.alive = false
         self.alive
@@ -143,7 +191,7 @@ impl KpfRealWorkerProcessV1:
 
     me terminate():
         if self.closed: return
-        if self.process_handle > 1:
+        if not self.owned_transfer.? and self.process_handle > 1:
             process_kill(self.process_handle)
             process_close_piped(self.process_handle)
         self.alive = false
@@ -154,7 +202,7 @@ impl KpfRealWorkerProcessV1:
 
     me close() -> KpfRealWorkerExitV1:
         if not self.closed:
-            if self.observe_alive(): process_close_piped(self.process_handle)
+            if not self.owned_transfer.? and self.observe_alive(): process_close_piped(self.process_handle)
             self.alive = false
             self.closed = true
         val outcome = if self.clean_protocol_close:
