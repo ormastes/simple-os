@@ -245,3 +245,9 @@ in-guest, and this file must not be claimed green.
 - `test/01_unit/os/kernel/abi/syscall_shim_process_state_spec.spl`: `ERROR` (`0/2` executed) — same `sffi/concurrent.spl` `mutex_new` visibility error in `src/os/kernel/fs/block_device_identity_owner_v1.spl`.
 - Disposition: `open` (consistent with `Status: OPEN (P2)` above; unit specs fail pre-execution on HEAD and QEMU x86_64 SimpleOS verification remains pending).
 
+
+## 2026-12-23: SpawnWait is gone from x86_64
+
+It had no caller and no implementation left. System call 120 means
+`dataset_create` only; `rt_bare_spawn_enter/leave/depth` and the weak
+`spl_handle_spawn_wait` are deleted from `baremetal_stubs.c`.

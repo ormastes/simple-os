@@ -15924,7 +15924,6 @@ static void _x86_exec_token_complete_result(int64_t rc) {
 }
 
 extern void rt_x86_ring3_resume(int64_t rc);
-static int _bare_spawn_depth;   /* set further below */
 extern int64_t rt_x86_ring3_resume_valid(void);
 
 /* The running user program is over, by exit or by a fault. Its result goes to the
@@ -15935,9 +15934,7 @@ __attribute__((noreturn)) void rt_x86_ring3_exit(int64_t status)
 {
     int stranger = _x86_exec_token_active && !_x86_exec_token_current_valid();
     if (_x86_exec_token_active && !stranger) _x86_exec_token_complete_result(status);
-    /* A launcher may have set the mode without a token. A nested child leaves it
-     * to its parent. */
-    if (_bare_spawn_depth == 0) _bare_exec_mode = 0;
+    _bare_exec_mode = 0;   /* a launcher may have set it without a token */
     if (!stranger && !_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
     _serial_puts_impl(stranger ? "[PANIC] a program ended that does not hold the exec token\r\n"
@@ -15946,54 +15943,6 @@ __attribute__((noreturn)) void rt_x86_ring3_exit(int64_t status)
 }
 
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
-
-/* ---------------------------------------------------------------------------
- * Lane B3 — nested SpawnWait (syscall 70) bookkeeping.
- *
- * ponytail: this is a SYNCHRONOUS run-to-completion spawn, not fork. Ceiling:
- * the parent is suspended for the child's whole lifetime (no concurrency), the
- * only parent/child channel is the child's exit status plus the shared RAM file
- * table, there are no pipes and no signals, and nesting is capped at
- * BARE_SPAWN_MAX_DEPTH. That is exactly enough for a `clang` driver to run
- * `clang -cc1` and then `ld.lld`, which is the B3 goal — and nothing more.
- * Upgrade path: once FS-exec processes are real scheduler Tasks with
- * register_task_vmspace() entries, _handle_fork/_handle_waitpid in
- * src/os/kernel/ipc/syscall_process.spl become reachable AS THEY ALREADY ARE
- * and this whole layer is deleted. It is unreachable today only because the
- * FS-exec ring-3 process is not a Task at all (see x86_64_fs_exec_ring3.spl).
- *
- * What must be saved across a nested spawn: the child's rt_user_heap_init
- * would otherwise (a) reset the bump allocator the PARENT is still using and
- * (b) wipe the shared RAM file table, destroying both the parent's open fds and
- * any output the child produced for it. And _bare_exec_halt_on_exit must be 0
- * for the child so its exit(2) longjmps back instead of halting QEMU.
- * ------------------------------------------------------------------------ */
-#define BARE_SPAWN_MAX_DEPTH 4
-static int      _bare_spawn_depth = 0;
-static uint64_t _bare_spawn_heap_save[BARE_SPAWN_MAX_DEPTH][3];
-static int      _bare_spawn_halt_save[BARE_SPAWN_MAX_DEPTH];
-
-/* 0 on success, -11 (EAGAIN) when the nesting cap is reached. */
-int64_t rt_bare_spawn_enter(void) {
-    if (_bare_spawn_depth >= BARE_SPAWN_MAX_DEPTH) return -11;
-    _bare_spawn_heap_save[_bare_spawn_depth][0] = _user_heap_base;
-    _bare_spawn_heap_save[_bare_spawn_depth][1] = _user_heap_cur;
-    _bare_spawn_heap_save[_bare_spawn_depth][2] = _user_heap_end;
-    _bare_spawn_halt_save[_bare_spawn_depth]    = _bare_exec_halt_on_exit;
-    _bare_spawn_depth++;
-    return 0;
-}
-
-void rt_bare_spawn_leave(void) {
-    if (_bare_spawn_depth <= 0) return;
-    _bare_spawn_depth--;
-    _user_heap_base = _bare_spawn_heap_save[_bare_spawn_depth][0];
-    _user_heap_cur  = _bare_spawn_heap_save[_bare_spawn_depth][1];
-    _user_heap_end  = _bare_spawn_heap_save[_bare_spawn_depth][2];
-    _bare_exec_halt_on_exit = _bare_spawn_halt_save[_bare_spawn_depth];
-}
-
-int64_t rt_bare_spawn_depth(void) { return _bare_spawn_depth; }
 
 /* Defined below (after simpleos_bare_exec_reset); declared here because
  * rt_user_heap_init calls it before that point. */
@@ -16004,12 +15953,6 @@ void rt_user_heap_init(uint64_t base, uint64_t size) {
     _user_heap_cur  = base;
     _user_heap_end  = base + size;
     _bare_exec_mode = 1;
-    if (_bare_spawn_depth > 0) {
-        /* Nested child: MUST return to the suspended parent on exit, and MUST
-         * NOT wipe the file table they share. */
-        _bare_exec_halt_on_exit = 0;
-        return;
-    }
     _bare_exec_halt_on_exit = 1;
     _bare_exec_reset_files();
 }
@@ -16029,9 +15972,6 @@ void rt_user_heap_init_returning(uint64_t base, uint64_t size) {
     _user_heap_end  = base + size;
     _bare_exec_mode = 1;
     _bare_exec_halt_on_exit = 0;
-    /* Nested child: MUST NOT wipe the file table it shares with the suspended
-     * parent (same rule as rt_user_heap_init's depth>0 branch). */
-    if (_bare_spawn_depth > 0) return;
     _bare_exec_reset_files();
 }
 
@@ -16078,11 +16018,6 @@ static int _bare_next_fd = 3;
  * re-persists run 1's stale output. Called by the Simple-side spawn entries
  * (x86_64_fs_exec_spawn / _spawn_heap) BEFORE entering ring 3. */
 void simpleos_bare_exec_reset(void) {
-    /* Lane B3: a NESTED spawn shares the RAM file table with its suspended
-     * parent — that table is the only place the child's output (e.g. a `.o`)
-     * can land where the parent can still see it, and the parent's own open
-     * fds must survive. Resetting is a top-level-spawn-only operation. */
-    if (_bare_spawn_depth > 0) return;
     for (int i = 0; i < BARE_MAX_FILES; i++) {
         _bare_files[i].used = 0;
         _bare_files[i].is_output = 0;
@@ -16279,10 +16214,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
     switch (num) {
         case 0:   /* exit(status) — dump RAM outputs, then QEMU isa-debug-exit */
             if (!_x86_exec_token_current_valid()) { *out = -1; return 1; }
-            /* A nested child's outputs stay in the shared RAM table for its
-             * parent to consume; only the outermost exit dumps them to serial,
-             * otherwise every level re-dumps the same objects. */
-            if (_bare_spawn_depth == 0) _bare_dump_all_outputs();
+            _bare_dump_all_outputs();
             serial_puts("[syscall] exit status=");
             serial_put_dec((int64_t)a0);
             serial_puts("\r\n");
@@ -16748,8 +16680,12 @@ static int64_t _syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64
                                   uint64_t a3, uint64_t a4, uint64_t a5) {
     if (!&spl_syscall_adopted_v1 || !&spl_syscall_trap_v1)
         return rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
-    if (spl_syscall_adopted_v1())
-        return spl_syscall_trap_v1(num, a0, a1, a2, a3, a4, a5);
+    if (spl_syscall_adopted_v1()) {
+        /* First: it frees the program's memory and closes its files. */
+        int64_t answer = spl_syscall_trap_v1(num, a0, a1, a2, a3, a4, a5);
+        if (num == 0) rt_x86_ring3_exit((int64_t)a0);   /* exit has no way back */
+        return answer;
+    }
     int64_t result = -38;
     if (_bare_exec_mode) (void)_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &result);
     return result;
