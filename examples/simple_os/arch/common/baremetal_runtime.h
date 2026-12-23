@@ -104,6 +104,7 @@ static inline void runtime_heap_header_init(HeapHeader *header, uint8_t type) {
 }
 
 #define BAREMETAL_GC_BYTE_PACKED 0x08u
+#define BAREMETAL_GC_WORDS_PACKED 0x10u /* [u64] of raw words, x86_64 only */
 
 /* len MUST be uint64_t (data therefore at offset 16). Codegen inlines
  * `text.len()` as an i64 load at offset 8 and emits string objects with a
@@ -143,10 +144,15 @@ typedef struct {
 } RuntimeArray;
 #endif
 
+RuntimeValue simpleos_word_value(uint64_t word);
+
 /* One element as a tagged value; a packed [u8] stores raw bytes. */
 static inline RuntimeValue runtime_array_element(const RuntimeArray *array, uint64_t index) {
     if (array->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED)
         return ENCODE_INT(((const uint8_t *)array->items)[index]);
+#if defined(__x86_64__) || defined(SIMPLEOS_TEST_X86_64_LAYOUT)
+    if (array->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED) return simpleos_word_value((uint64_t)array->items[index]);
+#endif
     return array->items[index];
 }
 

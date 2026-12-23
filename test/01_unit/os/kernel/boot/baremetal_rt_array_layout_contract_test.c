@@ -56,6 +56,8 @@ static uint8_t *bytes(RuntimeValue v) { return A(v)->items; }
 /* used by the extracted rt_extras.c bodies */
 int64_t rt_map_has(RuntimeValue map, RuntimeValue key) { (void)map; (void)key; return 0; } /* no dicts here */
 RuntimeValue rt_array_new(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 0, 0); A(v)->len = 0; return v; }
+RuntimeValue rt_array_new_with_cap_u64(int64_t cap) { RuntimeValue v = rt_array_new(cap); A(v)->gc_flags |= 0x10; return v; }
+int8_t rt_typed_words_u64_push(RuntimeValue v, int64_t w) { slots(v)[A(v)->len++] = w; return 1; }
 RuntimeValue rt_bytes_alloc_packed_cap(RuntimeValue cap) { (void)cap; RuntimeValue v = arr(64, 1, 0); A(v)->len = 0; return v; }
 int8_t rt_array_push(RuntimeValue v, RuntimeValue x) {
     if (A(v)->gc_flags & PACKED) bytes(v)[A(v)->len++] = (uint8_t)(x >> 3); else slots(v)[A(v)->len++] = x;

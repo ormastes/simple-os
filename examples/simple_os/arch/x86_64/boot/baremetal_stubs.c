@@ -309,7 +309,7 @@ static int8_t _simpleos_log_write_cstr(int64_t level, const char *msg)
 #define TAG_SPECIAL 0x3ULL
 
 #define ENCODE_INT(v)  ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | TAG_INT))
-#define DECODE_INT(v)  ((int64_t)((uint64_t)(v) >> 3))
+#define DECODE_INT(v)  ((int64_t)(v) >> 3) /* arithmetic shift: keeps the sign */
 
 #define ENCODE_PTR(p)  ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
 #define DECODE_PTR(v)  ((void*)((uint64_t)(v) & ~TAG_MASK))
@@ -373,6 +373,24 @@ SIMPLEOS_CHECK_ARRAY_LAYOUT(RuntimeArray);
  * (value/heap.rs). A BYTE_PACKED HEAP_ARRAY stores len raw bytes at items
  * instead of len tagged RuntimeValue slots. */
 #define BYTE_PACKED  0x08
+/* A [u64] array: every item is a raw 64-bit word, as in the hosted runtime.
+ * A tagged slot holds 61 bits; a box per word would fill the heap. */
+#define WORDS_PACKED 0x10
+extern RuntimeValue rt_value_int(RuntimeValue i);          /* rt_extras.c */
+extern RuntimeValue rt_value_u64(RuntimeValue bits);       /* freestanding_value_registry_impl.h */
+extern RuntimeValue rt_value_as_u64(RuntimeValue value);
+/* Integer values: rt_value_as_int is the one reader (small, boxed or bool; 0
+ * for anything else), rt_value_int and simpleos_word_value make them.
+ * DECODE_INT and ENCODE_INT are only for numbers that are known to be small. */
+extern RuntimeValue rt_value_as_int(RuntimeValue v);        /* rt_extras.c */
+extern RuntimeValue rt_value_float(double f);
+extern double rt_value_as_float(RuntimeValue v);
+extern RuntimeValue simpleos_word_value(uint64_t word);
+extern RuntimeValue simpleos_int_result(RuntimeValue a, RuntimeValue b, uint64_t bits);
+extern int simpleos_int_compare(RuntimeValue a, RuntimeValue b);
+extern int simpleos_is_wide_int(RuntimeValue value);
+extern int simpleos_is_wide_unsigned(RuntimeValue value);
+RuntimeValue rt_array_new_with_cap_u64(int64_t cap);
 
 /* Decode an ABI RuntimeValue to a RuntimeArray*, or NULL when the value is
  * not a heap array. Never dereferences the payload for non-heap words: NIL
@@ -432,6 +450,7 @@ static inline uint8_t _rt_bytes_get(RuntimeArray *a, uint32_t i)
     RuntimeValue *items = a->items ? a->items
                     : (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     RuntimeValue v = items[i];
+    if (a->hdr.gc_flags & WORDS_PACKED) return (uint8_t)v;
     /* tagged INT slot -> decode; raw fallback -> low byte */
     return (uint8_t)((((uint64_t)v & 0x7ULL) == 0 ? ((int64_t)((uint64_t)v >> 3))
                                                   : (int64_t)v) & 0xFF);
@@ -508,6 +527,8 @@ int64_t rt_array_data_ptr(RuntimeValue v)
     return a ? (int64_t)(uintptr_t)runtime_array_items(a) : 0;
 }
 
+static inline RuntimeValue _array_get(RuntimeArray *a, uint64_t i);
+
 int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
 {
     RuntimeArray *a = runtime_array_from_abi(v);
@@ -519,9 +540,8 @@ int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capaci
         for (int64_t i = 0; i < len; i++) out[i] = src[i];
         return len;
     }
-    RuntimeValue *items = runtime_array_items(a);
     for (int64_t i = 0; i < len; i++) {
-        uint64_t raw = (uint64_t)items[i];
+        uint64_t raw = (uint64_t)_array_get(a, (uint64_t)i);
         if ((raw & TAG_MASK) != TAG_INT) return -22;
         int64_t b = (int64_t)raw >> 3;
         if (b < 0 || b > 255) return -22;
@@ -538,6 +558,8 @@ static inline void _rt_bytes_set(RuntimeArray *a, uint32_t i, uint8_t b)
                     : (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     if (a->hdr.gc_flags & BYTE_PACKED)
         ((uint8_t *)items)[i] = b;
+    else if (a->hdr.gc_flags & WORDS_PACKED)
+        items[i] = b;
     else
         items[i] = (RuntimeValue)(((uint64_t)(int64_t)b << 3) | 0 /* ENCODE_INT */);
 }
@@ -549,24 +571,26 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b);
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end);
 RuntimeValue rt_array_new(RuntimeValue cap_val);
 
-/* Element access for either storage: a packed [u8] holds raw bytes, every other
- * array holds tagged slots. A slot-sized write into packed storage would run
+/* Element access for any storage: a packed [u8] holds raw bytes, a [u64] raw
+ * words, every other array tagged slots. A slot-sized write into packed storage would run
  * over the seven bytes behind it. */
 static inline RuntimeValue _array_get(RuntimeArray *a, uint64_t i)
 {
     if (a->hdr.gc_flags & BYTE_PACKED) return ENCODE_INT((int64_t)_rt_bytes_get(a, (uint32_t)i));
+    if (a->hdr.gc_flags & WORDS_PACKED) return simpleos_word_value((uint64_t)runtime_array_items(a)[i]);
     return runtime_array_items(a)[i];
 }
 
 static inline void _array_put(RuntimeArray *a, uint64_t i, RuntimeValue v)
 {
-    if (a->hdr.gc_flags & BYTE_PACKED) ((uint8_t *)runtime_array_items(a))[i] = (uint8_t)DECODE_INT(v);
-    else runtime_array_items(a)[i] = v;
+    if (a->hdr.gc_flags & BYTE_PACKED) ((uint8_t *)runtime_array_items(a))[i] = (uint8_t)rt_value_as_int(v);
+    else runtime_array_items(a)[i] = a->hdr.gc_flags & WORDS_PACKED ? rt_value_as_u64(v) : v;
 }
 
 /* Empty array with room for `count` elements, packed like `model`. */
 static RuntimeValue _array_like(RuntimeArray *model, uint64_t count)
 {
+    if (model->hdr.gc_flags & WORDS_PACKED) return rt_array_new_with_cap_u64((int64_t)count);
     return model->hdr.gc_flags & BYTE_PACKED ? rt_bytes_alloc_packed_cap(ENCODE_INT(count))
                                              : rt_array_new(ENCODE_INT(count));
 }
@@ -574,11 +598,36 @@ static RuntimeValue _array_like(RuntimeArray *model, uint64_t count)
 /* First (or last) index whose element equals `val`, or -1. Raw, not tagged. */
 static int64_t _array_find(RuntimeArray *a, RuntimeValue val, int last)
 {
+    int words = a->hdr.gc_flags & WORDS_PACKED;
+    if (words && !IS_INT(val) && !simpleos_is_wide_int(val)) return -1;
     for (uint64_t k = 0; k < a->len; k++) {
         uint64_t i = last ? a->len - 1 - k : k;
-        if (rt_native_eq(_array_get(a, i), val)) return (int64_t)i;
+        /* A [u64] is searched for a u64: the same 64 bits, and no box to make. */
+        if (words ? runtime_array_items(a)[i] == rt_value_as_int(val) : rt_native_eq(_array_get(a, i), val)) return (int64_t)i;
     }
     return -1;
+}
+
+/* Element i of packed storage as a number; 0 when the slots hold values. */
+static int _array_word(RuntimeArray *a, uint64_t i, uint64_t *word)
+{
+    if (a->hdr.gc_flags & BYTE_PACKED) *word = ((uint8_t *)runtime_array_items(a))[i];
+    else if (a->hdr.gc_flags & WORDS_PACKED) *word = (uint64_t)runtime_array_items(a)[i];
+    else return 0;
+    return 1;
+}
+
+/* rt_native_eq of two elements without making a box for either. */
+static int _elements_equal(RuntimeArray *a, RuntimeArray *b, uint64_t i)
+{
+    uint64_t x, y;
+    int packed_a = _array_word(a, i, &x), packed_b = _array_word(b, i, &y);
+    if (packed_a && packed_b) return x == y;
+    if (!packed_a && !packed_b) return rt_native_eq(runtime_array_items(a)[i], runtime_array_items(b)[i]) != 0;
+    RuntimeValue v = runtime_array_items(packed_a ? b : a)[i];
+    if (!IS_INT(v) && !simpleos_is_wide_int(v)) return 0;
+    int64_t n = rt_value_as_int(v);
+    return (packed_a ? x : y) == (uint64_t)n && (n >= 0 || simpleos_is_wide_unsigned(v));
 }
 
 RuntimeValue rt_u32_alloc_filled(uint64_t len, uint32_t fill)
@@ -619,14 +668,16 @@ __attribute__((aligned(16))) static uint8_t simpleos_ap_boot_stacks[SIMPLEOS_AP_
 uint64_t simpleos_ap_boot_stack_top = 0;
 static volatile uint32_t simpleos_ap_entry_count = 0;
 
+/* For words that may be raw. 11 and 19 stay what they are: as raw numbers they
+ * look like true and false. */
 static uint64_t simpleos_raw_or_encoded_int(RuntimeValue v)
 {
-    return IS_INT(v) ? (uint64_t)DECODE_INT(v) : (uint64_t)v;
+    return IS_INT(v) || simpleos_is_wide_int(v) ? (uint64_t)rt_value_as_int(v) : (uint64_t)v;
 }
 
 static RuntimeValue simpleos_expose_runtime_value(RuntimeValue v)
 {
-    return IS_INT(v) ? (RuntimeValue)DECODE_INT(v) : v;
+    return (RuntimeValue)simpleos_raw_or_encoded_int(v);
 }
 
 RuntimeValue rt_x86_ap_trampoline_vector(void)
@@ -1093,13 +1144,15 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 
 static int _is_valid_raw_cstr_val(RuntimeValue v);
 
+static RuntimeString *decode_string(RuntimeValue v);
+
 RuntimeValue rt_string_len(RuntimeValue str)
 {
     /* Return RAW (untagged) — Cranelift backend does not unbox len results */
     if (!HAS_HEADER(str)) {
         return _is_valid_raw_cstr_val(str) ? (RuntimeValue)strlen((const char *)(uintptr_t)str) : 0;
     }
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
+    RuntimeString *s = decode_string(str);
     if (!s) return 0;
     return (RuntimeValue)s->len;
 }
@@ -1107,7 +1160,7 @@ RuntimeValue rt_string_len(RuntimeValue str)
 RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
 {
     if (!HAS_HEADER(str)) return NIL_VALUE;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
+    RuntimeString *s = decode_string(str);
     if (!s) return NIL_VALUE;
     int64_t i = (int64_t)idx;
     if (i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
@@ -1158,15 +1211,15 @@ int64_t rt_pool_safepoint(void)
 RuntimeValue char_code_at(RuntimeValue str, RuntimeValue idx)
 {
     if (!HAS_HEADER(str) || !IS_INT(idx)) return ENCODE_INT(0);
-    return ENCODE_INT(rt_string_char_code_at(str, (RuntimeValue)DECODE_INT(idx)));
+    return ENCODE_INT(rt_string_char_code_at(str, (RuntimeValue)rt_value_as_int(idx)));
 }
 
+/* Joins two texts; anything else counts as empty. An operator that may meet
+ * other values goes through rt_any_add, which writes them as text first. */
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
 {
-    if (!HAS_HEADER(a) && !HAS_HEADER(b)) return NIL_VALUE;
-
-    RuntimeString *sa = HAS_HEADER(a) ? (RuntimeString *)DECODE_PTR(a) : (RuntimeString *)0;
-    RuntimeString *sb = HAS_HEADER(b) ? (RuntimeString *)DECODE_PTR(b) : (RuntimeString *)0;
+    RuntimeString *sa = decode_string(a), *sb = decode_string(b);
+    if (!sa && !sb) return NIL_VALUE;
 
     uint32_t la = sa ? sa->len : 0;
     uint32_t lb = sb ? sb->len : 0;
@@ -1186,10 +1239,9 @@ RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
 RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
 {
     /* Return raw 0/1 (Cranelift uses raw convention) */
-    if (!HAS_HEADER(a) || !HAS_HEADER(b)) return (RuntimeValue)(a == b ? 1 : 0);
-    RuntimeString *sa = (RuntimeString *)DECODE_PTR(a);
-    RuntimeString *sb = (RuntimeString *)DECODE_PTR(b);
-    if (!sa || !sb) return 0;
+    RuntimeString *sa = decode_string(a);
+    RuntimeString *sb = decode_string(b);
+    if (!sa || !sb) return a == b;
     if (sa->len != sb->len) return 0;
     for (uint32_t i = 0; i < sa->len; i++) {
         if (sa->data[i] != sb->data[i]) return 0;
@@ -1200,7 +1252,7 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
 RuntimeValue rt_string_data(RuntimeValue str)
 {
     if (!HAS_HEADER(str)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
+    RuntimeString *s = decode_string(str);
     if (!s) return 0;
     return (RuntimeValue)(uintptr_t)s->data;
 }
@@ -1208,7 +1260,7 @@ RuntimeValue rt_string_data(RuntimeValue str)
 RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue end)
 {
     if (!HAS_HEADER(str)) return NIL_VALUE;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
+    RuntimeString *s = decode_string(str);
     if (!s) return NIL_VALUE;
     int64_t a = (int64_t)start;
     int64_t b = (int64_t)end;
@@ -1418,12 +1470,12 @@ int64_t rt_string_free(RuntimeValue value)
     return 0;
 }
 
+RuntimeValue rt_is_int(RuntimeValue val);
 RuntimeValue rt_value_to_string(RuntimeValue val)
 {
-    /* 1. Tagged integer (BoxInt: low 3 bits = 0, TAG_INT) */
-    if (IS_INT(val)) {
-        return _int_to_string(DECODE_INT(val));
-    }
+    /* 1. Integer, small or boxed */
+    if (simpleos_is_wide_unsigned(val)) return rt_raw_u64_to_string(rt_value_as_int(val));
+    if (rt_is_int(val)) return _int_to_string(rt_value_as_int(val));
     /* 2. Heap object (string, array, map) */
     if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
@@ -1468,13 +1520,13 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
     if (h->object_type == HEAP_STRING) {
-        if (!IS_INT(idx)) return NIL_VALUE;
-        return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
+        if (!rt_is_int(idx)) return NIL_VALUE;
+        return rt_string_char_at(v, (RuntimeValue)rt_value_as_int(idx));
     }
     if (h->object_type == HEAP_ARRAY) {
-        if (!IS_INT(idx)) return NIL_VALUE;
+        if (!rt_is_int(idx)) return NIL_VALUE;
         RuntimeArray *a = (RuntimeArray *)h;
-        int64_t i = DECODE_INT(idx);
+        int64_t i = rt_value_as_int(idx);
         if (i < 0) i += (int64_t)a->len;
         return i >= 0 && (uint64_t)i < a->len ? _array_get(a, (uint64_t)i) : NIL_VALUE;
     }
@@ -1491,8 +1543,8 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return 0;
     if (h->object_type == HEAP_ARRAY) {
-        if (!IS_INT(idx)) return 0;
-        return rt_array_set(v, (RuntimeValue)DECODE_INT(idx), val);
+        if (!rt_is_int(idx)) return 0;
+        return rt_array_set(v, (RuntimeValue)rt_value_as_int(idx), val);
     }
     if (h->object_type == HEAP_MAP) {
         /* Map indexing: key is the idx argument */
@@ -1523,12 +1575,22 @@ static void print_text_value(RuntimeValue str)
 
 #include "../../common/boot/baremetal_print_text.h"
 
+static void print_int_value(RuntimeValue val)
+{
+    int64_t n = rt_value_as_int(val);
+    if (n < 0 && simpleos_is_wide_unsigned(val)) { /* 2^63 and more */
+        serial_put_dec((int64_t)((uint64_t)n / 10));
+        n = (int64_t)((uint64_t)n % 10);
+    }
+    serial_put_dec(n);
+}
+
 void rt_print_value(RuntimeValue val)
 {
     if (val == 0 || IS_NIL(val)) {
         serial_puts("nil");
-    } else if (IS_INT(val)) {
-        serial_put_dec(DECODE_INT(val));
+    } else if (rt_is_int(val)) {
+        print_int_value(val);
     } else if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
         if (h && h->object_type == HEAP_STRING) print_text_value(val);
@@ -1550,29 +1612,29 @@ void rt_println_value(RuntimeValue val)
 
 void rt_print_int(RuntimeValue val)
 {
-    serial_put_dec(DECODE_INT(val));
+    print_int_value(val);
 }
 
 void rt_println_int(RuntimeValue val)
 {
-    serial_put_dec(DECODE_INT(val));
+    print_int_value(val);
     serial_putchar('\r');
     serial_putchar('\n');
 }
 
 void rt_print_char(RuntimeValue val)
 {
-    serial_putchar((char)DECODE_INT(val));
+    serial_putchar((char)rt_value_as_int(val));
 }
 
 void rt_print_hex(RuntimeValue val)
 {
-    serial_put_hex((uint64_t)DECODE_INT(val));
+    serial_put_hex((uint64_t)rt_value_as_int(val));
 }
 
 void rt_print_bool(RuntimeValue val)
 {
-    if (DECODE_INT(val)) serial_puts("true");
+    if (rt_value_as_int(val)) serial_puts("true");
     else serial_puts("false");
 }
 
@@ -1585,8 +1647,8 @@ void rt_println_bool(RuntimeValue val)
 
 RuntimeValue rt_print(RuntimeValue val)
 {
-    if (IS_INT(val)) {
-        serial_put_dec(DECODE_INT(val));
+    if (rt_is_int(val)) {
+        print_int_value(val);
     } else if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
         if (h && h->object_type == HEAP_STRING) {
@@ -1618,7 +1680,7 @@ void rt_framebuffer_copy(RuntimeValue dst, RuntimeValue src, RuntimeValue count)
     if (!IS_HEAP(dst) || !IS_HEAP(src)) return;
     uint8_t *d = (uint8_t *)DECODE_PTR(dst);
     const uint8_t *s = (const uint8_t *)DECODE_PTR(src);
-    int64_t n = DECODE_INT(count);
+    int64_t n = rt_value_as_int(count);
     if (n <= 0) return;
     for (int64_t i = 0; i < n; i++) d[i] = s[i];
 }
@@ -1627,8 +1689,8 @@ void rt_framebuffer_write(RuntimeValue addr, RuntimeValue offset, RuntimeValue v
 {
     if (!IS_HEAP(addr)) return;
     uint8_t *base = (uint8_t *)DECODE_PTR(addr);
-    int64_t off = DECODE_INT(offset);
-    int64_t v = DECODE_INT(val);
+    int64_t off = rt_value_as_int(offset);
+    int64_t v = rt_value_as_int(val);
     base[off] = (uint8_t)v;
 }
 
@@ -1641,7 +1703,7 @@ void rt_fb_blit_array32(RuntimeValue dst_addr, RuntimeValue dst_stride_pixels,
     RuntimeArray *src = IS_HEAP(src_pixels)
         ? (RuntimeArray *)DECODE_PTR(src_pixels)
         : (RuntimeArray *)(uintptr_t)src_pixels;
-    if (!rt_object_has_header(src) || src->hdr.object_type != HEAP_ARRAY || (src->hdr.gc_flags & BYTE_PACKED)) return;
+    if (!rt_object_has_header(src) || src->hdr.object_type != HEAP_ARRAY || (src->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return;
 
     volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)(uint64_t)dst_addr;
     uint64_t dst_stride = (uint64_t)dst_stride_pixels;
@@ -1712,7 +1774,8 @@ RuntimeValue rt_fb_fill_rect32(RuntimeValue addr, RuntimeValue stride_pixels,
  * doc/08_tracking/bug/native_text_eq_any_untagged_smallint_deref_2026-07-23.md).
  * Two guards keep it safe: the raw path is entered ONLY when the OTHER operand
  * is a proven HEAP_STRING, so a word is reinterpreted as char* only in a
- * known-TEXT comparison; and a plausibility floor rejects small words. The
+ * known-TEXT comparison; and only addresses of the kernel image count (a floor
+ * let -7 and 10000 through, and "abc" == any(-7) read address -56). The
  * scan is bounded by the heap string's own length and demands a NUL exactly at
  * that offset, so it never reads past the literal.
  *
@@ -1722,7 +1785,7 @@ static int rt_text_eq_heap_vs_raw(RuntimeString *s, RuntimeValue raw)
 {
     const char *p;
     uint32_t i;
-    if ((uint64_t)raw < 0x10000ULL) return 0;               /* nil / bool / small int */
+    if (!_is_valid_raw_cstr_val(raw)) return 0;             /* nil, bool, integer: no literal of the kernel */
     if (((uint64_t)raw & TAG_MASK) == TAG_HEAP) return 0;   /* not a raw pointer */
     p = (const char *)(uintptr_t)raw;
     for (i = 0; i < s->len; i++) {
@@ -1753,6 +1816,8 @@ RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b)
 again:
     /* Fast path: bitwise identical (same int, same pointer, both nil) */
     if (a == b) return 1;
+    if ((IS_INT(a) || simpleos_is_wide_int(a)) && (IS_INT(b) || simpleos_is_wide_int(b)))
+        return simpleos_int_compare(a, b) == 0;
     /* Heap objects: compare by content if both are strings */
     if (HAS_HEADER(a) && HAS_HEADER(b)) {
         HeapHeader *ha = (HeapHeader *)DECODE_PTR(a);
@@ -1770,7 +1835,7 @@ again:
         if (xa && xb) {
             if (xa->len != xb->len) return 0;
             for (uint64_t i = 0; i < xa->len; i++)
-                if (!rt_native_eq(_array_get(xa, i), _array_get(xb, i))) return 0;
+                if (!_elements_equal(xa, xb, i)) return 0;
             return 1;
         }
         /* Same enum, same variant, equal payload. Each use of a variant is its
@@ -1805,7 +1870,7 @@ RuntimeValue rt_native_neq(RuntimeValue a, RuntimeValue b)
 static int rt_text_eq_raw_raw(RuntimeValue left, RuntimeValue right)
 {
     if (left == right) return 1;
-    if ((uint64_t)left < 0x10000ULL || (uint64_t)right < 0x10000ULL) return 0;
+    if (!_is_valid_raw_cstr_val(left) || !_is_valid_raw_cstr_val(right)) return 0;
     if (IS_HEAP(left) || IS_HEAP(right)) return 0;
     const char *a = (const char *)(uintptr_t)left;
     const char *b = (const char *)(uintptr_t)right;
@@ -2575,11 +2640,11 @@ static uint32_t _fat32_selected_name_len = 0;
 RuntimeValue spl_fat32_find_file(RuntimeValue name_rv, RuntimeValue out_cluster, RuntimeValue out_size) {
     const char *name = "";
     if (HAS_HEADER(name_rv)) {
-        RuntimeString *s = (RuntimeString *)DECODE_PTR(name_rv);
+        RuntimeString *s = decode_string(name_rv);
         if (s) name = s->data;
     }
-    uint32_t *cluster_ptr = (uint32_t *)(uintptr_t)DECODE_INT(out_cluster);
-    uint32_t *size_ptr    = (uint32_t *)(uintptr_t)DECODE_INT(out_size);
+    uint32_t *cluster_ptr = (uint32_t *)(uintptr_t)rt_value_as_int(out_cluster);
+    uint32_t *size_ptr    = (uint32_t *)(uintptr_t)rt_value_as_int(out_size);
     int result = fat32_find_file(name, cluster_ptr, size_ptr);
     return ENCODE_INT(result);
 }
@@ -2587,12 +2652,12 @@ RuntimeValue spl_fat32_find_file(RuntimeValue name_rv, RuntimeValue out_cluster,
 RuntimeValue spl_fat32_read_file(RuntimeValue name_rv, RuntimeValue buf_rv, RuntimeValue max_size_rv, RuntimeValue bytes_read_rv) {
     const char *name = "";
     if (HAS_HEADER(name_rv)) {
-        RuntimeString *s = (RuntimeString *)DECODE_PTR(name_rv);
+        RuntimeString *s = decode_string(name_rv);
         if (s) name = s->data;
     }
-    uint8_t  *buf        = (uint8_t *)(uintptr_t)DECODE_INT(buf_rv);
-    uint32_t  max_size   = (uint32_t)DECODE_INT(max_size_rv);
-    uint32_t *bytes_read = (uint32_t *)(uintptr_t)DECODE_INT(bytes_read_rv);
+    uint8_t  *buf        = (uint8_t *)(uintptr_t)rt_value_as_int(buf_rv);
+    uint32_t  max_size   = (uint32_t)rt_value_as_int(max_size_rv);
+    uint32_t *bytes_read = (uint32_t *)(uintptr_t)rt_value_as_int(bytes_read_rv);
     int result = fat32_read_file(name, buf, max_size, bytes_read);
     return ENCODE_INT(result);
 }
@@ -2610,14 +2675,14 @@ RuntimeValue rt_fat32_write_file_text(RuntimeValue name_rv, RuntimeValue content
     uint32_t name_len = 0;
     uint32_t content_len = 0;
     if (HAS_HEADER(name_rv)) {
-        RuntimeString *s = (RuntimeString *)DECODE_PTR(name_rv);
+        RuntimeString *s = decode_string(name_rv);
         if (s) {
             name = s->data;
             name_len = s->len;
         }
     }
     if (HAS_HEADER(content_rv)) {
-        RuntimeString *s = (RuntimeString *)DECODE_PTR(content_rv);
+        RuntimeString *s = decode_string(content_rv);
         if (s) {
             content = (const uint8_t *)s->data;
             content_len = s->len;
@@ -2634,7 +2699,7 @@ RuntimeValue rt_fat32_select_file(RuntimeValue name_rv)
     const char *name = "";
     uint32_t name_len = 0;
     if (HAS_HEADER(name_rv)) {
-        RuntimeString *s = (RuntimeString *)DECODE_PTR(name_rv);
+        RuntimeString *s = decode_string(name_rv);
         if (s) {
             name = s->data;
             name_len = s->len;
@@ -2658,7 +2723,7 @@ RuntimeValue rt_fat32_write_selected_file_text(RuntimeValue content_rv)
     if (_fat32_selected_name_len == 0)
         return FALSE_VALUE;
     if (HAS_HEADER(content_rv)) {
-        RuntimeString *s = (RuntimeString *)DECODE_PTR(content_rv);
+        RuntimeString *s = decode_string(content_rv);
         if (s) {
             content = (const uint8_t *)s->data;
             content_len = s->len;
@@ -3301,9 +3366,7 @@ static uint64_t simpleos_known_app_arg(RuntimeValue app_id_val)
     uint64_t raw = (uint64_t)app_id_val;
     if (simpleos_known_app_name(raw))
         return raw;
-    if (IS_INT(app_id_val))
-        return (uint64_t)DECODE_INT(app_id_val);
-    return raw;
+    return simpleos_raw_or_encoded_int(app_id_val);
 }
 
 uint64_t simpleos_fat32_read_buffer_addr(void)
@@ -6872,7 +6935,7 @@ static uint8_t *_ed_rv_to_bytes(int64_t rv, uint32_t *out_len)
 
 static inline uint8_t _rv_byte(RuntimeValue v)
 {
-    int64_t byte_val = IS_INT(v) ? DECODE_INT(v) : (int64_t)v;
+    int64_t byte_val = IS_INT(v) ? DECODE_INT(v) : (int64_t)simpleos_raw_or_encoded_int(v);
     return (uint8_t)(byte_val & 0xFF);
 }
 
@@ -8594,7 +8657,7 @@ RuntimeValue rt_file_read_text(const char *path, int64_t path_len) {
 RuntimeValue rt_file_read_text_rv(RuntimeValue path_rv) {
     if (!HAS_HEADER(path_rv))
         return rt_string_from_cstr("");
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(path_rv);
+    RuntimeString *s = decode_string(path_rv);
     if (!s)
         return rt_string_from_cstr("");
     return _fat32_read_file_text_value(s->data, s->len);
@@ -8666,14 +8729,10 @@ int8_t rt_simpleos_log_emit(int64_t level, const char *ptr, int64_t len) {
 RuntimeValue rt_cstring_to_text(RuntimeValue p) { (void)p; return NIL_VALUE; }
 RuntimeValue rt_profiler_is_active(void) { return ENCODE_INT(0); }
 
-/* Comparison operator — called by <= >= < > on non-trivial values */
+/* -1, 0 or 1, raw, as hosted. */
+RuntimeValue rt_native_cmp(RuntimeValue left, RuntimeValue right);
 RuntimeValue rt_value_compare(RuntimeValue a, RuntimeValue b) {
-    /* Simple integer comparison for tagged values */
-    int64_t va = (int64_t)a;
-    int64_t vb = (int64_t)b;
-    if (va < vb) return (RuntimeValue)(-1);
-    if (va > vb) return ENCODE_INT(1);
-    return ENCODE_INT(0);
+    return rt_native_cmp(a, b);
 }
 
 /* rt_native_eq/neq already defined at line ~759 */
@@ -9050,48 +9109,69 @@ void _start(void)
  * distinct from internal Cranelift/MIR bools (raw 1/0).
  */
 
+/* Integers wrap at 64 bits. The result is unsigned when an operand is an
+ * unsigned box; division by zero and INT64_MIN / -1 give 0, as hosted. Floats
+ * are added, subtracted, multiplied and divided as floats. */
+static double _number(RuntimeValue v)
+{
+    int64_t n = rt_value_as_int(v);
+    if (IS_FLOAT(v)) return rt_value_as_float(v);
+    return simpleos_is_wide_unsigned(v) ? (double)(uint64_t)n : (double)n;
+}
+#define FLOAT_RESULT(op) \
+    if (IS_FLOAT(a) || IS_FLOAT(b)) return rt_value_float(_number(a) op _number(b))
+
+/* Text on either side joins; nil is the empty text there. */
+int64_t rt_any_add(int64_t a, int64_t b)
+{
+    if (decode_string(a) || decode_string(b))
+        return rt_string_concat(IS_NIL(a) ? a : rt_value_to_string(a), IS_NIL(b) ? b : rt_value_to_string(b));
+    FLOAT_RESULT(+);
+    return simpleos_int_result(a, b, (uint64_t)rt_value_as_int(a) + (uint64_t)rt_value_as_int(b));
+}
+
 RuntimeValue rt_add(RuntimeValue a, RuntimeValue b)
 {
-    if (IS_INT(a) && IS_INT(b))
-        return ENCODE_INT(DECODE_INT(a) + DECODE_INT(b));
-    /* String concat fallback */
-    if (HAS_HEADER(a) || HAS_HEADER(b))
-        return rt_string_concat(a, b);
-    return ENCODE_INT(0);
+    return rt_any_add(a, b);
 }
 
 RuntimeValue rt_sub(RuntimeValue a, RuntimeValue b)
 {
-    return ENCODE_INT(DECODE_INT(a) - DECODE_INT(b));
+    FLOAT_RESULT(-);
+    return simpleos_int_result(a, b, (uint64_t)rt_value_as_int(a) - (uint64_t)rt_value_as_int(b));
 }
 
 RuntimeValue rt_mul(RuntimeValue a, RuntimeValue b)
 {
-    return ENCODE_INT(DECODE_INT(a) * DECODE_INT(b));
+    FLOAT_RESULT(*);
+    return simpleos_int_result(a, b, (uint64_t)rt_value_as_int(a) * (uint64_t)rt_value_as_int(b));
 }
 
 RuntimeValue rt_div(RuntimeValue a, RuntimeValue b)
 {
-    int64_t denom = DECODE_INT(b);
-    if (denom == 0) return ENCODE_INT(0); /* avoid div-by-zero trap */
-    return ENCODE_INT(DECODE_INT(a) / denom);
+    FLOAT_RESULT(/);
+    int64_t n = rt_value_as_int(a), d = rt_value_as_int(b);
+    if (d == 0) return ENCODE_INT(0);
+    if (simpleos_is_wide_unsigned(a) || simpleos_is_wide_unsigned(b)) return simpleos_word_value((uint64_t)n / (uint64_t)d);
+    return n == INT64_MIN && d == -1 ? ENCODE_INT(0) : rt_value_int(n / d);
 }
 
 RuntimeValue rt_mod(RuntimeValue a, RuntimeValue b)
 {
-    int64_t denom = DECODE_INT(b);
-    if (denom == 0) return ENCODE_INT(0);
-    return ENCODE_INT(DECODE_INT(a) % denom);
+    int64_t n = rt_value_as_int(a), d = rt_value_as_int(b);
+    if (d == 0) return ENCODE_INT(0);
+    if (simpleos_is_wide_unsigned(a) || simpleos_is_wide_unsigned(b)) return simpleos_word_value((uint64_t)n % (uint64_t)d);
+    return d == -1 ? ENCODE_INT(0) : rt_value_int(n % d);
 }
 
 RuntimeValue rt_pow(RuntimeValue a, RuntimeValue b)
 {
-    int64_t base = DECODE_INT(a);
-    int64_t exp  = DECODE_INT(b);
+    uint64_t base = (uint64_t)rt_value_as_int(a), result = 1;
+    int64_t exp = rt_value_as_int(b);
     if (exp < 0) return ENCODE_INT(0);
-    int64_t result = 1;
-    for (int64_t i = 0; i < exp; i++) result *= base;
-    return ENCODE_INT(result);
+    for (; exp > 0; exp >>= 1, base *= base)
+        if (exp & 1) result *= base;
+    return simpleos_int_result(a, a, result);
 }
 
 RuntimeValue rt_eq(RuntimeValue a, RuntimeValue b)
@@ -9104,74 +9184,77 @@ RuntimeValue rt_ne(RuntimeValue a, RuntimeValue b)
     return rt_native_eq(a, b) ? FALSE_VALUE : TRUE_VALUE;
 }
 
-RuntimeValue rt_lt(RuntimeValue a, RuntimeValue b)
+static int _order(RuntimeValue a, RuntimeValue b)
 {
-    return (DECODE_INT(a) < DECODE_INT(b)) ? TRUE_VALUE : FALSE_VALUE;
+    if (decode_string(a) && decode_string(b)) return (int)rt_native_cmp(a, b);
+    if (IS_FLOAT(a) || IS_FLOAT(b)) {
+        double x = _number(a), y = _number(b);
+        return x < y ? -1 : x > y ? 1 : x == y ? 0 : 2; /* 2: not a number */
+    }
+    return simpleos_int_compare(a, b);
 }
 
-RuntimeValue rt_gt(RuntimeValue a, RuntimeValue b)
-{
-    return (DECODE_INT(a) > DECODE_INT(b)) ? TRUE_VALUE : FALSE_VALUE;
-}
+RuntimeValue rt_lt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == -1 ? TRUE_VALUE : FALSE_VALUE; }
+RuntimeValue rt_gt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == 1 ? TRUE_VALUE : FALSE_VALUE; }
+RuntimeValue rt_le(RuntimeValue a, RuntimeValue b) { return _order(a, b) <= 0 ? TRUE_VALUE : FALSE_VALUE; }
+RuntimeValue rt_ge(RuntimeValue a, RuntimeValue b) { int o = _order(a, b); return o == 0 || o == 1 ? TRUE_VALUE : FALSE_VALUE; }
 
-RuntimeValue rt_le(RuntimeValue a, RuntimeValue b)
+static int _truthy(RuntimeValue v)
 {
-    return (DECODE_INT(a) <= DECODE_INT(b)) ? TRUE_VALUE : FALSE_VALUE;
-}
-
-RuntimeValue rt_ge(RuntimeValue a, RuntimeValue b)
-{
-    return (DECODE_INT(a) >= DECODE_INT(b)) ? TRUE_VALUE : FALSE_VALUE;
+    return simpleos_is_wide_int(v) ? rt_value_as_int(v) != 0 : simpleos_bool_or_integer_truthy((uint64_t)v);
 }
 
 RuntimeValue rt_and(RuntimeValue a, RuntimeValue b)
 {
-    return (simpleos_bool_or_integer_truthy((uint64_t)a) && simpleos_bool_or_integer_truthy((uint64_t)b)) ? TRUE_VALUE : FALSE_VALUE;
+    return (_truthy(a) && _truthy(b)) ? TRUE_VALUE : FALSE_VALUE;
 }
 
 RuntimeValue rt_or(RuntimeValue a, RuntimeValue b)
 {
-    return (simpleos_bool_or_integer_truthy((uint64_t)a) || simpleos_bool_or_integer_truthy((uint64_t)b)) ? TRUE_VALUE : FALSE_VALUE;
+    return (_truthy(a) || _truthy(b)) ? TRUE_VALUE : FALSE_VALUE;
 }
 
 RuntimeValue rt_not(RuntimeValue a)
 {
-    return simpleos_bool_or_integer_truthy((uint64_t)a) ? FALSE_VALUE : TRUE_VALUE;
+    return _truthy(a) ? FALSE_VALUE : TRUE_VALUE;
 }
 
+/* The count is taken modulo 64. An unsigned box shifts zeros in from above. */
 RuntimeValue rt_shl(RuntimeValue a, RuntimeValue b)
 {
-    return ENCODE_INT(DECODE_INT(a) << DECODE_INT(b));
+    return simpleos_int_result(a, a, (uint64_t)rt_value_as_int(a) << (rt_value_as_int(b) & 63));
 }
 
 RuntimeValue rt_shr(RuntimeValue a, RuntimeValue b)
 {
-    return ENCODE_INT(DECODE_INT(a) >> DECODE_INT(b));
+    int64_t n = rt_value_as_int(a), count = rt_value_as_int(b) & 63;
+    return simpleos_is_wide_unsigned(a) ? simpleos_word_value((uint64_t)n >> count) : rt_value_int(n >> count);
 }
 
 RuntimeValue rt_bitand(RuntimeValue a, RuntimeValue b)
 {
-    return ENCODE_INT(DECODE_INT(a) & DECODE_INT(b));
+    return simpleos_int_result(a, b, (uint64_t)(rt_value_as_int(a) & rt_value_as_int(b)));
 }
 
 RuntimeValue rt_bitor(RuntimeValue a, RuntimeValue b)
 {
-    return ENCODE_INT(DECODE_INT(a) | DECODE_INT(b));
+    return simpleos_int_result(a, b, (uint64_t)(rt_value_as_int(a) | rt_value_as_int(b)));
 }
 
 RuntimeValue rt_bitxor(RuntimeValue a, RuntimeValue b)
 {
-    return ENCODE_INT(DECODE_INT(a) ^ DECODE_INT(b));
+    return simpleos_int_result(a, b, (uint64_t)(rt_value_as_int(a) ^ rt_value_as_int(b)));
 }
 
 RuntimeValue rt_bitnot(RuntimeValue a)
 {
-    return ENCODE_INT(~DECODE_INT(a));
+    return simpleos_int_result(a, a, ~(uint64_t)rt_value_as_int(a));
 }
 
 RuntimeValue rt_neg(RuntimeValue a)
 {
-    return ENCODE_INT(-DECODE_INT(a));
+    if (IS_FLOAT(a)) return rt_value_float(-rt_value_as_float(a));
+    return simpleos_int_result(a, a, 0 - (uint64_t)rt_value_as_int(a));
 }
 
 /* --- Type introspection / conversion ---
@@ -9180,10 +9263,11 @@ RuntimeValue rt_neg(RuntimeValue a)
  * rt_is_* predicates return raw 1 or 0 for Cranelift boolean ABI.
  */
 
+RuntimeValue rt_is_int(RuntimeValue val);
 RuntimeValue rt_type_of(RuntimeValue val)
 {
     if (IS_NIL(val))   return rt_string_from_cstr("nil");
-    if (IS_INT(val))   return rt_string_from_cstr("int");
+    if (rt_is_int(val)) return rt_string_from_cstr("int");
     if (IS_FLOAT(val)) return rt_string_from_cstr("float");
     if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
@@ -9205,7 +9289,7 @@ RuntimeValue rt_is_nil(RuntimeValue val)
 
 RuntimeValue rt_is_int(RuntimeValue val)
 {
-    return IS_INT(val) ? 1 : 0;
+    return IS_INT(val) || simpleos_is_wide_int(val);
 }
 
 RuntimeValue rt_is_float(RuntimeValue val)
@@ -9249,7 +9333,7 @@ RuntimeValue rt_is_object(RuntimeValue val)
 /* rt_to_int: convert to integer */
 RuntimeValue rt_to_int(RuntimeValue val)
 {
-    if (IS_INT(val)) return val;
+    if (rt_is_int(val)) return val;
     if (IS_NIL(val)) return ENCODE_INT(0);
     if (HAS_HEADER(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
@@ -9265,10 +9349,10 @@ RuntimeValue rt_to_int(RuntimeValue val)
             for (; i < s->len; i++) {
                 char c = s->data[i];
                 if (c < '0' || c > '9') break;
-                result = result * 10 + (c - '0');
+                result = (int64_t)((uint64_t)result * 10 + (uint64_t)(c - '0'));
             }
-            if (neg) result = -result;
-            return ENCODE_INT(result);
+            if (neg) result = (int64_t)(0 - (uint64_t)result);
+            return rt_value_int(result);
         }
     }
     return ENCODE_INT(0);
@@ -9284,7 +9368,7 @@ RuntimeValue rt_to_bool(RuntimeValue val)
 {
     if (val == TRUE_VALUE || val == FALSE_VALUE) return val;
     if (IS_NIL(val)) return FALSE_VALUE;
-    if (IS_INT(val)) return DECODE_INT(val) ? TRUE_VALUE : FALSE_VALUE;
+    if (rt_is_int(val)) return rt_value_as_int(val) ? TRUE_VALUE : FALSE_VALUE;
     if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
         if (h && h->object_type == HEAP_STRING) {
@@ -9448,12 +9532,12 @@ RuntimeValue rt_string_substr(RuntimeValue str, RuntimeValue start)
     /* substr(str, start) -- returns from start to end */
     RuntimeString *s = decode_string(str);
     if (!s) return NIL_VALUE;
-    int64_t a = DECODE_INT(start);
+    int64_t a = rt_value_as_int(start);
     if (a < 0) a = 0;
     if ((uint32_t)a >= s->len) {
         return rt_string_from_cstr("");
     }
-    return rt_string_slice(str, start, ENCODE_INT(s->len));
+    return rt_string_slice(str, a, s->len);
 }
 
 /* rt_string_split: split by delimiter, return array of strings */
@@ -9729,7 +9813,7 @@ RuntimeValue rt_string_pad_start(RuntimeValue str, RuntimeValue width_val)
 {
     RuntimeString *s = decode_string(str);
     if (!s) return str;
-    int64_t width = DECODE_INT(width_val);
+    int64_t width = rt_value_as_int(width_val);
     if (width <= 0 || (uint32_t)width <= s->len) return str;
     uint32_t pad = (uint32_t)width - s->len;
     uint32_t result_len = (uint32_t)width;
@@ -9749,7 +9833,7 @@ RuntimeValue rt_string_pad_end(RuntimeValue str, RuntimeValue width_val)
 {
     RuntimeString *s = decode_string(str);
     if (!s) return str;
-    int64_t width = DECODE_INT(width_val);
+    int64_t width = rt_value_as_int(width_val);
     if (width <= 0 || (uint32_t)width <= s->len) return str;
     uint32_t pad = (uint32_t)width - s->len;
     uint32_t result_len = (uint32_t)width;
@@ -9879,22 +9963,11 @@ RuntimeValue rt_string_format(RuntimeValue fmt, RuntimeValue val)
     return rt_string_concat(fmt, val_str);
 }
 
-static int int_to_buf(char *buf, int buf_size, int64_t n)
+static int uint_to_buf(char *buf, int buf_size, uint64_t uv)
 {
-    if (n == 0) { buf[0] = '0'; return 1; }
-    int neg = 0;
-    uint64_t uv;
-    if (n < 0) { neg = 1; uv = (uint64_t)(-n); }
-    else { uv = (uint64_t)n; }
-    /* Build digits in reverse */
     char tmp[21];
-    int pos = 0;
-    while (uv > 0 && pos < 20) {
-        tmp[pos++] = '0' + (char)(uv % 10);
-        uv /= 10;
-    }
-    int out = 0;
-    if (neg && out < buf_size) buf[out++] = '-';
+    int pos = 0, out = 0;
+    do { tmp[pos++] = '0' + (char)(uv % 10); uv /= 10; } while (uv > 0);
     while (pos > 0 && out < buf_size) buf[out++] = tmp[--pos];
     return out;
 }
@@ -10028,17 +10101,15 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
     char raw_buf[128];
     int raw_len = 0;
 
-    int64_t int_val = 0;
-    if (IS_INT(val)) int_val = DECODE_INT(val);
+    int64_t int_val = rt_value_as_int(val);
+    int is_neg = int_val < 0 && !simpleos_is_wide_unsigned(val);
+    uint64_t abs_v = is_neg ? 0 - (uint64_t)int_val : (uint64_t)int_val;
 
     switch (type_code) {
     case 'd': {
         /* Decimal integer */
-        int64_t v = int_val;
-        int is_neg = (v < 0);
-        uint64_t abs_v = is_neg ? (uint64_t)(-v) : (uint64_t)v;
         char digits[21];
-        int dlen = int_to_buf(digits, 21, (int64_t)abs_v);
+        int dlen = uint_to_buf(digits, 21, abs_v);
         /* Apply sign */
         raw_len = 0;
         if (is_neg) raw_buf[raw_len++] = '-';
@@ -10090,13 +10161,11 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
            Without FPU support, treat int as fixed-point: just append ".000000".
            If precision is 0, no decimal point. */
         int prec = (precision >= 0) ? precision : 6;
-        int is_neg = (int_val < 0);
-        int64_t abs_v = is_neg ? -int_val : int_val;
         raw_len = 0;
         if (is_neg) raw_buf[raw_len++] = '-';
         else if (sign_mode == '+') raw_buf[raw_len++] = '+';
         else if (sign_mode == ' ') raw_buf[raw_len++] = ' ';
-        int dlen = int_to_buf(raw_buf + raw_len, (int)(sizeof(raw_buf) - (size_t)raw_len), abs_v);
+        int dlen = uint_to_buf(raw_buf + raw_len, (int)(sizeof(raw_buf) - (size_t)raw_len), abs_v);
         raw_len += dlen;
         if (prec > 0) {
             raw_buf[raw_len++] = '.';
@@ -10316,12 +10385,12 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
             );
         }
         if (!new_items) _rt_array_push_grow_failed(a, (uint64_t)new_cap * sizeof(RuntimeValue));
-        for (uint32_t i = a->len; i < new_cap; i++) new_items[i] = NIL_VALUE;
+        for (uint32_t i = a->len; i < new_cap; i++) new_items[i] = a->hdr.gc_flags & WORDS_PACKED ? 0 : NIL_VALUE;
         a->items = new_items;
         a->cap = new_cap;
         items = runtime_array_items(a);
     }
-    items[a->len] = val;
+    items[a->len] = a->hdr.gc_flags & WORDS_PACKED ? rt_value_as_u64(val) : val;
     a->len++;
     return ENCODE_PTR(a);
 }
@@ -10387,8 +10456,8 @@ RuntimeValue rt_pop(RuntimeValue receiver)
         if (a->len == 0) return NIL_VALUE;
         a->len--;
         RuntimeValue *items = runtime_array_items(a);
-        RuntimeValue value = items[a->len];
-        items[a->len] = NIL_VALUE;
+        RuntimeValue value = _array_get(a, a->len);
+        items[a->len] = a->hdr.gc_flags & WORDS_PACKED ? 0 : NIL_VALUE;
         return value;
     }
     if (HAS_HEADER(receiver)) {
@@ -13536,10 +13605,11 @@ RuntimeValue rt_array_len(RuntimeValue arr)
 RuntimeValue rt_arm_array_get_byte_u32(RuntimeValue arr, RuntimeValue idx_val)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
+    uint64_t word;
     if (!a || (uint64_t)idx_val >= a->len) return 0;
-    RuntimeValue v = _array_get(a, (uint64_t)idx_val);
-    if (IS_INT(v)) return (RuntimeValue)DECODE_INT(v);
-    return (RuntimeValue)(uint8_t)(uint64_t)v;
+    if (_array_word(a, (uint64_t)idx_val, &word)) return (RuntimeValue)word;
+    RuntimeValue v = runtime_array_items(a)[idx_val];
+    return rt_is_int(v) ? rt_value_as_int(v) : (RuntimeValue)(uint8_t)(uint64_t)v;
 }
 /* rt_arm_array_len_u32 — return the element count of a [u8] (or any) array.
  * Used by x86_64_fs_exec_spawn to gate on executable byte count.
@@ -13590,6 +13660,14 @@ RuntimeValue rt_tuple_len(RuntimeValue tuple)
     return (RuntimeValue)(int64_t)a->len;
 }
 
+/* Appends one element; a word goes over as it is. */
+int8_t rt_typed_words_u64_push(RuntimeValue arr, int64_t val);
+static void _array_append(RuntimeValue dst, RuntimeArray *from, uint64_t i)
+{
+    if (from->hdr.gc_flags & WORDS_PACKED) rt_typed_words_u64_push(dst, runtime_array_items(from)[i]);
+    else rt_array_push_handle(dst, _array_get(from, i));
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -13598,7 +13676,7 @@ RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
     if (start < 0) start = 0;
     if (end > len) end = len;
     RuntimeValue result = _array_like(a, end > start ? (uint64_t)(end - start) : 0);
-    for (int64_t i = start; i < end; i++) rt_array_push_handle(result, _array_get(a, (uint64_t)i));
+    for (int64_t i = start; i < end; i++) _array_append(result, a, (uint64_t)i);
     return result;
 }
 
@@ -13667,14 +13745,17 @@ int64_t rt_array_write_span(RuntimeValue dst, RuntimeValue src, int64_t dst_off,
     RuntimeValue *si = runtime_array_items(s);
     if (d_packed && s_packed) {
         __builtin_memmove((uint8_t *)di + dst_off, (const uint8_t *)si + src_off, (size_t)count);
-    } else if (!d_packed && !s_packed) {
+    } else if (!d_packed && !s_packed && !((d->hdr.gc_flags ^ s->hdr.gc_flags) & WORDS_PACKED)) {
         __builtin_memmove(di + dst_off, si + src_off, (size_t)count * sizeof(RuntimeValue));
+    } else if (!d_packed && !s_packed) {
+        for (int64_t i = 0; i < count; i++)
+            _array_put(d, (uint64_t)(dst_off + i), _array_get(s, (uint64_t)(src_off + i)));
     } else {
         /* Different layouts are different arrays: no overlap to handle. */
         for (int64_t i = 0; i < count; i++) {
             uint8_t byte = _rt_bytes_get(s, (uint32_t)(src_off + i));
             if (d_packed) ((uint8_t *)di)[dst_off + i] = byte;
-            else di[dst_off + i] = ENCODE_INT((int64_t)byte);
+            else _array_put(d, (uint64_t)(dst_off + i), ENCODE_INT((int64_t)byte));
         }
     }
     return count;
@@ -13694,7 +13775,8 @@ int64_t rt_array_fill_span(RuntimeValue dst, int64_t dst_off, int64_t count, int
         for (int64_t i = 0; i < count; i++) out[i] = (uint8_t)value;
     } else {
         volatile RuntimeValue *out = runtime_array_items(d) + dst_off;
-        for (int64_t i = 0; i < count; i++) out[i] = ENCODE_INT(value);
+        RuntimeValue word = d->hdr.gc_flags & WORDS_PACKED ? value : rt_value_int(value);
+        for (int64_t i = 0; i < count; i++) out[i] = word;
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return count;
@@ -13715,6 +13797,7 @@ static int rt_array_scalar_less(RuntimeValue a, RuntimeValue b)
         __builtin_memcpy(&db, &ub, 8);
         return da < db;
     }
+    if (simpleos_is_wide_int(a) || simpleos_is_wide_int(b)) return simpleos_int_compare(a, b) < 0;
     return (int64_t)a < (int64_t)b;
 }
 
@@ -13722,11 +13805,16 @@ static RuntimeValue rt_array_extreme(RuntimeValue arr, int want_max)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
     if (!a || a->len == 0) return NIL_VALUE;
-    int packed = (a->hdr.gc_flags & BYTE_PACKED) != 0;
-    RuntimeValue *items = runtime_array_items(a);
+    if (a->hdr.gc_flags & WORDS_PACKED) {
+        const uint64_t *words = (const uint64_t *)runtime_array_items(a);
+        uint64_t top = words[0];
+        for (uint64_t i = 1; i < a->len; i++)
+            if (want_max ? words[i] > top : words[i] < top) top = words[i];
+        return simpleos_word_value(top);
+    }
     RuntimeValue best = NIL_VALUE;
     for (uint64_t i = 0; i < a->len; i++) {
-        RuntimeValue v = packed ? ENCODE_INT((int64_t)((const uint8_t *)items)[i]) : items[i];
+        RuntimeValue v = _array_get(a, i);
         if (i == 0 || (want_max ? rt_array_scalar_less(best, v) : rt_array_scalar_less(v, best))) best = v;
     }
     return best;
@@ -13747,7 +13835,9 @@ RuntimeValue rt_array_remove(RuntimeValue arr, int64_t i)
     RuntimeArray *a = runtime_array_from_abi(arr);
     if (!a || i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     RuntimeValue removed = _array_get(a, (uint64_t)i);
-    for (uint64_t j = (uint64_t)i; j + 1 < a->len; j++) _array_put(a, j, _array_get(a, j + 1));
+    size_t size = a->hdr.gc_flags & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    uint8_t *slot = (uint8_t *)runtime_array_items(a) + (size_t)i * size;
+    __builtin_memmove(slot, slot + size, (size_t)(a->len - (uint64_t)i - 1) * size);
     a->len--;
     if (!(a->hdr.gc_flags & BYTE_PACKED)) _array_put(a, a->len, NIL_VALUE);
     return removed;
@@ -13767,10 +13857,19 @@ RuntimeValue rt_array_sort(RuntimeValue arr)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
     if (!a) return NIL_VALUE;
+    if (a->hdr.gc_flags & WORDS_PACKED) { /* raw words: a value of each would be a box */
+        uint64_t *words = (uint64_t *)runtime_array_items(a);
+        for (uint64_t i = 1; i < a->len; i++) {
+            uint64_t key = words[i], j = i;
+            for (; j > 0 && key < words[j - 1]; j--) words[j] = words[j - 1];
+            words[j] = key;
+        }
+        return arr;
+    }
     for (uint64_t i = 1; i < a->len; i++) {
         RuntimeValue key = _array_get(a, i);
         uint64_t j = i;
-        while (j > 0 && (int64_t)_array_get(a, j - 1) > (int64_t)key) {
+        while (j > 0 && rt_array_scalar_less(key, _array_get(a, j - 1))) {
             _array_put(a, j, _array_get(a, j - 1));
             j--;
         }
@@ -13809,8 +13908,8 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
     if (!a || !b) return NIL_VALUE;
     RuntimeArray *model = a->hdr.gc_flags & BYTE_PACKED ? b : a;
     RuntimeValue result = _array_like(model, a->len + b->len);
-    for (uint64_t i = 0; i < a->len; i++) rt_array_push_handle(result, _array_get(a, i));
-    for (uint64_t i = 0; i < b->len; i++) rt_array_push_handle(result, _array_get(b, i));
+    for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
+    for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
     return result;
 }
 
@@ -13893,7 +13992,7 @@ static int rt_text_cmp_heap_vs_raw(RuntimeString *s, RuntimeValue raw, int *ok)
     const char *p;
     uint32_t i;
     *ok = 0;
-    if ((uint64_t)raw < 0x10000ULL) return 0;               /* nil / bool / small int */
+    if (!_is_valid_raw_cstr_val(raw)) return 0;             /* nil, bool, integer: no literal of the kernel */
     if (((uint64_t)raw & TAG_MASK) == TAG_HEAP) return 0;   /* not a raw pointer */
     p = (const char *)(uintptr_t)raw;
     for (i = 0; i < s->len; i++) {
@@ -13956,11 +14055,12 @@ RuntimeValue rt_text_cmp_any(RuntimeValue left, RuntimeValue right)
  * i64 and a literal `0` as a bare zero) or TAGged via ENCODE_INT. A signed
  * compare of the two words is correct for BOTH: ENCODE_INT is a left shift by
  * 3, which is order-preserving, so tagged operands compare in the same order
- * as their decoded values. Strings compare lexicographically, matching
- * rt_text_cmp_any. */
+ * as their decoded values. A box is read; what stands beside it is a value.
+ * Strings compare lexicographically, matching rt_text_cmp_any. */
 RuntimeValue rt_native_cmp(RuntimeValue left, RuntimeValue right)
 {
     if (left == right) return (RuntimeValue)0;
+    if (simpleos_is_wide_int(left) || simpleos_is_wide_int(right)) return (RuntimeValue)simpleos_int_compare(left, right);
     if (HAS_HEADER(left) && HAS_HEADER(right)) {
         HeapHeader *hl = (HeapHeader *)DECODE_PTR(left);
         HeapHeader *hr = (HeapHeader *)DECODE_PTR(right);
@@ -14508,8 +14608,8 @@ S0(rt_bdd_report)
 RuntimeValue rt_hash(RuntimeValue val)
 {
     uint64_t h = 14695981039346656037ULL; /* FNV offset basis */
-    if (IS_INT(val)) {
-        int64_t n = DECODE_INT(val);
+    if (rt_is_int(val)) {
+        int64_t n = rt_value_as_u64(val);
         for (int i = 0; i < 8; i++) {
             h ^= (uint8_t)(n & 0xFF);
             h *= 1099511628211ULL; /* FNV prime */
@@ -14539,8 +14639,8 @@ RuntimeValue rt_hash(RuntimeValue val)
 RuntimeValue rt_hash_combine(RuntimeValue h1, RuntimeValue h2)
 {
     /* Boost-style hash combine */
-    int64_t a = DECODE_INT(h1);
-    int64_t b = DECODE_INT(h2);
+    int64_t a = rt_value_as_int(h1);
+    int64_t b = rt_value_as_int(h2);
     uint64_t combined = (uint64_t)a ^ ((uint64_t)b + 0x9e3779b97f4a7c15ULL
                          + ((uint64_t)a << 6) + ((uint64_t)a >> 2));
     return ENCODE_INT((int64_t)(combined >> 3));
@@ -14561,9 +14661,9 @@ RuntimeValue rt_debug_dump(RuntimeValue val)
     serial_put_hex((uint64_t)val);
     serial_puts(" tag=");
     serial_put_dec((int64_t)((uint64_t)val & TAG_MASK));
-    if (IS_INT(val)) {
+    if (rt_is_int(val)) {
         serial_puts(" int=");
-        serial_put_dec(DECODE_INT(val));
+        print_int_value(val);
     } else if (IS_HEAP(val)) {
         HeapHeader *h = OBJECT_OF(val);
         serial_puts(" heap_type=");
@@ -14618,8 +14718,8 @@ RuntimeValue rt_function_not_found(RuntimeValue name_ptr, RuntimeValue name_len)
 
 RuntimeValue rt_assert(RuntimeValue cond)
 {
-    if (IS_INT(cond) && DECODE_INT(cond)) return NIL_VALUE; /* truthy */
-    if (IS_HEAP(cond)) return NIL_VALUE; /* non-nil heap is truthy */
+    if (rt_value_as_int(cond)) return NIL_VALUE; /* truthy */
+    if (IS_HEAP(cond) && !rt_is_int(cond)) return NIL_VALUE; /* non-nil heap is truthy */
     /* Assertion failed */
     serial_puts("[ASSERT] assertion failed\r\n");
     for (;;) __asm__ volatile("hlt");
@@ -14681,7 +14781,7 @@ RuntimeValue rt_thread_yield(void)          { return NIL_VALUE; }  /* yield: no-
  * src/lib/nogc_sync_mut/concurrent/mutex.spl: lock returns the protected
  * value (nil = stale/foreign handle), try_lock returns nil when contended,
  * unlock stores new_value and returns 1 (0 = invalid handle). */
-typedef struct { uint64_t locked; RuntimeValue value; } X86RtMutex;
+typedef struct { uint64_t locked; RuntimeValue value; } X86RtMutex; /* no header: an object that has one is foreign */
 
 RuntimeValue rt_mutex_new(RuntimeValue initial) {
     X86RtMutex *m = (X86RtMutex *)calloc(1, sizeof(X86RtMutex));
@@ -14692,7 +14792,7 @@ RuntimeValue rt_mutex_new(RuntimeValue initial) {
 }
 
 RuntimeValue rt_mutex_lock(RuntimeValue handle) {
-    if (!IS_HEAP(handle)) return NIL_VALUE;
+    if (!IS_HEAP(handle) || HAS_HEADER(handle)) return NIL_VALUE;
     X86RtMutex *m = (X86RtMutex *)DECODE_PTR(handle);
     if (!m) return NIL_VALUE;
     while (__atomic_exchange_n(&m->locked, 1, __ATOMIC_ACQUIRE) != 0)
@@ -14701,7 +14801,7 @@ RuntimeValue rt_mutex_lock(RuntimeValue handle) {
 }
 
 RuntimeValue rt_mutex_try_lock(RuntimeValue handle) {
-    if (!IS_HEAP(handle)) return NIL_VALUE;
+    if (!IS_HEAP(handle) || HAS_HEADER(handle)) return NIL_VALUE;
     X86RtMutex *m = (X86RtMutex *)DECODE_PTR(handle);
     if (!m) return NIL_VALUE;
     if (__atomic_exchange_n(&m->locked, 1, __ATOMIC_ACQUIRE) != 0)
@@ -14710,7 +14810,7 @@ RuntimeValue rt_mutex_try_lock(RuntimeValue handle) {
 }
 
 RuntimeValue rt_mutex_unlock(RuntimeValue handle, RuntimeValue new_value) {
-    if (!IS_HEAP(handle)) return ENCODE_INT(0);
+    if (!IS_HEAP(handle) || HAS_HEADER(handle)) return ENCODE_INT(0);
     X86RtMutex *m = (X86RtMutex *)DECODE_PTR(handle);
     if (!m) return ENCODE_INT(0);
     m->value = new_value;
@@ -15005,7 +15105,7 @@ RuntimeValue rt_mem_read_u32_boxed(RuntimeValue addr)
 
 RuntimeValue rt_mem_write_u32_boxed(RuntimeValue addr, RuntimeValue val)
 {
-    uint64_t raw = IS_INT(val) ? (uint64_t)DECODE_INT(val) : (uint64_t)val;
+    uint64_t raw = simpleos_raw_or_encoded_int(val);
     *(volatile uint32_t *)(uintptr_t)(uint64_t)addr = (uint32_t)raw;
     return NIL_VALUE;
 }
@@ -15137,7 +15237,7 @@ RuntimeValue rt_rdtsc_real(void)
 {
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return ENCODE_INT((int64_t)(((uint64_t)hi << 32) | lo));
+    return simpleos_word_value(((uint64_t)hi << 32) | lo);
 }
 
 RuntimeValue rt_lgdt_real(RuntimeValue desc)
@@ -15191,7 +15291,7 @@ RuntimeValue rt_rdtsc(void) { return rt_rdtsc_real(); }
 
 RuntimeValue rt_random_bytes(RuntimeValue count_rv)
 {
-    int64_t count = DECODE_INT(count_rv);
+    int64_t count = rt_value_as_int(count_rv);
     return count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
 }
 RuntimeValue rt_lgdt(RuntimeValue a) { return rt_lgdt_real(a); }
@@ -15549,40 +15649,34 @@ RuntimeValue rt_array_new_with_cap_bool(int64_t cap)
 
 RuntimeValue rt_array_new_with_cap_u64(int64_t cap)
 {
-    return rt_array_new_with_cap(cap);
+    RuntimeValue v = rt_array_new_with_cap(cap);
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return v;
+    a->hdr.gc_flags |= WORDS_PACKED;
+    /* A slot of nil would be the word 3 once the length covers it. */
+    __builtin_memset(a->items, 0, (size_t)a->cap * sizeof(RuntimeValue));
+    return v;
 }
 
-int64_t rt_any_add(int64_t left, int64_t right)
-{
-    /* BUGFIX (freestanding_text_concat_chain_drops_operands_2026-08-05):
-     * this stub used to do raw `left + right` unconditionally, treating
-     * every operand as an integer -- including tagged heap-string pointers.
-     * A 3+ operand `text` `+` chain (`a + ":" + b + "\n"`) type-infers its
-     * middle operands as ANY when they come from a chained method call with
-     * no explicit `text` annotation (e.g. `val name =
-     * body.substring(dd, colon).trim()`), so MIR lowering routes that `+`
-     * through `rt_any_add` (see lowering_expr_ops.rs: ANY+ANY -> rt_any_add).
-     * Adding two tagged pointers as raw integers produces neither a valid
-     * heap pointer nor the sum of two strings -- it silently drops the
-     * concatenated value (observed as `.len()` reading back -1, or a
-     * truncated result on the next `+` in the chain). Mirror the two other
-     * `rt_any_add` implementations (src/runtime/runtime_native.c,
-     * src/runtime/simple_core/core_string.spl), which already dispatch to
-     * string concatenation when either operand is a heap value. */
-    if (HAS_HEADER(left) || HAS_HEADER(right)) {
-        return rt_string_concat(left, right);
-    }
-    return left + right;
-}
-
+/* The word goes in as it is; through a value, one of 2^60 or more would leave
+ * a box behind. */
 int8_t rt_typed_words_u64_push(RuntimeValue arr, int64_t val)
 {
-    return rt_array_push(arr, ENCODE_INT(val));
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || !(a->hdr.gc_flags & WORDS_PACKED)) return rt_array_push(arr, simpleos_word_value((uint64_t)val));
+    if (!rt_array_push(arr, ENCODE_INT(0))) return 0;
+    runtime_array_items(a)[a->len - 1] = val;
+    return 1;
 }
 
 int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
 {
-    return rt_array_set(arr, (RuntimeValue)idx, ENCODE_INT(val));
+    RuntimeArray *a = runtime_array_from_abi(arr);
+    if (!a || !(a->hdr.gc_flags & WORDS_PACKED)) return rt_array_set(arr, (RuntimeValue)idx, simpleos_word_value((uint64_t)val));
+    if (idx < 0) idx += (int64_t)a->len;
+    if (idx < 0 || (uint64_t)idx >= a->len) return 0;
+    runtime_array_items(a)[idx] = val;
+    return 1;
 }
 
 int64_t os__services__vfs__vfs_boot_init__VfsFileSize_dot_to_i64(RuntimeValue self)
@@ -15590,12 +15684,12 @@ int64_t os__services__vfs__vfs_boot_init__VfsFileSize_dot_to_i64(RuntimeValue se
     if (!HAS_HEADER(self)) return 0;
     RuntimeValue *fields = (RuntimeValue *)DECODE_PTR(self);
     RuntimeValue first = fields[0];
-    return IS_INT(first) ? DECODE_INT(first) : (int64_t)first;
+    return (int64_t)simpleos_raw_or_encoded_int(first);
 }
 
 int64_t lib__nogc_sync_mut__replay__event_kinds__EventKind_dot_to_i32(RuntimeValue self)
 {
-    return IS_INT(self) ? DECODE_INT(self) : (int64_t)self;
+    return (int64_t)simpleos_raw_or_encoded_int(self);
 }
 
 RuntimeValue lib__nogc_sync_mut__replay__event_kinds__EventKind_dot_to_text(RuntimeValue self)
@@ -17835,13 +17929,12 @@ extern RuntimeValue rt_value_float(double f);  /* rt_extras.c */
  * so it bound to auto_stubs.c's weak nil stub. Replaced by the local
  * calibrated TSC clock (_bm_uptime_us) below. */
 
-/* Local string view helper. Matches rt_string_len / rt_string_eq above:
- * IS_HEAP + non-null only, deliberately NOT hdr.object_type == HEAP_STRING, since
- * statically-emitted literal headers are not guaranteed to carry the tag. */
+/* Local string view helper: NULL for every object that is not a text, whose
+ * first field would be taken for a length. */
 static inline RuntimeString *_bm_as_string(RuntimeValue v)
 {
     if (!HAS_HEADER(v)) return NULL;
-    return (RuntimeString *)DECODE_PTR(v);
+    return decode_string(v);
 }
 
 static inline int _bm_is_space(char c)
@@ -18125,7 +18218,7 @@ RuntimeValue rt_write_u32s_to_raw(RuntimeValue ptr_val, RuntimeValue arr)
     if (ptr == 0) return 0;
     RuntimeArray *a = runtime_array_from_abi(arr);
     if (!a) return 0;
-    if (a->hdr.gc_flags & BYTE_PACKED) return 0;   /* wrong element stride */
+    if (a->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED)) return 0;   /* not tagged slots */
     RuntimeValue *items = runtime_array_items(a);
     if (!items) return 0;
     uint8_t *dst = (uint8_t *)(uintptr_t)ptr;
@@ -18505,7 +18598,9 @@ RuntimeValue rt_typed_words_u32_at(RuntimeValue array, RuntimeValue idx)
     int64_t i = (int64_t)idx;
     if (i < 0) i = len + i;
     if (i < 0 || i >= len) return 0;
-    return (RuntimeValue)((((int64_t)items[i]) >> 3) & 0xFFFFFFFFLL);
+    uint64_t word;
+    if (!_array_word(a, (uint64_t)i, &word)) word = (uint64_t)rt_value_as_u64(items[i]);
+    return (RuntimeValue)(word & 0xFFFFFFFFULL);
 }
 
 /* Audio wire adapter with a non-intrinsic symbol name. The compiler has a
@@ -18515,7 +18610,7 @@ RuntimeValue rt_typed_words_u32_at(RuntimeValue array, RuntimeValue idx)
 RuntimeValue simpleos_audio_q15_word_raw(RuntimeValue array, RuntimeValue idx)
 {
     RuntimeArray *a = runtime_array_from_abi(array);
-    if (!a || (a->hdr.gc_flags & BYTE_PACKED)) return 0;
+    if (!a || (a->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return 0;
     RuntimeValue *items = runtime_array_items(a);
     int64_t i = (int64_t)idx;
     if (i < 0) i += (int64_t)a->len;
@@ -18630,7 +18725,7 @@ static RuntimeArray *_bm_pixel_array_from_abi(RuntimeValue v)
     if (!HAS_HEADER(v)) return NULL;
     RuntimeArray *a = runtime_array_from_abi(v);
     if (!a) return NULL;
-    if (a->hdr.gc_flags & BYTE_PACKED) return NULL;   /* wrong element stride */
+    if (a->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED)) return NULL;   /* not tagged slots */
     return a;
 }
 
@@ -19002,7 +19097,7 @@ int8_t rt_array_set_len_known(RuntimeValue array, int64_t len)
  * number, a float is truncated. */
 int64_t rt_any_cast_int(RuntimeValue value)
 {
-    if (IS_INT(value)) return value >> 3;
+    if (rt_is_int(value)) return rt_value_as_u64(value);
     if (value == TRUE_VALUE) return 1;
     if (value == FALSE_VALUE) return 0;
     if (IS_FLOAT(value)) {
@@ -19085,7 +19180,7 @@ static uint64_t _utf8_valid_prefix(RuntimeArray *a)
 {
     uint64_t i = 0;
     while (i < a->len) {
-        uint32_t c = (uint32_t)DECODE_INT(_array_get(a, i)), least;
+        uint32_t c = (uint32_t)rt_value_as_int(_array_get(a, i)), least;
         int more;
         if (c < 0x80) { i++; continue; }
         if (c >= 0xC2 && c < 0xE0) { more = 1; least = 0x80; c &= 0x1F; }
@@ -19094,7 +19189,7 @@ static uint64_t _utf8_valid_prefix(RuntimeArray *a)
         else return i;
         if (a->len - i <= (uint64_t)more) return i;
         for (int k = 1; k <= more; k++) {
-            uint64_t next = (uint64_t)DECODE_INT(_array_get(a, i + (uint64_t)k));
+            uint64_t next = (uint64_t)rt_value_as_int(_array_get(a, i + (uint64_t)k));
             if ((next & ~0x3FULL) != 0x80) return i;
             c = c << 6 | (uint32_t)(next & 0x3F);
         }

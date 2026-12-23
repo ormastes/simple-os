@@ -8,6 +8,7 @@
 #define SIMPLEOS_FV_ABI_VERSION 1u
 #define SIMPLEOS_FV_UINT_MAGIC 0x55494E54u
 #define SIMPLEOS_FV_KIND_UINT 1u
+#define SIMPLEOS_FV_KIND_INT 2u /* the payload is an i64 */
 #define SIMPLEOS_FV_REGISTRY_CAP 4096u
 #ifndef HEAP_ENUM
 #define HEAP_ENUM 7

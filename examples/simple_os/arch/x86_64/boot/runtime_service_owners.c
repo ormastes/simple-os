@@ -72,7 +72,7 @@ RuntimeValue rt_collection_remove(RuntimeValue receiver, RuntimeValue key)
     }
 
     RuntimeValue *items = array_items(array);
-    RuntimeValue removed = items[index];
+    RuntimeValue removed = runtime_array_element(array, (uint64_t)index);
     for (uint64_t i = (uint64_t)index; i + 1U < array->len; i++)
         items[i] = items[i + 1U];
     array->len--;

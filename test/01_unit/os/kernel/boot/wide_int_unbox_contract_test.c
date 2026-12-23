@@ -21,6 +21,11 @@ int8_t rt_array_push(RuntimeValue array, RuntimeValue value)
 }
 int64_t rt_rdrand(void) { return 0; }
 RuntimeValue rt_string_from_cstr(const char *text) { (void)text; return NIL_VALUE; }
+/* The rest of the registry and of primitives.c links these from other runtime
+ * files. Nothing here may call them; a stand-in with an answer would hide it. */
+RuntimeValue rt_value_int(RuntimeValue value) { (void)value; abort(); }
+RuntimeValue rt_value_as_int(RuntimeValue value) { (void)value; abort(); }
+RuntimeValue rt_value_is_int(RuntimeValue value) { (void)value; abort(); }
 
 static int bad;
 static void same(const char *what, int64_t got, int64_t want)
