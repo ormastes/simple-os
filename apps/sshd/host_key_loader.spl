@@ -4,13 +4,22 @@
 # Supports:
 # - RSA private keys in PEM (-----BEGIN PRIVATE KEY-----) or raw DER form.
 # - OpenSSH public key / certificate lines (<algo> <base64> [comment]).
+# - The daemon's own Ed25519 seed: 32 raw bytes, created on first use.
 # Returns raw wire-format bytes; structural validation is the caller's job.
 
+use os.apps.sshd.ssh_packet.{ssh_has_bytes}
 use std.io_runtime.{ file_exists }
 use std.common.text_advanced.{split_whitespace}
 
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use os.apps.sshd.ssh_identification.{ssh_text_starts_with_bytes}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
+use os.crypto.entropy.{crypto_entropy_bytes}
+use os.apps.sshd.ssh_kex_random.{ssh_random_check}
+use os.services.vfs.vfs_positioned_ops.{g_vfs_positioned_open, g_vfs_positioned_close, g_vfs_positioned_read_at, g_vfs_positioned_write_at, g_vfs_fsync}
+use os.userlib.fs_mutation.{vfs_chmod_checked}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.types.{OpenFlags}
 
 # File I/O extern.  File read is nullable on provider failure; byte-to-text
 # goes through strict UTF-8 (invalid input is rejected, owner 2026-11-23).
@@ -151,7 +160,7 @@ pub fn load_rsa_pkcs8_from_file(path: text) -> Result<[u8], text>:
         return Ok(raw)
 
 fn _read_u32_be(data: [u8], offset: u64) -> Result<u64, text>:
-    if offset + 4 > data.len():
+    if not ssh_has_bytes(data, offset, 4):
         return Err("truncated SSH string length")
     Ok(
         ((data[offset] as u64) << 24) |
@@ -170,7 +179,7 @@ fn _copy_range(data: [u8], start: u64, length: u64) -> [u8]:
 
 fn _ssh_blob_algorithm(blob: [u8]) -> Result<text, text>:
     val name_len = _read_u32_be(blob, 0)?
-    if 4 + name_len > blob.len():
+    if not ssh_has_bytes(blob, 4, name_len):
         return Err("truncated SSH public blob")
     _bytes_to_text_or_error(_copy_range(blob, 4, name_len), "SSH blob algorithm")
 
@@ -208,3 +217,103 @@ pub fn load_ssh_host_certificate_from_file(path: text, expected_algorithm: text)
     if decoded_algo != expected_algorithm:
         return Err("unexpected SSH certificate algorithm in {path}: {decoded_algo}")
     Ok(blob)
+
+# ============================================================================
+# Daemon host identity
+# ============================================================================
+
+# In 8.3 form, because the FAT32 library cuts longer names (lane L26).
+pub val SSHD_HOST_SEED_PATH: text = "/etc/hostseed"
+
+pub fn ssh_host_seed_owner_only(path: text) -> Result<bool, text>:
+    vfs_chmod_checked(path, 0o600u16)
+
+pub fn ssh_host_seed_reserved(path: text) -> bool:
+    """True when the volume itself states that it has no modes and the file
+    service gives `path` to sshd alone. Neither can be asked yet, so sshd does
+    not start from a volume without modes (FAT32). An error of chmod is never
+    an answer to this: any fault would switch the protection off."""
+    false
+
+fn _restrict_seed(path: text, restrict: fn(text) -> Result<bool, text>, reserved: fn(text) -> bool) -> Result<bool, text>:
+    match restrict(path):
+        Ok(true): Ok(true)
+        _:
+            if reserved(path):
+                return Ok(true)
+            Err("cannot restrict SSH host key {path} to its owner")
+
+fn _read_host_seed(path: text, file: u64) -> Result<[u8], text>:
+    # One byte more than a seed, so a longer file is seen as damaged.
+    val read = g_vfs_positioned_read_at(file, 0u64, 33u64)
+    val _closed = g_vfs_positioned_close(file)
+    val seed = match read:
+        Ok(bytes): bytes
+        Err(_): return Err("cannot read SSH host key {path}")
+    var bits = 0u8
+    for byte in seed:
+        bits = bits | byte
+    if seed.len() != 32u64 or bits == 0u8:
+        return Err("SSH host key {path} is damaged; remove it to create a new identity")
+    Ok(seed)
+
+fn _write_host_seed(path: text, file: u64, seed: [u8]) -> Result<bool, text>:
+    val written = g_vfs_positioned_write_at(file, 0u64, seed)
+    val synced = g_vfs_fsync(file)
+    val closed = g_vfs_positioned_close(file)
+    val complete = match written:
+        Ok(count): count == 32u64
+        Err(_): false
+    # A volume without a flush (memory-backed DBFS) keeps the key only as long
+    # as it keeps every other file; a flush that fails is an error.
+    val flushed = match synced:
+        Ok(_): true
+        Err(error):
+            match error:
+                case FsError.Unsupported: true
+                case _: false
+    if not complete or not flushed or closed.is_err():
+        return Err("cannot store SSH host key {path}")
+    Ok(true)
+
+pub fn ssh_host_seed_kept(path: text, fresh: [u8], stored: Result<[u8], text>) -> Result<[u8], text>:
+    """A new key is used only when the volume gives the same key back. If not,
+    the server must not start: every boot would show clients another identity."""
+    match stored:
+        Ok(seed):
+            if constant_time_compare_bytes(seed, fresh): Ok(seed)
+            else: Err("the volume did not keep SSH host key {path}")
+        Err(reason): Err("the volume did not keep SSH host key {path}: {reason}")
+
+pub fn ssh_host_seed_load_or_create(path: text,
+        restrict: fn(text) -> Result<bool, text>, reserved: fn(text) -> bool) -> Result<[u8], text>:
+    """Load the 32-byte Ed25519 host seed, or create it when no file exists.
+
+    Pass `ssh_host_seed_owner_only` and `ssh_host_seed_reserved`. A damaged file is an error
+    and is never replaced: a silent new identity would look like an attack to
+    every client. A crash while creating leaves a damaged file for the operator.
+    """
+    match g_vfs_positioned_open(path, OpenFlags.read_only()):
+        Ok(file):
+            val seed = _read_host_seed(path, file)?
+            _restrict_seed(path, restrict, reserved)?
+            return Ok(seed)
+        Err(error):
+            match error:
+                case FsError.NotFound: pass_dn
+                case _: return Err("cannot open SSH host key {path}")
+    val fresh = ssh_random_check(crypto_entropy_bytes(32u64)?)?
+    val file = match g_vfs_positioned_open(path, OpenFlags.write_only().with_create().with_excl()):
+        Ok(created): created
+        Err(_): return Err("cannot create SSH host key {path}")
+    match _restrict_seed(path, restrict, reserved):
+        Err(error):
+            val _closed = g_vfs_positioned_close(file)
+            return Err(error)
+        Ok(_): pass_dn
+    _write_host_seed(path, file, fresh)?
+    ssh_host_seed_kept(path, fresh, match g_vfs_positioned_open(path, OpenFlags.read_only()):
+        Ok(stored): _read_host_seed(path, stored)
+        Err(_): Err("cannot open it again"))
+
+export SSHD_HOST_SEED_PATH, ssh_host_seed_kept, ssh_host_seed_load_or_create, ssh_host_seed_owner_only, ssh_host_seed_reserved

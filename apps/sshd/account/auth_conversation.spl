@@ -1,0 +1,321 @@
+# RFC 4252 server decisions before login, free of sockets: one request in, one
+# step out. The session owns transport and time.
+use os.apps.sshd.ssh_auth.{MAX_AUTH_REQUEST_BYTES, SshAuthAttemptBudgetV1, SshUserDb, ssh_parse_auth_request, ssh_check_public_key_auth, ssh_build_auth_failure, ssh_build_userauth_pk_ok, SSH_MSG_USERAUTH_REQUEST}
+use os.apps.sshd.ssh_packet.{SshTextResult, ssh_get_string, ssh_get_text}
+use os.kernel.boot.monotonic_hardware.{boot_monotonic_deadline_us}
+use std.nogc_async_mut.net_service.policy.{AuthThrottle}
+use std.common.net.peer_address.{peer_limit_key}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+
+# Failures of one address inside the window that lock it.
+pub val SSH_AUTH_MAX_FAILURES: i64 = 10
+pub val SSH_AUTH_WINDOW_MS: i64 = 600000
+pub val SSH_AUTH_LOCK_MS: i64 = 900000
+
+# Longest pause between two password checks of the whole server.
+pub val SSH_LOGIN_MAX_PAUSE_MS: i64 = 4000
+val _LOGIN_FIRST_PAUSE_MS: i64 = 250
+# Passwords that may wait for a check at once; the next one is refused.
+pub val SSH_LOGIN_MAX_WAITING: i64 = 8
+# Of these, for one address (IPv6: one /64), so that one guesser leaves places.
+pub val SSH_LOGIN_MAX_WAITING_PER_PEER: i64 = 2
+
+class SshLoginPlace:
+    host: [u8]                   # who waits here; empty: free
+    ticket: i64                  # the lower one came first
+    own_ms: i64                  # until then its own address or name has to wait
+
+# What all connections of one server share about failed logins. A known address
+# is locked after ten failures. Password guesses at one account name, from any
+# address, and the server as a whole only slow the next password check down: the
+# server must stay open to its users while somebody guesses, and an account is
+# never locked, or guessing at a name would lock its owner out. Keys cannot be
+# guessed, so they wait for failures of their own address only.
+#
+# Passwords that wait are checked first come, first served: with eight places and
+# the longest pause the last one has its turn after about 32 seconds, inside the
+# login time. One whose own address has to wait longer is passed until then.
+pub class SshLoginGuard:
+    peers: AuthThrottle
+    failures: i64
+    last_ms: i64
+    checking: bool
+    waiting: i64
+    places: [SshLoginPlace]      # SSH_LOGIN_MAX_WAITING of them, used again in place
+    last_ticket: i64
+    password_checks_left: i64    # -1: no limit
+
+    pub static fn new(password_checks_left: i64) -> SshLoginGuard:
+        var places: [SshLoginPlace] = []
+        for _ in 0..SSH_LOGIN_MAX_WAITING: places.push(SshLoginPlace(host: [], ticket: 0, own_ms: 0))
+        SshLoginGuard(peers: AuthThrottle.new(SSH_AUTH_MAX_FAILURES, SSH_AUTH_WINDOW_MS, SSH_AUTH_LOCK_MS),
+            failures: 0, last_ms: 0, checking: false, waiting: 0,
+            places: places, last_ticket: 0, password_checks_left: password_checks_left)
+
+    pub fn pause_ms(now_ms: i64) -> i64:
+        """Time until a password may be checked, 0 for now."""
+        if self.checking:
+            return _LOGIN_FIRST_PAUSE_MS
+        if self.failures <= 0 or now_ms - self.last_ms >= SSH_AUTH_WINDOW_MS:
+            return 0
+        var pause = _LOGIN_FIRST_PAUSE_MS
+        var counted = 1
+        while counted < self.failures and pause < SSH_LOGIN_MAX_PAUSE_MS:
+            pause = pause * 2
+            counted = counted + 1
+        if pause > SSH_LOGIN_MAX_PAUSE_MS: pause = SSH_LOGIN_MAX_PAUSE_MS
+        val left = self.last_ms + pause - now_ms
+        if left < 0: return 0
+        if left > pause: pause else: left
+
+    pub me charge(now_ms: i64):
+        """Count an attempt as failed before the hash runs."""
+        if now_ms - self.last_ms >= SSH_AUTH_WINDOW_MS:
+            self.failures = 0
+        self.failures = self.failures + 1
+        self.last_ms = now_ms
+        self.checking = true
+        if self.password_checks_left > 0:
+            self.password_checks_left = self.password_checks_left - 1
+
+    pub me join_queue(peer_addr: text) -> i64:
+        """Take a place and get its ticket; 0 when all are taken, or this
+        address has its share."""
+        val host = peer_limit_key(peer_addr).bytes()
+        var free = -1
+        var held = 0
+        for i in 0..SSH_LOGIN_MAX_WAITING:
+            if self.places[i].host.len() == 0:
+                free = i
+            elif self.places[i].host == host:
+                held = held + 1
+        if free < 0 or held >= SSH_LOGIN_MAX_WAITING_PER_PEER:
+            return 0
+        self.last_ticket = self.last_ticket + 1
+        val place = self.places[free]
+        for byte in host: place.host.push(byte)
+        place.ticket = self.last_ticket
+        place.own_ms = 0
+        self.waiting = self.waiting + 1
+        place.ticket
+
+    pub me leave_queue(ticket: i64):
+        for place in self.places:
+            if place.host.len() > 0 and place.ticket == ticket:
+                place.host.clear()
+                self.waiting = self.waiting - 1
+                return
+
+    me wait_for_own(ticket: i64, until_ms: i64):
+        for place in self.places:
+            if place.host.len() > 0 and place.ticket == ticket: place.own_ms = until_ms
+
+    fn is_behind(ticket: i64, now_ms: i64) -> bool:
+        """An older password is ready for the next check. Ticket 0 has no place,
+        so everybody who waits is older."""
+        for place in self.places:
+            if place.host.len() > 0 and place.own_ms <= now_ms and (ticket == 0 or place.ticket < ticket):
+                return true
+        false
+
+    pub me settle(success: bool):
+        """End the check; a right password takes its own charge back."""
+        self.checking = false
+        if success and self.failures > 0:
+            self.failures = self.failures - 1
+
+# INTERIM, NOT FOR PRODUCTION: two wrong guesses by anybody switch passwords off
+# until the next boot. The 64 MiB of a check are allocated once, at the start, but
+# a booted image still loses some memory with every check. Remove the limit when
+# password_checks_probe_entry.spl (x86_64) prints PASS on a booted image.
+pub val SSH_INTERIM_PASSWORD_CHECKS_PER_BOOT: i64 = 2
+
+@cfg(baremetal)
+pub fn ssh_password_checks_per_boot() -> i64:
+    SSH_INTERIM_PASSWORD_CHECKS_PER_BOOT
+
+@cfg(not(baremetal))
+pub fn ssh_password_checks_per_boot() -> i64:
+    -1
+
+# Time from the start of the connection to a successful login.
+pub val SSH_PREAUTH_LIMIT_US: i64 = 60000000
+
+pub enum SshAuthStep:
+    Reply(payload: [u8])
+    Accepted(name: text)
+    Disconnect(reason: text)
+    Wait(delay_ms: i64)
+
+pub fn ssh_preauth_deadline_us(now_us: i64) -> i64:
+    """Deadline, or 0 (already expired) when there is no usable clock."""
+    boot_monotonic_deadline_us(now_us, SSH_PREAUTH_LIMIT_US)
+
+pub fn ssh_preauth_expired(deadline_us: i64, now_us: i64) -> bool:
+    deadline_us <= 0 or now_us <= 0 or now_us >= deadline_us
+
+val _TOO_MANY: text = "too many authentication failures"
+
+fn _refused(accounts: SshUserDb) -> SshAuthStep:
+    val methods = if accounts.offers_passwords(): ["publickey", "password"] else: ["publickey"]
+    SshAuthStep.Reply(ssh_build_auth_failure(methods, false))
+
+fn _account_name(payload: [u8]) -> Result<SshTextResult, text>:
+    """The account a request names: 1 to 64 printable bytes without a space."""
+    if payload.len() > MAX_AUTH_REQUEST_BYTES: return Err("request too large")
+    val field = ssh_get_text(payload, 1u64)?
+    val size = field.next_offset - 5u64
+    if size == 0u64 or size > 64u64: return Err("bad account name")
+    for byte in payload[5:field.next_offset]:
+        if byte < 33u8 or byte > 126u8: return Err("bad account name")
+    Ok(field)
+
+fn _password_step(mut payload: [u8], name: text, offset: u64, accounts: SshUserDb) -> SshAuthStep:
+    # Verified as bytes: the text parser drops bytes it cannot print.
+    var accepted = false
+    if accounts.offers_passwords() and offset < payload.len() and payload[offset] == 0u8:
+        match ssh_get_string(payload, offset + 1u64):
+            Ok(field):
+                if field.next_offset == payload.len():
+                    accepted = accounts.authenticate_password_bytes(name, field.data)
+            Err(_): pass_dn
+    secure_zero_u8_slots(payload)
+    if accepted:
+        return SshAuthStep.Accepted(name)
+    _refused(accounts)
+
+pub fn ssh_auth_step(mut payload: [u8], session_id: [u8], accounts: SshUserDb,
+        budget: SshAuthAttemptBudgetV1) -> SshAuthStep:
+    """Decide one SSH_MSG_USERAUTH_REQUEST.
+
+    Every request is charged before it is parsed, including method discovery
+    and key probes. A refusal never says why. The payload of a password
+    request is wiped.
+    """
+    if not budget.charge_request():
+        return SshAuthStep.Disconnect(_TOO_MANY)
+    val malformed = SshAuthStep.Disconnect("bad authentication request")
+    if payload.len() == 0u64 or payload[0] != SSH_MSG_USERAUTH_REQUEST:
+        return malformed
+    val user = match _account_name(payload):
+        Ok(field): field
+        Err(_):
+            secure_zero_u8_slots(payload)
+            return malformed
+    val service = match ssh_get_text(payload, user.next_offset):
+        Ok(field): field
+        Err(_): return malformed
+    val method = match ssh_get_text(payload, service.next_offset):
+        Ok(field): field
+        Err(_): return malformed
+    if service.value != "ssh-connection" or (method.value == "none" and method.next_offset != payload.len()):
+        return malformed
+    if method.value == "password":
+        return _password_step(payload, user.value, method.next_offset, accounts)
+    if method.value == "publickey":
+        match ssh_parse_auth_request(payload):
+            Ok(request):
+                val check = ssh_check_public_key_auth(request, session_id, accounts)
+                if check.probe_accepted:
+                    return SshAuthStep.Reply(ssh_build_userauth_pk_ok(check.algorithm, check.key_blob))
+                if check.valid:
+                    return SshAuthStep.Accepted(request.username)
+            Err(_): pass_dn
+    _refused(accounts)
+
+pub fn ssh_login_method(payload: [u8]) -> text:
+    """"password" or "publickey" when the request tries to log in; "" for method
+    discovery, key probes and requests the step refuses as malformed."""
+    if payload.len() == 0u64: return ""
+    val user = match _account_name(payload):
+        Ok(field): field
+        Err(_): return ""
+    val service = match ssh_get_text(payload, user.next_offset):
+        Ok(field): field
+        Err(_): return ""
+    val method = match ssh_get_text(payload, service.next_offset):
+        Ok(field): field
+        Err(_): return ""
+    val signed = method.next_offset < payload.len() and payload[method.next_offset] != 0u8
+    if method.value == "password" or (method.value == "publickey" and signed):
+        return method.value
+    ""
+
+pub fn ssh_login_name(payload: [u8]) -> text:
+    """The account a request names, "" when the name is not a valid one."""
+    match _account_name(payload):
+        Ok(field): field.value
+        Err(_): ""
+
+pub fn ssh_is_password_request(payload: [u8]) -> bool:
+    ssh_login_method(payload) == "password"
+
+fn _is_accepted(step: SshAuthStep) -> bool:
+    match step:
+        case SshAuthStep.Accepted(_): true
+        case _: false
+
+pub fn ssh_auth_step_throttled(mut payload: [u8], session_id: [u8], accounts: SshUserDb,
+        budget: SshAuthAttemptBudgetV1, guard: SshLoginGuard, ticket: i64, peer_addr: text, now_ms: i64) -> SshAuthStep:
+    """`ssh_auth_step` behind the guard all connections share.
+
+    `Wait` leaves the request untouched and uncharged: present it again after
+    the delay. A locked address is refused before any check. `peer_addr` is ""
+    when the address is not known; only the pause of the server applies then.
+    `ticket` is the place of a password in the queue of the guard, 0 without one.
+    """
+    val method = ssh_login_method(payload)
+    if method == "":
+        return ssh_auth_step(payload, session_id, accounts, budget)
+    val host = peer_limit_key(peer_addr)
+    # No account can have this name: it has a space.
+    var name = "key {host}"
+    if method == "password":
+        match ssh_get_text(payload, 1u64):
+            Ok(user): name = user.value
+            Err(_): pass_dn
+    if peer_addr != "":
+        val delay_ms = guard.peers.delay_ms(host, name, now_ms)
+        if delay_ms < 0:
+            secure_zero_u8_slots(payload)
+            return SshAuthStep.Disconnect(_TOO_MANY)
+        guard.wait_for_own(ticket, now_ms + delay_ms)
+        if delay_ms > 0:
+            return SshAuthStep.Wait(delay_ms)
+    # Only a check that costs an Argon2id computation takes a turn.
+    val costly = method == "password" and accounts.offers_passwords()
+    if costly:
+        if guard.password_checks_left == 0:
+            # Charged to nobody, so like a locked address: the connection ends.
+            secure_zero_u8_slots(payload)
+            return SshAuthStep.Disconnect("no more password logins")
+        if accounts.password_check_runs():
+            return SshAuthStep.Wait(_LOGIN_FIRST_PAUSE_MS)
+        val pause_ms = guard.pause_ms(now_ms)
+        if pause_ms > 0:
+            return SshAuthStep.Wait(pause_ms)
+        if guard.is_behind(ticket, now_ms):
+            return SshAuthStep.Wait(_LOGIN_FIRST_PAUSE_MS)
+    # The check follows at once, so a grant is never given back.
+    if peer_addr != "":
+        val granted_ms = guard.peers.grant(host, name, now_ms)
+        if granted_ms < 0:
+            secure_zero_u8_slots(payload)
+            return SshAuthStep.Disconnect(_TOO_MANY)
+        if granted_ms > 0:
+            guard.wait_for_own(ticket, now_ms + granted_ms)
+            return SshAuthStep.Wait(granted_ms)
+    if costly:
+        guard.charge(now_ms)
+    val decision = ssh_auth_step(payload, session_id, accounts, budget)
+    val success = _is_accepted(decision)
+    if costly:
+        guard.settle(success)
+    if peer_addr != "":
+        guard.peers.record(host, name, success, now_ms)
+    decision
+
+export SSH_AUTH_MAX_FAILURES, SSH_AUTH_WINDOW_MS, SSH_AUTH_LOCK_MS, ssh_auth_step_throttled
+export SshAuthStep, ssh_auth_step, ssh_preauth_deadline_us, ssh_preauth_expired, SSH_PREAUTH_LIMIT_US
+export SshLoginGuard, SSH_LOGIN_MAX_PAUSE_MS, SSH_LOGIN_MAX_WAITING, SSH_LOGIN_MAX_WAITING_PER_PEER, SSH_INTERIM_PASSWORD_CHECKS_PER_BOOT
+export ssh_is_password_request, ssh_login_method, ssh_login_name, ssh_password_checks_per_boot

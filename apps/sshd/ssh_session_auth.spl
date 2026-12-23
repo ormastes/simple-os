@@ -1,16 +1,17 @@
-# SSH Session — Service Request and Authentication Phases (Phases 3 & 4)
-#
-# Extracted from ssh_session.spl.
-# Contains: impl SshSession.do_service_request(), impl SshSession.do_auth()
+# SSH Session — Service Request and Authentication (Phases 3 & 4), one message
+# at a time. A login that has to wait for its turn stays here, not in a loop.
 
-use os.apps.sshd.ssh_session.{SshSession, SshSessionState}
-use os.apps.sshd.ssh_hex.{format_hex, format_hex_width}
-use os.apps.sshd.ssh_transport.{SSH_MSG_DISCONNECT, SSH_MSG_KEXINIT, SSH_MSG_IGNORE, SSH_MSG_UNIMPLEMENTED, SSH_MSG_DEBUG, SSH_MSG_EXT_INFO, SSH_DISCONNECT_PROTOCOL_ERROR, ssh_build_service_accept, ssh_build_disconnect}
-use os.apps.sshd.ssh_auth.{SshUserDb, MAX_AUTH_ATTEMPTS, ssh_parse_auth_request, ssh_check_public_key_auth, ssh_build_auth_success, ssh_build_userauth_pk_ok}
-use os.apps.sshd.ssh_packet.{ssh_ascii_text_to_bytes}
-use os.apps.sshd.ssh_session_helpers.{ssh_session_u8_at, ssh_pre_auth_control_budget_allows, _bytes_to_hex, _read_text_field_fast, _payload_field_is_ssh_connection, _payload_field_is_none, _payload_field_is_password, _payload_field_is_publickey, _publickey_only_auth_failure_payload, _is_ssh_userauth_service_request}
-use os.kernel.log.klog_api.{log_info}
+use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshLoginEnd, SSH_END_NOT_RECORDED}
+use os.apps.sshd.ssh_transport.{SSH_MSG_DISCONNECT, SSH_MSG_IGNORE, SSH_MSG_UNIMPLEMENTED, SSH_MSG_DEBUG, SSH_MSG_EXT_INFO, SSH_MSG_KEXINIT, SSH_DISCONNECT_PROTOCOL_ERROR, SSH_DISCONNECT_NO_MORE_AUTH_METHODS, ssh_build_service_accept}
+use os.apps.sshd.account.auth_conversation.{SshAuthStep, ssh_auth_step_throttled, ssh_login_method, ssh_login_name}
+use os.apps.sshd.ssh_auth.{SSH_MSG_USERAUTH_REQUEST, SSH_MSG_USERAUTH_FAILURE, ssh_build_auth_success}
+use os.apps.sshd.ssh_session_helpers.{ssh_session_u8_at, ssh_pre_auth_control_budget_allows, _is_ssh_userauth_service_request}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.text_bytes.{bytes_to_text}
 
+val _SSH_MSG_SERVICE_REQUEST: u8 = 5
+# Added to every wait, so that the clock is past the end of the pause.
+val _WAIT_SLACK_MS: i64 = 20
 
 fn _ct_bytes_equal(a: [u8], b: [u8]) -> bool:
     """Constant-time byte comparison. Length mismatch returns false early
@@ -27,161 +28,124 @@ fn _ct_bytes_equal(a: [u8], b: [u8]) -> bool:
 
 impl SshSession:
 
-    # ========================================================================
-    # Phase 3: Service Request
-    # ========================================================================
-
-    me do_service_request() -> bool:
-        """Handle SSH_MSG_SERVICE_REQUEST for 'ssh-userauth'."""
-        log_info("[app.sshd] " + "[sshd-session] service request")
-        while true:
-            val payload = self.recv_packet_payload()
-            if payload.len() == 0:
-                self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "no service request")
+    me handle_before_login(payload: [u8]) -> bool:
+        """One message of a client that has not logged in; false when the
+        session has ended. Messages that ask for nothing are counted."""
+        val kind = ssh_session_u8_at(payload, 0)
+        if kind == SSH_MSG_DISCONNECT:
+            self.transition_closed()
+            return false
+        val in_service = self.state == SshSessionState.Service
+        if in_service and kind == _SSH_MSG_SERVICE_REQUEST:
+            if not _is_ssh_userauth_service_request(payload):
+                self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "invalid service request")
                 return false
+            self.send_packet(ssh_build_service_accept("ssh-userauth"))
+            self.state = SshSessionState.Authentication
+            return true
+        if not in_service and kind == SSH_MSG_USERAUTH_REQUEST:
+            return self.try_login(payload)
+        self.control_packets = self.control_packets + 1u32
+        if kind == SSH_MSG_KEXINIT:
+            self.control_rekeys = self.control_rekeys + 1u32
+        if not ssh_pre_auth_control_budget_allows(self.control_packets, self.control_rekeys):
+            self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "transport budget exceeded")
+            return false
+        if kind == SSH_MSG_KEXINIT:
+            return self.do_rekey(payload)
+        if in_service and kind != SSH_MSG_IGNORE and kind != SSH_MSG_DEBUG and
+            kind != SSH_MSG_UNIMPLEMENTED and kind != SSH_MSG_EXT_INFO:
+            self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "invalid service request")
+            return false
+        true
 
-            val msg_type = ssh_session_u8_at(payload, 0)
-            if msg_type == SSH_MSG_KEXINIT:
-                if not self.do_rekey(payload):
-                    self.transition_closed()
-                    return false
-            elif msg_type == 7 or msg_type == 2 or msg_type == 4:
-                log_info("[app.sshd] " + "[sshd-session] skip pre-auth msg type=0x{format_hex(msg_type.to_i64())}")
-                pass_dn
-            else:
-                if not _is_ssh_userauth_service_request(payload):
-                    self.disconnect(2, "invalid service request")
-                    return false
+    me try_login(payload: [u8]) -> bool:
+        """Decide a login request now, or keep it until it may be checked.
 
-                val accept = ssh_build_service_accept("ssh-userauth")
-                self.send_packet(accept)
-                log_info("[app.sshd] " + "[sshd-session] service request ok")
+        Passwords wait for one check at a time, a few of them, until the login
+        deadline. A key never queues behind them. Nothing else of the client is
+        read while its request waits.
+        """
+        # Never log payload bytes: they hold the password.
+        val method = ssh_login_method(payload)
+        val name = if method == "": "" else: ssh_login_name(payload)
+        val guard = self.login_guard
+        val address = bytes_to_text(self.peer.peek(self.peer.len()))
+        # The place comes first: it decides who is older.
+        if method == "password" and self.login_ticket == 0:
+            self.login_ticket = guard.join_queue(address)
+        val decision = ssh_auth_step_throttled(payload, self.session_id, self.user_db, self.login_budget,
+            guard, self.login_ticket, address, self.now_ms)
+        var not_kept = ""
+        if val SshAuthStep.Wait(delay_ms) = decision:
+            val until_ms = self.now_ms + delay_ms + _WAIT_SLACK_MS
+            # Do not wait for a time the login cannot reach.
+            val in_time = self.login_deadline_ms == 0 or until_ms < self.login_deadline_ms
+            val has_place = method != "password" or self.login_ticket > 0
+            if in_time and has_place and self.held_login.append(payload):
+                self.held_until_ms = until_ms
+                secure_zero_u8_slots(payload)
                 return true
+            not_kept = if not in_time: "no turn within the login time" elif not has_place: "too many logins wait" else: "login request too large"
+        self.leave_login_queue()
+        match decision:
+            case SshAuthStep.Reply(reply):
+                if method == "" or ssh_session_u8_at(reply, 0) != SSH_MSG_USERAUTH_FAILURE or
+                    self._recorded(name, SshLoginEnd.Refused):
+                    self.send_packet(reply)
+            case SshAuthStep.Accepted(account):
+                if self._recorded(account, SshLoginEnd.Accepted):
+                    self.login_budget.mark_success()
+                    self.send_packet(ssh_build_auth_success())
+                    self.login_deadline_ms = 0
+                    self.enter_account(account)
+            case SshAuthStep.Wait(_):
+                secure_zero_u8_slots(payload)
+                self._turn_away(name, "{not_kept}, try again later")
+            case SshAuthStep.Disconnect(reason):
+                if method == "":
+                    self.disconnect(SSH_DISCONNECT_NO_MORE_AUTH_METHODS, reason)
+                else:
+                    self._turn_away(name, reason)
+        self.state != SshSessionState.Closed
 
-    # ========================================================================
-    # Phase 4: Authentication
-    # ========================================================================
+    me retry_login():
+        """The time of the request that waits has come."""
+        self.held_until_ms = 0
+        val payload = self.held_login.take(self.held_login.len())
+        self.try_login(payload)
 
-    me do_auth() -> bool:
-        """Handle authentication requests. Loops until success or max attempts."""
-        log_info("[app.sshd] " + "[sshd-session] auth")
-        var attempts: u32 = 0
-        var control_packets: u32 = 0
-        var rekeys: u32 = 0
+    me leave_login_queue():
+        """Give the place back; a client that is gone must not keep it."""
+        if self.login_ticket > 0:
+            val guard = self.login_guard
+            guard.leave_queue(self.login_ticket)
+            self.login_ticket = 0
 
-        while attempts < MAX_AUTH_ATTEMPTS:
-            val payload = self.recv_packet_payload()
-            # Do not log payload bytes: auth payloads embed the password.
-            if payload.len() == 0:
-                self.transition_closed()
-                return false
+    me drop_held_login(why: text):
+        """The session ends while a login waits: the log tells why it was not checked."""
+        if self.held_login.len() == 0:
+            return
+        val payload = self.held_login.take(self.held_login.len())
+        self._record_unchecked(ssh_login_name(payload), why)
+        secure_zero_u8_slots(payload)
 
-            val auth_msg_type = ssh_session_u8_at(payload, 0)
-            if auth_msg_type == SSH_MSG_DISCONNECT:
-                # The peer has already terminated the transport.  Do not
-                # charge a terminal packet as an authentication attempt or
-                # answer it with a second disconnect.
-                self.transition_closed()
-                return false
-            if auth_msg_type == SSH_MSG_KEXINIT:
-                control_packets = control_packets + 1u32
-                rekeys = rekeys + 1u32
-                if not ssh_pre_auth_control_budget_allows(control_packets, rekeys):
-                    self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "authentication transport budget exceeded")
-                    return false
-                if not self.do_rekey(payload):
-                    self.transition_closed()
-                    return false
-                continue
-            if auth_msg_type == SSH_MSG_EXT_INFO or auth_msg_type == SSH_MSG_IGNORE or auth_msg_type == SSH_MSG_UNIMPLEMENTED or auth_msg_type == SSH_MSG_DEBUG:
-                control_packets = control_packets + 1u32
-                if not ssh_pre_auth_control_budget_allows(control_packets, rekeys):
-                    self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "authentication transport budget exceeded")
-                    return false
-                log_info("[app.sshd] auth skip type=0x{format_hex_width(auth_msg_type.to_u64(), 2)}")
-                continue
+    me _turn_away(name: text, reason: text):
+        self._record_unchecked(name, reason)
+        self.disconnect(SSH_DISCONNECT_NO_MORE_AUTH_METHODS, reason)
 
-            if auth_msg_type != 50:
-                # Ignore non-auth messages during auth phase
-                attempts = attempts + 1
-                continue
+    me _record_unchecked(name: text, why: text):
+        val record = self.record_login
+        record(bytes_to_text(self.peer.peek(self.peer.len())), name, SshLoginEnd.TurnedAway, why, self.now_ms)
 
-            val r_user = _read_text_field_fast(payload, 1)
-            val user = match r_user:
-                Ok(parsed_user):
-                    parsed_user
-                Err(_):
-                    attempts = attempts + 1
-                    val disc = ssh_build_disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "bad auth service")
-                    self.send_packet(disc)
-                    self.transition_closed()
-                    return false
-            val r_service = _read_text_field_fast(payload, user.next_offset)
-            val service = match r_service:
-                Ok(parsed_service):
-                    parsed_service
-                Err(_):
-                    attempts = attempts + 1
-                    val disc = ssh_build_disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "bad auth service")
-                    self.send_packet(disc)
-                    self.transition_closed()
-                    return false
-            if not _payload_field_is_ssh_connection(payload, user.next_offset):
-                attempts = attempts + 1
-                val disc = ssh_build_disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "bad auth service")
-                self.send_packet(disc)
-                self.transition_closed()
-                return false
-
-            if _payload_field_is_none(payload, service.next_offset):
-                # "none" is still an authentication request.  Charge it to
-                # the bounded request budget so a peer cannot keep a pre-auth
-                # session alive indefinitely by repeating method discovery.
-                attempts = attempts + 1
-                val fail = _publickey_only_auth_failure_payload()
-                self.send_packet(fail)
-
-            elif _payload_field_is_password(payload, service.next_offset):
-                # Password auth is disabled: do not copy the secret field into
-                # an immutable text value while zeroization is unavailable.
-                attempts = attempts + 1
-                val fail = _publickey_only_auth_failure_payload()
-                self.send_packet(fail)
-
-            elif _payload_field_is_publickey(payload, service.next_offset):
-                val parsed = ssh_parse_auth_request(payload)
-                match parsed:
-                    case Err(_):
-                        attempts = attempts + 1
-                        self.send_packet(_publickey_only_auth_failure_payload())
-                    case Ok(request):
-                        val check = ssh_check_public_key_auth(
-                            request, self.session_id, self.user_db)
-                        if check.probe_accepted:
-                            # PK_OK discloses that the key is authorized but is
-                            # not authentication success.  Bound probes like
-                            # every other pre-auth request to prevent unlimited
-                            # key enumeration and session pinning.
-                            attempts = attempts + 1
-                            self.send_packet(ssh_build_userauth_pk_ok(
-                                check.algorithm, check.key_blob))
-                        elif check.valid:
-                            self.authenticated_user = request.username
-                            self.capability_authenticated = true
-                            self.send_packet(ssh_build_auth_success())
-                            self.state = SshSessionState.Interactive
-                            return true
-                        else:
-                            attempts = attempts + 1
-                            self.send_packet(_publickey_only_auth_failure_payload())
-
-            else:
-                attempts = attempts + 1
-                val fail = _publickey_only_auth_failure_payload()
-                self.send_packet(fail)
-
-        # Too many failed attempts
-        self.disconnect(14, "too many authentication failures")
+    me _recorded(name: text, end: SshLoginEnd) -> bool:
+        """Store how a login ended. When that fails the connection ends, and
+        nothing tells the client whether the key or password was right."""
+        val record = self.record_login
+        if record(bytes_to_text(self.peer.peek(self.peer.len())), name, end, "", self.now_ms):
+            return true
+        self.end_reason = SSH_END_NOT_RECORDED
+        self.fail_transport()
         false
 
 # Exported for constant-time-compare unit coverage (plan A3). These are pure

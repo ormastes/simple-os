@@ -3,22 +3,23 @@
 # The SshSession instance remains the sole mutable session/channel/SFTP owner.
 # This module contributes only cohesive impl methods and bounded wire helpers.
 
-use os.apps.sshd.ssh_session.{SshSession, SshSessionState}
-use os.apps.sshd.ssh_hex.{format_hex}
-use os.apps.sshd.ssh_packet.{ssh_ascii_text_to_bytes}
-use os.apps.sshd.ssh_transport.{SSH_MSG_DISCONNECT, SSH_MSG_IGNORE, SSH_MSG_KEXINIT}
-use os.apps.sshd.ssh_channel.{ChannelState, SSH_MSG_CHANNEL_REQUEST, SSH_INVALID_CHANNEL_ID, SSH_MAX_CHANNELS_PER_SESSION, DEFAULT_WINDOW_SIZE, ssh_parse_channel_data, ssh_build_channel_window_adjust}
-use os.apps.sshd.ssh_remote_shell.{SshRemoteShell}
+use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshKexStep}
+use os.apps.sshd.ssh_packet.{ssh_has_bytes, ssh_put_bool, ssh_put_byte, ssh_put_text, ssh_put_u32}
+use os.apps.sshd.ssh_transport.{SSH_MSG_DISCONNECT, SSH_MSG_IGNORE, SSH_MSG_UNIMPLEMENTED, SSH_MSG_DEBUG, SSH_MSG_EXT_INFO, SSH_MSG_KEXINIT, ssh_build_unimplemented}
+use os.apps.sshd.ssh_global_request.{SshGlobalRequestDecisionV1, SSH_MSG_GLOBAL_REQUEST, ssh_global_request_classify, ssh_global_request_reply_payload}
+use os.apps.sshd.ssh_channel.{ChannelTerminalRequestV1, ChannelPeerCloseDecisionV1, ssh_parse_window_adjust, ssh_parse_channel_close, ssh_parse_channel_data_header_v1, SSH_MSG_CHANNEL_REQUEST, SSH_MAX_CHANNELS_PER_SESSION, DEFAULT_MAX_PACKET, DEFAULT_WINDOW_SIZE, ssh_parse_channel_data, ssh_build_channel_window_adjust, ssh_build_channel_open_failure}
+use os.apps.sshd.ssh_channel_open_request.{SshChannelOpenRequestKindV1, ssh_channel_open_request_classify_v1, ssh_channel_open_rejection_payload_v1, ssh_channel_open_transport_must_close_v1}
 use os.apps.sshd.ssh_sftp_v3.{SftpSessionV3}
-use os.apps.sshd.ssh_session_helpers.{ssh_session_u8_at, _copy_bytes_stable, _push_u32_be_stable, _read_u32_stable, _read_text_field_fast, _bytes_to_hex, _build_channel_success_stable, _build_channel_failure_stable, _build_channel_eof_stable, _build_channel_close_stable, _build_channel_exit_status_stable}
-use os.kernel.log.klog_api.{log_info}
-use std.common.string_core.{text_to_bytes}
+use os.apps.sshd.ssh_program.{SshProgramStart, ssh_program_environment, _sshd_tokenize_command}
+use os.apps.sshd.ssh_session_helpers.{ssh_session_u8_at, _copy_range_stable, _push_u32_be_stable, _read_u32_stable, _read_text_field_fast, _build_channel_success_stable, _build_channel_failure_stable, _build_channel_eof_stable, _build_channel_close_stable, _build_channel_exit_status_stable}
 
-extern fn rt_string_from_byte_array(arr: [u8]) -> text
-extern fn rt_thread_sleep(ms: i64)
-extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
-extern fn rt_bytes_concat(a: [u8], b: [u8]) -> [u8]
-extern fn serial_println(msg: text)
+
+# What a shell reports for a command it found but could not start.
+val SSH_EXIT_CANNOT_START: u32 = 126
+
+# Roles of an account record. Without them an account has SFTP in its home only.
+pub val SSH_ROLE_SHELL: text = "ssh-shell"    # pty-req, shell
+pub val SSH_ROLE_EXEC: text = "ssh-exec"      # exec
 
 fn _build_channel_data_stable(recipient: u32, data: [u8]) -> [u8]:
     var payload: [u8] = []
@@ -34,14 +35,19 @@ fn _build_channel_data_stable(recipient: u32, data: [u8]) -> [u8]:
         i = i + 1
     payload
 
+fn _build_channel_exit_signal(recipient: u32, signal: text) -> [u8]:
+    """RFC 4254 section 6.10: no core dump, no message, no language."""
+    val head = ssh_put_text(ssh_put_u32(ssh_put_byte([], 98), recipient), "exit-signal")
+    ssh_put_text(ssh_put_text(ssh_put_bool(ssh_put_text(ssh_put_bool(head, false), signal), false), ""), "")
+
 fn _payload_field_equals_bytes_stable(payload: [u8], field_offset: u64, expected: [u8]) -> bool:
-    if field_offset + 4 > payload.len():
+    if not ssh_has_bytes(payload, field_offset, 4):
         return false
     val field_len = _read_u32_stable(payload, field_offset).to_u64()
     if field_len != expected.len():
         return false
     val start = field_offset + 4
-    if start + field_len > payload.len():
+    if not ssh_has_bytes(payload, start, field_len):
         return false
     var i: u64 = 0
     while i < expected.len():
@@ -50,21 +56,44 @@ fn _payload_field_equals_bytes_stable(payload: [u8], field_offset: u64, expected
         i = i + 1
     true
 
-fn _is_live_channel_open_session(payload: [u8]) -> bool:
-    if payload.len() < 24:
+pub fn ssh_channel_send_limit_v1(
+    remaining: u64, remote_window: u32, remote_max_packet: u32
+) -> u64:
+    """Size of the next CHANNEL_DATA: what both sides can take."""
+    var limit = remaining
+    for most in [remote_window, remote_max_packet, DEFAULT_MAX_PACKET]:
+        if limit > most.to_u64(): limit = most.to_u64()
+    limit
+
+pub fn ssh_channel_pty_request_payload_valid(payload: [u8], off: u64) -> bool:
+    """Validate the complete bounded RFC 4254 pty-req body."""
+    if not ssh_has_bytes(payload, off, 4u64):
         return false
-    ssh_session_u8_at(payload, 0) == 90 and
-        ssh_session_u8_at(payload, 1) == 0 and
-        ssh_session_u8_at(payload, 2) == 0 and
-        ssh_session_u8_at(payload, 3) == 0 and
-        ssh_session_u8_at(payload, 4) == 7 and
-        ssh_session_u8_at(payload, 5) == 0x73 and
-        ssh_session_u8_at(payload, 6) == 0x65 and
-        ssh_session_u8_at(payload, 7) == 0x73 and
-        ssh_session_u8_at(payload, 8) == 0x73 and
-        ssh_session_u8_at(payload, 9) == 0x69 and
-        ssh_session_u8_at(payload, 10) == 0x6F and
-        ssh_session_u8_at(payload, 11) == 0x6E
+    val terminal_len = _read_u32_stable(payload, off).to_u64()
+    val terminal_at = off + 4u64
+    if terminal_len == 0u64 or terminal_len > 64u64 or not ssh_has_bytes(payload, terminal_at, terminal_len + 20u64):
+        return false
+    var i: u64 = 0
+    while i < terminal_len:
+        val code = ssh_session_u8_at(payload, terminal_at + i)
+        if code < 0x21u8 or code > 0x7Eu8:
+            return false
+        i = i + 1u64
+    # Four sizes, then the terminal modes, which are not used.
+    val modes_at = terminal_at + terminal_len + 16u64
+    val modes_len = _read_u32_stable(payload, modes_at).to_u64()
+    modes_len <= 1024u64 and modes_len == payload.len().to_u64() - modes_at - 4u64
+
+pub fn ssh_channel_window_change_payload_valid(payload: [u8], off: u64) -> bool:
+    """A window-change body is exactly four uint32 geometry fields."""
+    off <= payload.len().to_u64() and payload.len().to_u64() - off == 16u64
+
+pub fn ssh_channel_exec_request_payload_valid(payload: [u8], off: u64) -> bool:
+    """Validate one bounded, non-empty exec command with no trailing bytes."""
+    match _read_text_field_fast(payload, off):
+        case Ok(field): field.value != "" and field.value.byte_len() <= 4096 and
+            field.next_offset == payload.len().to_u64()
+        case Err(_): false
 
 fn _field_range_equals_bytes_stable(payload: [u8], start: u64, end: u64, expected: [u8]) -> bool:
     if end < start:
@@ -84,9 +113,9 @@ pub fn ssh_channel_request_is_sftp(payload: [u8]) -> bool:
         return false
     val request_len = _read_u32_stable(payload, 5).to_u64()
     val request_start: u64 = 9
-    val request_end = request_start + request_len
-    if request_end >= payload.len():
+    if request_len >= payload.len().to_u64() - request_start:
         return false
+    val request_end = request_start + request_len
     if not _field_range_equals_bytes_stable(
         payload, request_start, request_end,
         [0x73, 0x75, 0x62, 0x73, 0x79, 0x73, 0x74, 0x65, 0x6D]
@@ -113,242 +142,95 @@ pub fn ssh_sftp_principal_admitted(
     state == SshSessionState.Interactive and principal != "" and
         active_channels > 0 and active_channels <= SSH_MAX_CHANNELS_PER_SESSION
 
-# Phase 2e Inc 3: scp-source (`scp -f <path>`) file retrieval. The FAT read
-# below is a plain C buffer read (simpleos_fat32_stream_open/stream_read_at
-# — the SAME primitive x86_64_fs_exec_spawn_heap already proved works
-# POST rt_net_init+vmm+SSH activity, streaming the 124.6 MB clang ELF over
-# real SSH, Phase 2e Inc 1), NOT a ring-3 CPL transition, so it is safe to
-# call from this DEEP session-dispatch frame (unlike the ring-3 spawn, which
-# must be deferred to the shallow accept-loop frame — see
-# doc/08_tracking/bug/x64_ssh_kernel_fat32_stream_open_zero.md bug #2).
-# x86_64-only: guarded with @cfg so shared sshd.spl/ssh_session.spl still
-# compile for the rv64/arm SSH lanes (mirrors sshd.spl's
-# _sshd_run_pending_ring3_exec per-arch stub pattern).
-@cfg(x86_64)
-extern fn simpleos_fat32_stream_open(path: text) -> i64
-@cfg(x86_64)
-extern fn simpleos_fat32_stream_read_at(file_off: u64, dst: u64, len: u64) -> i64
-@cfg(x86_64)
-extern fn simpleos_fat32_path_read_buffer_addr() -> u64
-@cfg(x86_64)
-extern fn mmio_read8(addr: u64) -> u8
-
-fn _scp_ctrl_line(size: i64, name_bytes: [u8]) -> [u8]:
-    """Build the scp-source `C0644 <size> <name>\n` control line as raw [u8].
-    NEVER via text interpolation: on the x64 freestanding target, interpolating
-    an int / dynamic-text field and converting the result to bytes yields an
-    EMPTY buffer (same freestanding class as the char_code_at / text-store bugs
-    — see doc/08_tracking/bug/x64_freestanding_char_code_at_dynamic_text.md).
-    Manual base-10 digits + [u8] concat is the reliable path."""
-    var digits: [u8] = []
-    var v = size
-    if v <= 0:
-        digits = _copy_bytes_stable([0x30])
-    else:
-        while v > 0:
-            var db: [u8] = []
-            db.push(((v % 10) + 0x30) as u8)
-            digits = rt_bytes_concat(db, digits)
-            v = v / 10
-    var out = _copy_bytes_stable([0x43, 0x30, 0x36, 0x34, 0x34, 0x20])
-    out = rt_bytes_concat(out, digits)
-    out = rt_bytes_concat(out, _copy_bytes_stable([0x20]))
-    out = rt_bytes_concat(out, name_bytes)
-    out = rt_bytes_concat(out, _copy_bytes_stable([0x0A]))
-    out
-
-@cfg(x86_64)
-fn _scp_read_file_bytes(path: text) -> ([u8], i64):
-    val fsize = simpleos_fat32_stream_open(path)
-    if fsize <= 0 or fsize > 4194304:
-        serial_println("[sshd-session] scp read-open-fail path={path} fsize={fsize}")
-        return ([], -1)
-    val buf = simpleos_fat32_path_read_buffer_addr()
-    if buf == 0.to_u64():
-        return ([], -1)
-    val n = simpleos_fat32_stream_read_at(0.to_u64(), buf, fsize.to_u64())
-    if n != fsize:
-        serial_println("[sshd-session] scp read-short path={path} want={fsize} got={n}")
-        return ([], -1)
-    # Build the [u8] by reading each byte straight from the FAT buffer via
-    # mmio_read8 (the proven Inc-1 raw-read idiom) — a Simple-native packed [u8]
-    # that ssh_session_u8_at reads reliably at any stack depth. (`b` is bound before
-    # `.to_i64()` only for clarity; a chained form would work too.)
-    var out: [u8] = []
-    var i: u64 = 0
-    while i < fsize.to_u64():
-        val b = mmio_read8(buf + i)
-        out.push(b)
-        i = i + 1
-    (out, fsize)
-
-@cfg(x86)
-fn _scp_read_file_bytes(path: text) -> ([u8], i64):
-    ([], -1)
-
-@cfg(arm64)
-fn _scp_read_file_bytes(path: text) -> ([u8], i64):
-    ([], -1)
-
-@cfg(arm32)
-fn _scp_read_file_bytes(path: text) -> ([u8], i64):
-    ([], -1)
-
-@cfg(riscv64)
-fn _scp_read_file_bytes(path: text) -> ([u8], i64):
-    ([], -1)
-
-@cfg(riscv32)
-fn _scp_read_file_bytes(path: text) -> ([u8], i64):
-    ([], -1)
-
-# Raw [u8] scan helpers for the scp -f command — NEVER text.char_at/
-# starts_with on dynamically-built text (mis-decodes; see
-# doc/08_tracking/bug/x64_freestanding_char_code_at_dynamic_text.md). Mirrors
-# sshd.spl's _sshd_tokenize_command idiom (text_to_bytes +
-# rt_bytes_u8_at), just applied inline in this deep dispatch frame — bulk
-# byte-array conversion is proven reliable at any stack depth (unlike the
-# per-char text accessors), see that doc's workaround note.
-fn _scp_last_token_bytes(command: text) -> [u8]:
-    """Return the LAST whitespace-delimited token of `command` as raw bytes
-    (the scp -f path — handles `scp -f /hello.o`, `scp -pf /hello.o`, etc.,
-    since the path is always the final token regardless of flag combos)."""
-    val bytes = text_to_bytes(command)
-    var last: [u8] = []
-    var cur: [u8] = []
-    var i: i64 = 0
-    val n = bytes.len().to_i64()
-    while i < n:
-        val code = rt_bytes_u8_at(bytes, i)
-        if code == 32:
-            if cur.len() > 0:
-                last = cur
-                cur = []
-        else:
-            cur.push((code & 0xFF) as u8)
-        i = i + 1
-    if cur.len() > 0:
-        last = cur
-    last
-
-fn _scp_basename_bytes(path_bytes: [u8]) -> [u8]:
-    """Return the bytes after the last '/' in `path_bytes` (the scp control
-    line's basename field)."""
-    var last_slash: i64 = -1
-    var i: i64 = 0
-    val n = path_bytes.len().to_i64()
-    while i < n:
-        if rt_bytes_u8_at(path_bytes, i) == 0x2F:
-            last_slash = i
-        i = i + 1
-    var out: [u8] = []
-    var j = last_slash + 1
-    while j < n:
-        out.push((rt_bytes_u8_at(path_bytes, j) & 0xFF) as u8)
-        j = j + 1
-    out
-
-# ============================================================================
-# Types
-# ============================================================================
-
 impl SshSession:
 
-    me do_interactive():
-        """Handle channel packets in the live session module."""
-        log_info("[app.sshd] " + "[sshd-session] interactive")
-        self.state = SshSessionState.Interactive
-        serial_println("[sshd-session] interactive-inline enter state={self.state} recv_buf_len={self.recv_ring.len()} seq_c2s={self.cipher.seq_c2s}")
-        var iterations: u64 = 0
-        while iterations < 128:
-            iterations = iterations + 1
-            if self.state == SshSessionState.Closed:
-                serial_println("[sshd-session] interactive-inline break closed")
-                return
+    me pump_channels():
+        """Move what is ready on every channel. Never during a key exchange."""
+        self.pump_program()
+        self._pump_sftp()
 
-            self._forward_shell_output()
+    me handle_connection_message(payload: [u8]) -> bool:
+        """Handle one message of an authenticated client; false when the
+        session has ended."""
+        val msg_type = ssh_session_u8_at(payload, 0)
 
-            val payload = self.recv_packet_payload()
-            val payload_len = payload.len()
-            if payload_len == 0:
-                # Phase 2e Inc 3: during an in-flight scp-source handshake the
-                # client's next single-byte ack may not have landed yet on this
-                # non-blocking read — poll again instead of tearing the channel
-                # down (a premature close here is what made scp report "closed by
-                # remote host" after a correctly-sent C-record). Bounded by the
-                # 128-iteration budget; the transfer is tiny + local.
-                if self.scp_pending and self.scp_stage < 2u32:
-                    rt_thread_sleep(5)
-                    continue
-                serial_println("[sshd-session] interactive-inline empty payload closing recv_buf_len={self.recv_ring.len()} seq_c2s={self.cipher.seq_c2s} recv_seq={self.recv_seq}")
+        if msg_type == 90:
+            self._handle_channel_open(payload)
+        elif msg_type == 94:
+            self._handle_channel_data(payload)
+        elif msg_type == 93:
+            if not self.channels.apply_remote_window_adjust(payload) and not self._is_late(payload):
                 self.transition_closed()
-                return
-
-            val msg_type = ssh_session_u8_at(payload, 0)
-            serial_println("[sshd-session] interactive-inline msg_type=0x{format_hex(msg_type.to_i64())} len={payload_len} seq_c2s={self.cipher.seq_c2s}")
-
-            if msg_type == 90:
-                self._handle_channel_open(payload)
-            elif msg_type == 94:
-                self._handle_channel_data(payload)
-            elif msg_type == 93:
-                if payload.len() >= 9u64:
-                    val recipient = _read_u32_stable(payload, 1u64)
-                    val adjustment = _read_u32_stable(payload, 5u64)
-                    if not self.channels.adjust_remote_window(recipient, adjustment):
-                        self.transition_closed()
-                        return
-                continue
-            elif msg_type == 96:
-                # Peer EOF is half-close notification; retain the channel
-                # until an explicit SSH_MSG_CHANNEL_CLOSE arrives.  The RFC
-                # payload is exactly the message byte plus one uint32 channel;
-                # rejecting trailing bytes keeps malformed connection-layer
-                # frames from being accepted as a valid state transition.
-                if payload.len() != 5u64 or not self.channels.mark_peer_eof(_read_u32_stable(payload, 1u64)):
-                    self.transition_closed()
-                    return
-                continue
-            elif msg_type == 97:
-                self._handle_channel_close(payload)
-            elif msg_type == 98:
-                self._handle_channel_request(payload)
-            elif msg_type == SSH_MSG_DISCONNECT:
+            self._pump_sftp()
+        elif msg_type == 96:
+            # The client sends nothing more, but still reads: what it asked
+            # for is answered before the channel is closed.
+            if payload.len() != 5u64 or
+                (not self.channels.mark_peer_eof(_read_u32_stable(payload, 1u64)) and not self._is_late(payload)):
                 self.transition_closed()
-                return
-            elif msg_type == SSH_MSG_IGNORE:
-                # RFC 4253 defines IGNORE as intentionally response-free.
-                continue
-            elif msg_type == SSH_MSG_KEXINIT:
-                self.client_kexinit_payload = payload
-                self.do_kex()
             else:
-                serial_println("[sshd-session] interactive-inline ignore msg_type=0x{format_hex(msg_type.to_i64())}")
+                self._pump_sftp()
+        elif msg_type == 97:
+            self._handle_channel_close(payload)
+        elif msg_type == 98:
+            self._handle_channel_request(payload)
+        elif msg_type == SSH_MSG_DISCONNECT:
+            self.transition_closed()
+        elif msg_type == SSH_MSG_KEXINIT:
+            if not self.do_rekey(payload):
+                self.transition_closed()
+        elif msg_type == SSH_MSG_GLOBAL_REQUEST:
+            self._handle_global_request(payload)
+        elif msg_type == SSH_MSG_IGNORE or msg_type == SSH_MSG_DEBUG or
+            msg_type == SSH_MSG_UNIMPLEMENTED or msg_type == SSH_MSG_EXT_INFO:
+            # Nothing to do and nothing to answer (RFC 4253 section 11, RFC 8308).
+            pass_dn
+        elif msg_type > SSH_MSG_GLOBAL_REQUEST and msg_type <= 100u8:
+            # Answers to things this server never asks, and extended data.
+            pass_dn
+        else:
+            self.send_packet(ssh_build_unimplemented((self.recv_seq - 1u32) & 0xFFFFFFFFu32))
+        self.state != SshSessionState.Closed
 
-        serial_println("[sshd-session] interactive-inline iteration limit closing")
-        self.transition_closed()
+    fn _is_late(payload: [u8]) -> bool:
+        """A whole message that the peer sent before it saw our close."""
+        val whole = match ssh_session_u8_at(payload, 0):
+            93u8: ssh_parse_window_adjust(payload).is_ok()
+            94u8: ssh_parse_channel_data_header_v1(payload).is_ok()
+            _: true
+        whole and payload.len() >= 5 and self.channels.is_closing(_read_u32_stable(payload, 1u64))
+
+    me _handle_global_request(payload: [u8]):
+        """RFC 4254 section 4: nothing is granted except no-more-sessions."""
+        val decision = ssh_global_request_classify(payload)
+        if decision == SshGlobalRequestDecisionV1.Malformed:
+            self.transition_closed()
+            return
+        if decision == SshGlobalRequestDecisionV1.ApplyNoMoreSessions or
+            decision == SshGlobalRequestDecisionV1.ApplyNoMoreSessionsReplySuccess:
+            self.no_more_sessions = true
+        val reply = ssh_global_request_reply_payload(decision)
+        if reply.len() > 0:
+            self.send_packet(reply)
 
     me _handle_channel_open(payload: [u8]):
-        serial_println("[sshd-session] inline channel_open len={payload.len()}")
-        if payload.len() < 24 or ssh_session_u8_at(payload, 0) != 90:
+        val request = ssh_channel_open_request_classify_v1(payload)
+        if ssh_channel_open_transport_must_close_v1(request):
+            self.transition_closed()
             return
-        if not _is_live_channel_open_session(payload):
-            serial_println("[sshd-session] inline channel_open unsupported type payload={_bytes_to_hex(payload)}")
+        val remote_id = request.sender_channel
+        if self.no_more_sessions:
+            self.send_packet(ssh_build_channel_open_failure(remote_id, 1u32, "no more sessions"))
             return
-        val next_offset: u64 = 12
-        if next_offset + 12 > payload.len():
-            serial_println("[sshd-session] inline channel_open truncated payload={_bytes_to_hex(payload)}")
+        if request.kind != SshChannelOpenRequestKindV1.Session:
+            val rejected = ssh_channel_open_rejection_payload_v1(request)
+            self.send_packet(rejected)
             return
-
-        val remote_id = _read_u32_stable(payload, next_offset)
-        val remote_window = _read_u32_stable(payload, next_offset + 4)
-        val remote_max_packet = _read_u32_stable(payload, next_offset + 8)
-        serial_println("[sshd-session] inline channel open=session remote_id={remote_id} window={remote_window}")
-        val response = self.channels.session_channel_open_response(remote_id, remote_window, remote_max_packet)
+        val response = self.channels.session_channel_open_response(
+            request.sender_channel, request.initial_window, request.maximum_packet)
         if response[0] == 91:
             self.active_remote_channel_id = remote_id
             self.capability_channel_opened = true
-        serial_println("[sshd-session] inline channel_open response len={response.len()}")
         self.send_packet(response)
 
     me _handle_channel_request(payload: [u8]):
@@ -359,9 +241,9 @@ impl SshSession:
             return
         val request_len = _read_u32_stable(payload, 5).to_u64()
         val request_start: u64 = 9
-        val request_end = request_start + request_len
-        if request_end >= payload.len():
+        if request_len >= payload.len().to_u64() - request_start:
             return
+        val request_end = request_start + request_len
         val want_reply = ssh_session_u8_at(payload, request_end) != 0
         val off = request_end + 1
         # RFC 4254 channel number zero is a valid locally-owned channel, not a
@@ -386,7 +268,13 @@ impl SshSession:
                 if want_reply:
                     self.send_packet(_build_channel_failure_stable(reply_remote_id))
                 return
-            self.sftp = SftpSessionV3.new()
+            # Without a home there is nothing the account may see.
+            val home = self.user_db.home_of(self.authenticated_user)
+            if home == "" or not self.channels.begin_terminal_request(recipient, ChannelTerminalRequestV1.Subsystem):
+                if want_reply:
+                    self.send_packet(_build_channel_failure_stable(reply_remote_id))
+                return
+            self.sftp.open_home(home, self.authenticated_user)
             self.sftp_enabled = true
             self.capability_sftp_opened = true
             self.sftp_local_channel_id = recipient
@@ -395,174 +283,137 @@ impl SshSession:
         elif self.sftp_enabled and self.sftp_local_channel_id == recipient:
             if want_reply:
                 self.send_packet(_build_channel_failure_stable(reply_remote_id))
-        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x70, 0x74, 0x79, 0x2D, 0x72, 0x65, 0x71]):
-            self._mark_channel_shell(recipient)
+        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x70, 0x74, 0x79, 0x2D, 0x72, 0x65, 0x71]) and self.roles.contains(SSH_ROLE_SHELL):
+            if not ssh_channel_pty_request_payload_valid(payload, off) or not self.channels.mark_pty_requested_once(recipient):
+                if want_reply:
+                    self.send_packet(_build_channel_failure_stable(reply_remote_id))
+                return
+            # string TERM, then columns and rows; the pixel sizes are not used.
+            val size_at = off + 4u64 + _read_u32_stable(payload, off).to_u64()
+            self.terminal_columns = _read_u32_stable(payload, size_at)
+            self.terminal_rows = _read_u32_stable(payload, size_at + 4u64)
             if want_reply:
                 self.send_packet(_build_channel_success_stable(reply_remote_id))
-        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x65, 0x6E, 0x76]):
+        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x73, 0x68, 0x65, 0x6C, 0x6C]) and self.roles.contains(SSH_ROLE_SHELL) and
+            self.program < 0 and off == payload.len() and
+            self.channels.begin_terminal_request(recipient, ChannelTerminalRequestV1.Shell):
             if want_reply:
                 self.send_packet(_build_channel_success_stable(reply_remote_id))
-        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x73, 0x68, 0x65, 0x6C, 0x6C]):
-            serial_println("[sshd-session] inline channel request=shell want_reply={want_reply}")
-            self._mark_channel_shell(recipient)
-            if want_reply:
-                self.send_packet(_build_channel_success_stable(reply_remote_id))
-            self._ensure_shell_started(true)
-            self._forward_shell_output()
-        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x65, 0x78, 0x65, 0x63]):
-            serial_println("[sshd-session] inline channel request=exec want_reply={want_reply}")
+            if not self.start_program(recipient, []):
+                self._finish_exec_request(recipient, reply_remote_id, SSH_EXIT_CANNOT_START, [])
+        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x65, 0x78, 0x65, 0x63]) and self.roles.contains(SSH_ROLE_EXEC):
             self._handle_exec_request(payload, off, recipient, reply_remote_id, want_reply)
-        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x77, 0x69, 0x6E, 0x64, 0x6F, 0x77, 0x2D, 0x63, 0x68, 0x61, 0x6E, 0x67, 0x65]):
-            # Resize metadata is accepted for compatibility; this shell has no
-            # terminal geometry owner to update.
+        elif _field_range_equals_bytes_stable(payload, request_start, request_end, [0x77, 0x69, 0x6E, 0x64, 0x6F, 0x77, 0x2D, 0x63, 0x68, 0x61, 0x6E, 0x67, 0x65]) and
+            ssh_channel_window_change_payload_valid(payload, off) and self.channels.window_change_allowed(recipient):
+            # Nothing here can tell a running program about the new size.
             if want_reply:
                 self.send_packet(_build_channel_success_stable(reply_remote_id))
-            return
         else:
-            serial_println("[sshd-session] inline channel request unsupported payload={_bytes_to_hex(payload)}")
+            # Among others a shell, a terminal or a command without the role
+            # (they reach past the home that confines SFTP), and "env", whose
+            # values nothing would use.
             if want_reply:
                 self.send_packet(_build_channel_failure_stable(reply_remote_id))
 
     me _handle_exec_request(payload: [u8], off: u64, local_id: u32, remote_id: u32, want_reply: bool):
-        val r_command = _read_text_field_fast(payload, off)
-        if r_command.is_err():
+        """No name is special: scp or getfile is a program or not found."""
+        if self.program >= 0 or not ssh_channel_exec_request_payload_valid(payload, off) or
+            not self.channels.begin_terminal_request(local_id, ChannelTerminalRequestV1.Exec):
             if want_reply:
                 self.send_packet(_build_channel_failure_stable(remote_id))
             return
-
-        val command = r_command.unwrap().value
-        serial_println("[sshd-session] exec command={command}")
-        self._mark_channel_shell(local_id)
         if want_reply:
             self.send_packet(_build_channel_success_stable(remote_id))
+        val argv = _sshd_tokenize_command(_read_text_field_fast(payload, off).unwrap().value)
+        # No arguments would mean the login shell, which has a role of its own.
+        if argv.len() == 0 or not self.start_program(local_id, argv):
+            self._finish_exec_request(local_id, remote_id, SSH_EXIT_CANNOT_START, [])
 
-        if command.trim() == "true":
-            self._finish_exec_request(local_id, remote_id, 0, [])
+    me start_program(local_id: u32, argv: [text]) -> bool:
+        """Start a program on a channel; no arguments mean the login shell."""
+        val start = self.program_launcher.start
+        val home = self.user_db.home_of(self.authenticated_user)
+        match start(SshProgramStart(argv: argv, environment: ssh_program_environment(self.authenticated_user, home),
+            columns: self.terminal_columns, rows: self.terminal_rows)):
+            Ok(program):
+                self.program = program
+                self.program_channel = local_id
+                self._drop_program_input()
+                true
+            Err(_): false
+
+    me stop_program():
+        """Kill the program whose channel or connection is gone."""
+        if self.program < 0:
             return
+        val kill = self.program_launcher.kill
+        kill(self.program)
+        self.program = -1
+        self._drop_program_input()
 
-        # Absolute-path command -> ring-3 filesystem exec of /FSEXEC.ELF. Detect the
-        # leading '/' from the RAW payload byte (off+4 is the first byte of the exec
-        # command string; off is its 4-byte length prefix) — text starts_with
-        # mis-decodes on the x64 freestanding path. Pass the path as a LITERAL text
-        # (rodata constant, marshals correctly to the C FAT open); the decoded
-        # `command` mis-decodes ("/FSEXEC.ELF" -> "/E") via the x64 freestanding
-        # text-return-into-store heap-tag mangling (root cause tracked in
-        # doc/08_tracking/bug/x64_ssh_kernel_fat32_stream_open_zero.md). Send the
-        # channel exit FIRST (spawn does not return on success; the connection drops).
-        if ssh_session_u8_at(payload, off + 4) == 0x2Fu8:
-            serial_println("[sshd-session] exec ring3 DEFER absolute-path command={command}")
-            # DEFER the ring-3 spawn out of this deep call stack. Spawning inline
-            # here (many frames deep: run->loop->handle_packet->channel_request->
-            # exec_request + crypto) faults in ring-0 before the spawn's first line
-            # (kernel-stack overflow); the sshd accept loop runs it from a SHALLOW
-            # frame (like the prod boot entry) instead. Set a pending flag; the accept
-            # loop performs the spawn after run() returns and sends the real exit code.
-            # Store the intact `command` text (whole-value store/compare is fine on
-            # this deep frame — only per-char predicates are unreliable, see the
-            # Phase 2e Inc 2 note below) so the shallow frame can tokenize argv[0]
-            # itself instead of assuming a fixed "/FSEXEC.ELF" target (Phase 2 Lane A
-            # PATH-resolution generalization — argv[0] already starts with '/' here,
-            # so fs_exec_resolve returns it unchanged).
-            # Store channel info so the accept loop can send the real exit status after spawn.
-            self.pending_ring3_exec_remote_id = remote_id
-            self.pending_ring3_exec_local_id = local_id
-            self.pending_ring3_exec = true
-            self.pending_ring3_exec_command = command
-            self.transition_closed()
+    me pump_program():
+        """Move what is ready between the program and its channel."""
+        if self.program < 0:
             return
-
-        # Phase 2e Inc 1/2: a command beginning with 'c' (e.g. `ssh ... clang
-        # -cc1 ...`) defers the CLANG heap-stream spawn instead of the plain
-        # /FSEXEC.ELF path. TRIGGER detection stays the same RAW-byte test as
-        # the '/' case above (per-char text predicates like `starts_with` are
-        # unreliable this deep — see
-        # doc/08_tracking/bug/x64_freestanding_text_char_at_starts_with.md
-        # §Status point 3). The decoded `command` text ITSELF is fine to store
-        # (rt_string_from_byte_array-into-field is fixed at HEAD, per the same
-        # doc §Status point 2) — only per-char decode/predicates are broken
-        # deep. So we store the intact `command` text here and let the
-        # SHALLOW accept-loop frame (sshd.spl) tokenize it into argv; no
-        # parsing happens in this deep frame (Phase 2e Inc 2).
-        if ssh_session_u8_at(payload, off + 4) == 0x63u8:
-            serial_println("[sshd-session] exec ring3 DEFER command={command}")
-            self.pending_ring3_exec_remote_id = remote_id
-            self.pending_ring3_exec_local_id = local_id
-            self.pending_ring3_exec = true
-            self.pending_ring3_exec_command = command
-            self.transition_closed()
-            return
-
-        # Phase 2e Inc 3 (getfile): `ssh root@host getfile /path` returns the raw
-        # file bytes as channel stdout in ONE shot. Unlike scp, plain ssh has no
-        # ack protocol — it just receives the channel-data (TCP-buffered) before
-        # the exit-status/close, so a byte-exact download works without an
-        # interactive handshake. Detect 'g' (0x67) by raw byte (deep text
-        # predicates are unreliable — see x64_freestanding_text_char_at bug).
-        if ssh_session_u8_at(payload, off + 4) == 0x67u8:
-            val gpath_bytes = _scp_last_token_bytes(command)
-            val gpath_text = rt_string_from_byte_array(gpath_bytes)
-            val (gfile_bytes, gfsize) = _scp_read_file_bytes(gpath_text)
-            serial_println("[sshd-session] getfile path={gpath_text} fsize={gfsize} bytes={gfile_bytes.len()}")
-            if gfsize <= 0:
-                self._finish_exec_request(local_id, remote_id, 1, [])
+        val write_input = self.program_launcher.write_input
+        val read_output = self.program_launcher.read_output
+        val ended = self.program_launcher.ended
+        var taking = true
+        while taking and self.program_input.len() > 0:
+            val left = self.program_input.len().to_u64() - self.program_input_head
+            val taken = write_input(self.program, _copy_range_stable(self.program_input, self.program_input_head, left))
+            taking = taken > 0
+            if taking:
+                self.program_input_head = self.program_input_head + taken.to_u64()
+                # Only then, so that at most one window of input is ever held.
+                if self.program_input_head >= self.program_input.len().to_u64():
+                    self._drop_program_input()
+                    self._refill_local_window(self.program_channel)
+        while true:
+            val channel = self.channels.find(self.program_channel)
+            if channel == nil:
+                self.stop_program()
                 return
-            self._finish_exec_request(local_id, remote_id, 0, gfile_bytes)
-            return
-
-        # Phase 2e Inc 3: `scp -f <path>` (legacy scp-source; `scp -O
-        # root@host:/hello.o .` on the host runs this on the guest).
-        # Detected via 4 RAW payload bytes ('s','c','p',' ') — same raw-byte
-        # idiom as the '/' and 'c' branches above (deep text.starts_with is
-        # unreliable — see
-        # doc/08_tracking/bug/x64_freestanding_text_char_at_starts_with.md
-        # §Status point 3); the 4-byte check also can't collide with the
-        # unrelated "simple "/"simple.smf " exec commands handled below
-        # (those differ at the 2nd byte: 'i' vs 'c'). UNLIKE the '/' and 'c'
-        # branches, this does NOT defer to the shallow accept loop: the FAT
-        # read is a plain C buffer read (no ring-3 CPL transition — see the
-        # note above _scp_read_file_bytes), and the scp handshake needs this
-        # SAME session's packet loop to keep delivering
-        # SSH_MSG_CHANNEL_DATA acks, so `state` must stay Interactive.
-        if (payload.len() >= off + 8 and
-            ssh_session_u8_at(payload, off + 4) == 0x73u8 and
-            ssh_session_u8_at(payload, off + 5) == 0x63u8 and
-            ssh_session_u8_at(payload, off + 6) == 0x70u8 and
-            ssh_session_u8_at(payload, off + 7) == 0x20u8):
-            serial_println("[sshd-session] exec scp-source command={command}")
-            val path_bytes = _scp_last_token_bytes(command)
-            val name_bytes = _scp_basename_bytes(path_bytes)
-            val path_text = rt_string_from_byte_array(path_bytes)
-            val (file_bytes, fsize) = _scp_read_file_bytes(path_text)
-            serial_println("[sshd-session] scp read path={path_text} fsize={fsize}")
-            if fsize <= 0:
-                self._finish_exec_request(local_id, remote_id, 1, [])
+            val most = self._data_limit(DEFAULT_MAX_PACKET.to_u64(), channel.remote_window, channel.remote_max_packet)
+            if most == 0:
                 return
-            self.scp_pending = true
-            self.scp_stage = 0
-            self.scp_local_id = local_id
-            self.scp_remote_id = remote_id
-            self.scp_file_bytes = file_bytes
-            self.scp_file_name = rt_string_from_byte_array(name_bytes)
-            # Do NOT close state or send an exit status yet — wait for the
-            # client's scp ready-ack (0x00) delivered as SSH_MSG_CHANNEL_DATA
-            # and stepped by _scp_step (see _handle_channel_data).
-            return
+            val output = read_output(self.program, most.to_i64())
+            if output.len() == 0:
+                val end = ended(self.program)
+                if end.ended:
+                    self.program = -1
+                    self._drop_program_input()
+                    if end.signal != "":
+                        self.send_packet(_build_channel_exit_signal(channel.remote_id, end.signal))
+                        self._end_channel(self.program_channel, channel.remote_id)
+                    else:
+                        self._finish_exec_request(self.program_channel, channel.remote_id, end.exit_status, [])
+                return
+            if not self.send_channel_bytes(self.program_channel, output):
+                self.transition_closed()
+                return
 
-        # Phase 2 Lane A: generic PATH-resolved exec fallback for command
-        # names that don't hit the '/' / 'c' / 'g' / "scp " raw-byte triggers
-        # above (e.g. "nosuchcmd", or any future PATH-resolvable binary that
-        # hasn't been given its own trigger byte). Same safe deferral as the
-        # '/' and 'c' branches: store the intact `command` text and let the
-        # SHALLOW accept-loop frame (sshd.spl `_sshd_run_pending_exec`)
-        # tokenize argv[0], resolve it via fs_exec_resolve, and either spawn
-        # it or return exit 127 "command not found" — never spawns from this
-        # deep frame, and never falls into the interactive toy shell for a
-        # one-shot `ssh host cmd` exec request.
-        self.pending_ring3_exec_remote_id = remote_id
-        self.pending_ring3_exec_local_id = local_id
-        self.pending_ring3_exec = true
-        self.pending_ring3_exec_command = command
-        self.transition_closed()
+    fn _data_limit(left: u64, remote_window: u32, remote_max_packet: u32) -> u64:
+        """Size of the next CHANNEL_DATA: what the client and `out` can take."""
+        ssh_channel_send_limit_v1(if left < self.data_room().to_u64(): left else: self.data_room().to_u64(), remote_window, remote_max_packet)
+
+    me _drop_program_input():
+        self.program_input.clear()
+        self.program_input_head = 0
+
+    me _keep_answer(answer: [u8]):
+        self.sftp_tx_pending.clear()
+        for byte in answer: self.sftp_tx_pending.push(byte)
+        self.sftp_tx_head = 0
+
+    me _refill_local_window(local_id: u32):
+        val channel = self.channels.find(local_id)
+        if channel == nil:
+            return
+        if channel.local_window < DEFAULT_WINDOW_SIZE / 2:
+            val adjustment = DEFAULT_WINDOW_SIZE - channel.local_window
+            if self.channels.adjust_window(local_id, adjustment):
+                self.send_packet(ssh_build_channel_window_adjust(channel.remote_id, adjustment))
 
     me _handle_channel_data(payload: [u8]):
         if self.sftp_enabled and not ssh_sftp_principal_admitted(
@@ -571,132 +422,120 @@ impl SshSession:
         ):
             # Authentication state is authoritative.  If it is absent or was
             # revoked, tear down the subsystem before parsing any attacker data.
-            self.sftp.close_all()
-            self.sftp = SftpSessionV3.new()
-            self.sftp_enabled = false
-            self.sftp_local_channel_id = SSH_INVALID_CHANNEL_ID
+            self.stop_sftp()
+            return
+        if self._is_late(payload):
             return
         val parsed = ssh_parse_channel_data(payload)
         if parsed.is_err():
+            self.transition_closed()
             return
         val channel_data = parsed.unwrap()
         val recipient = channel_data.0
         val data = channel_data.1
         if not self.channels.consume_local_window(recipient, data.len().to_u32()):
+            # More than was announced, after its EOF, or an unknown channel.
+            self.transition_closed()
             return
 
         if self.sftp_enabled and recipient == self.sftp_local_channel_id:
-            val channel = self.channels.find(recipient)
-            if channel == nil:
+            for byte in data: self.sftp_rx_pending.push(byte)
+            self._pump_sftp()
+            return
+
+        if self.program >= 0 and recipient == self.program_channel:
+            for byte in data: self.program_input.push(byte)
+            self.pump_program()
+            return
+
+        # Nothing on the channel reads it.
+
+    me _pump_sftp():
+        """Send what the client has room for, then take the next request.
+
+        The receive window is given back only when no request waits, so that at
+        most one window of requests is ever held.
+        """
+        while self.sftp_enabled and self.state != SshSessionState.Closed and self.kex_step == SshKexStep.Idle:
+            val local_id = self.sftp_local_channel_id
+            val found = self.channels.find(local_id)
+            if found == nil:
+                self.stop_sftp()
+                return
+            val channel = found.unwrap()
+            if self.sftp_tx_head > self.sftp_tx_pending.len().to_u64():
                 self.transition_closed()
                 return
-            var response = self.sftp.handle_packet(data)
-            # Drain every complete coalesced frame already admitted by the
-            # bounded SFTP owner. Each iteration consumes at least one framed
-            # request, so work remains linear in the received bytes.
-            while response.len() > 0:
-                if response.len() > channel.remote_max_packet.to_u64():
+            val left = self.sftp_tx_pending.len().to_u64() - self.sftp_tx_head
+            if left > 0:
+                val size = self._data_limit(left, channel.remote_window, channel.remote_max_packet)
+                if size == 0:
+                    return
+                if not self.send_channel_bytes(local_id, _copy_range_stable(self.sftp_tx_pending, self.sftp_tx_head, size)):
                     self.transition_closed()
                     return
-                if not self.channels.consume_remote_window(recipient, response.len().to_u32()):
-                    self.transition_closed()
-                    return
-                self.send_packet(_build_channel_data_stable(channel.remote_id, response))
-                response = self.sftp.handle_packet([])
-            if channel.local_window < DEFAULT_WINDOW_SIZE / 2:
-                val adjustment = DEFAULT_WINDOW_SIZE - channel.local_window
-                if self.channels.adjust_window(recipient, adjustment):
-                    self.send_packet(ssh_build_channel_window_adjust(channel.remote_id, adjustment))
-            return
+                self.sftp_tx_head = self.sftp_tx_head + size
+                continue
+            # The other connections have their turn too; due_ms() goes on here.
+            if self.sftp_steps <= 0:
+                return
+            self.sftp_steps = self.sftp_steps - 1
+            # First what SFTP already holds: it has room for one packet more
+            # only when no whole request is left in it.
+            var answer = self.sftp.handle_packet([])
+            if answer.len() == 0 and self.sftp_rx_head < self.sftp_rx_pending.len().to_u64():
+                val waiting = self.sftp_rx_pending.len().to_u64() - self.sftp_rx_head
+                val size = ssh_channel_send_limit_v1(waiting, DEFAULT_MAX_PACKET, DEFAULT_MAX_PACKET)
+                answer = self.sftp.handle_packet(_copy_range_stable(self.sftp_rx_pending, self.sftp_rx_head, size))
+                self.sftp_rx_head = self.sftp_rx_head + size
+                self._keep_answer(answer)
+                continue
+            self._keep_answer(answer)
+            if answer.len() == 0:
+                self.sftp_rx_pending.clear()
+                self.sftp_rx_head = 0
+                if channel.peer_eof:
+                    self.stop_sftp()
+                    self._finish_exec_request(local_id, channel.remote_id, 0, [])
+                else:
+                    self._refill_local_window(local_id)
+                return
 
-        if self.scp_pending and recipient == self.scp_local_id:
-            self._scp_step(payload)
-            return
-        if val shell = self.shell:
-            if not shell.feed_remote_input(rt_string_from_byte_array(data)):
-                self.transition_closed()
-            self._forward_shell_output()
-
-    me _scp_step(payload: [u8]):
-        """Drive the scp-source (`scp -f`) handshake state machine (Phase 2e
-        Inc 3). Reads the client's single-byte ack directly via the raw [u8]
-        accessor (never text) — the SSH_MSG_CHANNEL_DATA wire format is
-        byte-type(1) + recipient(4) + string-len(4) + raw bytes, so the ack
-        byte sits at payload offset 9. Stages:
-          0: got the initial ready-ack -> send `C0644 <size> <name>\\n`
-          1: got the ack for the control line -> send the file bytes + 0x00
-          2: got the final ack -> send exit-status 0 / eof / close
-        """
-        if payload.len() < 10:
-            return
-        val data_len = _read_u32_stable(payload, 5).to_u64()
-        if data_len < 1:
-            return
-        val ack = ssh_session_u8_at(payload, 9)
-        serial_println("[sshd-session] scp step stage={self.scp_stage} ack=0x{format_hex(ack.to_i64())}")
-        # One-shot the whole scp-source response on the client's first ready-ack:
-        # C-record + file bytes + trailing 0x00, then exit-status/eof/close.
-        # OpenSSH's scp sink buffers pipelined data, so it need not receive the
-        # intermediate ack before the body, and one-shotting avoids depending on
-        # a persistent multi-stage cursor across reconnects (each new TCP
-        # connection is a fresh SshSession with scp_stage=0). Re-entry after this
-        # is harmless: _finish closes the channel, so any later ack's
-        # window-consume fails and sends nothing.
-        # (ctrl_len/body_len are bound before the sends only for readability; a
-        # chained `.len().to_u32()` here would work too — the earlier
-        # "chained-cast mis-lowering" theory did not reproduce; see
-        # doc/08_tracking/bug/x64_freestanding_chained_len_cast_miscompile.md.)
-        val size = self.scp_file_bytes.len().to_i64()
-        val name_bytes = text_to_bytes(self.scp_file_name)
-        val ctrl = _scp_ctrl_line(size, name_bytes)
-        val ctrl_len = ctrl.len()
-        serial_println("[sshd-session] scp one-shot size={size} ctrl_len={ctrl_len}")
-        if self.channels.consume_remote_window(self.scp_local_id, ctrl_len.to_u32()):
-            self.send_packet(_build_channel_data_stable(self.scp_remote_id, ctrl))
-        val body = self.scp_file_bytes
-        val body_len = body.len()
-        if self.channels.consume_remote_window(self.scp_local_id, body_len.to_u32()):
-            self.send_packet(_build_channel_data_stable(self.scp_remote_id, body))
-        val zero: [u8] = _copy_bytes_stable([0])
-        if self.channels.consume_remote_window(self.scp_local_id, 1u32):
-            self.send_packet(_build_channel_data_stable(self.scp_remote_id, zero))
-        self.scp_pending = false
-        self._finish_exec_request(self.scp_local_id, self.scp_remote_id, 0, [])
+    me send_channel_bytes(local_id: u32, data: [u8]) -> bool:
+        """Send bytes in packets both sides can take. False sends nothing."""
+        val channel = self.channels.find(local_id)
+        if channel == nil:
+            return false
+        val open_channel = channel.unwrap()
+        val step = ssh_channel_send_limit_v1(data.len().to_u64(), open_channel.remote_window, open_channel.remote_max_packet)
+        if (step == 0 and data.len() > 0) or not self.channels.consume_remote_window(local_id, data.len().to_u32()):
+            return false
+        var at: u64 = 0
+        while at < data.len():
+            self.send_packet(_build_channel_data_stable(open_channel.remote_id, _copy_range_stable(data, at, step)))
+            at = at + step
+        true
 
     me _handle_channel_close(payload: [u8]):
-        if payload.len() < 5:
+        val parsed = ssh_parse_channel_close(payload)
+        if parsed.is_err():
+            self.transition_closed()
             return
-        val recipient = _read_u32_stable(payload, 1)
+        val recipient = parsed.unwrap()
         val channel = self.channels.find(recipient)
         if channel == nil:
             self.transition_closed()
             return
         if self.sftp_enabled and recipient == self.sftp_local_channel_id:
-            self.sftp.close_all()
-            self.sftp = SftpSessionV3.new()
-            self.sftp_enabled = false
-            self.sftp_local_channel_id = SSH_INVALID_CHANNEL_ID
-        val remote_id = channel.remote_id
-        self.send_packet(_build_channel_close_stable(remote_id))
-        self.channels.close(recipient)
+            self.stop_sftp()
+        if self.program >= 0 and recipient == self.program_channel:
+            self.stop_program()
+        # A close that answers ours is not answered again.
+        if self.channels.accept_peer_close(recipient) == ChannelPeerCloseDecisionV1.Reply:
+            self.send_packet(_build_channel_close_stable(channel.remote_id))
         self.channels.remove_closed()
         if self.channels.channels.len() == 0:
             self.transition_closed()
-
-    me _mark_channel_shell(local_id: u32):
-        var i: u64 = 0
-        while i < self.channels.channels.len():
-            if self.channels.channels[i].local_id == local_id:
-                self.channels.channels[i].shell_requested = true
-            i = i + 1
-
-    me _ensure_shell_started(show_prompt: bool):
-        if self.shell.is_some():
-            return
-        var shell = SshRemoteShell.new()
-        if show_prompt:
-            shell.show_prompt()
-        self.shell = shell
 
     me _finish_exec_request(local_id: u32, remote_id: u32, exit_status: u32, output: [u8]):
         # Sends the command output as one channel-data packet, then
@@ -710,62 +549,10 @@ impl SshSession:
         if output.len() > 0 and self.channels.consume_remote_window(local_id, output.len().to_u32()):
             self.send_packet(_build_channel_data_stable(remote_id, output))
         self.send_packet(_build_channel_exit_status_stable(remote_id, exit_status))
+        self._end_channel(local_id, remote_id)
+
+    me _end_channel(local_id: u32, remote_id: u32):
         self.send_packet(_build_channel_eof_stable(remote_id))
         self.send_packet(_build_channel_close_stable(remote_id))
-        self.channels.close(local_id)
-        self.channels.remove_closed()
-        if self.channels.channels.len() == 0:
-            self.transition_closed()
-
-    me _send_deferred_ring3_exec_response():
-        """Send the real exit status for a deferred ring-3 execution after the spawn completes.
-
-        Called from the accept loop after _sshd_run_pending_exec() returns the exit code.
-        """
-        if self.pending_ring3_exec:
-            val remote_id = self.pending_ring3_exec_remote_id
-            val local_id = self.pending_ring3_exec_local_id
-            var exit_code = self.pending_ring3_exec_exit_code.to_u32()
-            if self.pending_ring3_exec_stdout.len() > 0:
-                if self.channels.consume_remote_window(local_id, self.pending_ring3_exec_stdout.len().to_u32()):
-                    self.send_packet(_build_channel_data_stable(remote_id, self.pending_ring3_exec_stdout))
-                else:
-                    # Do not silently drop a real child result and then report
-                    # success. This bounded one-shot response has no retained
-                    # window-adjust buffer, so fail closed before EOF/CLOSE.
-                    exit_code = SSH_EXIT_REMOTE_WINDOW_EXHAUSTED
-                    serial_println("[sshd] deferred exec stdout blocked by remote window; reporting rc={exit_code} bytes={self.pending_ring3_exec_stdout.len()}")
-            if self.pending_ring3_exec_stdout_truncated:
-                serial_println("[sshd] deferred exec stdout truncated bytes={self.pending_ring3_exec_stdout.len()}")
-            serial_println("[sshd] sending deferred exit-status rc={exit_code} remote_id={remote_id}")
-            self.send_packet(_build_channel_exit_status_stable(remote_id, exit_code))
-            self.send_packet(_build_channel_eof_stable(remote_id))
-            self.send_packet(_build_channel_close_stable(remote_id))
-            self.channels.close(local_id)
-            self.channels.remove_closed()
-
-    me _forward_shell_output():
-        if self.shell.is_none():
-            return
-        if val shell = self.shell:
-            val output = shell.take_remote_output()
-            if output != "":
-                self._send_shell_output(ssh_ascii_text_to_bytes(output))
-
-    me _send_shell_output(output: [u8]):
-        if output.len() == 0:
-            return
-        var i: u64 = 0
-        while i < self.channels.channels.len():
-            val ch = self.channels.channels[i]
-            if ch.shell_requested:
-                match ch.state:
-                    ChannelState.Open:
-                        val send_len = output.len().to_u32()
-                        if self.channels.consume_remote_window(ch.local_id, send_len):
-                            self.send_packet(_build_channel_data_stable(ch.remote_id, output))
-                        return
-                    _:
-                        # A non-open channel cannot receive shell output.
-                        return
-            i = i + 1
+        # The channel stays until the peer has closed its side.
+        self.channels.begin_local_close(local_id)

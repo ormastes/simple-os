@@ -94,6 +94,15 @@ SimpleOS. `TargetOS::SimpleOS = 5` is a first-class target OS beside
 | Per-arch Simple compiler for SimpleOS | `bin/release/<arch>-unknown-simpleos/simple` | **ABSENT today** — `x86_64-` and `riscv64-unknown-simpleos/` dirs exist but are **EMPTY**, and there is no `aarch64-` dir (verified 2026-08-06). Rebuild with `bin/simple build simpleos`. When built: ~4 MB static EXEC per arch; boot-proven 2026-07-14 (historical) |
 | Builder (opt-in subcommand) | `bin/simple build simpleos [arch...]` → `scripts/ci/build-simpleos-toolchain.shs` → `src/app/ci/build_simpleos_toolchain.spl` | per-arch native-build → fail-closed `readelf` gate → stamp → install |
 
+> **2026-12-23: treat the x86_64 SSH results below as doubtful.** In this
+> repository the x86_64 kernel refuses every AES-256-GCM call on arrays built in
+> Simple code (`rt_array_len` returns 0 for packed arrays), so no encrypted SSH
+> packet can pass before that fix lands. The transcripts named here are not in
+> the repository.
+> The account `root` with the password `simpleos` is gone; a command now needs
+> an account with the role `ssh-exec`, and the built-in `getfile` and `scp -f`
+> are removed.
+
 `bin/simple build simpleos` builds all three SimpleOS arches (optionally filter
 by passing arch names); it is **opt-in** so a plain `bin/simple build` stays
 host-only and fast (that default produces only
@@ -119,6 +128,8 @@ on SimpleOS).
 it produced are NOT on disk today** (the cross clang/lld it used are unbuilt, see
 build status above), so this is not a claim about the current tree. Re-proving it
 against a fresh build is Lane C3 of the toolchain self-host bootstrap plan.
+
+(Its SSH part is doubtful since 2026-12-23; see the note above.)
 
 As proven at commit `7cf0b6aec3a`, the full ladder ran under **OVMF pflash (real
 UEFI firmware, no QEMU `-kernel`)**: GRUB-EFI → multiboot → ring-3 sshd →

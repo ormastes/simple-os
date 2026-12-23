@@ -1,0 +1,672 @@
+# @cover src/os/apps/sshd/ssh_session_lifecycle.spl 80%
+# @cover src/os/apps/sshd/ssh_session_kex.spl 80%
+# @cover src/os/services/sshd/ssh_service.spl 80%
+# @req REQ-SSPEC-OS
+# plan: simpleos_advanced_services_plan_2026-12-22.md, lane L3 SSHD-SEC
+#
+# The session as the connection pump drives it: bytes in any pieces, a clock
+# that the caller brings, and one session for one client after the other. The
+# client here is written with the primitives, not with the session.
+#
+# A key exchange is slow in the interpreter. secure() does a whole one;
+# ready() starts behind it, with keys that the test sets. From there both take the
+# same way: whole encrypted packets through receive().
+use std.spec.step
+
+use std.spipe.*
+use os.apps.sshd.account.auth_conversation.{SshLoginGuard, SSH_LOGIN_MAX_WAITING, SSH_LOGIN_MAX_PAUSE_MS, SSH_AUTH_MAX_FAILURES}
+use os.apps.sshd.ssh_auth.{SshUserDb, ssh_password_workspace_set}
+use os.apps.sshd.ssh_cipher_live.{ssh_decrypt_packet_aes_gcm, ssh_encrypt_packet_aes_gcm}
+use os.apps.sshd.ssh_kex_core.{ssh_kex_compute_exchange_hash, ssh_derive_keys}
+use os.apps.sshd.ssh_kex_random.{SshKexRandom}
+use os.apps.sshd.ssh_packet.{ssh_get_string, ssh_get_u32, ssh_packet_build, ssh_packet_read, ssh_put_bool, ssh_put_string, ssh_put_text, ssh_put_u32}
+use os.services.sshd.ssh_service.{SshServer, ssh_service_keep_throttle, ssh_service_session}
+use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshKexStep, SshLoginEnd, SSH_SEND_QUEUE_BYTES, ssh_keep_bytes}
+use os.apps.sshd.ssh_transport.{ssh_build_kexinit}
+use os.crypto.curve25519.{x25519, x25519_base}
+use os.crypto.ed25519.{ed25519_sign}
+use std.common.account.account.{AccountKdfProfile, AccountRecord, _password_workspace}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_write}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent}
+use std.nogc_async_mut.net_service.pump_core.{PUMP_DENIALS_PER_SECOND}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcDeadline, SvcPeer, SvcSocket}
+use std.nogc_sync_mut.file_system.metadata.{file_mode_bits}
+use test.fixtures.sshd.generated_accounts.{generated_seed32}
+
+val PEER: text = "192.0.2.7:4000"
+val LIMIT_MS: i64 = 60000
+
+fn seed_of(first: i64) -> [u8]:
+    var out: [u8] = []
+    for i in 0..32: out.push(((first + i * 7) % 256) as u8)
+    out
+
+# The public keys of seed_of(1), the server, and seed_of(3), the account. The
+# first case computes them.
+val HOST_PUBLIC: [u8] = [228u8, 3u8, 9u8, 152u8, 207u8, 213u8, 173u8, 23u8, 35u8, 193u8, 105u8, 249u8, 86u8, 170u8, 11u8, 158u8,
+    184u8, 97u8, 155u8, 89u8, 146u8, 189u8, 97u8, 44u8, 42u8, 244u8, 40u8, 235u8, 199u8, 159u8, 141u8, 240u8]
+val ADA_PUBLIC: [u8] = [117u8, 92u8, 76u8, 185u8, 37u8, 108u8, 167u8, 205u8, 196u8, 172u8, 253u8, 198u8, 207u8, 238u8, 218u8, 132u8,
+    144u8, 23u8, 229u8, 185u8, 249u8, 81u8, 78u8, 153u8, 25u8, 27u8, 214u8, 126u8, 11u8, 13u8, 66u8, 118u8]
+
+# Different, but the same for every server that starts with it.
+class Counter:
+    n: i64
+
+fn counted_random() -> SshKexRandom:
+    val counter = Counter(n: 0)
+    SshKexRandom.from_source(\_count: next_draw(counter))
+
+fn next_draw(counter: Counter) -> Result<[u8], text>:
+    counter.n = counter.n + 1
+    Ok(seed_of(counter.n * 13))
+
+fn ada_key_blob() -> [u8]:
+    ssh_put_string(ssh_put_text([], "ssh-ed25519"), ADA_PUBLIC)
+
+fn accounts() -> SshUserDb:
+    val db = SshUserDb.new()
+    db.users.push(AccountRecord(name: "ada", password_verifier: "argon2id$", authorized_keys: [ada_key_blob()],
+        home: "/home/ada", roles: [], disabled: false))
+    # The product cost takes minutes in the interpreter.
+    ssh_password_workspace_set(_password_workspace(AccountKdfProfile(m_cost_kib: 32, t_cost: 1, parallelism: 1)))
+    db
+
+fn server_session(guard: SshLoginGuard) -> SshSession:
+    val session = SshSession.new(-1, accounts(), seed_of(1), HOST_PUBLIC)
+    session.kex_random = counted_random()
+    session.login_guard = guard
+    session
+
+# One client. `pieces` is how many bytes the server gets at once, 0 for all.
+class Client:
+    server: SshSession
+    peer: text
+    pieces: i64
+    heard: [u8]             # all bytes of the server
+    read_to: i64
+    encrypted: bool
+    key_out: [u8]
+    iv_out: [u8]
+    key_in: [u8]
+    iv_in: [u8]
+    sent_packets: i64
+    read_packets: i64
+    session_id: [u8]
+    server_kexinit: [u8]
+    said: [[u8]]            # what it gave the server, before it was cut
+    now_ms: i64
+
+    static fn new(server: SshSession, pieces: i64) -> Client:
+        Client(server: server, peer: PEER, pieces: pieces, heard: [], read_to: 0, encrypted: false, key_out: [], iv_out: [],
+            key_in: [], iv_in: [], sent_packets: 0, read_packets: 0, session_id: [], server_kexinit: [], said: [], now_ms: 5000)
+
+    me give(data: [u8]):
+        self.said.push(data)
+        val size = if self.pieces == 0: data.len() else: self.pieces
+        var at = 0
+        while at < data.len():
+            val end = if at + size < data.len(): at + size else: data.len()
+            self.server.receive(data[at:end], self.now_ms)
+            self.listen()
+            at = end
+
+    me listen():
+        self.heard = self.heard + self.server.out.take(self.server.out.len())
+
+    fn frame(payload: [u8]) -> [u8]:
+        if not self.encrypted: return ssh_packet_build(payload, 0)
+        ssh_encrypt_packet_aes_gcm(payload, self.sent_packets.to_u32(), self.key_out, self.iv_out)
+
+    me say(payload: [u8]):
+        val bytes = self.frame(payload)
+        self.sent_packets = self.sent_packets + 1
+        self.give(bytes)
+
+    me next() -> [u8]:
+        """The next payload of the server, [] when there is none."""
+        val left = self.heard[self.read_to:self.heard.len()]
+        if left.len() < 5: return []
+        val size = ssh_get_u32(left, 0).to_i64() + 4 + (if self.encrypted: 16 else: 0)
+        if left.len() < size: return []
+        self.read_to = self.read_to + size
+        self.read_packets = self.read_packets + 1
+        if not self.encrypted: return ssh_packet_read(left[0:size], 0).unwrap().packet.payload
+        ssh_decrypt_packet_aes_gcm(left[0:size], (self.read_packets - 1).to_u32(), self.key_in, self.iv_in).unwrap()
+
+    me version():
+        self.server.begin(self.peer, 1000, LIMIT_MS)
+        self.listen()
+        self.read_to = "SSH-2.0-SimpleOS_1.0".len() + 2
+        self.give("SSH-2.0-Test\r\n".bytes())
+
+    me start_kex() -> [u8]:
+        self.say(ssh_build_kexinit())
+        self.server_kexinit = self.next()
+        self.server_kexinit
+
+    me end_kex(with_next: [u8]):
+        """Our share, their answer, NEWKEYS; `with_next` comes in the same bytes."""
+        val secret = seed_of(90)
+        self.say(ssh_put_string([30u8], x25519_base(secret)))
+        val answer = self.next()
+        expect(answer[0]).to_equal(31u8)
+        val blob = ssh_get_string(answer, 1).unwrap()
+        val share = ssh_get_string(answer, blob.next_offset).unwrap().data
+        val shared = x25519(secret, share)
+        val hash = ssh_kex_compute_exchange_hash("SSH-2.0-Test".bytes(), "SSH-2.0-SimpleOS_1.0".bytes(),
+            ssh_build_kexinit(), self.server_kexinit, blob.data, x25519_base(secret), share, shared)
+        if self.session_id.len() == 0: self.session_id = hash
+        val keys = ssh_derive_keys(shared, hash, self.session_id)
+        expect(self.next()).to_equal([21u8])
+        val newkeys = self.frame([21u8])
+        self.key_out = keys.enc_key_c2s
+        self.iv_out = keys.iv_c2s
+        self.key_in = keys.enc_key_s2c
+        self.iv_in = keys.iv_s2c
+        self.encrypted = true
+        self.sent_packets = 1
+        self.read_packets = 0
+        self.give(newkeys + ssh_encrypt_packet_aes_gcm(with_next, 0, self.key_out, self.iv_out))
+
+    me secure():
+        self.version()
+        expect(self.start_kex()[0]).to_equal(20u8)
+        self.end_kex(ssh_put_text([5u8], "ssh-userauth"))
+        expect(self.next()[0]).to_equal(6u8)
+
+    me ready():
+        """As after secure(), without the computations of the exchange."""
+        self.version()
+        expect(self.next()[0]).to_equal(20u8)
+        self.session_id = seed_of(41)
+        val keys = ssh_derive_keys(seed_of(40), self.session_id, self.session_id)
+        ssh_keep_bytes(self.server.session_id, self.session_id, 32u64)
+        self.server.switch_outbound_keys(keys, 32u64, "aes256-gcm@openssh.com", "")
+        self.server.switch_inbound_keys(keys, 32u64, "aes256-gcm@openssh.com", "")
+        self.server.cipher.active = true
+        self.server.kex_step = SshKexStep.Idle
+        self.server.state = SshSessionState.Service
+        self.key_out = keys.enc_key_c2s
+        self.iv_out = keys.iv_c2s
+        self.key_in = keys.enc_key_s2c
+        self.iv_in = keys.iv_s2c
+        self.encrypted = true
+        self.sent_packets = 0
+        self.read_packets = 0
+        self.say(ssh_put_text([5u8], "ssh-userauth"))
+        expect(self.next()[0]).to_equal(6u8)
+
+    me repeat(said: [[u8]]):
+        """Say again what another client said, cut in the pieces of this one."""
+        self.server.begin(self.peer, 1000, LIMIT_MS)
+        self.listen()
+        for message in said: self.give(message)
+
+    me login():
+        self.send_key()
+        expect(self.next()).to_equal([52u8])
+
+    me send_key():
+        var data = ssh_put_text(ssh_put_text(ssh_put_text([50u8], "ada"), "ssh-connection"), "publickey")
+        data = ssh_put_string(ssh_put_text(ssh_put_bool(data, true), "ssh-ed25519"), ada_key_blob())
+        val signature = ed25519_sign(seed_of(3), ADA_PUBLIC, ssh_put_string([], self.session_id) + data)
+        self.say(ssh_put_string(data, ssh_put_string(ssh_put_text([], "ssh-ed25519"), signature)))
+
+    me try_password(password: text):
+        val data = ssh_put_text(ssh_put_text(ssh_put_text([50u8], "ada"), "ssh-connection"), "password")
+        self.say(ssh_put_text(ssh_put_bool(data, false), password))
+
+    me open_sftp():
+        self.say(ssh_put_u32(ssh_put_u32(ssh_put_u32(ssh_put_text([90u8], "session"), 9), 100000), 32768))
+        expect(self.next()[0]).to_equal(91u8)
+        self.say(ssh_put_text(ssh_put_bool(ssh_put_text(ssh_put_u32([98u8], 0), "subsystem"), true), "sftp"))
+        expect(self.next()[0]).to_equal(99u8)
+
+class Log:
+    lines: [text]
+    stores: bool
+
+    me add(client: Client, peer: text, name: text, end: SshLoginEnd, why: text) -> bool:
+        val how = if end == SshLoginEnd.Accepted: "accepted" elif end == SshLoginEnd.Refused: "refused" else: "turned away: {why},"
+        self.lines.push("{peer} {name} {how} {client.server.out.len()}")
+        self.stores
+
+# Who was checked and when, in the order of the checks.
+class Turns:
+    peers: [text]
+    times: [i64]
+
+    me add(peer: text, now_ms: i64) -> bool:
+        self.peers.push(peer)
+        self.times.push(now_ms)
+        true
+
+# A server at which passwords were guessed until its pause is the longest one.
+fn slow_guard() -> SshLoginGuard:
+    val guard = SshLoginGuard.new(-1)
+    guard.failures = 9
+    guard.last_ms = 5000
+    guard
+
+fn password_client(guard: SshLoginGuard, turns: Turns, peer: text, now_ms: i64) -> Client:
+    """A client of this address that sends a wrong password at this time."""
+    val client = Client.new(server_session(guard), 0)
+    client.peer = peer
+    client.now_ms = now_ms
+    client.server.record_login = \address, _name, _end, _why, at_ms: turns.add(address, at_ms)
+    client.ready()
+    client.try_password("wrong")
+    client
+
+fn run_clock(clients: [Client], until_ms: i64):
+    """Give every waiting session its time, the newest first when two are due."""
+    while true:
+        var next = -1
+        for i in 0..clients.len():
+            if clients[i].server.held_login.len() > 0 and
+                (next < 0 or clients[i].server.due_ms() <= clients[next].server.due_ms()): next = i
+        if next < 0 or clients[next].server.due_ms() > until_ms: return
+        clients[next].server.tick(clients[next].server.due_ms())
+        clients[next].listen()
+
+fn sftp_init() -> [u8]:
+    ssh_put_string(ssh_put_u32([94u8], 0), [0u8, 0u8, 0u8, 5u8, 1u8, 0u8, 0u8, 0u8, 3u8])
+
+fn is_closed(session: SshSession) -> bool:
+    session.state == SshSessionState.Closed
+
+describe "SSHD session driven by events":
+    it "answers the same bytes however the input is cut":
+        expect(pure_ed25519_keypair_from_seed(seed_of(1)).1).to_equal(HOST_PUBLIC)
+        expect(pure_ed25519_keypair_from_seed(seed_of(3)).1).to_equal(ADA_PUBLIC)
+        val whole = Client.new(server_session(SshLoginGuard.new(-1)), 0)
+        whole.secure()
+        whole.login()
+        whole.open_sftp()
+        whole.say(sftp_init())
+        expect(whole.next()[0]).to_equal(94u8)
+        for pieces in [0, 1, 7]:
+            val client = Client.new(server_session(SshLoginGuard.new(-1)), pieces)
+            if pieces > 0: client.repeat(whole.said)
+            val shown = if pieces > 0: client else: whole
+            expect(shown.heard == whole.heard).to_equal(true)
+            expect(shown.server.authenticated_user).to_equal("ada")
+            expect(shown.server.login_deadline_ms).to_equal(0)
+
+    it "keeps nothing of one client for the next":
+        val session = server_session(SshLoginGuard.new(-1))
+        val first = Client.new(session, 0)
+        first.secure()
+        first.login()
+        first.open_sftp()
+        session.begin("198.51.100.1:9", 9000, LIMIT_MS)
+        step("no login, no channel, no key, no counter")
+        expect(session.state).to_equal(SshSessionState.VersionExchange)
+        expect(session.kex_step).to_equal(SshKexStep.Idle)
+        expect([session.authenticated_user, "{session.roles.len()}", "{session.channels.channels.len()}"]).to_equal(["", "0", "0"])
+        expect([session.capability_authenticated, session.capability_channel_opened, session.capability_sftp_opened,
+            session.sftp_enabled, session.cipher.active, session.strict_kex, session.no_more_sessions, session.finishing,
+            session.login_ticket > 0]).to_equal([false, false, false, false, false, false, false, false, false])
+        for kept in [session.session_id, session.enc_key_c2s, session.enc_key_s2c, session.iv_c2s, session.iv_s2c,
+            session.next_key_c2s, session.next_iv_c2s, session.client_kexinit_payload, session.server_kexinit_payload,
+            session.client_version_bytes, session.sftp_rx_pending, session.sftp_tx_pending, session.program_input]:
+            expect(kept.len()).to_equal(0)
+        expect([session.send_seq, session.recv_seq, session.cipher.packets_c2s, session.cipher.packets_s2c,
+            session.control_packets, session.control_rekeys, session.rekey_count]).to_equal([0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+        expect(session.login_budget.attempts_used).to_equal(0u32)
+        expect(session.login_deadline_ms).to_equal(9000 + LIMIT_MS)
+        expect(session.recv_ring.len()).to_equal(0u64)
+        step("the next client has to log in, with a channel number of its own")
+        val second = Client.new(session, 0)
+        second.secure()
+        second.say(ssh_put_u32(ssh_put_u32(ssh_put_u32(ssh_put_text([90u8], "session"), 9), 100000), 32768))
+        expect(second.next().len()).to_equal(0)
+        expect(session.channels.channels.len()).to_equal(0)
+        second.login()
+        second.open_sftp()
+        expect(session.channels.channels[0].local_id).to_equal(0u32)
+        expect(session.channels.rows.len()).to_equal(1)
+
+    it "sends nothing but the exchange during a rekey, and goes on after it":
+        val client = Client.new(server_session(SshLoginGuard.new(-1)), 0)
+        client.ready()
+        client.login()
+        client.open_sftp()
+        val old_key = client.key_in
+        expect(client.start_kex()[0]).to_equal(20u8)
+        client.server.sftp_tx_pending.push(1u8)
+        client.server.sent(0, 5000)
+        client.server.tick(5001)
+        expect(client.server.out.len()).to_equal(0)
+        client.end_kex(ssh_put_string([2u8], []))
+        expect(client.key_in == old_key).to_equal(false)
+        expect(client.server.rekey_count).to_equal(1u32)
+        expect(client.next()).to_equal(ssh_put_string(ssh_put_u32([94u8], 9), [1u8]))
+
+    it "refuses a plain packet of a wrong size before it waits for the rest":
+        for head in [[0u8, 0u8, 0u8, 1u8, 4u8], [0u8, 0u8, 136u8, 185u8, 4u8], [255u8, 255u8, 255u8, 255u8, 4u8]]:
+            val client = Client.new(server_session(SshLoginGuard.new(-1)), 0)
+            client.version()
+            client.give(head)
+            expect(is_closed(client.server)).to_equal(true)
+        for whole in [[0u8, 0u8, 0u8, 13u8, 10u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            [0u8, 0u8, 0u8, 12u8, 3u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 0u8, 0u8, 0u8],
+            [0u8, 0u8, 0u8, 12u8, 11u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]]:
+            val client = Client.new(server_session(SshLoginGuard.new(-1)), 0)
+            client.version()
+            client.give(whole)
+            expect(is_closed(client.server)).to_equal(true)
+
+    it "refuses a version line that is too long or not SSH 2.0":
+        for line in ["SSH-1.5-old\r\n", "GET / HTTP/1.1\r\n", "SSH-2.0-\r\n", "SSH-2.0-" + "x".repeat(300)]:
+            val session = server_session(SshLoginGuard.new(-1))
+            session.begin(PEER, 1000, LIMIT_MS)
+            session.receive(line.bytes(), 1001)
+            expect(is_closed(session)).to_equal(true)
+
+    it "ends a client that has not logged in by the deadline, however busy it is":
+        val session = server_session(SshLoginGuard.new(-1))
+        session.begin(PEER, 1000, LIMIT_MS)
+        session.receive("SSH-2.0-Te".bytes(), 60999)
+        expect(is_closed(session)).to_equal(false)
+        session.receive("st".bytes(), 61000)
+        expect(is_closed(session)).to_equal(true)
+
+    it "lets a refused password wait without a sleep, and frees its place when the client leaves":
+        val guard = SshLoginGuard.new(-1)
+        val client = Client.new(server_session(guard), 0)
+        client.ready()
+        client.try_password("wrong")
+        expect(client.next()[0]).to_equal(51u8)
+        client.try_password("wrong again")
+        expect(client.next().len()).to_equal(0)
+        expect([client.server.takes_input(), client.server.login_ticket > 0]).to_equal([false, true])
+        expect(guard.waiting).to_equal(1)
+        val due_ms = client.server.due_ms()
+        expect(due_ms).to_be_greater_than(5000)
+        client.server.tick(due_ms - 1)
+        expect(client.server.held_login.len() > 0).to_equal(true)
+        step("at its time it is decided")
+        client.server.tick(due_ms)
+        client.listen()
+        expect(client.next()[0]).to_equal(51u8)
+        expect(guard.waiting).to_equal(0)
+        step("a client that leaves while it waits")
+        client.server.receive([], due_ms)
+        client.try_password("third")
+        expect(guard.waiting).to_equal(1)
+        client.server.transition_closed()
+        expect(guard.waiting).to_equal(0)
+        expect(client.server.held_login.len()).to_equal(0)
+
+    it "stores how a login ended before it answers, and answers nothing when that fails":
+        for tried in ["key", "password"]:
+            for stored in [true, false]:
+                val client = Client.new(server_session(SshLoginGuard.new(-1)), 0)
+                val log = Log(lines: [], stores: stored)
+                client.server.record_login = \peer, name, end, why, _now_ms: log.add(client, peer, name, end, why)
+                client.ready()
+                if tried == "key" and stored: client.login()
+                elif tried == "key": client.send_key()
+                else: client.try_password("wrong")
+                step("one entry, made while nothing was on its way to the client")
+                val how = if tried == "key": "accepted" else: "refused"
+                expect(log.lines).to_equal(["{PEER} ada {how} 0"])
+                if not stored:
+                    expect(client.next().len()).to_equal(0)
+                    expect(client.server.authenticated_user).to_equal("")
+                    expect(client.server.capability_authenticated).to_equal(false)
+                expect(is_closed(client.server)).to_equal(not stored)
+
+    it "ends a password at once, unchecked, when too many wait already":
+        val guard = SshLoginGuard.new(-1)
+        val client = Client.new(server_session(guard), 0)
+        client.ready()
+        client.try_password("wrong")
+        expect(client.next()[0]).to_equal(51u8)
+        for n in 0..SSH_LOGIN_MAX_WAITING: expect(guard.join_queue("198.51.100.{n}:1")).to_be_greater_than(0)
+        client.try_password("wrong again")
+        expect(client.next()[0]).to_equal(1u8)
+        expect([client.server.login_ticket > 0, is_closed(client.server)]).to_equal([false, true])
+        expect([guard.waiting, guard.failures]).to_equal([SSH_LOGIN_MAX_WAITING, 1])
+
+    it "lets two passwords of one address wait, and others still get a place":
+        val guard = SshLoginGuard.new(-1)
+        var clients: [Client] = []
+        for peer in ["192.0.2.7:1", "192.0.2.7:2", "192.0.2.7:3", "192.0.2.8:1", "192.0.2.7:4"]:
+            val client = Client.new(server_session(guard), 0)
+            client.peer = peer
+            client.ready()
+            clients.push(client)
+        clients[0].try_password("wrong")
+        expect(clients[0].next()[0]).to_equal(51u8)
+        for i in 0..4: clients[i].try_password("wrong")
+        var waits: [bool] = []
+        for i in 0..4: waits.push(clients[i].server.login_ticket > 0)
+        expect(waits).to_equal([true, true, false, true])
+        expect([is_closed(clients[2].server), is_closed(clients[3].server)]).to_equal([true, false])
+        expect(guard.waiting).to_equal(3)
+        step("one of the two leaves: the address has a place again")
+        clients[1].server.transition_closed()
+        clients[4].try_password("wrong")
+        expect([clients[4].server.login_ticket > 0, is_closed(clients[4].server)]).to_equal([true, false])
+        expect(guard.waiting).to_equal(3)
+
+    it "checks the password that waits longest first, however many come later":
+        val guard = slow_guard()
+        val turns = Turns(peers: [], times: [])
+        var clients = [password_client(guard, turns, "192.0.2.1:1", 5000)]
+        for n in 1..5:
+            step("at the moment the pause ends another client comes")
+            val open_ms = guard.last_ms + SSH_LOGIN_MAX_PAUSE_MS
+            clients.push(password_client(guard, turns, "198.51.100.{n}:1", open_ms))
+            run_clock(clients, open_ms + 1000)
+        expect(turns.peers).to_equal(["192.0.2.1:1", "198.51.100.1:1", "198.51.100.2:1", "198.51.100.3:1"])
+
+    it "checks every password that has a place well inside the login time":
+        val guard = slow_guard()
+        val turns = Turns(peers: [], times: [])
+        var clients: [Client] = []
+        var peers: [text] = []
+        for n in 0..SSH_LOGIN_MAX_WAITING:
+            peers.push("198.51.100.{n}:1")
+            clients.push(password_client(guard, turns, peers[n], 5000))
+        run_clock(clients, 5000 + LIMIT_MS)
+        expect(turns.peers).to_equal(peers)
+        expect(turns.times[turns.times.len() - 1] - 5000 <= SSH_LOGIN_MAX_WAITING * SSH_LOGIN_MAX_PAUSE_MS + 1000).to_equal(true)
+
+    it "lets others pass a password whose own address has to wait longer, until its time has come":
+        val guard = slow_guard()
+        for _ in 0..4: guard.peers.record("192.0.2.1", "somebody", false, 5000)
+        val own_ms = guard.peers.delay_ms("192.0.2.1", "ada", 5000)
+        expect(own_ms).to_equal(8000)
+        val turns = Turns(peers: [], times: [])
+        var clients = [password_client(guard, turns, "192.0.2.1:1", 5000)]
+        clients.push(password_client(guard, turns, "198.51.100.1:1", 5000))
+        run_clock(clients, 5000 + own_ms - 1000)
+        expect(turns.peers).to_equal(["198.51.100.1:1"])
+        step("now it is the oldest")
+        val open_ms = guard.last_ms + SSH_LOGIN_MAX_PAUSE_MS
+        expect(open_ms >= 5000 + own_ms).to_equal(true)
+        clients.push(password_client(guard, turns, "198.51.100.2:1", open_ms))
+        run_clock(clients, open_ms + 1000)
+        expect(turns.peers).to_equal(["198.51.100.1:1", "192.0.2.1:1"])
+
+    it "does not wait for a client that has gone, and keeps the place of the other one of its address":
+        val guard = slow_guard()
+        val turns = Turns(peers: [], times: [])
+        var clients: [Client] = []
+        for peer in ["192.0.2.7:1", "192.0.2.7:2", "198.51.100.1:1"]:
+            clients.push(password_client(guard, turns, peer, 5000))
+        clients[0].server.record_login = \_address, _name, _end, _why, _at_ms: true
+        clients[0].server.transition_closed()
+        expect(guard.waiting).to_equal(2)
+        run_clock(clients, 5000 + SSH_LOGIN_MAX_PAUSE_MS + 1000)
+        expect(turns.peers).to_equal(["192.0.2.7:2"])
+        run_clock(clients, 5000 + LIMIT_MS)
+        expect(turns.peers).to_equal(["192.0.2.7:2", "198.51.100.1:1"])
+
+    it "ends a password at once, charged to nobody, when no more are checked":
+        val guard = SshLoginGuard.new(0)
+        val client = Client.new(server_session(guard), 0)
+        val log = Log(lines: [], stores: true)
+        client.server.record_login = \peer, name, end, why, _now_ms: log.add(client, peer, name, end, why)
+        client.ready()
+        client.try_password("wrong")
+        expect(client.next()[0]).to_equal(1u8)
+        expect(is_closed(client.server)).to_equal(true)
+        expect(log.lines).to_equal(["{PEER} ada turned away: no more password logins, 0"])
+
+    it "tells the log why a login that waited was not checked":
+        for how in ["client left", "login time limit exceeded", "transport failed", "too many logins wait, try again later",
+            "no turn within the login time, try again later"]:
+            step(how)
+            val guard = slow_guard()
+            val client = Client.new(server_session(guard), 0)
+            val log = Log(lines: [], stores: true)
+            client.server.record_login = \peer, name, end, why, _now_ms: log.add(client, peer, name, end, why)
+            client.ready()
+            if how.starts_with("too many"):
+                for n in 0..SSH_LOGIN_MAX_WAITING: expect(guard.join_queue("198.51.100.{n}:1")).to_be_greater_than(0)
+            if how.starts_with("no turn"):
+                client.now_ms = 1000 + LIMIT_MS - 1
+                guard.last_ms = client.now_ms
+            client.try_password("wrong")
+            if how == "client left": client.server.transition_closed()
+            elif how == "login time limit exceeded": client.server.login_timed_out()
+            elif how == "transport failed": client.server.fail_transport()
+            expect(log.lines).to_equal(["{PEER} ada turned away: {how}, 0"])
+            expect([is_closed(client.server), client.server.login_ticket > 0]).to_equal([true, false])
+            client.server.transition_closed()
+            expect(log.lines.len()).to_equal(1)
+
+    it "stops reading from a client that does not read":
+        val client = Client.new(server_session(SshLoginGuard.new(-1)), 0)
+        client.ready()
+        client.login()
+        client.open_sftp()
+        client.server.sent(SSH_SEND_QUEUE_BYTES - 100, 5000)
+        expect(client.server.takes_input()).to_equal(false)
+        client.say(sftp_init())
+        expect(client.next().len()).to_equal(0)
+        client.server.sent(0, 5000)
+        client.listen()
+        expect(client.next()[0]).to_equal(94u8)
+
+fn sent_bytes(actions: [SvcAction]) -> [u8]:
+    var out: [u8] = []
+    for action in actions:
+        if val SvcAction.Send(data) = action: out = out + data
+    out
+
+fn close_reason(actions: [SvcAction]) -> text:
+    for action in actions:
+        if val SvcAction.Close(reason) = action: return reason
+    ""
+
+class Ends:
+    seen: [text]
+
+fn service(ends: Ends) -> SshServer:
+    val server = SshServer.new(accounts(), seed_of(1), HOST_PUBLIC)
+    server.kex_random = counted_random()
+    server.ended = \number, session: ends.seen.push("{number} {session.authenticated_user}")
+    server
+
+fn peer() -> SvcPeer:
+    SvcPeer(conn_id: 1, parent_id: 0, listener_id: 1, kind: 0, peer_addr: PEER, local_addr: "", opened_ms: 1000, socket: SvcSocket(fd: -1))
+
+class Entries:
+    lines: [text]
+
+fn keep_entry(entries: Entries, event: SvcAuditEvent) -> Result<(), text>:
+    entries.lines.push("{event.principal} {event.outcome} {event.reason}")
+    Ok(())
+
+describe "SSHD in the connection pump":
+    it "writes every checked login, but limits the ones that cost the client nothing":
+        val server = service(Ends(seen: []))
+        val entries = Entries(lines: [])
+        server.audit = \event: keep_entry(entries, event)
+        for _ in 0..PUMP_DENIALS_PER_SECOND + 30:
+            expect(server.record_login(PEER, "ada", SshLoginEnd.TurnedAway, "too many logins wait", 5000)).to_equal(true)
+        expect(entries.lines.len()).to_equal(PUMP_DENIALS_PER_SECOND)
+        server.record_login(PEER, "ada", SshLoginEnd.Refused, "", 5000)
+        server.record_login(PEER, "ada", SshLoginEnd.TurnedAway, "client left", 6000)
+        expect(entries.lines[PUMP_DENIALS_PER_SECOND:entries.lines.len()]).to_equal(["ada denied ", "ada denied not checked: client left suppressed:30"])
+        server.audit = \_event: Err("disk full")
+        expect(server.record_login(PEER, "ada", SshLoginEnd.Accepted, "", 7000)).to_equal(false)
+
+    it "answers no login whose failure would be forgotten":
+        val server = service(Ends(seen: []))
+        val entries = Entries(lines: [])
+        server.audit = \event: keep_entry(entries, event)
+        server.save_throttle = \_throttle, _now_ms: false
+        expect(server.record_login(PEER, "ada", SshLoginEnd.Refused, "", 5000)).to_equal(false)
+        expect(server.record_login(PEER, "ada", SshLoginEnd.Accepted, "", 5000)).to_equal(false)
+        expect(server.record_login(PEER, "ada", SshLoginEnd.TurnedAway, "too many logins wait", 5000)).to_equal(true)
+        expect(entries.lines).to_equal([" error login throttle not saved", " error login throttle not saved", "ada denied not checked: too many logins wait"])
+
+    it "keeps a locked address locked over a restart":
+        val folder = "build/sshd_throttle_spec"
+        dir_remove_all(folder)
+        dir_create_all(folder)
+        val path = folder + "/throttle"
+        val first = service(Ends(seen: []))
+        val first_entries = Entries(lines: [])
+        first.audit = \event: keep_entry(first_entries, event)
+        expect(ssh_service_keep_throttle(first, path, 1000).unwrap()).to_equal(true)
+        expect(first_entries.lines).to_equal([])
+        expect(file_mode_bits(path + ".key")).to_equal(384)
+        var now_ms = 1000
+        for _ in 0..SSH_AUTH_MAX_FAILURES:
+            first.guard.peers.record("192.0.2.7", "ada", false, now_ms)
+            expect(first.record_login(PEER, "ada", SshLoginEnd.Refused, "", now_ms)).to_equal(true)
+            now_ms = now_ms + 1
+        val second = service(Ends(seen: []))
+        expect(second.guard.peers.delay_ms("192.0.2.7", "ada", now_ms)).to_equal(0)
+        expect(ssh_service_keep_throttle(second, path, now_ms).unwrap()).to_equal(true)
+        expect(second.guard.peers.delay_ms("192.0.2.7", "ada", now_ms)).to_equal(-1)
+        step("a lost key is noticed: the table cannot be read any more")
+        file_write(path + ".key", "short")
+        val third = service(Ends(seen: []))
+        val entries = Entries(lines: [])
+        third.audit = \event: keep_entry(entries, event)
+        expect(ssh_service_keep_throttle(third, path, now_ms).unwrap()).to_equal(false)
+        expect(entries.lines).to_equal([" error saved login throttle is damaged"])
+        step("a damaged table is told before a new one is saved: no entry, no table, no start")
+        file_write(path, "no table")
+        val fourth = service(Ends(seen: []))
+        fourth.audit = \_event: Err("disk full")
+        expect(ssh_service_keep_throttle(fourth, path, now_ms).is_err()).to_equal(true)
+        expect(file_exists(path)).to_equal(false)
+        step("so the next start tells it, as a table that is gone")
+        val fifth = service(Ends(seen: []))
+        entries.lines = []
+        fifth.audit = \event: keep_entry(entries, event)
+        expect(ssh_service_keep_throttle(fifth, path, now_ms).unwrap()).to_equal(false)
+        expect(entries.lines).to_equal([" error saved login throttle is missing"])
+        expect(ssh_service_keep_throttle(service(Ends(seen: [])), path, now_ms).unwrap()).to_equal(true)
+        step("a folder that is gone refuses the start")
+        dir_remove_all(folder)
+        expect(ssh_service_keep_throttle(service(Ends(seen: [])), path, now_ms).is_err()).to_equal(true)
+
+    it "greets, reports every end once and serves the next client in the same slot":
+        val ends = Ends(seen: [])
+        val slot = ssh_service_session(service(ends))
+        val on_open = slot.on_open
+        val on_bytes = slot.on_bytes
+        val on_deadline = slot.on_deadline
+        val on_close = slot.on_close
+        for round in 0..2:
+            expect(sent_bytes(on_open(peer(), 1000))).to_equal("SSH-2.0-SimpleOS_1.0\r\n".bytes())
+            expect(close_reason(on_bytes("nonsense\n".bytes(), 1001))).to_equal("transport failed")
+            on_close("x", 1002)
+        expect(ends.seen).to_equal(["0 ", "1 "])
+        step("the login limit, the stop of the server and a client that is gone")
+        for case_of in [(SvcDeadline.Login, "ended by the server"), (SvcDeadline.Drain, "ended by the server"), (SvcDeadline.InputEnd, "client left")]:
+            on_open(peer(), 1000)
+            expect(close_reason(on_deadline(case_of.0, 2000))).to_equal(case_of.1)
+            on_close("x", 2001)
+        expect(ends.seen.len()).to_equal(5)

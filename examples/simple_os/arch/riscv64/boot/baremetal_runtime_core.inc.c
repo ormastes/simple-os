@@ -1601,6 +1601,15 @@ RuntimeValue rt_closure_func_ptr(RuntimeValue closure)
     return c ? (RuntimeValue)(uintptr_t)c->func_ptr : 0;
 }
 
+/* The compiler tells here what the entry of a closure does with boxed f64
+ * values, so that a caller may free them early. Nothing is freed in this runtime,
+ * so nothing is kept: 0 is "nothing known" (runtime_native.c). */
+int64_t rt_closure_set_boundary_facts(RuntimeValue closure, int64_t facts)
+{
+    (void)closure; (void)facts;
+    return 0;
+}
+
 /* ---------------------------------------------------------------------------
  * Four more PORTS of hosted names, needed by the MCP dispatch closure:
  *   rt_string_bytes  (runtime.h:402, runtime_native.c:2754)

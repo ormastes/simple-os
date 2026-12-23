@@ -3909,6 +3909,14 @@ spl_i64 rt_closure_func_ptr(spl_i64 closure_value) {
     return (spl_i64)closure->func_ptr;
 }
 
+/* The compiler tells here what the entry of a closure does with boxed f64
+ * values, so that a caller may free them early. Nothing is freed in this runtime,
+ * so nothing is kept: 0 is "nothing known" (runtime_native.c). */
+spl_i64 rt_closure_set_boundary_facts(spl_i64 closure, spl_i64 facts) {
+    (void)closure; (void)facts;
+    return 0;
+}
+
 spl_i64 rt_char_from_code(spl_i64 code) {
     spl_u64 cp;
     spl_u8 buf[4];

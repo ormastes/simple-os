@@ -582,6 +582,14 @@ int8_t rt_closure_set_capture(RuntimeValue closure, uint32_t index, RuntimeValue
     return 1;
 }
 
+/* The compiler tells here what the entry of a closure does with boxed f64
+ * values, so that a caller may free them early. Nothing is freed in this
+ * runtime, so nothing is kept: 0 is "nothing known" (runtime_native.c). */
+int64_t rt_closure_set_boundary_facts(RuntimeValue closure, int64_t facts) {
+    (void)closure; (void)facts;
+    return 0;
+}
+
 /* ---- rt_string_builder_* (loop string accumulation) ----
  *
  * PORT of hosted names (runtime.h:403-407, runtime_native.c), mirroring the
