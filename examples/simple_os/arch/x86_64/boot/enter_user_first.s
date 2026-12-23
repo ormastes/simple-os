@@ -83,6 +83,10 @@ rt_x86_enter_user_first:
     pushq   %rax
     movq    %cr3, %rax
     movq    %rax, _ring3_resume_buf+56(%rip)   /* kernel cr3, not the user's */
+    /* If a kernel call waits for the program, the mark of that call. The calls
+     * of the program change it. */
+    movq    _kernel_syscall_from_kernel(%rip), %rax
+    movq    %rax, _ring3_resume_from_kernel(%rip)
     popq    %rax
     movq    $1, _ring3_resume_valid(%rip)
 
@@ -168,6 +172,8 @@ rt_x86_ring3_resume:
     movq    $0, _ring3_resume_valid(%rip)       /* consume the savepoint */
     movq    _ring3_resume_buf+56(%rip), %rax
     movq    %rax, %cr3                           /* restore kernel cr3 FIRST */
+    movq    _ring3_resume_from_kernel(%rip), %rax
+    movq    %rax, _kernel_syscall_from_kernel(%rip)
     movq    _ring3_resume_buf+0(%rip), %rbx
     movq    _ring3_resume_buf+8(%rip), %rbp
     movq    _ring3_resume_buf+16(%rip), %r12
@@ -204,6 +210,8 @@ _ring3_resume_buf:
     .skip 64            /* rbx,rbp,r12,r13,r14,r15,rsp,cr3 */
     .globl _ring3_resume_valid
 _ring3_resume_valid:
+    .skip 8
+_ring3_resume_from_kernel:
     .skip 8
     .globl _ring3_exit_rc
 _ring3_exit_rc:
