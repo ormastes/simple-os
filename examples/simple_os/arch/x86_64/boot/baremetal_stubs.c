@@ -154,6 +154,10 @@ void rt_x86_print_exit_rc_line(int64_t rc)
      return *(const uint8_t*)(uintptr_t)ptr_addr;
  }
  
+ /* The only `syscall` instruction in kernel code. syscall_entry.s takes a
+  * caller for ring 0 only when it returns to the label right behind it, so a
+  * second one would come back in ring 3 (x86_64_image.shs refuses it). */
+ __attribute__((noinline))
  int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t a3, uint64_t a4) {
      int64_t result;
@@ -169,7 +173,9 @@ void rt_x86_print_exit_rc_line(int64_t rc)
          "movq %4, %%rdx\n\t"
          "movq %5, %%r10\n\t"
          "movq %6, %%r8\n\t"
-         "syscall\n\t"
+         "syscall\n"
+         ".globl _kernel_syscall_return\n"
+         "_kernel_syscall_return:\n\t"
          "movq %%rax, %0"
          : "=m"(result)
          : "m"(id), "m"(a0), "m"(a1), "m"(a2), "m"(a3), "m"(a4)
@@ -1369,21 +1375,16 @@ extern char _kernel_end[];
  * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
  * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
  * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
- * while a syscall is being dispatched; a RIP inside the kernel TEXT window is
- * ring 0 by the same rule the trampoline uses to pick jmp vs sysretq. */
+ * while a syscall is being dispatched; only the return address of the one
+ * `syscall` in rt_x86_syscall is ring 0, the rule the trampoline uses to pick
+ * jmp vs sysretq. Never a range of addresses: a program could lie in it. */
 extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
-extern char _kernel_text_end[] __attribute__((weak));
+extern char _kernel_syscall_return[];
 
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
     if (&_kernel_syscall_caller_rip == 0) return 0;
-    uint64_t rip = _kernel_syscall_caller_rip;
-    if (rip == 0) return 0;
-    uint64_t lo = (uint64_t)(uintptr_t)_kernel_start;
-    if (lo == 0) lo = 0x100000ULL;
-    uint64_t hi = (uint64_t)(uintptr_t)_kernel_text_end;
-    if (hi == 0) hi = (uint64_t)(uintptr_t)_kernel_end;
-    return (rip >= lo && rip < hi) ? 1 : 0;
+    return _kernel_syscall_caller_rip == (uint64_t)(uintptr_t)_kernel_syscall_return ? 1 : 0;
 }
 
 /* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
@@ -1645,7 +1646,7 @@ void rt_println_bool(RuntimeValue val)
     serial_putchar('\n');
 }
 
-RuntimeValue rt_print(RuntimeValue val)
+RuntimeValue baremetal_print_tagged(RuntimeValue val)
 {
     if (rt_is_int(val)) {
         print_int_value(val);
@@ -1662,6 +1663,16 @@ RuntimeValue rt_print(RuntimeValue val)
     } else {
         serial_puts("<value>");
     }
+    return NIL_VALUE;
+}
+
+/* A self-hosted compiler passes these two a character pointer, made by
+ * rt_interp_cstr, never a tagged value; an aligned pointer looks like a tagged
+ * integer. The seed calls rt_print_value and rt_print_str instead. */
+RuntimeValue rt_print(RuntimeValue val)
+{
+    if (!_is_valid_raw_cstr_val(val)) return baremetal_print_tagged(val);
+    serial_puts((const char *)(uintptr_t)val);
     return NIL_VALUE;
 }
 
@@ -5574,9 +5585,22 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         {
             uint64_t path_ptr = simpleos_decode_path_data_ptr(a0, a1);
             uint64_t path_len = a1;
-            return kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
+            /* Only kernel code links this function, and it dispatches without
+             * the trap that records the caller. Record a kernel caller so the
+             * copy-in admits its kernel-heap path; a user pointer still needs
+             * a user mapping. */
+            uint64_t saved_rip = 0;
+            if (&_kernel_syscall_caller_rip != 0) {
+                saved_rip = _kernel_syscall_caller_rip;
+                _kernel_syscall_caller_rip =
+                    (uint64_t)(uintptr_t)_kernel_syscall_return;
+            }
+            int64_t spawned = kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
                 id, path_ptr, path_len, a2, a3, a4, 0
             );
+            if (&_kernel_syscall_caller_rip != 0)
+                _kernel_syscall_caller_rip = saved_rip;
+            return spawned;
         }
         case 14: /* EnterUserBlocking — pid_hint in a0, noreturn on success */
             return kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
@@ -8694,12 +8718,12 @@ int8_t rt_file_append_text(const char *path, int64_t path_len, const char *conte
     free(combined);
     return ok;
 }
-RuntimeValue rt_cli_print(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_cli_println(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_cli_eprint(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_cli_eprintln(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_eprint_value(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_eprintln_value(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
+RuntimeValue rt_cli_print(RuntimeValue v) { baremetal_print_tagged(v); return NIL_VALUE; }
+RuntimeValue rt_cli_println(RuntimeValue v) { baremetal_print_tagged(v); serial_puts("\r\n"); return NIL_VALUE; }
+RuntimeValue rt_cli_eprint(RuntimeValue v) { baremetal_print_tagged(v); return NIL_VALUE; }
+RuntimeValue rt_cli_eprintln(RuntimeValue v) { baremetal_print_tagged(v); serial_puts("\r\n"); return NIL_VALUE; }
+RuntimeValue rt_eprint_value(RuntimeValue v) { baremetal_print_tagged(v); return NIL_VALUE; }
+RuntimeValue rt_eprintln_value(RuntimeValue v) { baremetal_print_tagged(v); serial_puts("\r\n"); return NIL_VALUE; }
 int8_t rt_log_target_device_write_bytes(const char *ptr, int64_t len) {
     if (!ptr || len <= 0) return 0;
     for (int64_t i = 0; i < len; i++) serial_putchar(ptr[i]);
@@ -8746,7 +8770,7 @@ RuntimeValue serial_println(RuntimeValue val) {
     } else if (_is_valid_raw_cstr_val(val)) {
         serial_puts((const char *)(uintptr_t)val);
     } else {
-        rt_print(val);
+        baremetal_print_tagged(val);
     }
     serial_puts("\r\n");
     return NIL_VALUE;
@@ -16033,8 +16057,11 @@ static void _x86_exec_token_complete_result(int64_t rc) {
     _bare_exec_mode = 0;
 }
 
-extern void rt_x86_ring3_resume(int64_t rc);
-extern int64_t rt_x86_ring3_resume_valid(void);
+/* Weak: defined next to rt_x86_enter_user_first in enter_user_first.s, which the
+ * self-hosted compiler does not link. A kernel without that file cannot have
+ * entered a program that way, so nobody waits for one. */
+extern void rt_x86_ring3_resume(int64_t rc) __attribute__((weak));
+extern int64_t rt_x86_ring3_resume_valid(void) __attribute__((weak));
 
 /* The user program is over, by exit or by a fault. Its result goes to whoever
  * holds the exec token (which is free again), and the kernel call that started
@@ -16042,7 +16069,7 @@ extern int64_t rt_x86_ring3_resume_valid(void);
 static void rt_x86_ring3_exit(int64_t status)
 {
     if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
-    if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
+    if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
 }
 

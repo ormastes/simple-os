@@ -26,20 +26,14 @@
  * Ring-0-safe return:
  *   Kernel-internal code issues `syscall` from ring 0 (e.g. desktop_e2e's
  *   launcher path → posix_spawn → syscall(13, ...)). Hardware does not
- *   record the caller's CPL, so the trampoline tells ring-0 callers from
- *   ring-3 callers by comparing the saved caller RIP (rcx) against the
- *   kernel text bounds [_kernel_start, _kernel_text_end) (fallback
- *   [0x100000, _kernel_end) when the script lacks them). A caller RIP inside that
- *   window is ring 0 by construction — ring-3 user text lives outside the
- *   kernel image. Ring-0 callers return via `jmp *%rcx` so execution stays
- *   in ring 0; ring-3 callers get the standard `sysretq` that transitions
- *   back to CPL=3.
+ *   record the caller's CPL. All of that code goes through the one `syscall`
+ *   instruction of rt_x86_syscall (baremetal_stubs.c), so a caller is ring 0
+ *   exactly when it returns to _kernel_syscall_return, the label behind it.
+ *   That byte is kernel code, which no program can map. Ring-0 callers return
+ *   via `jmp *%rcx`; every other caller gets `sysretq`, i.e. CPL 3.
  *
- *   This is a single-CPU, single-address-space heuristic. With SMP or
- *   multiple user VAs colliding with the kernel image range, replace the
- *   check with a proper CS save (e.g. push CS into a per-CPU slot before
- *   SYSCALL-facing code on the kernel side, or swap to an iret-return
- *   trampoline that carries CS in its stack frame).
+ *   Until 2026-12-23 any address inside the kernel image counted as ring 0,
+ *   and a program linked there came back from its first call in ring 0.
  *
  * Symbols exported:
  *   kernel_syscall_entry_asm      - the trampoline itself (goes in LSTAR)
@@ -51,11 +45,10 @@
  *                                   (baremetal_stubs.c)
  *   _kernel_syscall_stack_top     - top of the global kernel stack
  *   _kernel_syscall_scratch_rsp   - scratch slot for caller rsp
- *   _kernel_end                   - linker-provided top of kernel image
- *   _kernel_start, _kernel_text_end - (weak) kernel text bounds
+ *   _kernel_syscall_return        - behind the kernel's `syscall` instruction
+ *                                   (baremetal_stubs.c); not weak, so a kernel
+ *                                   without it does not link
  */
-    .weak _kernel_start
-    .weak _kernel_text_end
 
     .section .text
     .globl kernel_syscall_entry_asm
@@ -98,37 +91,12 @@ kernel_syscall_entry_asm:
     popq    %r11            /* restore caller RFLAGS */
     popq    %rcx            /* restore caller RIP */
 
-    /* Decide whether to return via sysretq (ring-3 caller) or plain jmp
-     * (ring-0 caller). Test the saved caller RIP against the kernel image
-     * bounds [0x100000, _kernel_end). Hardware does not record CPL, but
-     * ring-3 user code cannot share the kernel image range, so a simple
-     * RIP-range check is correct on single-CPU SimpleOS.
-     *
-     * rax holds the dispatcher return value and must be preserved through
-     * both return paths — use rdx as the scratch comparison register. */
-    /* Only kernel CODE can issue a ring-0 `syscall`, so the window is the
-     * kernel TEXT range [_kernel_start, _kernel_text_end) when the linker
-     * script provides those (weak; linker_128mb.ld does). The old
-     * [0x100000, _kernel_end) window included .bss/.heap/.stack: with the
-     * 128 MiB kernel _kernel_end is ~0x1625f000, so a SimpleOS user program
-     * linked at the standard 0x10000000 user base was classified ring 0,
-     * got its first syscall "returned" by jmp at CPL0 and faulted on the
-     * next one (measured 2026-10-05, mmap(10) x2 then #GP at cs=0x8). Scripts
-     * without the symbols keep the old bounds. */
-    leaq    _kernel_start(%rip), %rdx
-    testq   %rdx, %rdx
-    jnz     1f
-    movq    $0x100000, %rdx
-1:
+    /* sysretq (ring-3 caller) or plain jmp (ring-0 caller): see "Ring-0-safe
+     * return" above. rax holds the dispatcher return value and must be
+     * preserved through both paths, so compare through rdx. */
+    leaq    _kernel_syscall_return(%rip), %rdx
     cmpq    %rdx, %rcx
-    jb      .Lkse_ring3_return      /* rcx < kernel start -> ring 3 */
-    leaq    _kernel_text_end(%rip), %rdx
-    testq   %rdx, %rdx
-    jnz     2f
-    leaq    _kernel_end(%rip), %rdx
-2:
-    cmpq    %rdx, %rcx
-    jae     .Lkse_ring3_return      /* rcx >= kernel text end -> ring 3 */
+    jne     .Lkse_ring3_return
 
     /* Ring-0 return: restore RFLAGS from r11, restore the caller's RSP,
      * and jump to the saved RIP. Keeps CPL=0; sysretq would forcibly

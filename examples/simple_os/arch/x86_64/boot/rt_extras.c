@@ -81,7 +81,7 @@ RuntimeValue rt_slice_text_bytes(RuntimeValue value, int64_t start, int64_t end,
 extern RuntimeValue rt_array_copy(RuntimeValue arr);
 extern RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
 extern RuntimeValue rt_enum_new(RuntimeValue eid, RuntimeValue disc, RuntimeValue payload);
-extern RuntimeValue rt_print(RuntimeValue val);
+extern RuntimeValue baremetal_print_tagged(RuntimeValue val);
 
 /* Helper: decode to RuntimeString */
 static RuntimeString *_decode_str(RuntimeValue v) {
@@ -218,12 +218,12 @@ RuntimeValue rt_value_clone(RuntimeValue v) {
 }
 
 RuntimeValue rt_value_print(RuntimeValue v) {
-    rt_print(v);
+    baremetal_print_tagged(v);
     return NIL_VALUE;
 }
 
 RuntimeValue rt_value_println(RuntimeValue v) {
-    rt_print(v);
+    baremetal_print_tagged(v);
     serial_puts("\r\n");
     return NIL_VALUE;
 }

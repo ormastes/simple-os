@@ -6380,6 +6380,8 @@ static uint64_t arm64_user_translate_checked(uint64_t root, uint64_t virt,
                                              int require_write)
 {
     if (!arm64_user_as_find(root)) return 0;
+    /* The walk below ignores the high bits, so refuse what they would alias. */
+    if (virt < 4096ULL || virt >= 0x0000800000000000ULL) return 0;
     uint64_t table = root;
     uint64_t idxs[4] = {
         (virt >> 39) & 0x1FFULL, (virt >> 30) & 0x1FFULL,
@@ -6404,8 +6406,7 @@ static uint64_t arm64_user_translate_checked(uint64_t root, uint64_t virt,
  * program itself may not read (the kernel's are mapped there too) reads as 0. */
 uint8_t rt_copy_user_byte(uint64_t address)
 {
-    if (!arm64_recorded_user_root || address < 4096ULL ||
-        address >= 0x0000800000000000ULL) return 0;
+    if (!arm64_recorded_user_root) return 0;
     uint64_t physical = arm64_user_translate_checked(arm64_recorded_user_root, address, 0);
     if (!physical) return 0;
     return *(const volatile uint8_t *)(uintptr_t)physical;

@@ -271,3 +271,11 @@ dest-buffer form; syscall 20's copied-service path reads `arg2` through
   `vmm_copyin_spec.spl` (child dies before any example) and
   `assigned_virtio_region_map_spec.spl` (1/9) are red identically with and
   without it. No kernel build or boot was run.
+
+## 2026-12-23 (bugclose s1)
+
+The unchecked read in copied syscall 20 is gone (`1567933`): it now uses the checked
+user copy. That copy walked the kernel page tables, so it refused every pointer of a
+program with its own; it walks CR3 since `2b76b8b`. Boot check:
+`test/03_system/os/syscall_authority/syscall_authority.shs`. The receive ABI
+question of this record is unchanged.

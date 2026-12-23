@@ -51,3 +51,13 @@ CertificateVerify and encrypted server flight for the valid fixture path.
 - Verified on Stage-2 ARM64 LLVM ELF (`3de75f020691f0975596d99cac55b70e4906f4ea`): `pure_ed25519_{self_test,sign_from_seed_v1,verify}` + `ed25519_verify_native_checked` + OpenSSL `rsa_pss_sha{256,384,512}_verify` positive and tampered/wrong-message negative vectors pass (`B9_PURE_AOT_OK`, `RUN_RC=0`).
 - Verified on `simple-seed-tip --mode=interpreter`: `os_tls_cert_chain_spec.spl` (5/5), `cert_verify_ed25519_spec.spl` (6/6), `cert_verify_ecdsa_spec.spl` (8/8), `server_accept_spec.spl` (37/37), `os_rt_ed25519_sign_spec.spl` (16/16), `os_rt_rsa_pss_verify_spec.spl` (12/12), `rsa_pss_sha256_kat_spec.spl` (7/7).
 - Held at `verification_pending`: Stage-2 ARM64 LLVM build of `os.tls13.cert_verify` fails at `ld.lld` link on missing `rt_ecdsa_p256_verify_checked`, and `src/runtime/runtime_crypto_sffi_v2_impl.h` only provides `rt_ed25519_verify_checked` (missing `rt_ecdsa_p256_*`, `rt_rsa_pss_sha*_verify_checked`, `rt_ed25519_sign_*`).
+
+## 2026-12-23: Ed25519 repaired, RSA-PSS in the kernel undecided
+
+TLS takes Ed25519 from std again: the `os.crypto` point arithmetic gives wrong points when Stage 2 builds it.
+RSA-PSS stays with the `_checked` C functions, as `fd4e2c2c404` in `ormastes/simple` decided. No kernel runtime
+has an `rt_rsa_pss_*` function, so a kernel cannot verify RSA-PSS. **Owner decision needed:** the pure
+`crypto/rsa_pss.spl`, or a runtime function.
+
+`test/03_system/os/tls_native/tls_native.shs` builds and runs the native check. Status stays
+`verification_pending`: the native criteria name two specs, and Stage 2 cannot run specs.

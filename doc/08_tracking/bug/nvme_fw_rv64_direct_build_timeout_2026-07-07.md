@@ -1958,3 +1958,11 @@ performance or compiler-throughput improvement is claimed by this change.
 - `bin/local/simple run examples/09_embedded/simpleos_nvme_fw/fw_rv32/logic_check.spl` -> `RV32 NVME FW LOGIC OK` (exit `0`).
 - `test/01_unit/os/riscv_bf7/riscv_bf7_firmware_and_gates_spec.spl` (`--mode=interpreter`): `3 passed, 1 failed` (`fw_rv32`, `fw_rv64`, and `riscv-budget/product-level` self-tests PASS; RV64 crypto C helpers blocked `reason=clang-missing` on this host; `sh scripts/check/check-nvme-rv64-cross-assembler.shs` also `FAIL: real clang required`).
 - Status `wait-verify`: full self-hosted RV64 ELF emit + `qemu-system-riscv64` boot remain pending.
+
+## 2026-12-23 (bugclose s1)
+
+With a Stage 2 compiler (source `92c632e24ed`, not admitted) `fw_rv64/build.shs` does
+not time out any more: the objects for `target_core` and `all` are written. The link
+fails: `ld.lld: cannot link object files with different floating-point ABI`; the start
+object is built with `-mabi=lp64d`, the firmware object is not. No ELF, no boot. The
+script and the compiler live in ormastes/simple.

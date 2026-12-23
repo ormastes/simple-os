@@ -188,3 +188,9 @@ Status: fix-implemented-verification-pending. Later (not run here):
    `[fault] FATAL: kernel #UD (ud2) trap at rip=` serial line, no fault storm.
 2. Board: build the same x86_64 image, boot via UEFI USB, trigger the duck
    dispatch sentinel probe, capture serial transcript (board id + boot path).
+
+Status: closed 2026-12-23 as superseded. `ba5b245` removed the hook and its weak
+fallback; every kernel fault now prints one `[PANIC]` line and stops the kernel.
+`test/03_system/os/faults/faults.shs` shows this for an invalid instruction
+(vector 6) under OVMF at `204b30c`. Evidence:
+`doc/08_tracking/evidence/bugclose_s1_2026-12-23.md`.
