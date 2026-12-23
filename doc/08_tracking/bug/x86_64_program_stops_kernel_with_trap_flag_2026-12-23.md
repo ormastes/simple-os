@@ -11,13 +11,14 @@ The CPU then trapped after the first instruction of the kernel's entry, in ring 
 Any program could stop the machine that way. Before the kernel stopped at its
 first fault, the handler stepped over it and went on, so nobody noticed.
 
-**Fix:** SFMASK is 0x44700 (`kernel/arch/x86_64/cpu.spl`). It also clears the
-direction flag (the kernel's string instructions would run backwards), nested
-task and alignment check. The program gets its own flags back at SYSRETQ.
+**Fix:** SFMASK is 0x47700 (`rt_x86_install_syscall_entry_raw` in
+`examples/simple_os/arch/x86_64/boot/baremetal_stubs.c`). It also clears the
+direction flag (the kernel's string instructions would run backwards), IOPL,
+nested task and alignment check. The program gets its own flags back at SYSRETQ.
 
 **Test:** `user-trap-flag-in-syscall` in `test/03_system/os/faults/faults.shs`.
 The program now traps in ring 3 after the system call and ends with status 139.
 
-**Still open:** programs start with IOPL 3 (`rflags` 0x3002, for example
-`kernel/loader/x86_64_fs_exec_ring3.spl`), so they may use every I/O port and
-switch off interrupts.
+**I/O ports:** programs started with IOPL 3 (`rflags` 0x3002), so they could use
+every port and switch off interrupts. `enter_user_first.s` now takes IOPL and the
+other system flags out of any start value (`user-cli`, `user-port`).

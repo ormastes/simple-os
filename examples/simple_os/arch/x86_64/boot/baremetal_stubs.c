@@ -82,13 +82,29 @@ static inline void io_wait(void)
  * 32-bit CS 0x18 | RPL3 = 0x1B), LSTAR = kernel_syscall_entry_asm, and
  * SFMASK (flags cleared on entry). Returns the LSTAR target. */
 uint64_t get_kernel_syscall_entry_addr(void);
+extern void kernel_syscall_compat_asm(void);
+static void _serial_puts_impl(const char *s);
+
+/* The task model of the kernel (kernel/abi/syscall_trap.spl): which program runs,
+ * and its system calls with the checks of its rights. ONE LINE TO CHANGE when that
+ * file is on main: make this macro empty, and an image without it does not link. */
+#define SIMPLEOS_TASK_MODEL __attribute__((weak))
+SIMPLEOS_TASK_MODEL int64_t spl_syscall_adopted_v1(void);
+SIMPLEOS_TASK_MODEL int64_t spl_syscall_trap_v1(uint64_t num, uint64_t a0, uint64_t a1,
+    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
 uint64_t rt_x86_install_syscall_entry_raw(void)
 {
+    if (!&spl_syscall_adopted_v1 || !&spl_syscall_trap_v1)
+        _serial_puts_impl("[WARNING] this image has no task model: system calls of programs are served without a check of their rights\r\n");
     uint64_t efer = rt_read_msr(0xC0000080u);
     rt_write_msr(0xC0000080u, efer | 1u);
     rt_write_msr(0xC0000081u, ((uint64_t)0x1B << 48) | ((uint64_t)0x08 << 32));
     rt_write_msr(0xC0000082u, get_kernel_syscall_entry_addr());
+    /* The two other ways in: SYSCALL from 32-bit mode ends the program, and
+     * SYSENTER faults while its code segment is 0, whatever the firmware set. */
+    rt_write_msr(0xC0000083u, (uint64_t)(uintptr_t)kernel_syscall_compat_asm);
+    for (uint32_t sysenter = 0x174u; sysenter <= 0x176u; sysenter++) rt_write_msr(sysenter, 0);
     /* TF, IF, DF, IOPL, NT, AC: a program must not choose the flags the kernel
      * runs with (DF alone reverses every string copy). */
     rt_write_msr(0xC0000084u, 0x47700u);
@@ -1278,7 +1294,9 @@ extern char _kernel_start[];
 extern char _kernel_end[];
 
 /* 1 while the dispatcher works for kernel code. Set by rt_x86_syscall, cleared
- * by the SYSCALL entry (syscall_entry.s): a user program cannot influence it. */
+ * by the SYSCALL entry (syscall_entry.s): a user program cannot influence it. It
+ * belongs to one call: the end of a program gives the waiting kernel call its own
+ * back (enter_user_first.s), and a switch keeps one per context. */
 uint64_t _kernel_syscall_from_kernel;
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5);
@@ -15907,6 +15925,7 @@ static void _x86_exec_token_complete_result(int64_t rc) {
 }
 
 extern void rt_x86_ring3_resume(int64_t rc);
+static int _bare_spawn_depth;   /* set further below */
 extern int64_t rt_x86_ring3_resume_valid(void);
 
 /* The running user program is over, by exit or by a fault. Its result goes to the
@@ -15917,6 +15936,9 @@ __attribute__((noreturn)) void rt_x86_ring3_exit(int64_t status)
 {
     int stranger = _x86_exec_token_active && !_x86_exec_token_current_valid();
     if (_x86_exec_token_active && !stranger) _x86_exec_token_complete_result(status);
+    /* A launcher may have set the mode without a token. A nested child leaves it
+     * to its parent. */
+    if (_bare_spawn_depth == 0) _bare_exec_mode = 0;
     if (!stranger && !_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
     _serial_puts_impl(stranger ? "[PANIC] a program ended that does not hold the exec token\r\n"
@@ -16670,6 +16692,10 @@ extern uint8_t gdt64_tss_desc[];
 
 static uint8_t _kernel_tss[112] __attribute__((aligned(16)));
 static uint8_t _tss_rsp0_stack[8192] __attribute__((aligned(16)));
+/* NMI, double fault and machine check can come when the stack pointer is not the
+ * kernel's: in the first instructions of the system call entry it is still the
+ * program's. The CPU switches to these whatever RSP is (TSS.IST1 to 3). */
+static uint8_t _tss_ist_stacks[3][8192] __attribute__((aligned(16)));
 static int _tss_installed = 0;
 
 int64_t rt_x86_tss_init(void) {
@@ -16699,26 +16725,29 @@ int64_t rt_x86_tss_init(void) {
     *(volatile uint32_t *)(void *)(d + 8) = (uint32_t)(base >> 32);
     *(volatile uint32_t *)(void *)(d + 12) = 0;
 
+    for (int i = 0; i < 3; i++)
+        *(volatile uint64_t *)(void *)(_kernel_tss + 36 + 8 * i) = (uint64_t)(uintptr_t)(_tss_ist_stacks[i] + sizeof(_tss_ist_stacks[i]));
+
     __asm__ __volatile__("ltr %0" : : "r"((uint16_t)0x30) : "memory");
+    /* Only now: a gate that names an IST needs the TSS. */
+    static const uint8_t own_stack[3] = { 2, 8, 18 };
+    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
+    __asm__ __volatile__("sidt %0" : "=m"(idt));
+    for (int i = 0; i < 3; i++)
+        *(volatile uint8_t *)(uintptr_t)(idt.base + 16u * own_stack[i] + 4) = (uint8_t)(i + 1);
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
 }
 
-/* The task model of kernel/ipc: which program runs, and its system calls with
- * the checks of its rights. Null in an image that has no such model. */
-__attribute__((weak)) int64_t spl_syscall_adopted_v1(void);
-__attribute__((weak)) int64_t spl_syscall_trap_v1(uint64_t num, uint64_t a0, uint64_t a1,
-    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
-
-/* Every system call that a program makes comes here (syscall_entry.s), and
- * nothing else does. A program with a task is served by the task model only; any
- * other is a toolchain program and gets the bare-exec calls. Neither reaches the
- * switch of rt_syscall_dispatch, which checks no rights and serves the kernel.
- * An image without the task model still uses the switch. */
+/* Every system call that a program makes comes here (syscall_entry.s). A program
+ * with a task is served by the task model only; any other is a toolchain program
+ * and gets the bare-exec calls. Neither reaches the switch of rt_syscall_dispatch,
+ * which checks no rights and serves the kernel. An image without the task model
+ * still uses the switch and says so at boot, until SIMPLEOS_TASK_MODEL is empty. */
 static int64_t _syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                                   uint64_t a3, uint64_t a4, uint64_t a5) {
-    if (!spl_syscall_adopted_v1 || !spl_syscall_trap_v1)
+    if (!&spl_syscall_adopted_v1 || !&spl_syscall_trap_v1)
         return rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
     if (spl_syscall_adopted_v1())
         return spl_syscall_trap_v1(num, a0, a1, a2, a3, a4, a5);

@@ -15,7 +15,8 @@
  *
  * SMP-unsafe: one stack and one scratch slot for the single CPU.
  *
- * Exports: kernel_syscall_entry_asm (for LSTAR), get_kernel_syscall_entry_addr.
+ * Exports: kernel_syscall_entry_asm (for LSTAR), kernel_syscall_compat_asm (for
+ *          CSTAR), get_kernel_syscall_entry_addr.
  * Calls:   simpleos_syscall_from_user(num, a0..a5) -> rax,
  *          simpleos_bad_user_return(rip), both in baremetal_stubs.c.
  */
@@ -72,6 +73,19 @@ kernel_syscall_entry_asm:
     movq    %rcx, %rdi
     call    simpleos_bad_user_return
     .size kernel_syscall_entry_asm, . - kernel_syscall_entry_asm
+
+/* SYSCALL from 32-bit mode (MSR CSTAR). There are no 32-bit programs, and the
+ * GDT has no 32-bit code segment; whoever comes here all the same is ended. */
+    .globl kernel_syscall_compat_asm
+    .type kernel_syscall_compat_asm, @function
+    .align 16
+kernel_syscall_compat_asm:
+    movq    _kernel_syscall_stack_top(%rip), %rsp
+    movq    $0, _kernel_syscall_from_kernel(%rip)
+    fxrstor _clean_fpu_state(%rip)
+    movl    %ecx, %edi
+    call    simpleos_bad_user_return
+    .size kernel_syscall_compat_asm, . - kernel_syscall_compat_asm
 
 /* C-callable helper so Simple code can fetch the trampoline address
  * without needing raw symbol-to-u64 coercion. */
