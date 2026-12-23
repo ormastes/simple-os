@@ -1804,14 +1804,16 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         /* Anonymous mmap (the guest libc's malloc arena): bump-allocate
          * zeroed pages in the recorded user address space. */
         case 10: return arm64_user_mmap(a1);
-        /* munmap(11)/mprotect(12): the anonymous mmap heap is a bump
-         * allocator (no free), so these are accepted as no-ops rather than
+        /* munmap(11): the anonymous mmap heap is a bump
+         * allocator (no free), so this is accepted as a no-op rather than
          * -ENOSYS. The guest lld's malloc arena calls munmap to shrink/free;
          * an -ENOSYS there corrupts the arena and the next nothrow-new traps
          * (run-20260926_101506, R4b BRK in operator new(nothrow)). The leak
          * is bounded by the 160 MiB user page pool. */
         case 11: return 0;
-        case 12: return 0;
+        /* mprotect(12) changes no page, so it must not answer success: a caller
+         * would rely on a guard page or read-only page that is not there. */
+        case 12: return -95; /* EOPNOTSUPP */
         /* The C file table owns only 3..SVC_MAX_FDS-1 (currently 15), while
          * the direct network owner issues 100..INT32_MAX-1. Keep file close
          * entirely in C; enter the Simple network owner only for its disjoint
