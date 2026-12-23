@@ -73,6 +73,16 @@ crypto step runs between `ssh_scratch_begin` and `transient_scope_end`: results
 go into arrays made before the scope, secrets are wiped before its end, and the
 first use of the crypto modules (`ssh_crypto_self_test`) stays outside.
 
+For all servers: storing a list shares it on rc.78, binding copies: wipe the
+field in place, never through a name. `val k = self.key; wipe(k)` and
+`val k = match ..: Ok(x): x; wipe(k)` clear a copy and leave the key;
+`wipe(self.key)` and a wipe inside the match arm reach it. The same holds for a
+function that wipes what it is given, such as the password pool of the library:
+hand over the field itself, not a name for it. To keep a list that somebody else
+goes on writing, bind it first (`var own = row`) and store `own`. The interpreter
+does not share, so a test of this must be compiled natively and look at the
+owner's buffer.
+
 `ssh_channel.spl` holds the channel rules of RFC 4254 (one shell, command or
 SFTP per channel, exact message lengths, no data after EOF, both sides close).
 Merges removed them twice without a failing gate (e274cd33719 and fedb595252e in
