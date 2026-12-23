@@ -100,6 +100,7 @@ long fault_probe_stacks(void) {
 }
 
 void rt_x86_ring3_exit(long status);
+void simpleos_fault(const unsigned long *frame, unsigned long rbp);
 void rt_user_heap_init_returning(unsigned long base, unsigned long size);
 /* Toolchain mode on, as a launcher without exec token leaves it. */
 long fault_probe_toolchain(void) { rt_user_heap_init_returning(0, 0); return 0; }

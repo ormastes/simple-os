@@ -19187,14 +19187,15 @@ int64_t rt_value_not_callable(RuntimeValue callee)
 /* Called by _fault_handler (crt0.s) for every vector. `frame` is the vector and
  * the error code (0 where the CPU gives none), then what the CPU pushed: RIP, CS,
  * RFLAGS, RSP, SS. A user program ends with status 139, as after SIGSEGV. A fault
- * of the kernel, or one of a program nobody waits for, stops the kernel. */
+ * of the kernel, or one of a program nobody waits for, stops the kernel. So does a
+ * machine check (18): the hardware failed, whoever was running. */
 __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rbp)
 {
     static int again;
     if (again++) for (;;) __asm__ volatile("cli; hlt");
     uint64_t cr2;
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
-    int user = (frame[3] & 3) == 3;
+    int user = (frame[3] & 3) == 3 && frame[0] != 18;
     _serial_puts_impl(user ? "\r\n[fault] user program vector=" : "\r\n[PANIC] kernel fault vector=");
     serial_put_dec((int64_t)frame[0]);
     _serial_puts_impl(" rip="); serial_put_hex(frame[2]);
