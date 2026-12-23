@@ -35,9 +35,10 @@ __asm__(".pushsection .data\n.globl attack_start\nattack_start: .ascii \"ATTACK-
  "1:" EXIT(8) "2:" CALL(1) EXIT(5)
  "mp20: int $8\n" EXIT(5)
  "mp21: movl $0xffff, %eax; syscall\n"
- "mp22:\nattack_name: .ascii \"port\"\n.popsection\n");
-extern char mp0[],mp1[],mp2[],mp3[],mp4[],mp5[],mp6[],mp7[],mp8[],mp9[],mp10[],mp11[],mp12[],mp13[],mp14[],mp15[],mp16[],mp17[],mp18[],mp19[],mp20[],mp21[],mp22[],attack_start[],attack_name[];
-static char *const mp[] = {mp0,mp1,mp2,mp3,mp4,mp5,mp6,mp7,mp8,mp9,mp10,mp11,mp12,mp13,mp14,mp15,mp16,mp17,mp18,mp19,mp20,mp21,mp22};
+ "mp22: " CALL(5) "cmpq $-16, %rax; jne 1f\n" EXIT(7) "1:" EXIT(8)
+ "mp23:\nattack_name: .ascii \"port\"\n.popsection\n");
+extern char mp0[],mp1[],mp2[],mp3[],mp4[],mp5[],mp6[],mp7[],mp8[],mp9[],mp10[],mp11[],mp12[],mp13[],mp14[],mp15[],mp16[],mp17[],mp18[],mp19[],mp20[],mp21[],mp22[],mp23[],attack_start[],attack_name[];
+static char *const mp[] = {mp0,mp1,mp2,mp3,mp4,mp5,mp6,mp7,mp8,mp9,mp10,mp11,mp12,mp13,mp14,mp15,mp16,mp17,mp18,mp19,mp20,mp21,mp22,mp23};
 long attack_program(long n) { return (long)mp[n]; }
 long attack_program_size(long n) { return mp[n + 1] - mp[n]; }
 long attack_first(void) { return (attack_start[13] - '0') * 10 + attack_start[14] - '0'; }
@@ -102,11 +103,13 @@ long attack_last_page(u64 root, u64 phys) {
     t[0][511] = (u64)t[1] | 7; t[1][511] = (u64)t[2] | 7; t[2][511] = phys | 5;
     ((u64 *)root)[255] = (u64)t[0] | 7; return 0;
 }
+long attack_launch(void); /* program_attacks_probe_entry.spl */
 /* Call 120 has no handler in this image: programs and the kernel talk to the test. */
 long spl_handle_spawn_wait(u64 op, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     if (op == 0) rt_x86_ring3_resume((long)a1);
     if (op == 1) in_call = attack_flags();
     if (op == 2) masked = attack_masked();
+    if (op == 5) return attack_launch();
     if (op == 4) inner = rt_x86_syscall_caller_is_kernel();
     if (op == 3) {
         volatile long before = rt_x86_syscall_caller_is_kernel();

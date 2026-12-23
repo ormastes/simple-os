@@ -31,6 +31,29 @@
  */
 
     .section .text
+/* int64_t rt_x86_on_syscall_stack(void) — 1 when the caller stands on the system
+ * call stack, that is inside the system call of a program. Changes only rax. */
+    .globl rt_x86_on_syscall_stack
+    .type rt_x86_on_syscall_stack, @function
+    .align 16
+rt_x86_on_syscall_stack:
+    pushq   %rcx
+    leaq    16(%rsp), %rcx          /* rsp of the caller */
+    leaq    _kernel_syscall_stack_base(%rip), %rax
+    cmpq    %rax, %rcx
+    jb      .Lother_stack
+    leaq    _kernel_syscall_stack_end(%rip), %rax
+    cmpq    %rax, %rcx
+    jae     .Lother_stack
+    popq    %rcx
+    movl    $1, %eax
+    ret
+.Lother_stack:
+    popq    %rcx
+    xorl    %eax, %eax
+    ret
+    .size rt_x86_on_syscall_stack, . - rt_x86_on_syscall_stack
+
     .globl rt_x86_enter_user_first
     .type rt_x86_enter_user_first, @function
     .align 16
@@ -38,12 +61,9 @@ rt_x86_enter_user_first:
     /* Not from a program's own system call: that call waits on the one system
      * call stack, and the first call of the new program would overwrite it. The
      * caller gets the status -16 (EBUSY) and no program has run. */
-    leaq    _kernel_syscall_stack_base(%rip), %rax
-    cmpq    %rax, %rsp
-    jb      .Lenter_allowed
-    leaq    _kernel_syscall_stack_end(%rip), %rax
-    cmpq    %rax, %rsp
-    jae     .Lenter_allowed
+    call    rt_x86_on_syscall_stack
+    testl   %eax, %eax
+    jz      .Lenter_allowed
     movq    $-16, _ring3_exit_rc(%rip)
     ret
 .Lenter_allowed:
