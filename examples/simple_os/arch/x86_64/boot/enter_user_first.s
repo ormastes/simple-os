@@ -23,7 +23,8 @@
  *   - Syscalls from CPL 3 go through the LSTAR trampoline, which swaps to
  *     `_kernel_syscall_stack_top` directly. Faults from CPL 3 use TSS.RSP0,
  *     loaded here through rt_x86_tss_init.
- *   - Does NOT return. If the user calls exit (syscall 0) the baremetal
+ *   - Returns when the program has ended (rt_x86_ring3_resume), or at once with
+ *     the status -16 when a program's system call is the caller. If the user calls exit (syscall 0) the baremetal
  *     dispatcher exits QEMU via isa-debug-exit.
  *   - Assumes cr3_phys maps the kernel image at its HHDM/identity range,
  *     which `create_user_address_space()` already arranges.
@@ -34,6 +35,18 @@
     .type rt_x86_enter_user_first, @function
     .align 16
 rt_x86_enter_user_first:
+    /* Not from a program's own system call: that call waits on the one system
+     * call stack, and the first call of the new program would overwrite it. The
+     * caller gets the status -16 (EBUSY) and no program has run. */
+    leaq    _kernel_syscall_stack_base(%rip), %rax
+    cmpq    %rax, %rsp
+    jb      .Lenter_allowed
+    leaq    _kernel_syscall_stack_end(%rip), %rax
+    cmpq    %rax, %rsp
+    jae     .Lenter_allowed
+    movq    $-16, _ring3_exit_rc(%rip)
+    ret
+.Lenter_allowed:
     /* A fault from ring 3 needs TSS.RSP0. Loaded here, before any state is
      * saved, so no launcher can forget it (idempotent, cannot fail). */
     pushq   %rdi
@@ -83,10 +96,11 @@ rt_x86_enter_user_first:
     pushq   %rax
     movq    %cr3, %rax
     movq    %rax, _ring3_resume_buf+56(%rip)   /* kernel cr3, not the user's */
-    /* If a kernel call waits for the program, the mark of that call. The calls
-     * of the program change it. */
+    /* If a kernel call waits for the program, the mark of that call. It is 0
+     * while the program runs. */
     movq    _kernel_syscall_from_kernel(%rip), %rax
     movq    %rax, _ring3_resume_from_kernel(%rip)
+    movq    $0, _kernel_syscall_from_kernel(%rip)
     popq    %rax
     movq    $1, _ring3_resume_valid(%rip)
 

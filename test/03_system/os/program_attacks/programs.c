@@ -22,27 +22,33 @@ __asm__(".pushsection .data\n.globl attack_start\nattack_start: .ascii \"ATTACK-
  "mp11: fninit; pushq $0x340; fldcw (%rsp); fld1; fldz; fdivrp; fwait\n" EXIT(3)
  "mp12: .byte 0x6A,0x1B,0x68,0x09,0,0,0x40,0x48,0xCB,0x0F,0x05,0x0F,0x0B\n"
  "mp13: sysenter; ud2\n"
- "mp14: " CALL(1) EXIT(5)
+ /* Inside a kernel call: the mark in its own call, then a name in the kernel. */
+ "mp14: " CALL(4) "movabsq $attack_name, %rdi; movl $4, %esi; movl $22, %eax; syscall; cmpq $-14, %rax; jne 1f\n" EXIT(5) "1:" EXIT(6)
  "mp15: xorl %esi, %esi; xorl %edx, %edx; xorl %r10d, %r10d; xorl %r8d, %r8d; xorl %r9d, %r9d; " CALL(1)
  "orq %rsi, %rdx; orq %rdx, %rdi; orq %r8, %rdi; orq %r9, %rdi; orq %r10, %rdi; jnz 1f\n" EXIT(7) "1:" EXIT(8)
  "mp16: mp17:\n"
  /* Starts itself again with call 14 (the task made last) and waits. */
  "mp18: movabsq $0x8000100000, %rbx; incl (%rbx); cmpl $1, (%rbx); jne 2f; xorl %edi, %edi; movl $14, %eax; syscall; cmpq $-1, %rax; jne 1f\n" EXIT(7)
  "1:" EXIT(8) "2:" CALL(1) EXIT(5)
- "mp19:\n.popsection\n");
-extern char mp0[],mp1[],mp2[],mp3[],mp4[],mp5[],mp6[],mp7[],mp8[],mp9[],mp10[],mp11[],mp12[],mp13[],mp14[],mp15[],mp16[],mp17[],mp18[],mp19[],attack_start[];
-static char *const mp[] = {mp0,mp1,mp2,mp3,mp4,mp5,mp6,mp7,mp8,mp9,mp10,mp11,mp12,mp13,mp14,mp15,mp16,mp17,mp18,mp19};
+ /* The same through a handler that starts a program itself. */
+ "mp19: movabsq $0x8000100000, %rbx; incl (%rbx); cmpl $1, (%rbx); jne 2f; " CALL(3) "cmpq $-16, %rax; jne 1f\n" EXIT(7)
+ "1:" EXIT(8) "2:" CALL(1) EXIT(5)
+ "mp20: int $8\n" EXIT(5)
+ "mp21: movl $0xffff, %eax; syscall\n"
+ "mp22:\nattack_name: .ascii \"port\"\n.popsection\n");
+extern char mp0[],mp1[],mp2[],mp3[],mp4[],mp5[],mp6[],mp7[],mp8[],mp9[],mp10[],mp11[],mp12[],mp13[],mp14[],mp15[],mp16[],mp17[],mp18[],mp19[],mp20[],mp21[],mp22[],attack_start[],attack_name[];
+static char *const mp[] = {mp0,mp1,mp2,mp3,mp4,mp5,mp6,mp7,mp8,mp9,mp10,mp11,mp12,mp13,mp14,mp15,mp16,mp17,mp18,mp19,mp20,mp21,mp22};
 long attack_program(long n) { return (long)mp[n]; }
 long attack_program_size(long n) { return mp[n + 1] - mp[n]; }
 long attack_first(void) { return (attack_start[13] - '0') * 10 + attack_start[14] - '0'; }
 long attack_flags(void) { long f; __asm__ volatile("pushfq; popq %0" : "=r"(f)); return f & 0x47700; }
-static long in_call = -1, mark = -1, masked = -1;
+static long in_call = -1, mark = -1, masked = -1, inner = -1;
 long attack_flags_in_call(void) { return in_call; }
 long attack_mark(void) { return mark; }
 long attack_masked_in_call(void) { return masked; }
 /* What one program leaves behind must not decide the next case. */
 long attack_clean(void) {
-    unsigned m = 0x1F80; in_call = mark = masked = -1;
+    unsigned m = 0x1F80; in_call = mark = masked = inner = -1;
     __asm__ volatile("pushq $2; popfq; fninit; ldmxcsr %0" : : "m"(m)); return 0;
 }
 long attack_fill(void) {
@@ -85,16 +91,27 @@ void rt_x86_enter_user_first(u64, u64, u64, u64, u64, u64);
 long rt_x86_ring3_exit_rc(void);
 long rt_x86_syscall_caller_is_kernel(void);
 static u64 nest[3];
-long attack_nest(u64 rip, u64 rsp, u64 cr3) { nest[0] = rip; nest[1] = rsp; nest[2] = cr3; return rt_x86_syscall(120, 3, 0, 0, 0, 0); }
+long attack_nest_set(u64 rip, u64 rsp, u64 cr3) { nest[0] = rip; nest[1] = rsp; nest[2] = cr3; return 0; }
+long attack_nest(void) { return rt_x86_syscall(120, 3, 0, 0, 0, 0); }
+/* The kernel itself may name a port with bytes of the kernel: anything but -14. */
+long attack_kernel_name(void) { return rt_x86_syscall(22, (u64)attack_name, 4, 0, 0, 0); }
+/* The last page of the lower half, which no mapper gives: a system call at its end
+ * returns to an address that is not canonical. */
+long attack_last_page(u64 root, u64 phys) {
+    static u64 t[3][512] __attribute__((aligned(4096)));
+    t[0][511] = (u64)t[1] | 7; t[1][511] = (u64)t[2] | 7; t[2][511] = phys | 5;
+    ((u64 *)root)[255] = (u64)t[0] | 7; return 0;
+}
 /* Call 120 has no handler in this image: programs and the kernel talk to the test. */
 long spl_handle_spawn_wait(u64 op, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     if (op == 0) rt_x86_ring3_resume((long)a1);
     if (op == 1) in_call = attack_flags();
     if (op == 2) masked = attack_masked();
+    if (op == 4) inner = rt_x86_syscall_caller_is_kernel();
     if (op == 3) {
         volatile long before = rt_x86_syscall_caller_is_kernel();
         rt_x86_enter_user_first(nest[0], nest[1], 0x2B, 0x23, 2, nest[2]);
-        mark = 2 * before + rt_x86_syscall_caller_is_kernel();
+        mark = 4 * inner + 2 * before + rt_x86_syscall_caller_is_kernel();
         return rt_x86_ring3_exit_rc();
     }
     return 0;
@@ -110,6 +127,8 @@ long attack_sysenter(void) {
     rt_x86_install_syscall_entry_raw(); return 0;
 }
 long attack_no_stack(void) { __asm__ volatile("movq $0x400000000000, %rsp; pushq $0"); return 0; }
+/* An NMI of the CPU to itself (local APIC, id 0) without a usable stack. */
+long attack_nmi(void) { __asm__ volatile("movq $0x400000000000, %rsp; movl $0xFEE00300, %eax; movl $0x4400, (%rax); 1: pause; jmp 1b"); return 0; }
 /* As the CPU reports a machine check while a program runs (CS 0x2b). */
 void simpleos_fault(const u64 *frame, u64 rbp);
 long attack_machine_check(void) { u64 f[7] = {18, 0, 0x10000000, 0x2b, 2, 0x10001000, 0x23}; simpleos_fault(f, 0); return 0; }
