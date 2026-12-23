@@ -1,5 +1,9 @@
 # SSH Daemon — SimpleOS SSH Server
 #
+# The old kernel server: one connection at a time, on the socket calls of the boot
+# kernel. On every other system sessions run in the connection pump
+# (services/sshd/ssh_service.spl), and this file goes with the kernel server.
+#
 # Listens on a TCP port (default 22) and spawns per-client SSH sessions.
 # Each connection goes through version exchange, key exchange,
 # authentication, and then provides an interactive shell.
@@ -9,40 +13,27 @@
 #   var daemon = SshDaemon.new_with_provider(22, provider)
 #   daemon.start()
 
-use os.crypto.ed25519.{ed25519_keypair_from_seed}
-use os.apps.sshd.ssh_session.{SshSession, SshSessionState}
+use std.common.account.account.{account_unusable_verifier_count}
+use os.apps.sshd.ssh_kex_random.{ssh_crypto_self_test}
+use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshLoginEnd}
+use os.apps.sshd.ssh_session_helpers.{RECV_BUF_SIZE}
 use os.apps.sshd.ssh_kex.{ssh_build_kexinit_for_host_keys_and_certs}
 use os.apps.sshd.ssh_kex_primitives.{HostKeySet, HostCertificateSet, host_key_set_has_any_algorithm}
-use os.apps.sshd.ssh_auth.{SshUserDb}
-use os.kernel.net.rt_net_socket_facade.{rt_net_close}
+use os.apps.sshd.ssh_auth.{SshUserDb, ssh_auth_self_test}
+use os.apps.sshd.ssh_kex_random.{SshKexRandom}
+use os.apps.sshd.ssh_program.{SshProgramLauncher}
+use os.apps.sshd.account.auth_conversation.{SshLoginGuard, SSH_PREAUTH_LIMIT_US, ssh_password_checks_per_boot}
+use os.kernel.boot.monotonic_hardware.{boot_monotonic_now_us}
+use os.kernel.net.rt_net_socket_facade.{rt_net_close, rt_net_decode_x64_status, rt_net_send_bytes, rt_net_recv_bytes, rt_thread_sleep}
 @when((baremetal or simpleos) and x86_64):
 use os.kernel.net.rt_net_socket_facade.{rt_net_socket, rt_net_bind, rt_net_listen, rt_net_accept}
 @end
-use std.common.string_core.{text_to_bytes}
 use std.common.contracts.execution.simpleos_capability_v1.{ProtocolCapabilityManifestV1}
 use std.common.contracts.execution.simpleos_server_protocol_capabilities.{ServerProtocolProbeHandle, server_protocol_probe_handle_admitted, simpleos_ssh_capability_manifests}
 export use os.apps.sshd.sshd_net_decode.{decode_net_runtime_i32, decode_net_runtime_fd, normalize_boot_tcp_client_fd}
-# NOTE: call the x86_64 spawn DIRECTLY (single non-@cfg pub fn) rather than the
-# cross-arch fs_exec_spawn_ring3 wrapper — the @cfg multi-variant dispatch of
-# _fs_exec_spawn_ring3_active mis-selects a non-x86_64 variant on the
-# x86_64-unknown-none build and routes to the VFS reader (fs_exec_spawn_as ->
-# g_vfs_read_executable_bytes -> [vfs-read] len=0), never reaching the x86_64 FAT +
-# ring-3 handoff. x86_64-ONLY: guarded with @cfg(x86_64) so the shared sshd.spl
-# still compiles for the rv64 SSH lane (arch/riscv64/ssh_live_entry.spl imports
-# SshDaemon from here) — the import is stripped on non-x86_64 targets.
-@cfg(x86_64)
-use os.kernel.loader.x86_64_fs_exec_spawn.{x86_64_fs_exec_spawn, x86_64_fs_exec_spawn_heap}
-@cfg(x86_64)
-use os.kernel.loader.fs_exec_resolve.{fs_exec_resolve}
-@cfg(riscv64)
-use os.kernel.loader.fs_exec_resolve.{fs_exec_resolve}
-@cfg(riscv64)
-use os.kernel.loader.riscv64_fs_exec_spawn.{riscv64_fs_exec_spawn_capture, riscv64_fs_exec_failed_capture}
 extern fn serial_println(msg: text)
 extern fn rt_boot_tcp_bind(addr: text) -> i64
 extern fn rt_boot_tcp_accept_timeout(fd: i64, ms: i64) -> i64
-extern fn rt_string_from_byte_array(arr: [u8]) -> text
-extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
 # Hosted-runtime TCP externs (registered in the host runtime and the
 # interpreter; see rt_io_tcp_* in src/runtime/runtime_native.c).
 extern fn rt_io_tcp_bind(addr: text) -> i64
@@ -129,175 +120,6 @@ pub fn sshd_selected_listener_transport_for_test() -> text:
 
 val SSHD_PORT: u16 = 22
 val SSHD_BACKLOG: i32 = 5
-# Deferred ring-3 exec, run from the SHALLOW accept-loop frame (kernel-stack
-# overflow deep in the session call stack otherwise — see the unified
-# _sshd_run_pending_exec below for the real implementation; PATH resolution
-# and argv tokenizing both need to happen down here for the same reason).
-
-# Phase 2e Inc 2: tokenize the intact SSH exec command text into argv, IN THE
-# SHALLOW accept-loop frame. `text.char_at`/`starts_with` mis-decode deep in
-# the sshd session-dispatch call stack (frame-depth/stack-spill sensitive —
-# see doc/08_tracking/bug/x64_freestanding_text_char_at_starts_with.md §Status
-# point 3).
-#
-# NEW FINDING (isolated + proven via
-# examples/09_embedded/simple_os/arch/x86_64/clang_argv_tokenize_probe_entry.spl
-# / scripts/os/clang_argv_tokenize_probe_run.shs, reproduces even at the
-# shallowest possible frame — bare `_start()`, no SSH/accept-loop involved):
-# `text.char_code_at(i)` itself mis-decodes when `text` is a DYNAMICALLY built
-# string (e.g. via rt_string_from_byte_array at runtime, which is exactly
-# what the decoded SSH command is) — garbage/boxed-object values appear at
-# scattered indices. It is NOT frame-depth sensitive and it is NOT limited to
-# the space character: a plain rodata string LITERAL iterates fine with
-# char_code_at, but a heap-built one does not. The reliable path for dynamic
-# text uses the canonical [u8] conversion owner `text_to_bytes` plus
-# `rt_bytes_u8_at` (already proven elsewhere, e.g.
-# ssh_session_helpers.spl's `_u8_at` / `_read_text_field_fast`) — convert the
-# whole command to bytes ONCE, then index the byte array, never `char_code_at`
-# on the text directly.
-fn _sshd_tokenize_command(command: text) -> [text]:
-    val bytes = text_to_bytes(command)
-    var tokens: [text] = []
-    var cur: [u8] = []
-    var i: i64 = 0
-    val n = bytes.len().to_i64()
-    while i < n:
-        val code = rt_bytes_u8_at(bytes, i)
-        if code == 32:
-            if cur.len() > 0:
-                tokens.push(rt_string_from_byte_array(cur))
-                cur = []
-        else:
-            cur.push((code & 0xFF) as u8)
-        i = i + 1
-    if cur.len() > 0:
-        tokens.push(rt_string_from_byte_array(cur))
-    tokens
-
-# Default static PATH + minimal environment for ring-3 spawns. sshd exec
-# requests don't carry an env today, so this is the whole envp; merge in a
-# per-request env here if that ever changes (Phase 2 Lane A item 3).
-# A FUNCTION, not a module-level `val [text]`: module-level array
-# initializers do not run under freestanding native-build (see the
-# freestanding-discipline note in fs_exec_resolve.spl / the
-# fs_exec_general_ring3_entry.spl module docstring) — a module val here
-# reads as garbage at runtime and faults.
-fn _sshd_default_envp() -> [text]:
-    ["PATH=/bin:/usr/bin:/usr/local/bin", "HOME=/home/root", "TERM=vt100"]
-
-# Unified deferred ring-3 exec, run from the SHALLOW accept-loop frame
-# (spawning inline deep in the session call stack faults in ring-0 before the
-# spawn's first line — kernel-stack overflow). Replaces the former
-# hardcoded-/FSEXEC.ELF-only and clang-only variants (Phase 2 Lane A, PATH
-# resolution): argv[0] is tokenized here (via _sshd_tokenize_command, the
-# proven-safe raw-byte-array pattern — deep-frame per-char text predicates
-# are unreliable, see the doc note above _sshd_tokenize_command) and resolved
-# through fs_exec_resolve (PATH search over /bin:/usr/bin:/usr/local/bin,
-# memoized). Unresolved names return 127 without ever attempting a spawn —
-# sshd sends that as the real exit status, never hangs.
-#
-# Preserve the filesystem process ABI: the RV64 generic image builder receives
-# argv[0] in its array, while the x86_64 ring-3 handoff inserts the resolved
-# path as argv[0] itself and receives only the remaining command arguments.
-#
-# Spawn choice: the resolved path "/FSEXEC.ELF" specifically goes through the
-# plain x86_64_fs_exec_spawn (preserves the boot-time-preload fast path some
-# entries, e.g. ssh_ring3_entry.spl, still rely on for that exact file).
-# Every other resolved path goes through x86_64_fs_exec_spawn_heap, the
-# streaming-only path already proven to work post-net for the 124.6 MB clang
-# payload (Phase 2e Inc 1) — this is what /usr/bin/clang (bare "clang" or
-# absolute "/usr/bin/clang") and any other PATH-resolved binary use.
-@cfg(x86_64)
-fn _sshd_run_pending_exec(command: text) -> i64:
-    val all_tokens = _sshd_tokenize_command(command)
-    if all_tokens.len() == 0:
-        serial_println("[fs-exec] command not found: (empty)")
-        return 127
-    val name = all_tokens[0]
-    val resolved = fs_exec_resolve(name)
-    if resolved.length() == 0u64:
-        serial_println("[fs-exec] command not found: {name}")
-        return 127
-    # x86_64_fs_exec_* builds the initial stack itself and inserts `resolved`
-    # as argv[0].  Pass only the command operands here; otherwise argv[0] is
-    # duplicated and the first real operand is shifted to argv[2].  RV64 uses
-    # the generic process-image stack builder instead, so its launcher below
-    # deliberately retains `resolved` in argv.
-    var argv: [text] = []
-    var i: u64 = 1
-    while i < all_tokens.len():
-        serial_println("[sshd] exec argv[{i}]={all_tokens[i]}")
-        argv.push(all_tokens[i])
-        i = i + 1
-    if resolved == "/FSEXEC.ELF":
-        serial_println("[sshd] ring3 deferred spawn {resolved} command={command}")
-        val rc = x86_64_fs_exec_spawn(resolved, argv, _sshd_default_envp())
-        serial_println("[sshd] ring3 deferred spawn returned rc={rc}; accept loop continues")
-        return rc
-    serial_println("[sshd] ring3 deferred heap-stream spawn {resolved} command={command}")
-    val rc = x86_64_fs_exec_spawn_heap(resolved, argv, _sshd_default_envp())
-    serial_println("[sshd] ring3 deferred heap-stream spawn returned rc={rc}; accept loop continues")
-    rc
-
-@cfg(x86)
-fn _sshd_run_pending_exec(command: text) -> i64:
-    0
-
-@cfg(arm64)
-fn _sshd_run_pending_exec(command: text) -> i64:
-    0
-
-@cfg(arm32)
-fn _sshd_run_pending_exec(command: text) -> i64:
-    0
-
-@cfg(riscv64)
-fn _sshd_run_pending_exec_result(command: text) -> ([u8], i64, bool):
-    val all_tokens = _sshd_tokenize_command(command)
-    if all_tokens.len() == 0:
-        serial_println("[fs-exec] command not found: (empty)")
-        val failed = riscv64_fs_exec_failed_capture(127)
-        return (failed.bytes, failed.exit_code, failed.truncated)
-    val name = all_tokens[0]
-    val resolved = fs_exec_resolve(name)
-    if resolved.length() == 0u64:
-        serial_println("[fs-exec] command not found: {name}")
-        val failed = riscv64_fs_exec_failed_capture(127)
-        return (failed.bytes, failed.exit_code, failed.truncated)
-    var argv: [text] = [resolved]
-    var i: u64 = 1
-    while i < all_tokens.len():
-        argv.push(all_tokens[i])
-        i = i + 1
-    serial_println("[sshd] rv64 filesystem exec {resolved} command={command}")
-    val result = riscv64_fs_exec_spawn_capture(resolved, argv, _sshd_default_envp())
-    serial_println("[sshd] rv64 filesystem exec returned rc={result.exit_code}")
-    (result.bytes, result.exit_code, result.truncated)
-
-@cfg(riscv32)
-fn _sshd_run_pending_exec(command: text) -> i64:
-    0
-
-@cfg(x86_64)
-fn _sshd_run_pending_exec_result(command: text) -> ([u8], i64, bool):
-    ([], _sshd_run_pending_exec(command), false)
-
-@cfg(x86)
-fn _sshd_run_pending_exec_result(command: text) -> ([u8], i64, bool):
-    ([], _sshd_run_pending_exec(command), false)
-
-@cfg(arm64)
-fn _sshd_run_pending_exec_result(command: text) -> ([u8], i64, bool):
-    ([], _sshd_run_pending_exec(command), false)
-
-@cfg(arm32)
-fn _sshd_run_pending_exec_result(command: text) -> ([u8], i64, bool):
-    ([], _sshd_run_pending_exec(command), false)
-
-@cfg(riscv32)
-fn _sshd_run_pending_exec_result(command: text) -> ([u8], i64, bool):
-    ([], _sshd_run_pending_exec(command), false)
-
 fn _sshd_bytes_equal(a: [u8], b: [u8]) -> bool:
     if a.len() != b.len():
         return false
@@ -360,7 +182,7 @@ pub fn sshd_start_verdict_for_test(
     """
     var daemon = SshDaemon(
         listen_fd: -1,
-        user_db: SshUserDb(users: []),
+        user_db: SshUserDb.new(),
         sessions: [],
         running: false,
         port: SSHD_PORT,
@@ -381,7 +203,10 @@ pub fn sshd_start_verdict_for_test(
         capability_pending_sequence: 0,
         capability_consumed_sequence: 0,
         capability_authority: "",
-        published_capabilities: []
+        published_capabilities: [],
+        kex_random: SshKexRandom.platform(),
+        login_guard: SshLoginGuard.new(ssh_password_checks_per_boot()),
+        program_launcher: SshProgramLauncher.unavailable()
     )
     match daemon.start():
         Ok(_): "started"
@@ -404,7 +229,7 @@ pub fn sshd_daemon_host_key_policy_satisfiable_for_test(
     """
     var daemon = SshDaemon(
         listen_fd: -1,
-        user_db: SshUserDb(users: []),
+        user_db: SshUserDb.new(),
         sessions: [],
         running: false,
         port: SSHD_PORT,
@@ -425,7 +250,10 @@ pub fn sshd_daemon_host_key_policy_satisfiable_for_test(
         capability_pending_sequence: 0,
         capability_consumed_sequence: 0,
         capability_authority: "",
-        published_capabilities: []
+        published_capabilities: [],
+        kex_random: SshKexRandom.platform(),
+        login_guard: SshLoginGuard.new(ssh_password_checks_per_boot()),
+        program_launcher: SshProgramLauncher.unavailable()
     )
     daemon.host_key_policy_satisfiable()
 
@@ -442,7 +270,7 @@ pub fn sshd_build_production_session_kexinit_for_test(
     """Build the KEXINIT that a live accepted SSHD session would send."""
     var daemon = SshDaemon(
         listen_fd: -1,
-        user_db: SshUserDb(users: []),
+        user_db: SshUserDb.new(),
         sessions: [],
         running: false,
         port: SSHD_PORT,
@@ -463,12 +291,78 @@ pub fn sshd_build_production_session_kexinit_for_test(
         capability_pending_sequence: 0,
         capability_consumed_sequence: 0,
         capability_authority: "",
-        published_capabilities: []
+        published_capabilities: [],
+        kex_random: SshKexRandom.platform(),
+        login_guard: SshLoginGuard.new(ssh_password_checks_per_boot()),
+        program_launcher: SshProgramLauncher.unavailable()
     )
 
     val host_keys = daemon.build_host_keys_for_session()
     val host_certs = daemon.build_host_certificates_for_session()
     ssh_build_kexinit_for_host_keys_and_certs(host_keys, host_certs)
+
+# ============================================================================
+# One session on the socket calls: the reads, the writes and the sleeps
+# ============================================================================
+
+# A logged-in client that sends nothing for this time is cut off. It is short,
+# because this server has one connection at a time and the socket layer does not
+# tell a silent client from one that is gone. OpenSSH's ServerAliveInterval=30
+# keeps a session open.
+pub val SSH_IDLE_LIMIT_US: i64 = 60000000
+
+fn _tell_login(end: SshLoginEnd, why: text) -> bool:
+    """The audit line of this server: it has no log file, only the serial line.
+    Without the name: people type a password there, and anybody reads this line."""
+    if end == SshLoginEnd.Accepted: serial_println("[sshd] login accepted")
+    elif end == SshLoginEnd.Refused: serial_println("[sshd] login refused")
+    else: serial_println("[sshd] login turned away: {why}")
+    true
+
+impl SshSession:
+
+    pub me run():
+        """Serve the connection of socket_fd to its end."""
+        val now_us = boot_monotonic_now_us()
+        if now_us <= 0:
+            serial_println("[sshd-session] no clock")
+            self.transition_closed()
+            return
+        self.begin("", now_us / 1000, SSH_PREAUTH_LIMIT_US / 1000)
+        self.run_until_silent(SSH_IDLE_LIMIT_US)
+        if self.login_guard.password_checks_left == 0:
+            serial_println("[sshd] WARNING: no password check is left until the next boot; only keys can log in")
+
+    pub me run_until_silent(idle_limit_us: i64):
+        """Move bytes until the session ends or nothing came for the limit."""
+        var heard_us = boot_monotonic_now_us()
+        self.raw_send(self.out.take(self.out.len()))
+        while self.state != SshSessionState.Closed:
+            val now_us = boot_monotonic_now_us()
+            val data = if self.takes_input(): rt_net_recv_bytes(self.socket_fd, RECV_BUF_SIZE.to_i64()) else: []
+            if data.len() > 0:
+                heard_us = now_us
+                self.receive(data, now_us / 1000)
+            elif now_us <= 0 or now_us - heard_us >= idle_limit_us:
+                self.transition_closed()
+            else:
+                self.tick(now_us / 1000)
+                rt_thread_sleep(1)
+            # The last words of a session that has ended go out too.
+            self.raw_send(self.out.take(self.out.len()))
+
+    me raw_send(data: [u8]):
+        if data.len() == 0:
+            return
+        val status = rt_net_decode_x64_status(rt_net_send_bytes(self.socket_fd, data))
+        # The connection is gone; without this the session lasts until it is idle.
+        # A negative descriptor is a session without a socket, as in the specs.
+        if status < 0 and self.socket_fd >= 0:
+            self.fail_transport()
+
+    pub me close():
+        rt_net_close(self.socket_fd)
+        self.transition_closed()
 
 # ============================================================================
 # SSH Daemon
@@ -497,8 +391,18 @@ class SshdCredentialProvider:
         SshdCredentialProvider(user_db: user_db, host_private_key: host_private_key, host_public_key: host_public_key)
 
     fn is_valid() -> bool:
-        self.user_db.users.len() > 0 and self.user_db.has_authorized_key() and
+        self.user_db.can_authenticate() and
             self.host_private_key.len() == 32 and self.host_public_key.len() == 32
+
+pub fn sshd_self_test() -> Result<bool, text>:
+    """Known answers for what host keys, user keys and passwords rest on.
+
+    Checked in every build, whatever compiled it: rc.78 native code gets some
+    64-bit arithmetic wrong (native_u64_intermediate_loses_unsigned_2026-12-22),
+    and an image can be linked with stubs.
+    """
+    ssh_crypto_self_test()?
+    ssh_auth_self_test()
 
 class SshDaemon:
     """SimpleOS SSH server.
@@ -529,6 +433,10 @@ class SshDaemon:
     capability_consumed_sequence: i64
     capability_authority: text
     published_capabilities: [ProtocolCapabilityManifestV1]
+    kex_random: SshKexRandom
+    login_guard: SshLoginGuard
+    # Set this to let accounts with the role ssh-exec or ssh-shell start programs.
+    program_launcher: SshProgramLauncher
 
 impl SshDaemon:
 
@@ -565,7 +473,10 @@ impl SshDaemon:
             capability_pending_sequence: 0,
             capability_consumed_sequence: 0,
             capability_authority: "",
-            published_capabilities: []
+            published_capabilities: [],
+            kex_random: SshKexRandom.platform(),
+            login_guard: SshLoginGuard.new(ssh_password_checks_per_boot()),
+            program_launcher: SshProgramLauncher.unavailable()
         )
 
     static fn new_with_provider(port: u16, provider: SshdCredentialProvider) -> SshDaemon:
@@ -651,12 +562,29 @@ impl SshDaemon:
         still calls this then accept_loop() itself, so the standalone
         sshd-only boot path is unchanged.
         """
+        self.bind_after_self_test(sshd_self_test)
+
+    me bind_after_self_test(self_test: fn() -> Result<bool, text>) -> Result<bool, text>:
         serial_println("[sshd] start: begin")
-        if self.advertise_ed25519_host_key and self.host_rsa_pkcs8.is_none():
-            serial_println("[sshd] Running Ed25519 live helper self-test")
-            serial_println("[sshd] Ed25519 live helper self-test: PASS")
-        else:
-            serial_println("[sshd] Ed25519 host key disabled for live lane")
+        match self_test():
+            Ok(_): serial_println("[sshd] Ed25519 self-test: PASS")
+            Err(reason):
+                serial_println("[sshd] refusing to listen: self-test: {reason}")
+                return Err("self-test failed: {reason}")
+        if self.user_db.accepts_passwords():
+            match self.user_db.prepare_passwords():
+                Ok(_): serial_println("[sshd] password check: PASS")
+                Err(reason):
+                    serial_println("[sshd] refusing to listen: {reason}")
+                    return Err("password check failed: {reason}")
+        val unusable = account_unusable_verifier_count(self.user_db.account_store())
+        if unusable > 0:
+            serial_println("[sshd] WARNING: {unusable} accounts have a password of another cost; it is refused until it is set again")
+        match self.kex_random.self_check():
+            Ok(_): pass_dn
+            Err(reason):
+                serial_println("[sshd] refusing to listen: {reason}")
+                return Err("random source failed: {reason}")
         serial_println("[sshd] configured host identity ready")
         serial_println("[sshd] Host keys ready")
 
@@ -672,6 +600,12 @@ impl SshDaemon:
         serial_println("[sshd] start: listen ok")
 
         serial_println("[sshd] SSH daemon listening on port {self.port}")
+        serial_println("[sshd] NOTE: SimpleOS has no user separation; a shell or command (roles ssh-shell, ssh-exec) is not confined to its account")
+        val checks_left = self.login_guard.password_checks_left
+        if checks_left >= 0:
+            serial_println("[sshd] WARNING: INTERIM LIMIT, NOT FOR PRODUCTION: {checks_left} password checks until the next boot, then keys only")
+        for pair in self.user_db.shared_homes():
+            serial_println("[sshd] WARNING: accounts share files, because one home is the other or inside it: {pair}")
         self.running = true
         self.capability_generation = self.capability_generation + 1
         self.capability_authority = "sshd-probe-owner:{self.port}:generation={self.capability_generation}"
@@ -704,8 +638,8 @@ impl SshDaemon:
         self.capability_probe_identity = "ssh-live-auth-channel:generation={handle.generation}:sequence={handle.sequence}"
         self.capability_evidence_identity = "authority={handle.authority};authenticated=true;channel=true;sftp={handle.sftp_subsystem_opened}"
         self.published_capabilities = simpleos_ssh_capability_manifests(
-            # SFTP stays unpublished until the subsystem receives a scoped,
-            # per-principal atomic VFS capability. Opening framing is not proof.
+            # SFTP stays unpublished until the live channel opens it with
+            # SftpSessionV3.for_account: SftpSessionV3.new() refuses every path.
             true, false,
             self.capability_probe_identity, self.capability_evidence_identity
         )
@@ -768,23 +702,14 @@ impl SshDaemon:
         var session = SshSession.new_with_host_materials(
             client_fd, self.user_db, host_keys, host_certs, self.host_public_key
         )
+        session.kex_random = self.kex_random
+        session.login_guard = self.login_guard
+        session.program_launcher = self.program_launcher
+        session.record_login = \_peer, _name, end, why, _now_ms: _tell_login(end, why)
         serial_println("[sshd] session run")
         session.run()
         val capability_handle = self._issue_protocol_probe_handle(session)
         self.consume_protocol_probe_handle(capability_handle)
-        # Deferred ring-3 exec: perform the spawn HERE, from the shallow
-        # accept-loop frame (mirrors the prod entry's shallow boot stack),
-        # not deep inside the session's exec dispatch where it faults. The
-        # actual spawn is x86_64-only (behind an @cfg helper — the shared
-        # rv64 sshd lane gets a no-op variant); the flag check is arch-neutral.
-        # Must run BEFORE session.close(): the real exit-status reply for
-        # the deferred exec goes out on the still-open session socket.
-        if session.pending_ring3_exec:
-            val (stdout_bytes, exit_rc, stdout_truncated) = _sshd_run_pending_exec_result(session.pending_ring3_exec_command)
-            session.pending_ring3_exec_exit_code = exit_rc.to_u32()
-            session.pending_ring3_exec_stdout = stdout_bytes
-            session.pending_ring3_exec_stdout_truncated = stdout_truncated
-            session._send_deferred_ring3_exec_response()
         serial_println("[sshd] session close")
         session.close()
         serial_println("[sshd] accept resumed")
@@ -814,6 +739,10 @@ impl SshDaemon:
         var session = SshSession.new_with_host_materials(
             client_fd, self.user_db, host_keys, host_certs, self.host_public_key
         )
+        session.kex_random = self.kex_random
+        session.login_guard = self.login_guard
+        session.program_launcher = self.program_launcher
+        session.record_login = \_peer, _name, end, why, _now_ms: _tell_login(end, why)
         # Sessions are handled synchronously in this boot profile.
         # Pushing the local session value into self.sessions before run()
         # corrupts the active instance on the current runtime, so drive the
@@ -851,6 +780,8 @@ impl SshDaemon:
             ed25519_seed: if self.advertise_ed25519_host_key: self.host_private_key else: nil,
             rsa_pkcs8: nil,
             rsa_public_blob: nil,
+            # P-256 field code is wrong in rc.78 native builds:
+            # native_u64_intermediate_loses_unsigned_2026-12-22.
             ecdsa_p256_pkcs8: nil
         )
 

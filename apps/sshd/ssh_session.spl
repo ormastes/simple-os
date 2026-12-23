@@ -1,33 +1,73 @@
-# SSH Session — Per-client connection handler
-# Lifecycle: version -> key exchange -> authentication -> channel -> shell.
+# SSH Session — one connection as a state machine without a socket or a clock.
+# Lifecycle: version -> key exchange -> service -> authentication -> channels.
 #
-# Implementation is split across:
-#   ssh_session_helpers.spl  — extern fns, constants, structs, low-level helpers
-#   ssh_session_kex.spl      — Phase 2: key exchange (do_kex)
-#   ssh_session_auth.spl     — Phase 3+4: service request and authentication
-#   ssh_session_channel.spl  — Phase 5: interactive channel management
-use os.apps.sshd.ssh_packet.{SshPacket, SshTextResult, SshStringResult, ssh_packet_build, ssh_put_u32, ssh_put_string, ssh_put_text, ssh_put_byte, ssh_put_bool, ssh_get_u32, ssh_get_string, ssh_get_text, ssh_ascii_text_to_bytes}
-use os.apps.sshd.ssh_transport.{SshKexInit, SshAlgorithms, SSH_MSG_KEXINIT, SSH_MSG_NEWKEYS, SSH_MSG_DISCONNECT, SSH_MSG_IGNORE, SSH_MSG_DEBUG, SSH_DISCONNECT_PROTOCOL_ERROR, ssh_build_version_string, ssh_parse_kexinit, ssh_negotiate_algorithms, ssh_build_service_accept, ssh_parse_service_request, ssh_build_disconnect, ssh_build_ext_info_server_sig_algs, ssh_kex_uses_strict_kex}
-use os.apps.sshd.ssh_kex.{ssh_build_kex_ecdh_reply, ssh_parse_kex_ecdh_init, ssh_build_newkeys, ssh_build_kexinit_for_host_keys_and_certs}
-use os.apps.sshd.ssh_kex_core.{ssh_kex_compute_exchange_hash, ssh_derive_keys}
-use os.apps.sshd.ssh_kex_primitives.{HostKeySet, HostCertificateSet, SshKexState, SshSessionKeys, SSH_MSG_KEX_ECDH_INIT, SSH_MSG_KEX_ECDH_REPLY, ssh_build_ed25519_host_key_blob}
-use os.apps.sshd.ssh_cipher_live.{SshCipher, ssh_encrypt_packet_aes_gcm, ssh_decrypt_packet_aes_gcm, ssh_decrypt_packet_aes256_gcm_payload_direct, ssh_encrypt_packet_aes128_gcm, ssh_decrypt_packet_aes128_gcm}
+# Bytes come in through receive() and leave through `out`; the caller brings the
+# time. Implementation is split across:
+#   ssh_session_helpers.spl    — constants, structs, low-level helpers
+#   ssh_session_kex.spl        — key exchange, one message at a time
+#   ssh_session_auth.spl       — service request and authentication
+#   ssh_session_channel.spl    — channels, SFTP, programs
+#   ssh_session_lifecycle.spl  — start, input, time, end
+# Who moves the bytes:
+#   services/sshd/ssh_service.spl — the connection pump of the library
+#   sshd.spl                      — the loop of the old kernel server
+#
+# A session is made once and used for one connection after the other. Compiled
+# code does not free what a field held before, so a kept array is cleared and
+# filled again, never replaced (ssh_keep_bytes).
+use os.apps.sshd.ssh_packet.{SSH_MAX_PACKET, ssh_packet_build, ssh_packet_read, ssh_get_u32}
+use os.apps.sshd.ssh_transport.{SSH_MSG_IGNORE, SSH_MSG_DEBUG, SSH_MSG_UNIMPLEMENTED, SSH_MSG_EXT_INFO, ssh_build_disconnect, ssh_control_payload_valid_v1}
+use os.apps.sshd.ssh_kex_random.{SshKexRandom}
+use os.apps.sshd.account.auth_conversation.{SshLoginGuard, ssh_password_checks_per_boot}
+use os.apps.sshd.ssh_kex_primitives.{HostKeySet, HostCertificateSet}
+use os.apps.sshd.ssh_cipher_live.{SshCipher, ssh_encrypt_packet_aes_gcm, ssh_decrypt_packet_aes_gcm, ssh_encrypt_packet_aes128_gcm, ssh_decrypt_packet_aes128_gcm}
 use os.apps.sshd.ssh_sftp_v3.{SftpSessionV3}
-use os.apps.sshd.ssh_auth.{SshUserDb, SshAuthRequest, SSH_MSG_USERAUTH_REQUEST, SSH_MSG_USERAUTH_PK_OK, MAX_AUTH_ATTEMPTS, ssh_parse_auth_request, ssh_check_public_key_auth, ssh_build_auth_success, ssh_build_auth_failure, ssh_build_auth_banner, ssh_build_userauth_pk_ok, ssh_build_userauth_info_request, ssh_parse_userauth_info_response}
+use os.apps.sshd.ssh_auth.{SshUserDb, SshAuthAttemptBudgetV1}
 use os.apps.sshd.ssh_channel.{ChannelTable, SSH_INVALID_CHANNEL_ID}
-use os.apps.sshd.ssh_hex.{format_hex}
+use os.apps.sshd.ssh_rekey_budget.{ssh_rekey_wire_sequence_allowed_v1}
 use os.apps.sshd.ssh_recv_ring.{SshRecvRing, ssh_recv_ring_new}
-use os.apps.sshd.rsa_pubkey.{ssh_rsa_blob_to_spki_der}
-use os.apps.sshd.ssh_remote_shell.{SshRemoteShell}
-use os.kernel.log.klog_api.{log_info}
-use os.kernel.net.rt_net_socket_facade.{rt_net_send_bytes, rt_net_send_ssh_banner, rt_net_recv_bytes, rt_net_recv_ssh_plain_packet_payload, rt_net_recv_ssh_encrypted_packet, rt_net_ssh_encrypted_read_plan, rt_net_recv_version_bytes, rt_net_ssh_identification_line_allowed, rt_net_close}
-use os.crypto.ed25519.{ed25519_keypair_from_seed, ed25519_sign}
-use os.apps.sshd.arm64_ssh_request_context_owner.{Arm64SshRequestContextOwnerV1, ssh_session_arm64_request_context_owner_v1}
-use os.apps.sshd.ssh_identification.{ssh_identification_text_to_bytes_stable, ssh_identification_bytes_start_ssh2, ssh_identification_bytes_trim_crlf}
+use os.apps.sshd.ssh_program.{SshProgramLauncher}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
+
+export use os.apps.sshd.ssh_session_kex.*
+export use os.apps.sshd.ssh_session_auth.*
+export use os.apps.sshd.ssh_session_channel.{ssh_channel_request_is_sftp, ssh_sftp_principal_admitted}
+export use os.apps.sshd.ssh_session_lifecycle.*
+
+# Bytes of `out`: the answers of one step, taken by the caller after each.
+pub val SSH_OUT_BYTES: i64 = 98304
+# What may wait for a slow client, `out` included.
+pub val SSH_SEND_QUEUE_BYTES: i64 = 131072
+# Room for every answer to one packet, except channel data.
+val _REPLY_ROOM: i64 = 4096
+# A request with a password or a signature that has to wait for its turn.
+val _HELD_LOGIN_BYTES: i64 = 4096
+val _PEER_BYTES: i64 = 128
+val _TAG_BYTES: u64 = 16u64
+# Requests of the SFTP client handled in one event, so that a burst of small
+# ones cannot hold up the other connections.
+pub val SSH_SFTP_STEPS_PER_EVENT: i64 = 64
+
+pub fn ssh_keep_bytes(mut kept: [u8], bytes: [u8], count: u64):
+    """Put the first `count` bytes in a kept array, over what it held."""
+    secure_zero_u8_slots(kept)
+    kept.clear()
+    var i: u64 = 0u64
+    while i < count and i < bytes.len():
+        kept.push(bytes[i])
+        i = i + 1u64
+
+pub fn ssh_frame_bytes(packet_length: u32, tag_bytes: u64) -> u64:
+    """Bytes of a whole packet on the wire, 0 when the length is refused."""
+    if packet_length < 2u32 or packet_length.to_u64() > SSH_MAX_PACKET:
+        return 0u64
+    4u64 + packet_length.to_u64() + tag_bytes
 
 pub fn ssh_recv_ring_u32_be(ring: SshRecvRing, offset: u64) -> u32:
     """Read a big-endian u32 out of the receive ring without materializing it."""
-    if offset + 4u64 > ring.len():
+    val held: u64 = ring.len().to_u64()
+    if offset > held or held - offset < 4u64:
         return 0u32
     val b0 = ring.byte_at(offset).to_u32()
     val b1 = ring.byte_at(offset + 1u64).to_u32()
@@ -37,41 +77,9 @@ pub fn ssh_recv_ring_u32_be(ring: SshRecvRing, offset: u64) -> u32:
 
 pub fn ssh_encrypted_packet_frame_allowed(packet: [u8]) -> bool:
     """Validate a complete OpenSSH AES-GCM wire frame before observation."""
-    if packet.len() < 20u64:
-        return false
-    val packet_length = ssh_get_u32(packet, 0)
-    val plan = rt_net_ssh_encrypted_read_plan(packet_length)
-    if plan == nil:
-        return false
-    packet.len() == plan.unwrap().total_frame_bytes
-
-# Pull in helpers and split impl blocks
-use os.apps.sshd.ssh_session_helpers.{RECV_BUF_SIZE, PlainPacketHeader, _SshTextField, ssh_session_u8_at, _slice_range, _zeroed_32_bytes, _copy_bytes_stable, _copy_prefix_stable, _publickey_only_auth_failure_payload, _build_plain_packet_header, _zero_padding_bytes, _copy_range_stable, _push_u32_be_stable, _build_channel_open_confirmation_stable, _build_channel_success_stable, _build_channel_failure_stable, _build_channel_eof_stable, _build_channel_close_stable, _build_channel_exit_status_stable, _read_u32_stable, _read_text_field_fast, _parse_kexinit_fast, _is_ssh_userauth_service_request, _text_equals_bytes, _payload_text_field_equals_bytes, _payload_field_is_ssh_connection, _payload_field_is_none, _payload_field_is_password, _payload_field_is_publickey, _bytes_to_hex, _ed25519_public_key_from_seed, ssh_validate_kex_payload, ssh_validate_kex_ecdh_init_payload, ssh_validate_newkeys_payload}
-export use os.apps.sshd.ssh_session_kex.{rt_tls13_x25519_public_key, rt_tls13_x25519_shared_secret, rt_tls13_sha256, rt_ssh_curve25519_exchange_hash, rt_boot_tcp_send_kex_reply_ed25519, rt_boot_tcp_send_newkeys_fixed, serial_println, rt_thread_sleep, log_raw_println}
-export use os.apps.sshd.ssh_session_auth.*
-export use os.apps.sshd.ssh_session_channel.{rt_string_from_byte_array, rt_bytes_u8_at, rt_bytes_concat, ssh_channel_request_is_sftp, ssh_sftp_principal_admitted, simpleos_fat32_stream_open, simpleos_fat32_stream_read_at, simpleos_fat32_path_read_buffer_addr, mmio_read8}
-export use os.apps.sshd.ssh_session_lifecycle.*
-
-extern fn rt_ed25519_keypair_pk(seed: [u8]) -> [u8]
-extern fn rt_string_from_byte_array(arr: [u8]) -> text
-extern fn rt_thread_sleep(ms: i64)
-extern fn rt_bytes_concat(a: [u8], b: [u8]) -> [u8]
-extern fn rt_bytes_slice(arr: [u8], start: i64, length: i64) -> [u8]
-extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
-extern fn rt_boot_tcp_write_text(fd: i64, data: text) -> i64
-extern fn rt_boot_tcp_send_kexinit_fixed(fd: i64) -> i64
-extern fn rt_boot_tcp_send_kex_reply_fixed(fd: i64) -> i64
-extern fn rt_boot_tcp_send_newkeys_fixed(fd: i64) -> i64
-extern fn rt_boot_tcp_send_plain_payload(fd: i64, data: [u8]) -> i64
-extern fn serial_println(msg: text)
-
-# A bounded deferred capture must not be reported successful when SSH channel
-# flow control prevented every captured byte from reaching the peer.  Proper
-# buffering across WINDOW_ADJUST is a separate asynchronous state machine.
-val SSH_EXIT_REMOTE_WINDOW_EXHAUSTED: u32 = 125u32
+    packet.len() >= 20u64 and packet.len() == ssh_frame_bytes(ssh_get_u32(packet, 0), _TAG_BYTES)
 
 fn _live_openssh_client_version_bytes() -> [u8]:
-    serial_println("[sshd-session] version builder start")
     var out: [u8] = []
     out.push(0x53u8)
     out.push(0x53u8)
@@ -114,16 +122,30 @@ fn _live_openssh_client_version_bytes() -> [u8]:
     out.push(0x2eu8)
     out.push(0x31u8)
     out.push(0x36u8)
-    serial_println("[sshd-session] version builder done")
     out
 
 enum SshSessionState:
     VersionExchange
-    KexInit
-    KexDh
+    KexInit            # the first key exchange
+    Service
     Authentication
     Interactive
     Closed
+
+# What the key exchange that runs is waiting for.
+enum SshKexStep:
+    Idle
+    ClientInit
+    ClientShare
+    ClientNewkeys
+
+# How a login request ended, told to `record_login` before the client hears of
+# it. An answer of false means "not stored": the client then gets no answer.
+enum SshLoginEnd:
+    Accepted
+    Refused            # the key or password was checked, or counted as if
+    TurnedAway         # without a check: locked, too many, too late. Free for the
+                       # client, so entries must be limited; stored or not is the same.
 
 pub struct SshShellLaunchReport:
     command_line: text
@@ -135,44 +157,32 @@ pub struct SshShellLaunchReport:
     smf_backed: bool
     shell_exec_path: bool
 
-pub struct SshExecTxV1:
-    """One channel-owned stdout suffix awaiting peer window credit."""
-    local_id: u32
-    remote_id: u32
-    bytes: [u8]
-    head: u64
-    exit_status: u32
-
 class SshSession:
-    """Per-client SSH session.
-
-    Manages the full lifecycle from TCP accept through interactive shell.
-    """
-    socket_fd: i64
+    """One SSH connection after the other, from the version line to its end."""
+    socket_fd: i64             # only for sshd.spl
     state: SshSessionState
     cipher: SshCipher
     channels: ChannelTable
-    arm64_request_contexts: Arm64SshRequestContextOwnerV1?
-    # Ordered SFTP response bytes retained while the peer's channel window is
-    # exhausted. ssh_session_channel is the sole writer/drainer.
-    sftp_tx_pending: [u8]
-    sftp_tx_head: u64
-    exec_tx: [SshExecTxV1]
+    sftp_tx_pending: [u8]      # an answer the client has no room for yet
+    sftp_tx_head: u64          # how much of it is sent
+    sftp_rx_pending: [u8]      # requests that wait for that answer
+    sftp_rx_head: u64
+    sftp_steps: i64            # requests this event may still handle
     user_db: SshUserDb
     session_id: [u8]
     authenticated_user: text
-    shell: SshRemoteShell?
+    roles: [text]              # of the account, read when it logged in
     sftp: SftpSessionV3
     sftp_enabled: bool
     sftp_local_channel_id: u32
     capability_authenticated: bool
     capability_channel_opened: bool
     capability_sftp_opened: bool
-    recv_ring: SshRecvRing   # Fixed-capacity receive ring (linear accumulation)
+    recv_ring: SshRecvRing     # Fixed-capacity receive ring (linear accumulation)
+    out: ByteFifo              # what is ready to be sent
+    queued: i64                # what the caller has taken and not sent yet
     send_seq: u32
     recv_seq: u32
-    client_version: text
-    server_version: text
     client_version_bytes: [u8]
     server_version_bytes: [u8]
     server_kexinit_payload: [u8]
@@ -181,36 +191,45 @@ class SshSession:
     enc_key_s2c: [u8]
     iv_c2s: [u8]
     iv_s2c: [u8]
-    mac_key_c2s: [u8]
-    mac_key_s2c: [u8]
     negotiated_cipher_c2s: text
     negotiated_cipher_s2c: text
-    negotiated_mac_c2s: text
-    negotiated_mac_s2c: text
-    host_keys: HostKeySet     # Server's long-term host keys (multi-algorithm)
+    kex_step: SshKexStep
+    kex_skipped: i64           # messages without content during this exchange
+    next_key_c2s: [u8]         # used from the client's NEWKEYS on
+    next_iv_c2s: [u8]
+    host_keys: HostKeySet      # Server's long-term host keys (multi-algorithm)
     host_certs: HostCertificateSet
     host_ed25519_public: [u8]
-    ctr_counter_c2s: [u8]
-    ctr_counter_s2c: [u8]
-    rekey_in_progress: bool
+    kex_random: SshKexRandom   # the daemon replaces it with the one all sessions share
+    login_guard: SshLoginGuard # the daemon replaces it with the one all sessions share
+    login_budget: SshAuthAttemptBudgetV1
+    login_deadline_ms: i64     # 0 when no limit applies
+    held_login: ByteFifo       # a login request that waits for its turn
+    held_until_ms: i64
+    login_ticket: i64          # the place in the queue of the guard, 0 for none
+    # peer, account, end, why it was not checked, time; see SshLoginEnd
+    record_login: fn(text, text, SshLoginEnd, text, i64) -> bool
+    control_packets: u32       # packets before the login that ask for nothing
+    control_rekeys: u32
+    peer: ByteFifo             # address of the client, empty when not known
+    now_ms: i64                # the caller's clock at this event
+    finishing: bool            # end as soon as nothing is under way
+    end_reason: i64            # 0 while open or left by the client, see SSH_END_*
+    strict_kex: bool           # agreed in the first exchange, for the whole connection
+    no_more_sessions: bool     # the client asked us to refuse further sessions
     rekey_count: u32
     active_remote_channel_id: u32
-    pending_ring3_exec: bool   # set by exec dispatch; consumed by the shallow accept loop
-    pending_ring3_exec_exit_code: u32  # exit code from ring-3; set by accept loop after spawn
-    pending_ring3_exec_stdout: [u8]    # bounded bytes captured by the process-console owner
-    pending_ring3_exec_stdout_truncated: bool
-    pending_ring3_exec_admitted: bool
-    pending_ring3_exec_want_reply: bool
-    pending_ring3_exec_remote_id: u32  # SSH channel remote_id for exit-status response
-    pending_ring3_exec_local_id: u32   # SSH channel local_id for cleanup
-    pending_ring3_exec_command: text   # intact decoded exec command text (Phase 2e Inc 2); tokenized by the
-                                        # shallow accept loop into argv — never parsed in this deep frame
-    scp_pending: bool      # true while a `scp -f <path>` handshake is in flight (Phase 2e Inc 3)
-    scp_stage: u32         # 0=await ready-ack 1=await ctrl-ack 2=await final-ack
-    scp_local_id: u32
-    scp_remote_id: u32
-    scp_file_bytes: [u8]   # file bytes read off FAT32/NVMe at exec time
-    scp_file_name: text    # basename sent in the C0644 control line
+    program_launcher: SshProgramLauncher
+    program: i64               # the running program, -1 for none; one per session
+    program_channel: u32
+    program_input: [u8]        # received but not yet taken by the program
+    program_input_head: u64
+    terminal_columns: u32
+    terminal_rows: u32
+
+# Beside the reasons of SSH_MSG_DISCONNECT (RFC 4253 section 11.1).
+pub val SSH_END_TRANSPORT_FAILED: i64 = 1000
+pub val SSH_END_NOT_RECORDED: i64 = 1001
 
 impl SshSession:
 
@@ -247,14 +266,15 @@ impl SshSession:
             state: SshSessionState.VersionExchange,
             cipher: SshCipher.new(),
             channels: ChannelTable.new(),
-            arm64_request_contexts: ssh_session_arm64_request_context_owner_v1(socket_fd),
             sftp_tx_pending: [],
             sftp_tx_head: 0u64,
-            exec_tx: [],
+            sftp_rx_pending: [],
+            sftp_rx_head: 0u64,
+            sftp_steps: SSH_SFTP_STEPS_PER_EVENT,
             user_db: user_db,
             session_id: [],
             authenticated_user: "",
-            shell: nil,
+            roles: [],
             sftp: SftpSessionV3.new(),
             sftp_enabled: false,
             sftp_local_channel_id: SSH_INVALID_CHANNEL_ID,
@@ -262,10 +282,10 @@ impl SshSession:
             capability_channel_opened: false,
             capability_sftp_opened: false,
             recv_ring: ssh_recv_ring_new(),
+            out: ByteFifo.with_capacity(SSH_OUT_BYTES),
+            queued: 0,
             send_seq: 0,
             recv_seq: 0,
-            client_version: "",
-            server_version: "",
             client_version_bytes: [],
             server_version_bytes: [],
             server_kexinit_payload: [],
@@ -274,520 +294,162 @@ impl SshSession:
             enc_key_s2c: [],
             iv_c2s: [],
             iv_s2c: [],
-            mac_key_c2s: [],
-            mac_key_s2c: [],
             negotiated_cipher_c2s: "",
             negotiated_cipher_s2c: "",
-            negotiated_mac_c2s: "",
-            negotiated_mac_s2c: "",
+            kex_step: SshKexStep.Idle,
+            kex_skipped: 0,
+            next_key_c2s: [],
+            next_iv_c2s: [],
             host_keys: host_keys,
             host_certs: host_certs,
             host_ed25519_public: host_ed25519_public,
-            ctr_counter_c2s: [],
-            ctr_counter_s2c: [],
-            rekey_in_progress: false,
+            kex_random: SshKexRandom.platform(),
+            login_guard: SshLoginGuard.new(ssh_password_checks_per_boot()),
+            login_budget: SshAuthAttemptBudgetV1.create(),
+            login_deadline_ms: 0,
+            held_login: ByteFifo.with_capacity(_HELD_LOGIN_BYTES),
+            held_until_ms: 0,
+            login_ticket: 0,
+            record_login: \_peer, _name, _end, _why, _now_ms: true,
+            control_packets: 0,
+            control_rekeys: 0,
+            peer: ByteFifo.with_capacity(_PEER_BYTES),
+            now_ms: 0,
+            finishing: false,
+            end_reason: 0,
+            strict_kex: false,
+            no_more_sessions: false,
             rekey_count: 0u32,
             active_remote_channel_id: 0,
-            pending_ring3_exec: false,
-            pending_ring3_exec_exit_code: 0,
-            pending_ring3_exec_stdout: [],
-            pending_ring3_exec_stdout_truncated: false,
-            pending_ring3_exec_admitted: false,
-            pending_ring3_exec_want_reply: false,
-            pending_ring3_exec_remote_id: 0,
-            pending_ring3_exec_local_id: 0,
-            pending_ring3_exec_command: "",
-            scp_pending: false,
-            scp_stage: 0,
-            scp_local_id: 0,
-            scp_remote_id: 0,
-            scp_file_bytes: [],
-            scp_file_name: ""
+            program_launcher: SshProgramLauncher.unavailable(),
+            program: -1,
+            program_channel: 0,
+            program_input: [],
+            program_input_head: 0u64,
+            terminal_columns: 0,
+            terminal_rows: 0
         )
 
-    pub me run():
-        """Main session loop. Drives the SSH protocol state machine."""
-        serial_println("[sshd-session] run start")
-        log_info("[app.sshd] " + "[sshd-session] start")
-        if not self.do_version_exchange():
-            serial_println("[sshd-session] run stop version_exchange")
-            return
-
-        if not self.do_kex():
-            serial_println("[sshd-session] run stop kex")
-            return
-
-        if not self.do_service_request_inline():
-            serial_println("[sshd-session] run stop service_request")
-            return
-
-        if not self.do_auth_inline():
-            serial_println("[sshd-session] run stop auth")
-            return
-
-        serial_println("[sshd-session] entering interactive run state={self.state}")
-        self.do_interactive()
-        serial_println("[sshd-session] interactive returned state={self.state}")
-
-    me do_service_request_inline() -> bool:
-        """Handle SSH_MSG_SERVICE_REQUEST for 'ssh-userauth'."""
-        log_info("[app.sshd] " + "[sshd-session] service request")
-        while true:
-            val payload = self.recv_packet_payload()
-            val payload_len = payload.len()
-            serial_println("[sshd-session] service payload recv len={payload_len}")
-            if payload_len == 0:
-                self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "no service request")
-                return false
-            if _is_ssh_userauth_service_request(payload):
-                serial_println("[sshd-session] service request fast matched")
-                val accept = ssh_build_service_accept("ssh-userauth")
-                serial_println("[sshd-session] service accept payload={_bytes_to_hex(accept)}")
-                self.send_packet(accept)
-                log_info("[app.sshd] " + "[sshd-session] service request ok")
-                return true
-
-            val msg_type = ssh_session_u8_at(payload, 0)
-            if msg_type == 7 or msg_type == 2 or msg_type == 4:
-                serial_println("[sshd-session] service payload len={payload.len()} payload={_bytes_to_hex(payload)}")
-                serial_println("[sshd-session] pre-auth skip type=0x{format_hex(msg_type.to_i64())}")
-                log_info("[app.sshd] " + "[sshd-session] skip pre-auth msg type=0x{format_hex(msg_type.to_i64())}")
-                continue
-            else:
-                serial_println("[sshd-session] pre-auth validate payload={_bytes_to_hex(payload)}")
-                if not _is_ssh_userauth_service_request(payload):
-                    serial_println("[sshd-session] invalid service request payload")
-                    self.disconnect(2, "invalid service request")
-                    return false
-
-                val accept = ssh_build_service_accept("ssh-userauth")
-                serial_println("[sshd-session] service accept payload={_bytes_to_hex(accept)}")
-                self.send_packet(accept)
-                log_info("[app.sshd] " + "[sshd-session] service request ok")
-                return true
-
-    me do_auth_inline() -> bool:
-        """Handle authentication requests in the live session module."""
-        log_info("[app.sshd] " + "[sshd-session] auth")
-        var attempts: u32 = 0
-        var empty_reads: u32 = 0
-
-        while attempts < MAX_AUTH_ATTEMPTS:
-            val payload = self.recv_packet_payload()
-            val payload_len = payload.len()
-            # Do not log payload bytes: auth payloads embed the password.
-            serial_println("[sshd-session] auth payload len={payload_len}")
-            if payload_len == 0:
-                empty_reads = empty_reads + 1
-                if empty_reads <= 200:
-                    serial_println("[sshd-session] auth empty read retry={empty_reads}")
-                    rt_thread_sleep(20)
-                    pass_dn
-                else:
-                    serial_println("[sshd-session] auth empty read limit")
-                    self.transition_closed()
-                    return false
-            else:
-                empty_reads = 0
-
-            if payload_len == 0:
-                pass_dn
-            else:
-                val auth_msg_type = ssh_session_u8_at(payload, 0)
-                if auth_msg_type == 7 or auth_msg_type == 2 or auth_msg_type == 4:
-                    serial_println("[sshd-session] auth skip type=0x{format_hex(auth_msg_type.to_i64())}")
-                    pass_dn
-                elif auth_msg_type != 50:
-                    attempts = attempts + 1
-                    serial_println("[sshd-session] auth unexpected type=0x{format_hex(auth_msg_type.to_i64())}")
-                else:
-                    val r_user = _read_text_field_fast(payload, 1)
-                    if r_user.is_err():
-                        attempts = attempts + 1
-                        serial_println("[sshd-session] auth fast user err")
-                        val disc = ssh_build_disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "bad auth service")
-                        self.send_packet(disc)
-                        self.transition_closed()
-                        return false
-                    val user = r_user.unwrap()
-                    val r_service = _read_text_field_fast(payload, user.next_offset)
-                    if r_service.is_err():
-                        attempts = attempts + 1
-                        serial_println("[sshd-session] auth fast service err")
-                        val disc = ssh_build_disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "bad auth service")
-                        self.send_packet(disc)
-                        self.transition_closed()
-                        return false
-                    val service = r_service.unwrap()
-                    if not _payload_field_is_ssh_connection(payload, user.next_offset):
-                        attempts = attempts + 1
-                        serial_println("[sshd-session] auth fast bad service branch")
-                        val disc = ssh_build_disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "bad auth service")
-                        self.send_packet(disc)
-                        self.transition_closed()
-                        return false
-
-                    if _payload_field_is_none(payload, service.next_offset):
-                        serial_println("[sshd-session] auth none fail branch")
-                        val fail = _publickey_only_auth_failure_payload()
-                        self.send_packet(fail)
-                    elif _payload_field_is_password(payload, service.next_offset):
-                        attempts = attempts + 1
-                        val fail = _publickey_only_auth_failure_payload()
-                        serial_println("[sshd-session] auth password disabled")
-                        self.send_packet(fail)
-                        self.transition_closed()
-                        return false
-                    elif _payload_field_is_publickey(payload, service.next_offset):
-                        val parsed = ssh_parse_auth_request(payload)
-                        match parsed:
-                            case Err(_):
-                                attempts = attempts + 1
-                                self.send_packet(_publickey_only_auth_failure_payload())
-                            case Ok(request):
-                                val check = ssh_check_public_key_auth(
-                                    request, self.session_id, self.user_db)
-                                if check.probe_accepted:
-                                    self.send_packet(ssh_build_userauth_pk_ok(
-                                        check.algorithm, check.key_blob))
-                                elif check.valid:
-                                    self.authenticated_user = request.username
-                                    self.capability_authenticated = true
-                                    self.send_packet(ssh_build_auth_success())
-                                    self.state = SshSessionState.Interactive
-                                    return true
-                                else:
-                                    attempts = attempts + 1
-                                    self.send_packet(_publickey_only_auth_failure_payload())
-                    else:
-                        attempts = attempts + 1
-                        val fail = _publickey_only_auth_failure_payload()
-                        serial_println("[sshd-session] auth unsupported fail branch")
-                        self.send_packet(fail)
-
-        self.disconnect(14, "too many authentication failures")
-        false
-
-    me do_version_exchange() -> bool:
-        """Exchange SSH version strings (RFC 4253 section 4.2)."""
-        serial_println("[sshd-session] version exchange start")
-        log_info("[app.sshd] " + "[sshd-session] version exchange")
-        # Send our version string
-        val our_version = ssh_build_version_string()
-        serial_println("[sshd-session] version bytes len={our_version.len()}")
-        # NOTE: the ov_len bind and the _copy_bytes_stable wrapper below were once
-        # believed necessary — a suspicion that `our_version.len().to_i64()`
-        # mis-lowers and that an rt_bytes_slice extern-`[u8]` return stored into a
-        # field drops the BYTE_PACKED representation. Both were VERIFIED FALSE on
-        # x64 freestanding by a faithful `[u8]` probe (chained cast == bound; a
-        # direct field-store of rt_bytes_slice(arr,..) reads back correct len +
-        # bytes). Kept only as harmless defensive copies — NOT working around a
-        # real codegen bug. See
-        # doc/08_tracking/bug/x64_freestanding_do_version_exchange_note_not_a_bug.md.
-        val ov_len = our_version.len()
-        val sv_len_i: i64 = ov_len.to_i64() - 2
-        self.server_version_bytes = _copy_bytes_stable(rt_bytes_slice(our_version, 0, sv_len_i))
-        self.server_version = rt_string_from_byte_array(self.server_version_bytes)
-        serial_println("[sshd-session] version send start")
-        serial_println("[sshd-session] version banner send start")
-        val write_rc = rt_net_send_ssh_banner(self.socket_fd as i64)
-        serial_println("[sshd-session] version banner send rc={write_rc}")
-        if write_rc < 0:
-            self.transition_closed()
-            return false
-        serial_println("[sshd-session] version send done")
-
-        # Prefer the byte line reader so the exchange hash signs the exact
-        # identification bytes. The live text object can print correctly while
-        # returning corrupt values from split/char_at byte reconstruction.
-        serial_println("[sshd-session] version recv start")
-        val client_version_raw = rt_net_recv_version_bytes(self.socket_fd as i64)
-        val client_version_from_bytes = ssh_identification_bytes_trim_crlf(client_version_raw)
-        serial_println("[sshd-session] version raw bytes len={client_version_from_bytes.len()} hex={_bytes_to_hex(client_version_from_bytes)}")
-        serial_println("[sshd-session] version bytes assign start")
-        if rt_net_ssh_identification_line_allowed(client_version_from_bytes) and ssh_identification_bytes_start_ssh2(client_version_from_bytes):
-            self.client_version_bytes = _copy_bytes_stable(client_version_from_bytes)
-            self.client_version = rt_string_from_byte_array(self.client_version_bytes)
-            serial_println("[sshd-session] version recv text={self.client_version}")
-        else:
-            # The byte take owns and consumes the transport line.  A second
-            # text take used to consume the following packet (or wait for its
-            # timeout) after corruption, destroying useful failure evidence.
-            serial_println("[sshd-session] invalid client version bytes")
-            self.transition_closed()
-            return false
-        serial_println("[sshd-session] version bytes stored len={self.client_version_bytes.len()}")
-        serial_println("[sshd-session] version bytes stored hex={_bytes_to_hex(self.client_version_bytes)}")
-        self.state = SshSessionState.KexInit
-        serial_println("[sshd-session] version exchange ok")
-        true
+    me enter_account(name: text):
+        """Hand the session to an account that has proved who it is."""
+        # The store's own text: a copy would stay behind after every login.
+        val known = self.user_db.own_name(name)
+        self.authenticated_user = if known == "": name else: known
+        self.roles = self.user_db.roles_of(name)
+        self.capability_authenticated = true
+        self.state = SshSessionState.Interactive
 
     # ========================================================================
     # Packet I/O
     # ========================================================================
 
-    me encrypted_packets_enabled() -> bool:
-        """Return true only after NEWKEYS has moved the session to encrypted I/O."""
-        # RV64 native enum comparisons are not stable enough on this live
-        # lane; cipher.active is set only after both sides complete NEWKEYS.
-        self.cipher.active
+    fn room() -> i64:
+        """How much more may be sent before the client has read something."""
+        val waiting = SSH_SEND_QUEUE_BYTES - self.queued - self.out.len()
+        if waiting < self.out.free_space(): waiting else: self.out.free_space()
+
+    fn has_reply_room() -> bool:
+        self.room() >= _REPLY_ROOM
+
+    fn data_room() -> u32:
+        """Channel data that may be sent now in one packet. Answers to the next
+        packet always keep their place."""
+        val left = self.room() - 2 * _REPLY_ROOM
+        if left <= 0: 0u32 else: left.to_u32()
 
     me send_packet(payload: [u8]):
-        """Send an SSH packet. Encrypts if cipher is active."""
-        val msg_type =
-            if payload.len() > 0:
-                ssh_session_u8_at(payload, 0).to_u32()
-            else:
-                0u32
-        val force_plain =
-            msg_type == 20u32 or
-            msg_type == 31u32 or
-            msg_type == 21u32
-        var encrypted_io = false
-        if not force_plain:
-            encrypted_io = self.encrypted_packets_enabled()
-        serial_println("[sshd-session] send_packet msg_type={msg_type} force_plain={force_plain} active={self.cipher.active} encrypted_io={encrypted_io} state={self.state} payload_len={payload.len()} send_seq={self.send_seq}")
-        if encrypted_io:
-            serial_println("[sshd-session] send_packet branch=encrypted")
-            val stable_payload = _copy_bytes_stable(payload)
-            var encrypted: [u8] = []
-            if self.negotiated_cipher_s2c == "aes256-gcm@openssh.com":
-                encrypted = ssh_encrypt_packet_aes_gcm(stable_payload, self.cipher.seq_s2c, self.enc_key_s2c, self.iv_s2c)
-                serial_println("[sshd-session] encrypted s2c packet seq={self.cipher.seq_s2c} len={encrypted.len()} data={_bytes_to_hex(encrypted)}")
-            elif self.negotiated_cipher_s2c == "aes128-gcm@openssh.com":
-                encrypted = ssh_encrypt_packet_aes128_gcm(stable_payload, self.cipher.seq_s2c, self.enc_key_s2c, self.iv_s2c)
-                serial_println("[sshd-session] encrypted128 s2c packet seq={self.cipher.seq_s2c} len={encrypted.len()}")
-            elif self.negotiated_cipher_s2c == "aes256-ctr":
-                serial_println("[sshd-session] aes256-ctr s2c unsupported on freestanding lane")
-                self.disconnect(SSH_DISCONNECT_PROTOCOL_ERROR, "unsupported cipher")
-                return
-            else:
-                return
-            self.raw_send(encrypted)
-            self.cipher.seq_s2c = (self.cipher.seq_s2c + 1) & 0xFFFFFFFF
-        else:
-            serial_println("[sshd-session] send_packet branch=plain")
-            if self.socket_fd as i64 == 200 and msg_type == 20u32:
-                val rc = rt_boot_tcp_send_plain_payload(self.socket_fd as i64, payload)
-                serial_println("[sshd-session] live plain kexinit rc={rc}")
-                self.send_seq = (self.send_seq + 1) & 0xFFFFFFFF
-                return
-            if self.socket_fd as i64 == 200 and msg_type == 31u32:
-                val rc = rt_boot_tcp_send_plain_payload(self.socket_fd as i64, payload)
-                serial_println("[sshd-session] live plain kex reply rc={rc}")
-                self.send_seq = (self.send_seq + 1) & 0xFFFFFFFF
-                return
-            if self.socket_fd as i64 == 200 and msg_type == 21u32:
-                val rc = rt_boot_tcp_send_plain_payload(self.socket_fd as i64, payload)
-                serial_println("[sshd-session] live plain newkeys rc={rc}")
-                self.send_seq = (self.send_seq + 1) & 0xFFFFFFFF
-                return
-            val header = _build_plain_packet_header(payload.len(), 8)
-            # Assemble the wire frame with the in-place packed `.push`
-            # intrinsic, not per-byte `rt_push_byte` reassignment: the extern
-            # form recopied the growing prefix on every byte (O(len^2) per
-            # packet) and carries the documented extern-return BYTE_PACKED
-            # hazard (see _copy_bytes_stable in ssh_session_helpers).
-            var packet: [u8] = []
-            var i: u64 = 0
-            while i < header.header.len():
-                packet.push(header.header[i])
-                i = i + 1
-            i = 0
-            while i < payload.len():
-                packet.push(ssh_session_u8_at(payload, i))
-                i = i + 1
-            i = 0
-            while i < header.padding_len:
-                packet.push(0)
-                i = i + 1
-            self.raw_send(packet)
+        """Put one packet in `out`, encrypted once the first exchange is over.
+        RFC 4253 section 9: the messages of a rekey are encrypted too, with the
+        old key until NEWKEYS."""
+        # A failure clears the cipher; nothing may follow in the clear.
+        if self.state == SshSessionState.Closed:
+            return
+        val frame = if self.cipher.active: self.seal_packet(payload) else: ssh_packet_build(payload, 0)
+        if frame.len() == 0:
+            return
+        if not self.out.append(frame):
+            self.fail_transport()
+            return
         self.send_seq = (self.send_seq + 1) & 0xFFFFFFFF
 
-    me recv_packet_payload() -> [u8]:
-        """Receive and decode one SSH packet. Returns payload or empty on error.
+    me next_packet() -> [u8]:
+        """The payload of the next whole packet. Empty when more bytes are
+        needed, or when the session has failed."""
+        val held = self.recv_ring.len()
+        if self.state == SshSessionState.Closed or held < 4u64:
+            return []
+        # The length is bounded here, before any of the body is waited for.
+        val frame_len = ssh_frame_bytes(ssh_recv_ring_u32_be(self.recv_ring, 0u64), if self.cipher.active: _TAG_BYTES else: 0u64)
+        if frame_len == 0u64:
+            return self.fail_transport()
+        if held < frame_len:
+            return []
+        val frame = self.recv_ring.take_front(frame_len)
+        if self.cipher.active:
+            return self.open_packet(frame)
+        match ssh_packet_read(frame, 0u64):
+            Ok(read):
+                # A packet always has a message number.
+                if read.packet.payload.len() == 0u64:
+                    return self.fail_transport()
+                self.recv_seq = (self.recv_seq + 1) & 0xFFFFFFFF
+                read.packet.payload
+            Err(_): self.fail_transport()
 
-        Accumulates data in the receive ring until a complete packet can be parsed.
+    me open_packet(frame: [u8]) -> [u8]:
+        """Authenticate and decrypt one packet; anything wrong ends the session.
+
+        The nonce is the initial vector plus the packet counter. The counter
+        moves only here, once per packet, and is refused before it can wrap.
         """
-        val encrypted_io = self.encrypted_packets_enabled()
-        serial_println("[sshd-session] recv_packet_payload encrypted_io={encrypted_io} state={self.state}")
-        if not encrypted_io:
-            # Plaintext mode on baremetal: frame one packet directly in the
-            # runtime socket ring to avoid SPL-side buffering corruption.
-            serial_println("[sshd-session] recv_packet_payload plain start")
-            val payload = rt_net_recv_ssh_plain_packet_payload(self.socket_fd as i64)
-            serial_println("[sshd-session] recv_packet_payload plain len={payload.len()}")
-            if payload.len() == 0:
-                log_info("[app.sshd] " + "[sshd-session] plaintext incomplete")
-                return []
-            val stable_payload = _copy_bytes_stable(payload)
-            log_info("[app.sshd] " + "[sshd-session] plaintext packet ok")
-            self.recv_seq = (self.recv_seq + 1) & 0xFFFFFFFF
-            return stable_payload
+        if self.state == SshSessionState.Closed or not self.cipher.active or
+            not ssh_rekey_wire_sequence_allowed_v1(self.cipher.packets_c2s) or
+            not ssh_encrypted_packet_frame_allowed(frame):
+            return self.fail_transport()
+        var payload: [u8] = []
+        if self.negotiated_cipher_c2s == "aes256-gcm@openssh.com":
+            payload = ssh_decrypt_packet_aes_gcm(frame, self.cipher.packets_c2s, self.enc_key_c2s, self.iv_c2s).unwrap_or([])
+        elif self.negotiated_cipher_c2s == "aes128-gcm@openssh.com":
+            payload = ssh_decrypt_packet_aes128_gcm(frame, self.cipher.packets_c2s, self.enc_key_c2s, self.iv_c2s).unwrap_or([])
+        # A packet always has a message number, so empty means refused.
+        if payload.len() == 0:
+            return self.fail_transport()
+        val kind = payload[0]
+        if (kind == SSH_MSG_IGNORE or kind == SSH_MSG_UNIMPLEMENTED or kind == SSH_MSG_DEBUG or kind == SSH_MSG_EXT_INFO) and
+            not ssh_control_payload_valid_v1(payload, kind):
+            return self.fail_transport()
+        self.cipher.packets_c2s = self.cipher.packets_c2s + 1
+        self.recv_seq = (self.recv_seq + 1) & 0xFFFFFFFF
+        payload
 
-        if self.negotiated_cipher_c2s == "aes256-gcm@openssh.com" or self.negotiated_cipher_c2s == "aes128-gcm@openssh.com":
-            val enc_packet = rt_net_recv_ssh_encrypted_packet(self.socket_fd as i64)
-            if enc_packet.len() == 0:
-                serial_println("[sshd-session] recv encrypted live packet empty seq={self.cipher.seq_c2s}")
-                return []
-            if not ssh_encrypted_packet_frame_allowed(enc_packet):
-                serial_println("[sshd-session] recv encrypted live frame rejected len={enc_packet.len()} seq={self.cipher.seq_c2s}")
-                self.transition_closed()
-                return []
-            serial_println("[sshd-session] recv encrypted live packet len={enc_packet.len()} seq={self.cipher.seq_c2s}")
-            if self.negotiated_cipher_c2s == "aes256-gcm@openssh.com":
-                val decrypted = ssh_decrypt_packet_aes256_gcm_payload_direct(
-                    enc_packet,
-                    self.cipher.seq_c2s,
-                    self.enc_key_c2s,
-                    self.iv_c2s
-                )
-                if decrypted.is_err():
-                    serial_println("[sshd-session] recv decrypt fail {self.negotiated_cipher_c2s} live seq={self.cipher.seq_c2s}")
-                    return []
-                val plain = decrypted.unwrap()
-                serial_println("[sshd-session] recv decrypted live ok len={plain.len()} seq={self.cipher.seq_c2s}")
-                self.cipher.seq_c2s = (self.cipher.seq_c2s + 1) & 0xFFFFFFFF
-                self.recv_seq = (self.recv_seq + 1) & 0xFFFFFFFF
-                return plain
+    me seal_packet(payload: [u8]) -> [u8]:
+        """Encrypt one packet and advance the counter; empty ends the session."""
+        if not self.cipher.active or not ssh_rekey_wire_sequence_allowed_v1(self.cipher.packets_s2c):
+            return self.fail_transport()
+        var frame: [u8] = []
+        if self.negotiated_cipher_s2c == "aes256-gcm@openssh.com":
+            frame = ssh_encrypt_packet_aes_gcm(payload, self.cipher.packets_s2c, self.enc_key_s2c, self.iv_s2c)
+        elif self.negotiated_cipher_s2c == "aes128-gcm@openssh.com":
+            frame = ssh_encrypt_packet_aes128_gcm(payload, self.cipher.packets_s2c, self.enc_key_s2c, self.iv_s2c)
+        if frame.len() == 0:
+            return self.fail_transport()
+        self.cipher.packets_s2c = self.cipher.packets_s2c + 1
+        frame
 
-            val decrypted = ssh_decrypt_packet_aes128_gcm(enc_packet, self.cipher.seq_c2s, self.enc_key_c2s, self.iv_c2s)
-            if decrypted.is_ok():
-                val plain = decrypted.unwrap()
-                val first = if plain.len() > 0: ssh_session_u8_at(plain, 0) else: 0
-                serial_println("[sshd-session] recv decrypted live ok len={plain.len()} first=0x{format_hex(first.to_i64())} seq={self.cipher.seq_c2s}")
-                val stable_plain = _copy_bytes_stable(plain)
-                serial_println("[sshd-session] recv decrypted stable copy len={stable_plain.len()} seq={self.cipher.seq_c2s}")
-                self.cipher.seq_c2s = (self.cipher.seq_c2s + 1) & 0xFFFFFFFF
-                self.recv_seq = (self.recv_seq + 1) & 0xFFFFFFFF
-                return stable_plain
-            serial_println("[sshd-session] recv decrypt fail {self.negotiated_cipher_c2s} live seq={self.cipher.seq_c2s}")
-            return []
-
-        var i: u64 = 0
-        if self.recv_ring.len() == 0:
-            var empty_spins: u64 = 0
-            while self.recv_ring.len() == 0:
-                val new_data = self.raw_recv(RECV_BUF_SIZE)
-                if new_data.len() == 0:
-                    empty_spins = empty_spins + 1
-                    if empty_spins > 100000:
-                        serial_println("[sshd-session] recv encrypted timeout head seq={self.cipher.seq_c2s}")
-                        return []
-                    rt_thread_sleep(1)
-                    pass_dn
-                else:
-                    serial_println("[sshd-session] recv encrypted head bytes={new_data.len()} seq={self.cipher.seq_c2s}")
-                    if not self.recv_ring.push_bytes(new_data):
-                        serial_println("[sshd-session] recv ring overflow head bytes={new_data.len()}")
-                        self.transition_closed()
-                        return []
-
-        if encrypted_io:
-            if self.negotiated_cipher_c2s == "aes256-ctr":
-                serial_println("[sshd-session] aes256-ctr c2s unsupported on freestanding lane")
-                return []
-            # Encrypted mode: need at least 4 bytes for length + 16 for tag
-            var empty_spins: u64 = 0
-            while self.recv_ring.len() < 20:
-                    val more_head = self.raw_recv(RECV_BUF_SIZE)
-                    if more_head.len() == 0:
-                        empty_spins = empty_spins + 1
-                        if empty_spins > 100000:
-                            serial_println("[sshd-session] recv encrypted timeout min-header seq={self.cipher.seq_c2s} recv_buf_len={self.recv_ring.len()}")
-                            return []
-                        rt_thread_sleep(1)
-                        pass_dn
-                    else:
-                        empty_spins = 0
-                        serial_println("[sshd-session] recv encrypted fill-header bytes={more_head.len()} seq={self.cipher.seq_c2s}")
-                        if not self.recv_ring.push_bytes(more_head):
-                            serial_println("[sshd-session] recv ring overflow header bytes={more_head.len()}")
-                            self.transition_closed()
-                            return []
-
-            var packet_length_u32: u32 = ssh_recv_ring_u32_be(self.recv_ring, 0u64)
-            val buffered_plan = rt_net_ssh_encrypted_read_plan(packet_length_u32)
-            if buffered_plan == nil:
-                serial_println("[sshd-session] encrypted packet length rejected")
-                self.transition_closed()
-                return []
-            var total_needed: u64 = buffered_plan.unwrap().total_frame_bytes
-
-            # Read more if needed
-            empty_spins = 0
-            while self.recv_ring.len() < total_needed:
-                val more = self.raw_recv(RECV_BUF_SIZE)
-                if more.len() == 0:
-                    empty_spins = empty_spins + 1
-                    if empty_spins > 100000:
-                        serial_println("[sshd-session] recv encrypted timeout body seq={self.cipher.seq_c2s} need={total_needed} have={self.recv_ring.len()}")
-                        return []
-                    rt_thread_sleep(1)
-                    pass_dn
-                else:
-                    empty_spins = 0
-                    serial_println("[sshd-session] recv encrypted fill-body bytes={more.len()} seq={self.cipher.seq_c2s}")
-                    if not self.recv_ring.push_bytes(more):
-                        serial_println("[sshd-session] recv ring overflow body bytes={more.len()}")
-                        self.transition_closed()
-                        return []
-
-            # Extract the encrypted packet: one copy, then the ring head
-            # advances past it — the remainder is never rebuilt.
-            var enc_packet = self.recv_ring.take_front(total_needed)
-            if not ssh_encrypted_packet_frame_allowed(enc_packet):
-                serial_println("[sshd-session] buffered encrypted frame rejected len={enc_packet.len()}")
-                self.transition_closed()
-                return []
-            serial_println("[sshd-session] recv encrypted frame admitted len={enc_packet.len()} seq={self.cipher.seq_c2s}")
-
-            # Decrypt
-            if self.negotiated_cipher_c2s == "aes256-gcm@openssh.com":
-                val decrypted = ssh_decrypt_packet_aes_gcm(enc_packet, self.cipher.seq_c2s, self.enc_key_c2s, self.iv_c2s)
-                if decrypted.is_ok():
-                    self.cipher.seq_c2s = (self.cipher.seq_c2s + 1) & 0xFFFFFFFF
-                    self.recv_seq = (self.recv_seq + 1) & 0xFFFFFFFF
-                    return decrypted.unwrap()
-                else:
-                    serial_println("[sshd-session] recv decrypt fail aes256-gcm seq={self.cipher.seq_c2s}")
-                    return []
-            elif self.negotiated_cipher_c2s == "aes128-gcm@openssh.com":
-                val decrypted = ssh_decrypt_packet_aes128_gcm(enc_packet, self.cipher.seq_c2s, self.enc_key_c2s, self.iv_c2s)
-                if decrypted.is_ok():
-                    self.cipher.seq_c2s = (self.cipher.seq_c2s + 1) & 0xFFFFFFFF
-                    self.recv_seq = (self.recv_seq + 1) & 0xFFFFFFFF
-                    return decrypted.unwrap()
-                else:
-                    serial_println("[sshd-session] recv decrypt fail aes128-gcm seq={self.cipher.seq_c2s}")
-                    return []
-            else:
-                serial_println("[sshd-session] aes128-gcm c2s unsupported on freestanding lane seq={self.cipher.seq_c2s} packet_len={enc_packet.len()}")
-                return []
-
-        else:
-            return []
+    me fail_transport() -> [u8]:
+        """End the session the same way for every cause: no message, no detail."""
+        if self.end_reason == 0:
+            self.end_reason = SSH_END_TRANSPORT_FAILED
+        self.drop_held_login("transport failed")
+        self.transition_transport_failed()
+        []
 
     me disconnect(reason: u32, description: text):
         """Send SSH_MSG_DISCONNECT and close the session."""
-        serial_println("[sshd-session] disconnect reason={reason} desc={description}")
-        log_info("[app.sshd] " + "[sshd-session] disconnect reason={reason} description={description}")
-        val msg = ssh_build_disconnect(reason, description)
-        serial_println("[sshd-session] disconnect payload={_bytes_to_hex(msg)}")
-        self.send_packet(msg)
-        self.transition_closed()
-
-    me raw_send(data: [u8]):
-        """Send raw bytes over the TCP socket."""
-        serial_println("[sshd-session] raw_send len={data.len()}")
-        rt_net_send_bytes(self.socket_fd as i64, data)
-        serial_println("[sshd-session] raw_send done")
-
-    me raw_recv(max: u64) -> [u8]:
-        """Receive raw bytes from the TCP socket."""
-        rt_net_recv_bytes(self.socket_fd as i64, max as i64)
-
-    pub me close():
-        """Clean up session resources."""
-        rt_net_close(self.socket_fd as i64)
+        if self.state == SshSessionState.Closed:
+            return
+        self.drop_held_login(description)
+        self.send_packet(ssh_build_disconnect(reason, description))
+        if self.end_reason == 0:
+            self.end_reason = reason.to_i64()
         self.transition_closed()

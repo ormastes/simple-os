@@ -2,7 +2,7 @@
 # SSH Authentication — RFC 4252
 #
 # Supports password and public key authentication.
-# Uses plaintext password comparison (SHA-256 may FAULT on baremetal).
+# Accounts come from std.common.account: Argon2id verifiers, never passwords.
 #
 # Authentication flow:
 #   1. Client sends SSH_MSG_SERVICE_REQUEST for "ssh-userauth"
@@ -10,8 +10,16 @@
 #   3. Client sends SSH_MSG_USERAUTH_REQUEST with method
 #   4. Server responds SUCCESS or FAILURE
 
+use os.apps.sshd.ssh_identification.{ssh_text_starts_with_bytes}
 use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_text, ssh_put_string, ssh_put_bool, ssh_put_byte, ssh_get_u32, ssh_get_string, ssh_get_text, ssh_ascii_text_to_bytes, SshTextResult, SshStringResult}
-use os.crypto.ed25519.{ed25519_verify}
+use os.crypto.entropy.{crypto_entropy_bytes}
+use std.common.account.account.{AccountRecord, AccountStore, account_find, account_key_authorized, account_new_password_verifier, account_verify_password_with, account_password_workspace, AccountPasswordWorkspace}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.argon2.{argon2id_bytes_ks}
+use std.common.crypto.constant_time.{constant_time_compare_bytes}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_end}
+use os.apps.sshd.ssh_kex_random.{ssh_scratch_begin}
 use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 
 # ============================================================================
@@ -47,13 +55,6 @@ struct SshAuthRequest:
     key_blob: [u8]      # For publickey auth
     has_signature: bool  # For publickey: true means verify, false means probe
     signature: [u8]     # For publickey: client's signature over session data
-
-struct SshPasswordVerifier:
-    """Versioned verifier record; plaintext passwords are never retained."""
-    version: text
-    salt: [u8]
-    derived_key: [u8]
-    iterations: i64
 
 struct SshPublicKeyAuthCheck:
     valid: bool
@@ -114,21 +115,49 @@ impl SshAuthAttemptBudgetV1:
         if not self.terminal:
             self.empty_polls = 0u32
 
+    pub me restart():
+        """Ready for the next connection."""
+        self.attempts_used = 0u32
+        self.empty_polls = 0u32
+        self.terminal = false
+        self.authenticated = false
+
     pub me mark_success():
         self.attempts_used = 0u32
         self.empty_polls = 0u32
         self.authenticated = true
         self.terminal = true
 
-struct SshUser:
-    """A user entry in the authentication database."""
-    username: text
-    password: text          # Plaintext password (SHA-256 FAULTs on baremetal)
-    authorized_keys: [[u8]] # List of public key blobs
+type SshUser = AccountRecord
+
+# libargon2's answer for "sshd self-test" and the salt 00..0f at the cost of
+# accounts. Only prepare_passwords uses it; it is in no account.
+val _KNOWN_VERIFIER: text = "argon2id$m=65536,t=3,p=4$AAECAwQFBgcICQoLDA0ODw$pkprWNBTTvwpp6mldA-ru2faJlmajMjeCpw8EXJN4KE"
+
+fn _with_slash(path: text) -> text:
+    if path.ends_with("/"): path else: path + "/"
+
+# The only memory of a password check: 65536 blocks at the cost of accounts. No
+# session may reach it: at the end of every event the pump looks at all that a
+# touched session reaches, and with these 64 MiB each read took 180 ms. It must
+# be made before the pump runs, because what an event makes ends with the event.
+# One thread per process: two checks at once on two threads could mix.
+var _ssh_password_memory: Option<AccountPasswordWorkspace> = None
+
+pub fn ssh_password_workspace() -> Option<AccountPasswordWorkspace>:
+    _ssh_password_memory
+
+pub fn ssh_password_workspace_set(workspace: Option<AccountPasswordWorkspace>):
+    """Outside events only. Without one, every password is refused."""
+    _ssh_password_memory = workspace
 
 class SshUserDb:
-    """Simple user database for SSH authentication."""
-    users: [SshUser]
+    """Accounts one daemon authenticates against. Holds no password.
+
+    Every session shares the daemon's instance, so disabling an account here
+    also stops its next login on a connection that is already open.
+    """
+    users: [AccountRecord]
 
 impl SshUserDb:
 
@@ -136,101 +165,214 @@ impl SshUserDb:
         """Create an empty user database."""
         SshUserDb(users: [])
 
+    static fn from_store(store: AccountStore) -> SshUserDb:
+        SshUserDb(users: store.records)
+
+    fn account_store() -> AccountStore:
+        AccountStore(records: self.users)
+
     me add_user(username: text, password_val: text):
-        """Add a user with a password (plaintext storage for baremetal)."""
-        self.users.push(SshUser(
-            username: username,
-            password: password_val,
-            authorized_keys: []
-        ))
+        """Add an account, or replace the password of an existing one.
+
+        Only an Argon2id verifier is kept. A password that the rules of the
+        account store refuse (too short, too long, holds the name), or a
+        platform without production entropy for the salt, leaves the account
+        without a password, which never authenticates. The account has no home,
+        so SFTP gives it no files.
+        """
+        var verifier = ""
+        if password_val != "":
+            var password = text_to_bytes_linear(password_val)
+            match crypto_entropy_bytes(16u64):
+                Ok(salt): verifier = account_new_password_verifier(username, password, salt).unwrap_or("")
+                Err(_): verifier = ""
+            secure_zero_u8_slots(password)
+        val existing = self._index_of(username)
+        if existing >= 0:
+            self.users[existing].password_verifier = verifier
+            return
+        self.users.push(AccountRecord(name: username, password_verifier: verifier,
+            authorized_keys: [], home: "", roles: [], disabled: false))
 
     me add_user_identity(username: text):
-        """Add a key-only identity (no password); attach keys with add_user_key.
-        An empty stored password never authenticates (see authenticate_password)."""
-        self.add_user(username, "")
+        """Add a key-only identity (no password); attach keys with add_user_key."""
+        if self._index_of(username) < 0:
+            self.add_user(username, "")
 
     me add_user_key(username: text, key_blob: [u8]):
         """Add an authorized public key for an existing user."""
-        var i: u64 = 0
+        val existing = self._index_of(username)
+        if existing >= 0:
+            self.users[existing].authorized_keys.push(key_blob)
+
+    fn _index_of(username: text) -> i64:
+        var i = 0
         while i < self.users.len():
-            if self.users[i].username == username:
-                self.users[i].authorized_keys.push(key_blob)
-                return
+            if self.users[i].name == username:
+                return i
             i = i + 1
+        -1
+
+    fn own_name(username: text) -> text:
+        """The name as this store holds it, "" when there is no such account."""
+        val at = self._index_of(username)
+        if at < 0: "" else: self.users[at].name
 
     fn find_user(username: text) -> SshUser?:
-        """Look up a user by name. Returns nil if not found."""
-        var i: u64 = 0
-        while i < self.users.len():
-            if self.users[i].username == username:
-                return self.users[i]
-            i = i + 1
-        nil
+        """Look up a user by name."""
+        account_find(self.account_store(), username)
 
-    fn authenticate_password(username: text, password_val: text) -> bool:
-        """Check password against stored plaintext.
-        Password compare is constant-time (_blobs_equal) to avoid a timing
-        side-channel on the secret; username compare stays plain (not secret).
-        Both password byte buffers are volatile-wiped after the compare."""
-        var i: u64 = 0
-        while i < self.users.len():
-            val user = self.users[i]
-            if user.username == username:
-                if user.password == "":
-                    return false
-                var stored_bytes: [u8] = ssh_ascii_text_to_bytes(user.password)
-                var given_bytes: [u8] = ssh_ascii_text_to_bytes(password_val)
-                if ssh_password_bytes_match_and_wipe(stored_bytes, given_bytes):
-                    return true
-            i = i + 1
-        false
+    me prepare_passwords() -> Result<bool, text>:
+        """Make the workspace of password checks and check it with a known
+        answer at full size: a machine without the memory fails here, at the
+        start, and not at the first login. Never inside an event: the memory
+        would be freed at its end while the module still points to it. A server
+        that starts without passwords has no workspace: the first password given to
+        an account later is refused until the next start."""
+        if _ssh_password_memory.is_none():
+            _ssh_password_memory = account_password_workspace()
+        match _ssh_password_memory:
+            case None: Err("no memory for password checks")
+            case Some(workspace):
+                val known = AccountStore(records: [AccountRecord(name: "known", password_verifier: _KNOWN_VERIFIER,
+                    authorized_keys: [], home: "", roles: [], disabled: false)])
+                if not account_verify_password_with(workspace, known, "known", text_to_bytes_linear("sshd self-test")) or
+                    account_verify_password_with(workspace, known, "known", text_to_bytes_linear("sshd self-tesu")):
+                    return Err("a password check gives the wrong answer")
+                Ok(true)
+
+    fn password_check_runs() -> bool:
+        """Another session is using the workspace: come back, nothing is wrong."""
+        match _ssh_password_memory:
+            case Some(workspace): workspace.in_use()
+            case None: false
+
+    me authenticate_password(username: text, password_val: text) -> bool:
+        """Same work for every outcome: right, wrong, disabled or unknown.
+        Makes the workspace when there is none, so not for use in an event."""
+        if _ssh_password_memory.is_none() and self.accepts_passwords():
+            _ssh_password_memory = account_password_workspace()
+        self.authenticate_password_bytes(username, text_to_bytes_linear(password_val))
+
+    me authenticate_password_bytes(username: text, mut password: [u8]) -> bool:
+        """Verify and wipe the caller's password buffer.
+
+        Refuses without the Argon2id work when no account has a password: that
+        is the same for every name, so it tells a peer nothing about accounts.
+        Refuses, too, when prepare_passwords has not been called.
+        """
+        val accepted = match _ssh_password_memory:
+            case Some(workspace): self.accepts_passwords() and
+                account_verify_password_with(workspace, self.account_store(), username, password)
+            case None: false
+        if password.len() > 0u64:
+            secure_zero_u8_slots(password)
+        accepted
 
     fn authenticate_key(username: text, key_blob: [u8]) -> bool:
-        """Check if a public key is authorized for this user.
+        """True when the key is authorized for this enabled account."""
+        account_key_authorized(self.account_store(), username, key_blob)
 
-        Returns true if the key_blob matches one of the user's authorized keys.
-        NOTE: Uses var locals to work around baremetal Cranelift codegen bug.
-        """
-        var user = self.find_user(username)
-        if user == nil:
-            return false
+    fn home_of(username: text) -> text:
+        """Home of an enabled account, "" when there is none."""
+        if val user = self.find_user(username):
+            if not user.disabled:
+                return user.home
+        ""
 
-        var ki: u64 = 0
-        while ki < user.authorized_keys.len():
-            var stored = user.authorized_keys[ki]
-            if _blobs_equal(stored, key_blob):
+    fn shared_homes() -> [text]:
+        """Pairs of enabled accounts whose homes are the same or nested: each
+        of the two can reach files of the other."""
+        var out: [text] = []
+        for outer in self.users:
+            for inner in self.users:
+                if outer.name == inner.name or outer.disabled or inner.disabled or outer.home == "" or inner.home == "":
+                    continue
+                val above = _with_slash(outer.home)
+                val below = _with_slash(inner.home)
+                if ssh_text_starts_with_bytes(below, above) and (above != below or not out.contains("{inner.name} and {outer.name}")):
+                    out.push("{outer.name} and {inner.name}")
+        out
+
+    fn roles_of(username: text) -> [text]:
+        """Roles of an enabled account, none when there is no such account."""
+        if val user = self.find_user(username):
+            if not user.disabled:
+                return user.roles
+        []
+
+    fn accepts_passwords() -> bool:
+        for user in self.users:
+            if not user.disabled and user.password_verifier != "":
                 return true
-            ki = ki + 1
-
         false
 
-    fn has_authorized_key() -> bool:
-        """True when at least one user has at least one authorized public key.
+    fn offers_passwords() -> bool:
+        """accepts_passwords, and prepare_passwords has made the memory for the
+        checks: without it every password is refused, so clients are not asked."""
+        _ssh_password_memory.is_some() and self.accepts_passwords()
+
+    fn can_authenticate() -> bool:
+        """True when at least one enabled account has a key or a password.
 
         SshdCredentialProvider.is_valid uses this to refuse startup with an
-        identity database no client key could ever authenticate against.
+        account store no client could ever log in with.
         """
-        var i: u64 = 0
-        while i < self.users.len():
-            if self.users[i].authorized_keys.len() > 0:
+        for user in self.users:
+            if not user.disabled and (user.password_verifier != "" or user.authorized_keys.len() > 0):
                 return true
-            i = i + 1
         false
-
-fn sshd_create_default_users() -> SshUserDb:
-    """Create default user database for SSH daemon.
-
-    Standalone function to avoid method resolution ambiguity
-    between SshDaemon.add_user and SshUserDb.add_user in Cranelift codegen.
-    """
-    var db = SshUserDb.new()
-    db.add_user("root", "simpleos")
-    db.add_user("user", "password")
-    db
 
 # ============================================================================
 # Message Parsing
 # ============================================================================
+
+# RFC 9106 section 5.3, Argon2id.
+val _ARGON2ID_RFC_TAG: [u8] = [
+    0x0du8, 0x64u8, 0x0du8, 0xf5u8, 0x8du8, 0x78u8, 0x76u8, 0x6cu8, 0x08u8, 0xc0u8, 0x37u8, 0xa3u8, 0x4au8, 0x8bu8, 0x53u8, 0xc9u8,
+    0xd0u8, 0x1eu8, 0xf0u8, 0x45u8, 0x2du8, 0x75u8, 0xb6u8, 0x5eu8, 0xb5u8, 0x25u8, 0x20u8, 0xe9u8, 0x6bu8, 0x01u8, 0xe6u8, 0x59u8]
+
+fn _same_bytes(a: [u8], b: [u8]) -> bool:
+    # Does not use the comparison under test. No secrets here.
+    if a.len() != b.len():
+        return false
+    var i: u64 = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn ssh_auth_self_test() -> Result<bool, text>:
+    """Check what every login rests on, in the image that runs.
+
+    An image linked with stubs can accept every password: a comparison that
+    always says equal, or an Argon2id that always gives the same tag.
+    """
+    ssh_auth_self_test_with(constant_time_compare_bytes, argon2id_bytes_ks)
+
+pub fn ssh_auth_self_test_with(compare: fn([u8], [u8]) -> bool,
+        derive: fn([u8], [u8], [u8], [u8], i64, i64, i64, i64) -> [u8]) -> Result<bool, text>:
+    val tag = derive([1u8; 32], [2u8; 16], [3u8; 8], [4u8; 12], 3, 32, 4, 32)
+    if not _same_bytes(tag, _ARGON2ID_RFC_TAG):
+        return Err("Argon2id does not give the RFC 9106 answer")
+    # A right and a wrong password. The memory is small, not that of accounts,
+    # because the image does not get 64 MiB back after each check.
+    val salt = match crypto_entropy_bytes(16u64):
+        Ok(bytes): bytes
+        Err(_): return Err("no random salt")
+    val right = derive([5u8; 12], salt, [], [], 1, 8, 1, 32)
+    val again = derive([5u8; 12], salt, [], [], 1, 8, 1, 32)
+    val wrong = derive([6u8; 12], salt, [], [], 1, 8, 1, 32)
+    if not compare(right, again):
+        return Err("equal bytes compare as different")
+    if compare(right, wrong) or compare([0u8; 32], right) or compare([], right):
+        return Err("different bytes compare as equal")
+    # 0x61 and 0x72 differ by 19, the bit pattern that an optional integer read
+    # as nothing: "password" was equal to "prssword".
+    if compare([0x70u8, 0x61u8, 0x73u8], [0x70u8, 0x72u8, 0x73u8]):
+        return Err("different bytes compare as equal")
+    Ok(true)
 
 fn ssh_parse_auth_request(data: [u8]) -> Result<SshAuthRequest, text>:
     """Parse SSH_MSG_USERAUTH_REQUEST.
@@ -285,35 +427,40 @@ fn ssh_parse_auth_request(data: [u8]) -> Result<SshAuthRequest, text>:
     if method == "password":
         # bool    FALSE (no password change)
         # string  plaintext password
-        if off < data.len():
-            off = off + 1   # skip bool byte
+        if off >= data.len():
+            return Err("USERAUTH: truncated password request")
+        off = off + 1   # skip bool byte
         match ssh_get_text(data, off):
             Ok(pw_pair):
                 password_val = pw_pair.value
                 off = pw_pair.next_offset
             Err(_):
-                pass_do_nothing("password auth request has no password field")
+                return Err("USERAUTH: bad password field")
 
     elif method == "publickey":
         # bool    has_signature
         # string  public key algorithm name
         # string  public key blob
         # [string signature]  — only present when has_signature is true
-        if off < data.len():
-            has_signature = data[off] != 0
-            off = off + 1
+        if off >= data.len():
+            return Err("USERAUTH: truncated publickey request")
+        # Any other value would be signed as "true" but was not sent as it.
+        if data[off] > 1:
+            return Err("USERAUTH: bad signature flag")
+        has_signature = data[off] == 1
+        off = off + 1
         match ssh_get_text(data, off):
             Ok(algo_pair):
                 key_algo = algo_pair.value
                 off = algo_pair.next_offset
             Err(_):
-                pass_do_nothing("publickey auth request has no algorithm field")
+                return Err("USERAUTH: bad key algorithm")
         match ssh_get_string(data, off):
             Ok(blob_pair):
                 key_blob = blob_pair.data
                 off = blob_pair.next_offset
             Err(_):
-                pass_do_nothing("publickey auth request has no key blob")
+                return Err("USERAUTH: bad key blob")
         # Read signature if has_signature is true
         if has_signature:
             if off >= data.len():
@@ -346,12 +493,12 @@ fn ssh_parse_auth_request(data: [u8]) -> Result<SshAuthRequest, text>:
             Ok(lang_pair):
                 off = lang_pair.next_offset
             Err(_):
-                pass_do_nothing("keyboard-interactive auth request has no language tag")
+                return Err("USERAUTH: bad language tag")
         match ssh_get_text(data, off):
             Ok(submethods_pair):
                 off = submethods_pair.next_offset
             Err(_):
-                pass_do_nothing("keyboard-interactive auth request has no submethods")
+                return Err("USERAUTH: bad submethods")
 
     # method == "none" has no additional fields
 
@@ -553,7 +700,7 @@ fn _ssh_verify_publickey_signature(request: SshAuthRequest, session_id: [u8]) ->
     if signature == nil:
         return false
     val signed_data = _ssh_publickey_signed_data(request, session_id)
-    ed25519_verify(public_key, signed_data, signature)
+    pure_ed25519_verify(public_key, signed_data, signature)
 
 fn ssh_check_public_key_auth(request: SshAuthRequest, session_id: [u8], user_db: SshUserDb) -> SshPublicKeyAuthCheck:
     """Evaluate a parsed publickey USERAUTH_REQUEST (RFC 4252 section 7).
@@ -567,12 +714,15 @@ fn ssh_check_public_key_auth(request: SshAuthRequest, session_id: [u8], user_db:
     """
     var valid = false
     var probe_accepted = false
-    if request.method == "publickey" and request.key_algo == "ssh-ed25519":
+    if request.method == "publickey" and request.key_algo == "ssh-ed25519" and session_id.len() >= 32:
         if user_db.authenticate_key(request.username, request.key_blob):
             if not request.has_signature:
                 probe_accepted = true
             else:
+                val scoped = ssh_scratch_begin()
                 valid = _ssh_verify_publickey_signature(request, session_id)
+                if scoped:
+                    transient_scope_end()
     SshPublicKeyAuthCheck(
         valid: valid,
         probe_accepted: probe_accepted,
@@ -611,7 +761,7 @@ fn ssh_password_bytes_match_and_wipe(mut stored: [u8], mut given: [u8]) -> bool:
         secure_zero_u8_slots(given)
     matched
 
-export SshPasswordVerifier,SshPublicKeyAuthCheck, SshAuthAttemptBudgetV1
+export SshPublicKeyAuthCheck, SshAuthAttemptBudgetV1
 export SSH_MSG_USERAUTH_REQUEST, SSH_MSG_USERAUTH_FAILURE, SSH_MSG_USERAUTH_PK_OK, SSH_MSG_USERAUTH_SUCCESS
-export MAX_AUTH_ATTEMPTS, MAX_AUTH_EMPTY_POLLS, MAX_AUTHORIZED_KEYS_PER_USER, sshd_create_default_users, ssh_password_bytes_match_and_wipe
-export ssh_check_public_key_auth
+export MAX_AUTH_REQUEST_BYTES, MAX_AUTH_ATTEMPTS, MAX_AUTH_EMPTY_POLLS, MAX_AUTHORIZED_KEYS_PER_USER, ssh_password_bytes_match_and_wipe
+export ssh_check_public_key_auth, ssh_build_userauth_pk_ok, ssh_build_auth_failure, ssh_build_auth_success, ssh_parse_auth_request

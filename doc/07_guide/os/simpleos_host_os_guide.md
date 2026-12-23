@@ -7,6 +7,8 @@ Updated 2026-07-13. Companion plan:
 
 - **FHS layout** on the boot volume: `/bin /usr/bin /usr/local/bin /etc /tmp
   /home/root`, with `/usr/bin/clang` (landed `76dc1967008`).
+- **SSH exec and shell need a role** (2026-12-23): `ssh-exec` and `ssh-shell` in
+  the account record; without it sshd refuses, also for root.
 - **Exec**: `ssh root@host <cmd>` → sshd tokenizes → PATH resolution
   (`src/os/kernel/loader/fs_exec_resolve.spl`: absolute passthrough, else
   probe `/bin:/usr/bin:/usr/local/bin`, memoized name→path cache, exit 127
