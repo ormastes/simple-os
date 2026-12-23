@@ -82,13 +82,29 @@ static inline void io_wait(void)
  * 32-bit CS 0x18 | RPL3 = 0x1B), LSTAR = kernel_syscall_entry_asm, and
  * SFMASK (flags cleared on entry). Returns the LSTAR target. */
 uint64_t get_kernel_syscall_entry_addr(void);
+extern void kernel_syscall_compat_asm(void);
+static void _serial_puts_impl(const char *s);
+
+/* The task model of the kernel (kernel/abi/syscall_trap.spl): which program runs,
+ * and its system calls with the checks of its rights. ONE LINE TO CHANGE when that
+ * file is on main: make this macro empty, and an image without it does not link. */
+#define SIMPLEOS_TASK_MODEL __attribute__((weak))
+SIMPLEOS_TASK_MODEL int64_t spl_syscall_adopted_v1(void);
+SIMPLEOS_TASK_MODEL int64_t spl_syscall_trap_v1(uint64_t num, uint64_t a0, uint64_t a1,
+    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
 uint64_t rt_x86_install_syscall_entry_raw(void)
 {
+    if (!&spl_syscall_adopted_v1 || !&spl_syscall_trap_v1)
+        _serial_puts_impl("[WARNING] this image has no task model: system calls of programs are served without a check of their rights\r\n");
     uint64_t efer = rt_read_msr(0xC0000080u);
     rt_write_msr(0xC0000080u, efer | 1u);
     rt_write_msr(0xC0000081u, ((uint64_t)0x1B << 48) | ((uint64_t)0x08 << 32));
     rt_write_msr(0xC0000082u, get_kernel_syscall_entry_addr());
+    /* The two other ways in: SYSCALL from 32-bit mode ends the program, and
+     * SYSENTER faults while its code segment is 0, whatever the firmware set. */
+    rt_write_msr(0xC0000083u, (uint64_t)(uintptr_t)kernel_syscall_compat_asm);
+    for (uint32_t sysenter = 0x174u; sysenter <= 0x176u; sysenter++) rt_write_msr(sysenter, 0);
     /* TF, IF, DF, IOPL, NT, AC: a program must not choose the flags the kernel
      * runs with (DF alone reverses every string copy). */
     rt_write_msr(0xC0000084u, 0x47700u);
@@ -130,19 +146,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
     _serial_puts_impl("\r\n");
 }
  
- /* rt_x86_syscall — C-ABI wrapper that actually emits the `syscall`
-  * instruction. The Simple-side asm-volatile block in
-  * src/os/userlib/syscall_raw.spl currently lowers to a no-op stub that
-  * simply returns a constant, so posix_spawn → syscall(13, ...) never
-  * traps. Until the Simple compiler lowers `asm volatile` to the real
-  * instruction, route through this extern.
-  *
-  * Register convention matches the x86_64 System V SYSCALL ABI:
-  *   rax = syscall number
- *   rdi, rsi, rdx, r10, r8 = args 0..4  (r10 for arg3, NOT rcx — rcx
- *     holds the caller's saved RIP post-SYSCALL)
- *   rax = int64_t return value
- */
 /* rt_copy_user_byte — single-byte copy from a user-mode virtual address.
  * The Simple-side `_copy_user_bytes` loop in src/os/kernel/ipc/syscall.spl
  * appears to miscompile in the baremetal freestanding build (args.arg1 = 22
@@ -154,29 +157,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
      return *(const uint8_t*)(uintptr_t)ptr_addr;
  }
  
- int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
-                        uint64_t a3, uint64_t a4) {
-     int64_t result;
-     /* Load every register explicitly from memory to avoid register-allocator
-      * reordering between the Sys V C ABI (arg3 in rcx, arg4 in r8, arg5 in
-      * r9) and the SYSCALL ABI (arg3 in r10, arg4 in r8). Memory operands are
-      * slower but unambiguous; the caller is in the kernel-stack path so the
-      * extra spill is negligible. */
-     __asm__ volatile(
-         "movq %1, %%rax\n\t"
-         "movq %2, %%rdi\n\t"
-         "movq %3, %%rsi\n\t"
-         "movq %4, %%rdx\n\t"
-         "movq %5, %%r10\n\t"
-         "movq %6, %%r8\n\t"
-         "syscall\n\t"
-         "movq %%rax, %0"
-         : "=m"(result)
-         : "m"(id), "m"(a0), "m"(a1), "m"(a2), "m"(a3), "m"(a4)
-         : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r10", "r11", "memory"
-    );
-    return result;
-}
 
 #else
 /* Stubs for non-x86 host analysis (never called at runtime) */
@@ -1365,25 +1345,32 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
-/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
- * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
- * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
- * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
- * while a syscall is being dispatched; a RIP inside the kernel TEXT window is
- * ring 0 by the same rule the trampoline uses to pick jmp vs sysretq. */
-extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
-extern char _kernel_text_end[] __attribute__((weak));
+/* 1 while the dispatcher works for kernel code. Set by rt_x86_syscall, cleared
+ * by the SYSCALL entry (syscall_entry.s): a user program cannot influence it. It
+ * belongs to one call: the end of a program gives the waiting kernel call its own
+ * back (enter_user_first.s), and a switch keeps one per context. */
+uint64_t _kernel_syscall_from_kernel;
+int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                            uint64_t a3, uint64_t a4, uint64_t a5);
+
+
+/* A system call by kernel code, for example the desktop shell. It calls the
+ * dispatcher like any function; the SYSCALL instruction is for ring 3 only. */
+int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
+                       uint64_t a3, uint64_t a4)
+{
+    uint64_t flags, before = _kernel_syscall_from_kernel;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    _kernel_syscall_from_kernel = 1;
+    int64_t result = rt_syscall_dispatch(id, a0, a1, a2, a3, a4, 0);
+    _kernel_syscall_from_kernel = before;
+    if (flags & 0x200) __asm__ volatile("sti");
+    return result;
+}
 
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
-    if (&_kernel_syscall_caller_rip == 0) return 0;
-    uint64_t rip = _kernel_syscall_caller_rip;
-    if (rip == 0) return 0;
-    uint64_t lo = (uint64_t)(uintptr_t)_kernel_start;
-    if (lo == 0) lo = 0x100000ULL;
-    uint64_t hi = (uint64_t)(uintptr_t)_kernel_text_end;
-    if (hi == 0) hi = (uint64_t)(uintptr_t)_kernel_end;
-    return (rip >= lo && rip < hi) ? 1 : 0;
+    return _kernel_syscall_from_kernel != 0;
 }
 
 /* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
@@ -15853,7 +15840,6 @@ __attribute__((weak)) int64_t spl_handle_clock_gettime(uint64_t, uint64_t, uint6
 __attribute__((weak)) int64_t spl_handle_sleep(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_fork(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_exec(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-__attribute__((weak)) int64_t spl_handle_spawn_wait(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_waitpid(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_pipe(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_dup2(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -16036,65 +16022,23 @@ static void _x86_exec_token_complete_result(int64_t rc) {
 extern void rt_x86_ring3_resume(int64_t rc);
 extern int64_t rt_x86_ring3_resume_valid(void);
 
-/* The user program is over, by exit or by a fault. Its result goes to whoever
- * holds the exec token (which is free again), and the kernel call that started
- * the program returns. Comes back only if nobody waits for the program. */
-static void rt_x86_ring3_exit(int64_t status)
+/* The running user program is over, by exit or by a fault. Its result goes to the
+ * holder of the exec token (which is free again), and the kernel call that
+ * started the program returns. Never comes back: if no kernel call waits, or
+ * the token belongs to another program, the machine stops with a message. */
+__attribute__((noreturn)) void rt_x86_ring3_exit(int64_t status)
 {
-    if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
-    if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
+    int stranger = _x86_exec_token_active && !_x86_exec_token_current_valid();
+    if (_x86_exec_token_active && !stranger) _x86_exec_token_complete_result(status);
+    _bare_exec_mode = 0;   /* a launcher may have set it without a token */
+    if (!stranger && !_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
+    _serial_puts_impl(stranger ? "[PANIC] a program ended that does not hold the exec token\r\n"
+                               : "[PANIC] nobody waits for this user program\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
-
-/* ---------------------------------------------------------------------------
- * Lane B3 — nested SpawnWait (syscall 70) bookkeeping.
- *
- * ponytail: this is a SYNCHRONOUS run-to-completion spawn, not fork. Ceiling:
- * the parent is suspended for the child's whole lifetime (no concurrency), the
- * only parent/child channel is the child's exit status plus the shared RAM file
- * table, there are no pipes and no signals, and nesting is capped at
- * BARE_SPAWN_MAX_DEPTH. That is exactly enough for a `clang` driver to run
- * `clang -cc1` and then `ld.lld`, which is the B3 goal — and nothing more.
- * Upgrade path: once FS-exec processes are real scheduler Tasks with
- * register_task_vmspace() entries, _handle_fork/_handle_waitpid in
- * src/os/kernel/ipc/syscall_process.spl become reachable AS THEY ALREADY ARE
- * and this whole layer is deleted. It is unreachable today only because the
- * FS-exec ring-3 process is not a Task at all (see x86_64_fs_exec_ring3.spl).
- *
- * What must be saved across a nested spawn: the child's rt_user_heap_init
- * would otherwise (a) reset the bump allocator the PARENT is still using and
- * (b) wipe the shared RAM file table, destroying both the parent's open fds and
- * any output the child produced for it. And _bare_exec_halt_on_exit must be 0
- * for the child so its exit(2) longjmps back instead of halting QEMU.
- * ------------------------------------------------------------------------ */
-#define BARE_SPAWN_MAX_DEPTH 4
-static int      _bare_spawn_depth = 0;
-static uint64_t _bare_spawn_heap_save[BARE_SPAWN_MAX_DEPTH][3];
-static int      _bare_spawn_halt_save[BARE_SPAWN_MAX_DEPTH];
-
-/* 0 on success, -11 (EAGAIN) when the nesting cap is reached. */
-int64_t rt_bare_spawn_enter(void) {
-    if (_bare_spawn_depth >= BARE_SPAWN_MAX_DEPTH) return -11;
-    _bare_spawn_heap_save[_bare_spawn_depth][0] = _user_heap_base;
-    _bare_spawn_heap_save[_bare_spawn_depth][1] = _user_heap_cur;
-    _bare_spawn_heap_save[_bare_spawn_depth][2] = _user_heap_end;
-    _bare_spawn_halt_save[_bare_spawn_depth]    = _bare_exec_halt_on_exit;
-    _bare_spawn_depth++;
-    return 0;
-}
-
-void rt_bare_spawn_leave(void) {
-    if (_bare_spawn_depth <= 0) return;
-    _bare_spawn_depth--;
-    _user_heap_base = _bare_spawn_heap_save[_bare_spawn_depth][0];
-    _user_heap_cur  = _bare_spawn_heap_save[_bare_spawn_depth][1];
-    _user_heap_end  = _bare_spawn_heap_save[_bare_spawn_depth][2];
-    _bare_exec_halt_on_exit = _bare_spawn_halt_save[_bare_spawn_depth];
-}
-
-int64_t rt_bare_spawn_depth(void) { return _bare_spawn_depth; }
 
 /* Defined below (after simpleos_bare_exec_reset); declared here because
  * rt_user_heap_init calls it before that point. */
@@ -16105,12 +16049,6 @@ void rt_user_heap_init(uint64_t base, uint64_t size) {
     _user_heap_cur  = base;
     _user_heap_end  = base + size;
     _bare_exec_mode = 1;
-    if (_bare_spawn_depth > 0) {
-        /* Nested child: MUST return to the suspended parent on exit, and MUST
-         * NOT wipe the file table they share. */
-        _bare_exec_halt_on_exit = 0;
-        return;
-    }
     _bare_exec_halt_on_exit = 1;
     _bare_exec_reset_files();
 }
@@ -16130,9 +16068,6 @@ void rt_user_heap_init_returning(uint64_t base, uint64_t size) {
     _user_heap_end  = base + size;
     _bare_exec_mode = 1;
     _bare_exec_halt_on_exit = 0;
-    /* Nested child: MUST NOT wipe the file table it shares with the suspended
-     * parent (same rule as rt_user_heap_init's depth>0 branch). */
-    if (_bare_spawn_depth > 0) return;
     _bare_exec_reset_files();
 }
 
@@ -16179,11 +16114,6 @@ static int _bare_next_fd = 3;
  * re-persists run 1's stale output. Called by the Simple-side spawn entries
  * (x86_64_fs_exec_spawn / _spawn_heap) BEFORE entering ring 3. */
 void simpleos_bare_exec_reset(void) {
-    /* Lane B3: a NESTED spawn shares the RAM file table with its suspended
-     * parent — that table is the only place the child's output (e.g. a `.o`)
-     * can land where the parent can still see it, and the parent's own open
-     * fds must survive. Resetting is a top-level-spawn-only operation. */
-    if (_bare_spawn_depth > 0) return;
     for (int i = 0; i < BARE_MAX_FILES; i++) {
         _bare_files[i].used = 0;
         _bare_files[i].is_output = 0;
@@ -16380,14 +16310,12 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
     switch (num) {
         case 0:   /* exit(status) — dump RAM outputs, then QEMU isa-debug-exit */
             if (!_x86_exec_token_current_valid()) { *out = -1; return 1; }
-            /* A nested child's outputs stay in the shared RAM table for its
-             * parent to consume; only the outermost exit dumps them to serial,
-             * otherwise every level re-dumps the same objects. */
-            if (_bare_spawn_depth == 0) _bare_dump_all_outputs();
+            _bare_dump_all_outputs();
             serial_puts("[syscall] exit status=");
             serial_put_dec((int64_t)a0);
             serial_puts("\r\n");
-            rt_x86_ring3_exit((int64_t)a0);
+            if (!_bare_exec_halt_on_exit) rt_x86_ring3_exit((int64_t)a0);
+            if (_x86_exec_token_active) _x86_exec_token_complete_result((int64_t)a0);
             outb(0xF4, (uint8_t)((a0 << 1) | 1));
             __asm__ __volatile__("cli; hlt");
             *out = 0; return 1;
@@ -16791,6 +16719,10 @@ extern uint8_t gdt64_tss_desc[];
 
 static uint8_t _kernel_tss[112] __attribute__((aligned(16)));
 static uint8_t _tss_rsp0_stack[8192] __attribute__((aligned(16)));
+/* NMI, double fault and machine check can come when the stack pointer is not the
+ * kernel's: in the first instructions of the system call entry it is still the
+ * program's. The CPU switches to these whatever RSP is (TSS.IST1 to 3). */
+static uint8_t _tss_ist_stacks[3][8192] __attribute__((aligned(16)));
 static int _tss_installed = 0;
 
 int64_t rt_x86_tss_init(void) {
@@ -16820,10 +16752,57 @@ int64_t rt_x86_tss_init(void) {
     *(volatile uint32_t *)(void *)(d + 8) = (uint32_t)(base >> 32);
     *(volatile uint32_t *)(void *)(d + 12) = 0;
 
+    for (int i = 0; i < 3; i++)
+        *(volatile uint64_t *)(void *)(_kernel_tss + 36 + 8 * i) = (uint64_t)(uintptr_t)(_tss_ist_stacks[i] + sizeof(_tss_ist_stacks[i]));
+
     __asm__ __volatile__("ltr %0" : : "r"((uint16_t)0x30) : "memory");
+    /* Only now: a gate that names an IST needs the TSS. */
+    static const uint8_t own_stack[3] = { 2, 8, 18 };
+    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
+    __asm__ __volatile__("sidt %0" : "=m"(idt));
+    for (int i = 0; i < 3; i++)
+        *(volatile uint8_t *)(uintptr_t)(idt.base + 16u * own_stack[i] + 4) = (uint8_t)(i + 1);
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
+}
+
+/* Every system call that a program makes comes here (syscall_entry.s). A program
+ * with a task is served by the task model only; any other is a toolchain program
+ * and gets the bare-exec calls. Neither reaches the switch of rt_syscall_dispatch,
+ * which checks no rights and serves the kernel. An image without the task model
+ * still uses the switch and says so at boot, until SIMPLEOS_TASK_MODEL is empty. */
+static int64_t _syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                                  uint64_t a3, uint64_t a4, uint64_t a5) {
+    if (!&spl_syscall_adopted_v1 || !&spl_syscall_trap_v1)
+        return rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
+    if (spl_syscall_adopted_v1()) {
+        /* First: it frees the program's memory and closes its files. */
+        int64_t answer = spl_syscall_trap_v1(num, a0, a1, a2, a3, a4, a5);
+        if (num == 0) rt_x86_ring3_exit((int64_t)a0);   /* exit has no way back */
+        return answer;
+    }
+    int64_t result = -38;
+    if (_bare_exec_mode) (void)_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &result);
+    return result;
+}
+
+/* The lowest word of the system call stack (syscall_entry.s). A call that ran
+ * past the stack has overwritten it; the memory below belongs to others. */
+extern uint64_t _kernel_syscall_stack_base[];
+
+int64_t simpleos_syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                                   uint64_t a3, uint64_t a4, uint64_t a5) {
+    const uint64_t mark = 0x57AC6E4DULL;
+    _kernel_syscall_stack_base[0] = mark;
+    int64_t result = _syscall_from_user(num, a0, a1, a2, a3, a4, a5);
+    if (_kernel_syscall_stack_base[0] != mark) {
+        _serial_puts_impl("[PANIC] the kernel stack overflowed in system call ");
+        serial_put_dec((int64_t)num);
+        _serial_puts_impl("\r\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+    return result;
 }
 
 /* ----------------------------------------------------------------------------
@@ -16898,18 +16877,6 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
         case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
         case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
-        /* Lane B3 — SpawnWait, syscall 120 (moved down here with the other
-         * high numbers; 70 is already net_socket). Deliberately NOT 57/59: on the FS-exec ring-3
-         * path those two are unreachable (the process is not a scheduler Task,
-         * so _handle_fork's clone_task/_handle_exec's exec_image have nothing
-         * to act on), and giving 57 posix_spawn semantics here would collide
-         * with the real scheduler fork that the full kernel still serves.
-         * NOT handled in _bare_exec_handle either — it falls through to here so
-         * the whole implementation stays in Simple.
-         * ABI: a0=path ptr, a1=path len, a2=argv blob ptr (NUL-separated),
-         *      a3=argv blob len, a4=argv count. Returns the child's exit
-         *      status (>=0) or a negative errno. */
-        case 120: return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
         case 60:
             /* DebugWrite — implemented natively in the boot layer (matching
              * the riscv boot dispatchers). The Simple-side handler chain
@@ -17271,14 +17238,6 @@ __attribute__((weak)) int64_t spl_handle_fork(uint64_t a0, uint64_t a1, uint64_t
 }
 
 __attribute__((weak)) int64_t spl_handle_exec(uint64_t a0, uint64_t a1, uint64_t a2,
-                                               uint64_t a3, uint64_t a4, uint64_t a5) {
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return -38;
-}
-
-/* Lane B3 SpawnWait (syscall 70). Strong override lives in
- * src/os/kernel/loader/x86_64_fs_exec_spawn.spl; ENOSYS when not linked. */
-__attribute__((weak)) int64_t spl_handle_spawn_wait(uint64_t a0, uint64_t a1, uint64_t a2,
                                                uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
@@ -19325,14 +19284,15 @@ int64_t rt_value_not_callable(RuntimeValue callee)
 /* Called by _fault_handler (crt0.s) for every vector. `frame` is the vector and
  * the error code (0 where the CPU gives none), then what the CPU pushed: RIP, CS,
  * RFLAGS, RSP, SS. A user program ends with status 139, as after SIGSEGV. A fault
- * of the kernel, or one of a program nobody waits for, stops the kernel. */
+ * of the kernel, or one of a program nobody waits for, stops the kernel. So does a
+ * machine check (18): the hardware failed, whoever was running. */
 __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rbp)
 {
     static int again;
     if (again++) for (;;) __asm__ volatile("cli; hlt");
     uint64_t cr2;
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
-    int user = (frame[3] & 3) == 3;
+    int user = (frame[3] & 3) == 3 && frame[0] != 18;
     _serial_puts_impl(user ? "\r\n[fault] user program vector=" : "\r\n[PANIC] kernel fault vector=");
     serial_put_dec((int64_t)frame[0]);
     _serial_puts_impl(" rip="); serial_put_hex(frame[2]);
@@ -19342,10 +19302,9 @@ __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rb
         _serial_puts_impl(" status=139\r\n");
         again = 0;
         rt_x86_ring3_exit(139);
-        _serial_puts_impl("[PANIC] nobody waits for this user program");
     }
-    else _serial_puts_impl(" callers:");
-    for (int i = 0; !user && i < 24 && rbp >= 0x1000 && !(rbp & 7) && ((const uint64_t *)rbp)[1]; i++) {
+    _serial_puts_impl(" callers:");
+    for (int i = 0; i < 24 && rbp >= 0x1000 && !(rbp & 7) && ((const uint64_t *)rbp)[1]; i++) {
         _serial_puts_impl(" ");
         serial_put_hex(((const uint64_t *)rbp)[1]);
         uint64_t next = ((const uint64_t *)rbp)[0];
@@ -19354,4 +19313,14 @@ __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rb
     }
     _serial_puts_impl("\r\n");
     for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* From syscall_entry.s: the program made its system call from an address that
+ * SYSRETQ must not see. It ends like after a fault. */
+__attribute__((noreturn)) void simpleos_bad_user_return(uint64_t rip)
+{
+    _serial_puts_impl("\r\n[fault] user program: system call from rip=");
+    serial_put_hex(rip);
+    _serial_puts_impl(" status=139\r\n");
+    rt_x86_ring3_exit(139);
 }

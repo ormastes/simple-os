@@ -27,10 +27,11 @@
 
 static long sys_write(long fd, const char *buf, long len) {
     long ret;
+    /* The kernel keeps only rbx, rbp, rsp and r12 to r15. */
     __asm__ volatile("syscall"
-                     : "=a"(ret)
-                     : "a"(32L), "D"(fd), "S"(buf), "d"(len)
-                     : "rcx", "r11", "memory");
+                     : "=a"(ret), "+D"(fd), "+S"(buf), "+d"(len)
+                     : "a"(32L)
+                     : "rcx", "r8", "r9", "r10", "r11", "memory");
     return ret;
 }
 
