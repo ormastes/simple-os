@@ -3314,10 +3314,14 @@ RuntimeValue rt_hlt(void) { __asm__ volatile("wfe"); return NIL_VALUE; }
 RuntimeValue rt_sti(void) { __asm__ volatile("msr daifclr, #0xF"); return NIL_VALUE; }
 RuntimeValue rt_cli(void) { __asm__ volatile("msr daifset, #0xF"); return NIL_VALUE; }
 S1(rt_lgdt) S1(rt_lidt) S1(rt_ltr)
-/* x86 TLB shootdown op: no architectural equivalent is needed here (the
- * arm64 page-table walks are not cached stale across our PTE writes in this
- * bringup), so flush rather than FATAL-spin if some shared code calls it. */
-RuntimeValue rt_invlpg(RuntimeValue a) { (void)a; __asm__ volatile("dsb ish" ::: "memory"); return NIL_VALUE; }
+/* Drop the cached translation of one plain address, in every address space and
+ * on every processor. Bits 47:44 of the operand are a level hint, not address. */
+RuntimeValue rt_invlpg(RuntimeValue a)
+{
+    uint64_t page = ((uint64_t)a >> 12) & 0xFFFFFFFFFFFULL;
+    __asm__ volatile("dsb ishst\ntlbi vaae1is, %0\ndsb ish\nisb" : : "r"(page) : "memory");
+    return NIL_VALUE;
+}
 S0(rt_read_cr0) S1(rt_write_cr0) S1(rt_read_cr2) S1(rt_read_cr3) S1(rt_write_cr3)
 S0(rt_read_cr4) S1(rt_write_cr4) S1(rt_read_msr) S2(rt_write_msr) S0(rt_cpuid) S0(rt_rdtsc)
 
