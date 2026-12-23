@@ -152,6 +152,8 @@ static void arm32_checks(void)
     check_text(36, b, "abcd");
     probe_check(37, rt_string_free(a), 0);
     check_text(38, rt_strcat_tagged(b, a), "abcdab");
+    /* One byte more than an array can hold: nil, not a cut array. */
+    probe_check(41, (int64_t)rt_bytes_from_raw((uint32_t)(uintptr_t)bytes, 0x100001), 3);
 }
 #endif
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }
