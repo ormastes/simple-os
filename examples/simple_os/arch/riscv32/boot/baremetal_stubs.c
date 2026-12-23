@@ -118,7 +118,7 @@ RuntimeValue rt_riscv32_harden_print_canary(void)
     return NIL_VALUE;
 }
 
-RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
+RuntimeValue rt_string_new(uintptr_t data, RuntimeValue len_val)
 {
     uintptr_t len = (uintptr_t)len_val;
     if ((int64_t)len_val < 0) rt_heap_exhausted((size_t)-1);

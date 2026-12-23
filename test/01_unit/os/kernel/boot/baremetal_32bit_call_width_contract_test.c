@@ -7,10 +7,12 @@
 #define SAME_TYPE(function, ...) \
     _Static_assert(__builtin_types_compatible_p(__typeof__(&function), __VA_ARGS__), #function " has another signature")
 
+#if !defined(__riscv)
 SAME_TYPE(rt_print_str, void (*)(const char *, int64_t));
 SAME_TYPE(rt_println_str, void (*)(const char *, int64_t));
 /* Compiled code passes each text as a pointer. */
 SAME_TYPE(rt_string_replace, RuntimeValue (*)(uintptr_t, uintptr_t, uintptr_t));
+#endif
 
 #if defined(__i386__)
 /* Text and array handles that compiled code passes as a pointer. */
@@ -40,6 +42,10 @@ SAME_TYPE(serial_println, RuntimeValue (*)(const char *));
 SAME_TYPE(rt_arm32_context_switch, RuntimeValue (*)(uint32_t, uint32_t));
 SAME_TYPE(rt_arm32_exec_stale_reap_selftest, RuntimeValue (*)(uint32_t, uint32_t));
 SAME_TYPE(rt_arm32_context_roundtrip_probe, RuntimeValue (*)(uint32_t, uint32_t));
+#elif defined(__riscv) && __riscv_xlen == 32
+/* 64-bit values are not aligned to register pairs here, so a wide first
+ * parameter moves the length. */
+SAME_TYPE(rt_string_new, RuntimeValue (*)(uintptr_t, RuntimeValue));
 #else
-#error "32-bit x86 and arm only"
+#error "32-bit x86, arm and riscv only"
 #endif
