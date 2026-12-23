@@ -78,6 +78,9 @@ int    feof(FILE *stream);
 int    ferror(FILE *stream);
 void   clearerr(FILE *stream);
 int    fileno(FILE *stream);
+void   flockfile(FILE *stream);
+int    ftrylockfile(FILE *stream); /* 0: the caller has the stream */
+void   funlockfile(FILE *stream);
 
 /* File management */
 int  remove(const char *path);
