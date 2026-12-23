@@ -619,6 +619,8 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     return ENCODE_PTR(s);
 }
 
+#include "../../common/boot/text_codepoint_runtime.h"
+
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
@@ -842,7 +844,8 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     return NIL_VALUE;
 }
 
-void rt_print_str(RuntimeValue str)
+/* Prints a text given as a tagged value. */
+static void print_text_value(RuntimeValue str)
 {
     if (IS_HEAP(str)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
@@ -859,12 +862,7 @@ void rt_print_str(RuntimeValue str)
     }
 }
 
-void rt_println_str(RuntimeValue str)
-{
-    rt_print_str(str);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
@@ -874,11 +872,11 @@ void rt_print_value(RuntimeValue val)
         serial_put_dec(DECODE_INT(val));
     } else if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_STRING) rt_print_str(val);
+        if (h && h->type == HEAP_STRING) print_text_value(val);
         else { serial_puts("<object>"); }
     } else {
         RuntimeString *s = (RuntimeString *)(uintptr_t)val;
-        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) rt_print_str(val);
+        if (s->hdr.type == HEAP_STRING && s->len < 0x100000) print_text_value(val);
         else serial_put_dec(val);
     }
 }
@@ -2842,9 +2840,7 @@ RuntimeValue rt_cli_print(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_println(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_cli_eprint(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_cli_eprintln(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_eprint_str(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
 RuntimeValue rt_eprint_value(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_eprintln_str(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_eprintln_value(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
 RuntimeValue rt_cstring_to_text(RuntimeValue p) { (void)p; return NIL_VALUE; }
 RuntimeValue rt_profiler_is_active(void) { return ENCODE_INT(0); }
@@ -7308,10 +7304,12 @@ RuntimeValue rt_arm64_enter_recorded_user_live(void)
     uint64_t root = arm64_recorded_user_root;
     if (!arm64_user_as_find(root) || !entry || !sp) {
         serial_puts("[arm64-user] live virtual invalid handoff\r\n");
+        arm64_handoff_preflight_receipt(4U);
         return (RuntimeValue)-22;
     }
     if (!arm64_user_as_virtual_entry_preflight(root, entry, sp)) {
         serial_puts("[arm64-user] live virtual preflight failed\r\n");
+        arm64_handoff_preflight_receipt(5U);
         return (RuntimeValue)-14;
     }
     return (RuntimeValue)arm64_enter_user_virtual(
@@ -8070,7 +8068,7 @@ RuntimeValue rt_text_to_bytes(RuntimeValue str)
     if (!_rt_str_view(str, &p, &n)) return rt_array_new(0);
     RuntimeValue arr = rt_array_new((RuntimeValue)n);
     for (uint64_t i = 0; i < n; i++) {
-        rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)p[i]));
+        arr = rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)p[i])); /* a full array moves */
     }
     return arr;
 }
@@ -9091,20 +9089,43 @@ int64_t rt_raw_f64_to_string(double value)
     return (int64_t)rt_string_from_cstr(buf);
 }
 
+/* A user enum variant named `None`. The larger hdr.size marks it; the
+ * RuntimeEnum layout the other accessors read is unchanged. */
+typedef struct {
+    RuntimeEnum base;
+    uint64_t    named_none;
+} NamedNoneEnum;
+
 int64_t rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload)
 {
-    return (int64_t)rt_enum_new((RuntimeValue)enum_id, (RuntimeValue)discriminant, (RuntimeValue)payload);
+    NamedNoneEnum *e = (NamedNoneEnum *)malloc(sizeof(NamedNoneEnum));
+    if (!e) return NIL_VALUE;
+    e->base.hdr.type = HEAP_ENUM;
+    e->base.hdr.size = (uint32_t)sizeof(NamedNoneEnum);
+    e->base.enum_id = (uint32_t)enum_id;
+    e->base.discriminant = (uint32_t)discriminant;
+    e->base.payload = (RuntimeValue)payload;
+    e->named_none = 1;
+    return (int64_t)ENCODE_PTR(e);
 }
 
+/* 1 for nil, Option None or a user `None` variant */
 int8_t rt_is_none_variant(int64_t value)
 {
-    return rt_is_none((RuntimeValue)value) ? 1 : 0;
+    if (IS_NIL((RuntimeValue)value)) return 1;
+    RuntimeEnum *e = _rt_enum_cast((RuntimeValue)value);
+    if (!e) return 0;
+    if (e->hdr.size == (uint32_t)sizeof(NamedNoneEnum) &&
+        ((NamedNoneEnum *)e)->named_none == 1) return 1;
+    return e->enum_id == 1u && rt_is_none((RuntimeValue)value) ? 1 : 0;
 }
 
+/* Option payload; any other value, including a user enum or a Result, is
+ * returned unchanged (hosted: runtime_native.c). */
 int64_t rt_unwrap_or_self(int64_t value)
 {
     RuntimeEnum *e = _rt_enum_cast((RuntimeValue)value);
-    if (e) return (int64_t)e->payload;
+    if (e && e->enum_id == 1u) return (int64_t)e->payload;
     return value;
 }
 
@@ -9246,27 +9267,21 @@ int8_t rt_array_set_len_known(int64_t array, int64_t len)
     return 1;
 }
 
+/* Copies count elements. Returns count; a range that does not fit copies nothing
+ * and gives -1 and a message. The two ranges may overlap. */
 int64_t rt_array_write_span(int64_t dst, int64_t src, int64_t dst_off, int64_t src_off, int64_t count)
 {
-    RuntimeArray *da = _arm64_as_arr(dst);
-    RuntimeArray *sa = _arm64_as_arr(src);
-    if (!da || !sa || !_arm64_arr_has_items(da) || !_arm64_arr_has_items(sa) || dst_off < 0 || src_off < 0 || count <= 0) return dst;
-    if ((uint64_t)dst_off >= (uint64_t)da->len || (uint64_t)src_off >= (uint64_t)sa->len) return dst;
-    uint64_t n = (uint64_t)count;
-    uint64_t avail_dst = (uint64_t)da->len - (uint64_t)dst_off;
-    uint64_t avail_src = (uint64_t)sa->len - (uint64_t)src_off;
-    if (n > avail_dst) n = avail_dst;
-    if (n > avail_src) n = avail_src;
-    if (da == sa && dst_off > src_off) {
-        for (uint64_t i = n; i > 0; i--) {
-            da->items[(uint64_t)dst_off + i - 1] = sa->items[(uint64_t)src_off + i - 1];
-        }
-    } else {
-        for (uint64_t i = 0; i < n; i++) {
-            da->items[(uint64_t)dst_off + i] = sa->items[(uint64_t)src_off + i];
-        }
+    if (count <= 0) return 0;
+    RuntimeArray *d = _arm64_as_arr(dst);
+    RuntimeArray *s = _arm64_as_arr(src);
+    /* Compared with len - count, so that no offset or count can wrap. */
+    if (!d || !s || !_arm64_arr_has_items(d) || !_arm64_arr_has_items(s) || dst_off < 0 || src_off < 0 || (uint64_t)count > d->len || (uint64_t)count > s->len ||
+        (uint64_t)dst_off > d->len - (uint64_t)count || (uint64_t)src_off > s->len - (uint64_t)count) {
+        serial_puts("[rt-array] write_span refused\r\n");
+        return -1;
     }
-    return dst;
+    __builtin_memmove(d->items + dst_off, s->items + src_off, (size_t)count * sizeof(RuntimeValue));
+    return count;
 }
 
 int64_t rt_array_join_any(int64_t arr, int64_t sep)

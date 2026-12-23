@@ -252,9 +252,8 @@ extern i64 rt_text_to_bytes(i64 text);
 static int text_bytes(void)
 {
     i64 t = rt_string_repeat(rt_string_new((i64)(size)"abc", 3), 400000);
-    return rt_array_len(rt_text_to_bytes(t)) == 1200000 ? 0 : 50;
+    return length(rt_text_to_bytes(t)) == 1200000 ? 0 : 50;
 }
-ENTRY(text_bytes)
 #endif
 static int text_full(void)
 {
@@ -275,4 +274,7 @@ ENTRY(alloc) ENTRY(zeroed) ENTRY(too_big) ENTRY(wide) ENTRY(negative) ENTRY(prod
 ENTRY(grow) ENTRY(pushes) ENTRY(push_full) ENTRY(fill) ENTRY(fill_full) ENTRY(fill_wrap)
 ENTRY(new_wrap) ENTRY(tuple_wrap) ENTRY(cap_wrap)
 ENTRY(less_array) ENTRY(less_cap) ENTRY(less_tuple) ENTRY(less_text) ENTRY(less_bytes)
+#ifdef TEXT_BYTES
+ENTRY(text_bytes)
+#endif
 ENTRY(bytes) ENTRY(bytes_full) ENTRY(text) ENTRY(text_full) ENTRY(box) ENTRY(buffer)

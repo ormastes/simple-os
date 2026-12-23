@@ -1,13 +1,8 @@
 /*
  * SimpleOS Libc Shim — Aligned memory allocation
  *
- * Provides posix_memalign, aligned_alloc, memalign, valloc, pvalloc.
- * This facade must never return an allocation that the primary allocator does
- * not own: callers are entitled to pass every successful result to free().
- * The current dlmalloc owner guarantees 16-byte payload alignment, but it has
- * no registered over-aligned allocation format.  Requests above that proven
- * contract therefore fail closed until the allocator grows an owned aligned
- * block representation.
+ * posix_memalign, aligned_alloc, memalign, valloc, pvalloc. Every result is an
+ * ordinary block of simpleos_malloc.c, so free() and realloc() take it.
  */
 
 #include "include/stdlib.h"
@@ -16,9 +11,7 @@
 
 extern int errno;
 
-#ifndef SIMPLEOS_MALLOC_ALIGNMENT
-#define SIMPLEOS_MALLOC_ALIGNMENT 16
-#endif
+void *simpleos_malloc_aligned(size_t align, size_t size);
 
 static int _valid_alignment(size_t alignment) {
     return alignment >= sizeof(void *) &&
@@ -39,16 +32,7 @@ int posix_memalign(void **memptr, size_t alignment, size_t size) {
         return 0;
     }
 
-    /*
-     * Do not use an anonymous mmap or return an interior over-allocation.
-     * Neither has an ownership record understood by simpleos_dlmalloc free()
-     * and both make a valid free() silently leak.  The allocator's payload
-     * layout is explicitly rounded to this alignment.
-     */
-    if (alignment > SIMPLEOS_MALLOC_ALIGNMENT)
-        return ENOMEM;
-
-    void *raw = malloc(size);
+    void *raw = simpleos_malloc_aligned(alignment, size);
     if (!raw) return ENOMEM;
     *memptr = raw;
     return 0;
@@ -58,32 +42,33 @@ int posix_memalign(void **memptr, size_t alignment, size_t size) {
  * C11 / legacy aligned allocation wrappers
  * ==================================================================== */
 
-void *aligned_alloc(size_t alignment, size_t size) {
+static void *aligned_or_null(size_t alignment, size_t size) {
     void *ptr = NULL;
+    int result = posix_memalign(&ptr, alignment, size);
+    if (result != 0) errno = result;
+    return ptr;
+}
+
+void *aligned_alloc(size_t alignment, size_t size) {
     if (!_valid_alignment(alignment) || size % alignment != 0) {
         errno = EINVAL;
         return NULL;
     }
-    int result = posix_memalign(&ptr, alignment, size);
-    if (result != 0) {
-        errno = result;
-        return NULL;
-    }
-    return ptr;
+    return aligned_or_null(alignment, size);
 }
 
 void *memalign(size_t alignment, size_t size) {
-    return aligned_alloc(alignment, size);
+    return aligned_or_null(alignment, size);
 }
 
 void *valloc(size_t size) {
-    (void)size;
-    errno = ENOMEM;
-    return NULL;
+    return aligned_or_null(4096, size);
 }
 
 void *pvalloc(size_t size) {
-    (void)size;
-    errno = ENOMEM;
-    return NULL;
+    if (size > (size_t)-1 - 4095) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return aligned_or_null(4096, (size + 4095) & ~(size_t)4095);
 }

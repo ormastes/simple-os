@@ -432,6 +432,8 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     return ENCODE_PTR(s);
 }
 
+#include "../../common/boot/text_codepoint_runtime.h"
+
 RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
@@ -605,20 +607,7 @@ static void print_text_value(RuntimeValue str)
     }
 }
 
-/* The compiler lowers print of a text to (address, length), not to a tagged
- * value. */
-void rt_print_str(const char *text, int64_t len)
-{
-    if (!text) return;
-    for (int64_t i = 0; i < len; i++) serial_putchar(text[i]);
-}
-
-void rt_println_str(const char *text, int64_t len)
-{
-    rt_print_str(text, len);
-    serial_putchar('\r');
-    serial_putchar('\n');
-}
+#include "../../common/boot/baremetal_print_text.h"
 
 void rt_print_value(RuntimeValue val)
 {
@@ -1984,7 +1973,7 @@ RuntimeValue rt_text_to_bytes(RuntimeValue str)
     if (!s || s->hdr.type != HEAP_STRING) return rt_array_new(ENCODE_INT(0));
     RuntimeValue arr = rt_array_new(ENCODE_INT((int32_t)s->len));
     for (uint32_t i = 0; i < s->len; i++) {
-        rt_array_push(arr, ENCODE_INT((int32_t)(unsigned char)s->data[i]));
+        arr = rt_array_push(arr, ENCODE_INT((int32_t)(unsigned char)s->data[i])); /* a full array moves */
     }
     return arr;
 }

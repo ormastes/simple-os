@@ -54,7 +54,15 @@ See `EVIDENCE_SHOWCASE.md` for captured boot and rendering evidence.
 
 ## Testing
 
-Tests live under `test/01_unit`, `test/02_integration` and `test/03_system`; run a spec with `simple test <path>`.
+Tests live under `test/01_unit`, `test/02_integration` and `test/03_system`; they expect the folder layout of
+`ormastes/simple`. Build that layout next to a checkout of it, then run a spec there:
+
+```sh
+sh scripts/test/test_layout.shs --simple <ormastes/simple checkout> --out <dir>
+cd <dir>/run && simple test test/01_unit/os/...
+```
+
+`scripts/check/check-test-paths.shs --simple <checkout>` checks that every repository path a test names exists.
 
 ## License
 

@@ -97,7 +97,7 @@ for something not actually done — a defect, tracked below).
 | /proc compat, ioctl translation, namespace/cgroup translation | D | absent | — |
 | statvfs/fstatvfs | B | implemented | `src/os/libc/simpleos_statvfs.c` |
 | utsname (uname) | B | implemented | `src/os/libc/simpleos_utsname.c` |
-| dynamic memory (malloc/free family) | A/B | partial — dlmalloc owns ordinary allocations and proven 16-byte alignment; over-aligned/page-aligned allocation requests fail with `ENOMEM` until the allocator owns an aligned-block representation | `src/os/libc/simpleos_dlmalloc.c`, `src/os/libc/simpleos_alloc.c` |
+| dynamic memory (malloc/free family) | A/B | partial — simpleos_malloc.c owns ordinary allocations and 16-byte alignment, `posix_memalign` and its relatives any power of two; freed memory stays with the program | `src/os/libc/simpleos_malloc.c`, `src/os/libc/simpleos_alloc.c` |
 | C++ aligned operator new | C | partial — only the allocator's 16-byte alignment is accepted; unsupported alignment aborts rather than returning under-aligned storage | `src/os/libc/simpleos_cxxabi.c` |
 
 ## Row counts by status (as of this audit)

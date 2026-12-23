@@ -3462,6 +3462,26 @@ __attribute__((noreturn)) void rt_array_range_fail(void)
     for (;;) __asm__ volatile("wfi");
 }
 
+/* Copies count elements. Returns count; a range that does not fit copies nothing
+ * and gives -1 and a message. The two ranges may overlap. */
+int64_t rt_array_write_span(int64_t dst, int64_t src, int64_t dst_off, int64_t src_off, int64_t count)
+{
+    if (count <= 0) return 0;
+    RuntimeArray *d = simpleos_as_array(dst);
+    RuntimeArray *s = simpleos_as_array(src);
+    /* Compared with len - count, so that no offset or count can wrap. */
+    if (!d || !s || dst_off < 0 || src_off < 0 || (uint64_t)count > d->len || (uint64_t)count > s->len ||
+        (uint64_t)dst_off > d->len - (uint64_t)count || (uint64_t)src_off > s->len - (uint64_t)count) {
+        serial_puts("[rt-array] write_span refused\r\n");
+        return -1;
+    }
+    RuntimeValue *to = runtime_array_items(d) + dst_off;
+    const volatile RuntimeValue *from = runtime_array_items(s) + src_off; /* volatile: this kernel has no memmove */
+    if (to <= from) for (int64_t i = 0; i < count; i++) to[i] = from[i];
+    else for (int64_t i = count; i-- > 0;) to[i] = from[i];
+    return count;
+}
+
 int64_t rt_array_fill_span(int64_t dst, int64_t off, int64_t count, int64_t value)
 {
     if (count <= 0) return 0;
