@@ -160,6 +160,10 @@ not turned away; they only wait while a password check runs, because checks run 
 the event loop. The library's password pool takes the checks out of the loop.
 
 Open points:
+- The exchange hash, the key derivation, `sha256` and `x25519` copy the shared secret
+  as they work (`_push_bytes` copies at each step). The copies are given back with the
+  scratch memory of the event but not wiped. Wiping that memory when it is given back
+  would cover all of them.
 - A program never learns of the client's EOF: `SshProgramLauncher` has no call for it.
 - `ssh_kex_core.spl` and `ssh_kex_crypto.spl` both have the exchange hash and the
   key derivation; one copy must go.
