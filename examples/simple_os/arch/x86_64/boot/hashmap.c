@@ -58,6 +58,7 @@ typedef struct {
 
 extern void *malloc(size_t sz);
 extern RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
+extern RuntimeValue rt_value_is_int(RuntimeValue v), rt_value_as_int(RuntimeValue v);
 extern RuntimeValue rt_array_new(RuntimeValue cap_val);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
 
@@ -67,7 +68,8 @@ extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
 
 static uint64_t rv_hash(RuntimeValue v)
 {
-    uint64_t h = (uint64_t)v;
+    /* An integer by its value: two boxes of one number are the same key. */
+    uint64_t h = (uint64_t)(rt_value_is_int(v) ? rt_value_as_int(v) : v);
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;

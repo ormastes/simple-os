@@ -98,6 +98,9 @@ int simpleos_fv_register_enum(void *ptr, size_t bytes)
     return simpleos_fv_register(&simpleos_fv_enums, ptr, bytes);
 }
 
+extern RuntimeValue rt_value_int(RuntimeValue value);
+extern RuntimeValue rt_value_as_int(RuntimeValue value);
+
 static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
 {
     if (!HAS_HEADER(value)) return (SimpleOsFreestandingWideValueV1 *)0;
@@ -147,6 +150,31 @@ int simpleos_is_wide_unsigned(RuntimeValue value)
 {
     SimpleOsFreestandingWideValueV1 *box = simpleos_fv_as_uint(value);
     return box && box->kind == SIMPLEOS_FV_KIND_UINT;
+}
+
+/* An unsigned word as a value: small when a tagged integer can hold it. The
+ * signed twin is rt_value_int; rt_value_as_int reads both. */
+RuntimeValue simpleos_word_value(uint64_t word)
+{
+    return word >> 60 ? rt_value_u64((RuntimeValue)word) : ENCODE_INT(word);
+}
+
+/* -1, 0, 1 by the numbers two integer values stand for, as the hosted runtime
+ * orders them: an unsigned box from 2^63 on is above every signed integer, so
+ * i64 -1 is NOT equal to u64 2^64-1 although the 64 bits are the same. */
+int simpleos_int_compare(RuntimeValue a, RuntimeValue b)
+{
+    int64_t x = rt_value_as_int(a), y = rt_value_as_int(b);
+    int above = (x < 0 && simpleos_is_wide_unsigned(a)) - (y < 0 && simpleos_is_wide_unsigned(b));
+    if (above) return above;
+    return x < y ? -1 : x > y;
+}
+
+/* The result of an operation on a and b: unsigned when one of them is. */
+RuntimeValue simpleos_int_result(RuntimeValue a, RuntimeValue b, uint64_t bits)
+{
+    if (simpleos_is_wide_unsigned(a) || simpleos_is_wide_unsigned(b)) return simpleos_word_value(bits);
+    return rt_value_int((RuntimeValue)bits);
 }
 
 RuntimeValue rt_value_as_u64(RuntimeValue value)
