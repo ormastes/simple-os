@@ -1584,7 +1584,7 @@ void rt_println_bool(RuntimeValue val)
     serial_putchar('\n');
 }
 
-RuntimeValue rt_print(RuntimeValue val)
+RuntimeValue baremetal_print_tagged(RuntimeValue val)
 {
     if (IS_INT(val)) {
         serial_put_dec(DECODE_INT(val));
@@ -1601,6 +1601,16 @@ RuntimeValue rt_print(RuntimeValue val)
     } else {
         serial_puts("<value>");
     }
+    return NIL_VALUE;
+}
+
+/* A self-hosted compiler passes these two a character pointer, made by
+ * rt_interp_cstr, never a tagged value; an aligned pointer looks like a tagged
+ * integer. The seed calls rt_print_value and rt_print_str instead. */
+RuntimeValue rt_print(RuntimeValue val)
+{
+    if (!_is_valid_raw_cstr_val(val)) return baremetal_print_tagged(val);
+    serial_puts((const char *)(uintptr_t)val);
     return NIL_VALUE;
 }
 
@@ -8632,12 +8642,12 @@ int8_t rt_file_append_text(const char *path, int64_t path_len, const char *conte
     free(combined);
     return ok;
 }
-RuntimeValue rt_cli_print(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_cli_println(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_cli_eprint(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_cli_eprintln(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
-RuntimeValue rt_eprint_value(RuntimeValue v) { rt_print(v); return NIL_VALUE; }
-RuntimeValue rt_eprintln_value(RuntimeValue v) { rt_print(v); serial_puts("\r\n"); return NIL_VALUE; }
+RuntimeValue rt_cli_print(RuntimeValue v) { baremetal_print_tagged(v); return NIL_VALUE; }
+RuntimeValue rt_cli_println(RuntimeValue v) { baremetal_print_tagged(v); serial_puts("\r\n"); return NIL_VALUE; }
+RuntimeValue rt_cli_eprint(RuntimeValue v) { baremetal_print_tagged(v); return NIL_VALUE; }
+RuntimeValue rt_cli_eprintln(RuntimeValue v) { baremetal_print_tagged(v); serial_puts("\r\n"); return NIL_VALUE; }
+RuntimeValue rt_eprint_value(RuntimeValue v) { baremetal_print_tagged(v); return NIL_VALUE; }
+RuntimeValue rt_eprintln_value(RuntimeValue v) { baremetal_print_tagged(v); serial_puts("\r\n"); return NIL_VALUE; }
 int8_t rt_log_target_device_write_bytes(const char *ptr, int64_t len) {
     if (!ptr || len <= 0) return 0;
     for (int64_t i = 0; i < len; i++) serial_putchar(ptr[i]);
@@ -8688,7 +8698,7 @@ RuntimeValue serial_println(RuntimeValue val) {
     } else if (_is_valid_raw_cstr_val(val)) {
         serial_puts((const char *)(uintptr_t)val);
     } else {
-        rt_print(val);
+        baremetal_print_tagged(val);
     }
     serial_puts("\r\n");
     return NIL_VALUE;
