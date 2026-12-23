@@ -8,27 +8,10 @@ evidence found in the body. This is bookkeeping, not verification.
 
 ## Current protected surface
 
-All normal C ABI handlers for process/lifecycle, IPC/notifications, VFS/POSIX
-FD composition, time/log/sysinfo, network, device, and G11–G13/scheduler
-control now dispatch through `syscall_handler_ipc_state`. The dispatcher
-constructs authority from the current scheduler task, applies its immutable
-syscall allowlist, and uses the TCB CSpace for every protected capability
-decision; the disconnected `IpcManager` ledger is no longer an authorization
-source. The
-functional `socket()` compatibility allocator is a dispatcher special case,
-so its live `NetConnect` check occurs before allocating an FD.
-
-The VFS calls (`open`, `read`, `write`, `close`, `stat`, `mkdir`, `readdir`,
-`unlink`, `rename`, `rmdir`, `chdir`, and descriptor-only operations) retain
-their existing concrete-path or descriptor checks in `syscall_file`; the
-dispatcher supplies the common syscall-filter gate.
-
-Mount and unmount also use the common dispatcher and check `SystemMount` in the
-live TCB CSpace before submitting the request to VFS.
-
-The privileged syscall-14 `enter_user_blocking` handoff is also state-dispatched
-and requires the live `ProcessSpawn` capability. Global VFS paths remain a
-separate isolation issue.
+Corrected 2026-12-23: coverage on x86_64 is incomplete. An earlier text here said
+that all handlers go through the common dispatcher and are checked; in this tree
+that is not so. Component: system calls of programs on x86_64. Effect: rights are
+not enforced for every call. Found by reading. Details follow with the repair.
 
 ## Required resolution
 
