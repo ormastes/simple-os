@@ -78,6 +78,11 @@ int main(void)
         }
     check(all, "content stays right beyond the cache size");
 
-    check(rt_string_new(0, -1) == NIL_VALUE && lit(hello, (size_t)-1) == NIL_VALUE, "negative length is nil");
+    expect_stop = 1;
+    if (!setjmp(stopped)) rt_string_new(0, -1);
+    check(!expect_stop, "negative length stops the kernel");
+    expect_stop = 1;
+    if (!setjmp(stopped)) lit(hello, (size_t)-1);
+    check(!expect_stop, "negative length of a literal stops the kernel");
     return failures != 0;
 }

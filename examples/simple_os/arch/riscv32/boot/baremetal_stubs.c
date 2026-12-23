@@ -56,6 +56,15 @@ static uint16_t g_last_used_idx = 0;
 extern RuntimeValue spl_start(void);
 extern char _stack_top[];
 
+/* The one place where this kernel ends for want of memory; never NULL. Weak:
+ * the runtimes of one kernel each have a heap and all bring this function. */
+__attribute__((weak, noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    uart_puts("[PANIC] heap exhausted\r\n");
+    for (;;) __asm__ volatile("wfi");
+}
+#define RV_HEAP_EXHAUSTED_REPORT() rt_heap_exhausted(size)
 #include "../../common/baremetal_bump_heap.h"
 
 /* Width-independent helpers shared with riscv64 (rv_memzero, rv_fence, le/rd
@@ -112,6 +121,7 @@ RuntimeValue rt_riscv32_harden_print_canary(void)
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     uintptr_t len = (uintptr_t)len_val;
+    if ((int64_t)len_val < 0) rt_heap_exhausted((size_t)-1);
     if (len == 0 || len > 4096U) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + len + 1U);
     if (!s) return NIL_VALUE;

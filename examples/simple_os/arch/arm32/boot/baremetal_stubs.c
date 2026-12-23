@@ -149,13 +149,19 @@ typedef struct {
 static char   _heap[64 * 1024 * 1024] __attribute__((aligned(16)));
 static size_t _heap_off = 0;
 
+/* The one place where this kernel ends for want of memory; never NULL. */
+__attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
+{
+    (void)bytes;
+    serial_puts("[PANIC] heap exhausted\r\n");
+    for(;;) __asm__ volatile("wfe");
+}
+
 void *malloc(size_t sz)
 {
+    /* Compared before rounding up, which could wrap; both are multiples of 16. */
+    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
     sz = (sz + 15) & ~(size_t)15;
-    if (_heap_off + sz > sizeof(_heap)) {
-        serial_puts("[PANIC] heap exhausted\r\n");
-        for(;;) __asm__ volatile("wfe");
-    }
     void *p = &_heap[_heap_off];
     _heap_off += sz;
     return p;
@@ -169,12 +175,15 @@ void free(void *p)
 void *realloc(void *p, size_t sz)
 {
     void *n = malloc(sz);
-    if (p && n) __builtin_memcpy(n, p, sz);
+    /* The old size is not recorded, but the old block ends before the new one. */
+    size_t old = p ? (size_t)((char *)n - (char *)p) : 0;
+    if (p) __builtin_memcpy(n, p, old < sz ? old : sz);
     return n;
 }
 
 void *calloc(size_t n, size_t sz)
 {
+    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
     size_t total = n * sz;
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
@@ -184,8 +193,9 @@ void *calloc(size_t n, size_t sz)
 RuntimeValue rt_alloc(RuntimeValue sz)
 {
     /* sz is raw (untagged) per the Rust runtime ABI. */
+    if (sz == 0) return NIL_VALUE;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
     size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
     void *p = malloc(bytes);
     if (!p) return NIL_VALUE;
     return ENCODE_PTR(p);
@@ -194,8 +204,9 @@ RuntimeValue rt_alloc(RuntimeValue sz)
 RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
 {
     /* sz is raw (untagged) per the Rust runtime ABI. */
+    if (sz == 0) return NIL_VALUE;
+    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
     size_t bytes = (size_t)sz;
-    if (bytes == 0 || bytes > 0x1000000) return NIL_VALUE;
     void *p = malloc(bytes);
     if (!p) return NIL_VALUE;
     __builtin_memset(p, 0, bytes);
@@ -406,8 +417,9 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     /* Parameters are raw (untagged) per the Rust runtime ABI.
        len_val is the raw byte count, data is a raw pointer. */
-    int32_t len = len_val;
-    if (len < 0 || len > 0x100000) return NIL_VALUE;
+    int64_t len = (int64_t)len_val;
+    if (len < 0) rt_heap_exhausted((size_t)-1);
+    if (len > 0x100000) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -887,7 +899,6 @@ S1(rt_string_to_upper) S1(rt_string_to_lower)
 /* 0x100000 is the longest text rt_string_new accepts here. */
 #define TEXT_REPLACE_MAX 0x100000u
 #include "../../common/boot/baremetal_text_replace.h"
-S2(rt_string_repeat)
 S2(rt_string_pad_start) S2(rt_string_pad_end)
 S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
@@ -895,7 +906,7 @@ S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
 RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
     int32_t cap = DECODE_INT(cap_val);
-    if (cap <= 0) cap = 64;
+    if (cap < 0) rt_heap_exhausted((size_t)-1);
     if (cap < 64) cap = 64;
     if (cap > 0x100000) cap = 0x100000;
     size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
@@ -912,7 +923,8 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
 RuntimeValue rt_array_new_with_cap(RuntimeValue cap_val)
 {
     int32_t cap = (int32_t)DECODE_INT(cap_val);
-    if (cap <= 0) cap = 1;
+    if (cap < 0) rt_heap_exhausted((size_t)-1);
+    if (cap == 0) cap = 1;
     if (cap > 0x100000) cap = 0x100000;
     size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
     RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
@@ -935,7 +947,6 @@ RuntimeValue rt_array_push(RuntimeValue arr, RuntimeValue val)
         uint32_t new_cap = old_cap ? old_cap * 2 : 64;
         size_t new_size = sizeof(RuntimeArray) + (size_t)new_cap * sizeof(RuntimeValue);
         RuntimeArray *grown = (RuntimeArray *)realloc(a, new_size);
-        if (!grown) return ENCODE_PTR(a);
         grown->hdr.size = (uint32_t)new_size;
         grown->cap = new_cap;
         for (uint32_t i = old_cap; i < new_cap; i++) grown->items[i] = NIL_VALUE;
@@ -954,6 +965,23 @@ RuntimeValue rt_array_pop(RuntimeValue arr)
     RuntimeValue val = a->items[a->len];
     a->items[a->len] = NIL_VALUE;
     return val;
+}
+
+RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
+{
+    RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : 0;
+    if (!s || s->hdr.type != HEAP_STRING) return NIL_VALUE;
+    int64_t count = (int64_t)count_val; /* raw, as compiled code passes it */
+    if (count <= 0 || s->len == 0) return rt_string_new(0, 0);
+    if ((uint64_t)count > sizeof(_heap) / s->len) rt_heap_exhausted((size_t)-1);
+    uint32_t total = s->len * (uint32_t)count;
+    RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
+    r->hdr.type = HEAP_STRING;
+    r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
+    r->len = total;
+    for (uint32_t i = 0; i < (uint32_t)count; i++) __builtin_memcpy(r->data + i * s->len, s->data, s->len);
+    r->data[total] = '\0';
+    return ENCODE_PTR(r);
 }
 
 RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
@@ -1945,7 +1973,7 @@ RuntimeValue rt_text_to_bytes(RuntimeValue str)
     if (!s || s->hdr.type != HEAP_STRING) return rt_array_new(ENCODE_INT(0));
     RuntimeValue arr = rt_array_new(ENCODE_INT((int32_t)s->len));
     for (uint32_t i = 0; i < s->len; i++) {
-        rt_array_push(arr, ENCODE_INT((int32_t)(unsigned char)s->data[i]));
+        arr = rt_array_push(arr, ENCODE_INT((int32_t)(unsigned char)s->data[i])); /* a full array moves */
     }
     return arr;
 }
@@ -2003,8 +2031,8 @@ RuntimeValue rt_string_join(RuntimeValue parts, RuntimeValue sep)
 
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 {
-    int32_t len = arm32_raw_or_encoded_int(len_rv);
-    if (len < 0) len = 0;
+    int64_t len = IS_INT(len_rv) ? DECODE_INT(len_rv) : (int64_t)len_rv;
+    if (len < 0 || (uint64_t)len > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
     RuntimeArray *a = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (size_t)len * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY;
