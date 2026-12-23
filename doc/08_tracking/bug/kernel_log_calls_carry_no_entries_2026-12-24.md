@@ -8,7 +8,6 @@ level names were repaired; not run on a booted kernel.
 | `kernel/ipc/syscall_log_time_sysinfo.spl`, `_handle_log_write` (90) | takes the message's address and length and stores an empty text |
 | same file, `_handle_log_read` (91) | answers how many entries match; it never writes one to the caller's buffer and ignores the buffer's address and size (arg 3 and 4) |
 | `kernel/log/klog.spl`, `KernelLog.read` | skips `entry.level < min_level`, but 0 is the most urgent level, so asking for Debug (7) gives only the Debug entries |
-
 | `kernel/abi/syscall_shim_time_log_sysinfo.spl` | on x86_64 both calls run without the check for SystemPrivilege that `kernel/ipc/syscall.spl` has |
 
 Without the right a program on x86_64 learns only the number of entries, never
