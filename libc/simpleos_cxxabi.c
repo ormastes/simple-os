@@ -106,7 +106,7 @@ void __cxa_guard_abort(long long *guard) {
 void *_Znwm(unsigned long size) {
     /* C++ [expr.new]: operator new for a size-0 request must still return a
      * non-null, distinct pointer (never fail for size 0). This guest's
-     * malloc(0) deliberately returns NULL (see simpleos_dlmalloc.c:134,
+     * malloc(0) deliberately returns NULL (see simpleos_malloc.c,
      * valid under C's malloc(0)-may-return-NULL rule), so operator new must
      * bump 0 up to a minimal nonzero request before delegating, or every
      * zero-size `new T[0]`/empty-allocation call spuriously aborts. Root
@@ -175,16 +175,32 @@ void *_ZnamRKSt9nothrow_t(unsigned long size, const void *tag) {
     return malloc(size);
 }
 
+/* Each result is an ordinary block; every delete is a free(). */
+void *simpleos_malloc_aligned(unsigned long align, unsigned long size);
+
+void *_ZnwmSt11align_val_t(unsigned long size, unsigned long align) {
+    void *ptr = simpleos_malloc_aligned(align, size == 0 ? 1 : size);
+    if (!ptr) _Exit(134);   /* no exceptions here, as in _Znwm */
+    return ptr;
+}
+
+void *_ZnamSt11align_val_t(unsigned long size, unsigned long align) {
+    return _ZnwmSt11align_val_t(size, align);
+}
+
+void _ZdlPvSt11align_val_t(void *ptr, unsigned long align) { (void)align; free(ptr); }
+void _ZdaPvSt11align_val_t(void *ptr, unsigned long align) { (void)align; free(ptr); }
+void _ZdlPvmSt11align_val_t(void *ptr, unsigned long size, unsigned long align) { (void)size; (void)align; free(ptr); }
+void _ZdaPvmSt11align_val_t(void *ptr, unsigned long size, unsigned long align) { (void)size; (void)align; free(ptr); }
+
 void *_ZnwmSt11align_val_tRKSt9nothrow_t(unsigned long size, unsigned long align, const void *tag) {
-    (void)align; (void)tag;
-    if (size == 0) size = 1;
-    return malloc(size);
+    (void)tag;
+    return simpleos_malloc_aligned(align, size == 0 ? 1 : size);
 }
 
 void *_ZnamSt11align_val_tRKSt9nothrow_t(unsigned long size, unsigned long align, const void *tag) {
-    (void)align; (void)tag;
-    if (size == 0) size = 1;
-    return malloc(size);
+    (void)tag;
+    return simpleos_malloc_aligned(align, size == 0 ? 1 : size);
 }
 
 void _ZdlPvRKSt9nothrow_t(void *ptr, const void *tag) {
@@ -288,4 +304,8 @@ extern int64_t simpleos_syscall(int64_t, int64_t, int64_t, int64_t,
 void _Exit(int status) {
     simpleos_syscall(0, (int64_t)status, 0, 0, 0, 0);
     __builtin_unreachable();
+}
+
+void _exit(int status) {
+    _Exit(status);
 }
