@@ -183,8 +183,9 @@ void *realloc(void *p, size_t sz)
 
 void *calloc(size_t n, size_t sz)
 {
-    if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
-    size_t total = n * sz;
+    size_t total;
+    /* No division: this target has no __aeabi_uidiv. */
+    if (__builtin_mul_overflow(n, sz, &total)) rt_heap_exhausted((size_t)-1);
     void *p = malloc(total);
     if (p) __builtin_memset(p, 0, total);
     return p;
@@ -668,11 +669,28 @@ void rt_println_bool(RuntimeValue val)
     serial_putchar('\n');
 }
 
-RuntimeValue serial_println(RuntimeValue val)
+/* The LLVM C ABI passes a `text` argument of an extern as a borrowed pointer to
+ * NUL-terminated bytes; compiled code gets that pointer here. The value is a
+ * tagged text or already such a pointer into the kernel image. Every heap
+ * string in this file keeps a trailing NUL and never moves. */
+const char *rt_interp_cstr(RuntimeValue val)
 {
-    rt_print_value(val);
-    serial_putchar('\r');
-    serial_putchar('\n');
+    extern const uint8_t _kernel_start[] __attribute__((weak));
+    extern const uint8_t _kernel_end[] __attribute__((weak));
+    if (IS_HEAP(val)) {
+        uintptr_t object = (uintptr_t)DECODE_PTR(val);
+        if (object >= (uintptr_t)_heap && object < (uintptr_t)_heap + _heap_off)
+            return ((RuntimeString *)object)->hdr.type == HEAP_STRING ? ((RuntimeString *)object)->data : (const char *)0;
+    }
+    if (val < (uintptr_t)_kernel_start || val >= (uintptr_t)_kernel_end) return (const char *)0;
+    return (const char *)(uintptr_t)val;
+}
+
+/* `extern fn serial_println(msg: text)`. The argument is one 4-byte pointer. */
+RuntimeValue serial_println(const char *msg)
+{
+    if (msg) serial_puts(msg);
+    serial_puts("\r\n");
     return NIL_VALUE;
 }
 
@@ -973,7 +991,8 @@ RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
     if (!s || s->hdr.type != HEAP_STRING) return NIL_VALUE;
     int64_t count = (int64_t)count_val; /* raw, as compiled code passes it */
     if (count <= 0 || s->len == 0) return rt_string_new(0, 0);
-    if ((uint64_t)count > sizeof(_heap) / s->len) rt_heap_exhausted((size_t)-1);
+    /* No division: this target has no __aeabi_uidiv. */
+    if ((uint64_t)count > sizeof(_heap) || (uint64_t)count * s->len > sizeof(_heap)) rt_heap_exhausted((size_t)-1);
     uint32_t total = s->len * (uint32_t)count;
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + total + 1);
     r->hdr.type = HEAP_STRING;
@@ -1919,7 +1938,7 @@ RuntimeValue rt_contains(RuntimeValue haystack, RuntimeValue needle)
     return 0;
 }
 
-RuntimeValue rt_simd_str_search(RuntimeValue haystack, RuntimeValue needle)
+RuntimeValue rt_simd_str_search(uintptr_t haystack, uintptr_t needle)
 {
     if (!IS_HEAP(haystack) || !IS_HEAP(needle)) return -1;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(haystack);

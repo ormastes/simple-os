@@ -30,6 +30,7 @@ extern unsigned long strlen(const char *s);
 extern RuntimeValue rt_string_from_cstr(const char *cstr);
 extern RuntimeValue rt_array_new(RuntimeValue cap_val);
 extern int8_t rt_array_push(RuntimeValue arr, RuntimeValue val);
+extern RuntimeValue rt_value_as_int_wide(RuntimeValue value); /* also reads a box */
 
 /* ===================================================================
  * 1. Arc/Rc box — reference-counted heap objects
@@ -255,7 +256,7 @@ RuntimeValue u32_to_bytes_be(RuntimeValue v)
 
 RuntimeValue u64_to_bytes_be(RuntimeValue v)
 {
-    uint64_t val = (uint64_t)DECODE_INT(v);
+    uint64_t val = (uint64_t)rt_value_as_int_wide(v);
     uint8_t bytes[8];
     bytes[0] = (uint8_t)((val >> 56) & 0xFF);
     bytes[1] = (uint8_t)((val >> 48) & 0xFF);
@@ -270,7 +271,7 @@ RuntimeValue u64_to_bytes_be(RuntimeValue v)
 
 RuntimeValue u64_to_bytes_le(RuntimeValue v)
 {
-    uint64_t val = (uint64_t)DECODE_INT(v);
+    uint64_t val = (uint64_t)rt_value_as_int_wide(v);
     uint8_t bytes[8];
     bytes[0] = (uint8_t)(val & 0xFF);
     bytes[1] = (uint8_t)((val >> 8) & 0xFF);
@@ -628,23 +629,27 @@ RuntimeValue spl_alloc_buffer(RuntimeValue size)
     return allocate_buffer(size);
 }
 
+/* The byte at an offset, or NULL. A negative offset would reach the memory in
+ * front of the buffer. The end is not checked: ptr may point into a block or at
+ * memory that the allocator does not own, so its length is not known here. */
+static uint8_t *buffer_at(RuntimeValue ptr, RuntimeValue off)
+{
+    uint8_t *base = IS_HEAP(ptr) ? (uint8_t *)DECODE_PTR(ptr) : (uint8_t *)0;
+    return base && IS_INT(off) && DECODE_INT(off) >= 0 ? base + DECODE_INT(off) : (uint8_t *)0;
+}
+
 RuntimeValue spl_read_u8(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return ENCODE_INT(0);
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return ENCODE_INT(0);
-    int64_t offset = DECODE_INT(off);
-    return ENCODE_INT(base[offset]);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return ENCODE_INT(0);
+    return ENCODE_INT(*p);
 }
 
 RuntimeValue spl_read_i32(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return ENCODE_INT(0);
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return ENCODE_INT(0);
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return ENCODE_INT(0);
     /* Unaligned read — byte by byte for portability */
-    uint8_t *p = base + offset;
     int32_t val = (int32_t)((uint32_t)p[0] |
                             ((uint32_t)p[1] << 8) |
                             ((uint32_t)p[2] << 16) |
@@ -654,12 +659,9 @@ RuntimeValue spl_read_i32(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_read_ptr(RuntimeValue ptr, RuntimeValue off)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
     /* Read a pointer-sized value (8 bytes on x86_64) */
-    uint8_t *p = base + offset;
     uint64_t val = 0;
     for (int i = 0; i < 8; i++)
         val |= ((uint64_t)p[i]) << (i * 8);
@@ -670,45 +672,36 @@ RuntimeValue spl_read_ptr(RuntimeValue ptr, RuntimeValue off)
 
 RuntimeValue spl_read_bytes(RuntimeValue ptr, RuntimeValue off, RuntimeValue len)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
     int64_t count = DECODE_INT(len);
     if (count <= 0) return rt_array_new(ENCODE_INT(1));
 
     RuntimeValue arr = rt_array_new(ENCODE_INT(count));
-    uint8_t *src = base + offset;
     for (int64_t i = 0; i < count; i++) {
-        rt_array_push(arr, ENCODE_INT(src[i]));
+        rt_array_push(arr, ENCODE_INT(p[i]));
     }
     return arr;
 }
 
 RuntimeValue spl_write_u8(RuntimeValue ptr, RuntimeValue off, RuntimeValue val)
 {
-    if (!IS_HEAP(ptr)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
-    base[offset] = (uint8_t)(DECODE_INT(val) & 0xFF);
+    uint8_t *p = buffer_at(ptr, off);
+    if (!p) return NIL_VALUE;
+    *p = (uint8_t)(DECODE_INT(val) & 0xFF);
     return NIL_VALUE;
 }
 
 RuntimeValue spl_write_bytes(RuntimeValue ptr, RuntimeValue off,
                              RuntimeValue data, RuntimeValue len)
 {
-    if (!IS_HEAP(ptr) || !HAS_HEADER(data)) return NIL_VALUE;
-    uint8_t *base = (uint8_t *)DECODE_PTR(ptr);
-    if (!base) return NIL_VALUE;
-    int64_t offset = DECODE_INT(off);
+    uint8_t *dst = buffer_at(ptr, off);
+    if (!dst || !HAS_HEADER(data)) return NIL_VALUE;
     int64_t count = DECODE_INT(len);
 
     /* data can be a RuntimeArray or RuntimeString */
     HeapHeader *hdr = OBJECT_OF(data);
     if (!hdr) return NIL_VALUE;
-
-    uint8_t *dst = base + offset;
 
     if (hdr->type == HEAP_ARRAY) {
         RuntimeArray *arr = (RuntimeArray *)hdr;
