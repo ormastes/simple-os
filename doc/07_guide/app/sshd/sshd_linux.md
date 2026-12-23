@@ -36,6 +36,8 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   the server. For port 22 give it the capability `cap_net_bind_service`, or redirect the port.
 - No shell and no command is started: `shell` and `exec` end with 126, or are refused
   without the roles `ssh-shell` and `ssh-exec`.
+- A login has 60 s in all. That is a hard limit, also when the server itself was busy
+  meanwhile; it can end a login at most one round of the event loop late.
 - SIGTERM, SIGINT or the stop file end it in order: running transfers have 30 s, so the
   stop takes at most 30 s. A second signal does nothing.
 - The server refuses to start when the stop file is already there. Keep it in a folder
