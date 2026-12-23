@@ -22,10 +22,12 @@ typedef struct { uint8_t type; uint8_t gc_flags; uint16_t reserved; uint32_t siz
 typedef struct { HeapHeader hdr; uint64_t len; char data[]; } RuntimeString;
 #define HEAP_STRING 1
 
-/* IOPL=3 is set in the ring-3 task rflags (0x3002), so CPL(3) <= IOPL(3) and
- * `out` to the 16550 at 0x3f8 is legal from userland. This is the same
- * mechanism the existing FDR ring-3 proof relies on. */
-static void _putc(char c) { __asm__ __volatile__("outb %0,%1" :: "a"((uint8_t)c), "Nd"((uint16_t)0x3f8)); }
+/* debug_write(char), syscall 60: ring 3 has no I/O port of its own. */
+static void _putc(char c) {
+    long r;
+    __asm__ __volatile__("syscall" : "=a"(r) : "a"(60L), "D"((long)(uint8_t)c)
+        : "rcx", "r11", "rsi", "rdx", "r8", "r9", "r10", "memory");
+}
 static void _puts(const char *s) { while (*s) _putc(*s++); }
 
 static uint8_t  g_heap[1 << 20];
