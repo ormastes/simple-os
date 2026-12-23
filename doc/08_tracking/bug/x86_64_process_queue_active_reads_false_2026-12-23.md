@@ -1,4 +1,4 @@
-# x86_64 kernel: `true` in a global `[bool; N]` reads back as false
+# x86_64 kernel: `true` stored in `process_queue_active` reads back as false
 
 Status: open. Found by lane L24 on a booted kernel (UEFI, Limine); the image was
 built with the Rust seed from 204b30c plus a probe.
@@ -15,7 +15,8 @@ So `_process_queue_valid` refuses every handle, and queue_send, queue_recv and
 queue_poll answer -9 (EBADF): process queues do not work in a booted kernel. The
 specs do not show it, because the interpreter keeps the value.
 
-Not known: whether the store or the load is wrong, and whether a self-hosted
+Not known: whether other `[bool; N]` globals behave the same (only this one was
+read), whether the store or the load is wrong, and whether a self-hosted
 compiler does the same.
 
 When it is fixed, add the queue_recv checks of
