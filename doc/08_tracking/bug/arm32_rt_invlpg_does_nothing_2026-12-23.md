@@ -7,3 +7,4 @@ Status: OPEN.
 - The first arm32 caller of `vmm_map_page` or `vmm_unmap_page` would leave old entries in use.
 - Wanted: write back the entry, invalidate the address for all address spaces (TLBIMVAA, the inner shareable form where the CPU has it), then `dsb` and `isb`. Before that, check that the shared code writes arm32 page entries at all.
 - Check: move a mapped page to another frame, as `PROBE_MOVE` does for arm64.
+- `arch/arm64/boot/baremetal_stubs.c`, an older copy of the arm64 file, has the same empty stub. No build that uses it was found (2026-12-23); delete the copy or repair it.
