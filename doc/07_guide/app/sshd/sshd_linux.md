@@ -36,10 +36,18 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   the server. For port 22 give it the capability `cap_net_bind_service`, or redirect the port.
 - No shell and no command is started: `shell` and `exec` end with 126, or are refused
   without the roles `ssh-shell` and `ssh-exec`.
-- SIGTERM, SIGINT or the stop file end it in order: running transfers have 30 s.
+- SIGTERM, SIGINT or the stop file end it in order: running transfers have 30 s, so the
+  stop takes at most 30 s. A second signal does nothing.
+- The server refuses to start when the stop file is already there. Keep it in a folder
+  that only its owner can write: who can make the file can stop the server. The check
+  follows links, so the folder must belong to the owner of the server. The server does
+  not remove the file: who made it does, in the unit of a supervisor before the start.
+  Until then every start is refused with 3.
 - Exit codes: 0 stopped in order, 1 failed, 2 wrong command line, 3 configuration,
-  accounts or host key refused. After 1 a supervisor should start it again.
+  accounts, host key, stop file or root refused. After 1 a supervisor should start it again.
 - Accounts and host key are read at the start only.
+- `state_dir` and the folder of the audit log must not be links: every start with one is
+  refused, because a new file in it could not be synced.
 - `limits.preauth_deadline_ms`, `limits.max_frame_bytes`, `limits.max_send_queue_bytes` and
   `limits.max_auth_attempts`
   have no effect: sshd has its own login limits, the others follow from the buffers of a
