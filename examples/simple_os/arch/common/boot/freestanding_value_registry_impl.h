@@ -305,14 +305,18 @@ RuntimeValue rt_enum_check_variant(RuntimeValue value,
 RuntimeValue rt_is_present(RuntimeValue value)
 {
     /* Twin of rt_is_none in baremetal_stubs.c and of the other freestanding
-     * providers: nil and a nil-payload enum (Option.None) are absent, scalar
-     * values are present. The weak zero body made every `to_i64() ?? -1` in
+     * providers: nil, a nil-payload enum (Option.None) and a Result holding an
+     * Err are absent, scalar values are present. The weak zero body made every `to_i64() ?? -1` in
      * DBFS checkpoint decoding choose -1 even for a valid Some. */
     if (IS_NIL(value)) return 0;
     if (!HAS_HEADER(value)) return 1;
     uintptr_t raw = (uintptr_t)DECODE_PTR(value);
     if (!raw) return 1;
     SimpleOsFreestandingEnumV1 *e = (SimpleOsFreestandingEnumV1 *)raw;
-    if (e->hdr.type == HEAP_ENUM && IS_NIL(e->payload)) return 0;
+    if (e->hdr.type != HEAP_ENUM) return 1;
+    if (IS_NIL(e->payload)) return 0;
+    /* Result owns ids 0 and 2; 1 is the seed's Err, the other its hashed tag. */
+    if ((e->enum_id == 0u || e->enum_id == 2u) &&
+        (e->discriminant == 1u || e->discriminant == 4200179024u)) return 0;
     return 1;
 }
