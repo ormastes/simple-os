@@ -11,6 +11,14 @@ SAME_TYPE(rt_print_str, void (*)(const char *, int64_t));
 SAME_TYPE(rt_println_str, void (*)(const char *, int64_t));
 
 #if defined(__i386__)
+/* Text and array handles that compiled code passes as a pointer. */
+SAME_TYPE(rt_string_new, RuntimeValue (*)(uintptr_t, RuntimeValue));
+SAME_TYPE(rt_string_new_literal, RuntimeValue (*)(uintptr_t, RuntimeValue));
+SAME_TYPE(rt_interp_cstr, const char *(*)(RuntimeValue));
+SAME_TYPE(serial_println, RuntimeValue (*)(const char *));
+SAME_TYPE(rt_array_push, RuntimeValue (*)(uintptr_t, RuntimeValue));
+SAME_TYPE(rt_array_get, RuntimeValue (*)(uintptr_t, RuntimeValue));
+SAME_TYPE(rt_array_set, int8_t (*)(uintptr_t, RuntimeValue, RuntimeValue));
 SAME_TYPE(rt_port_outb, RuntimeValue (*)(uint32_t, uint32_t));
 SAME_TYPE(rt_port_outw, RuntimeValue (*)(uint32_t, uint32_t));
 SAME_TYPE(rt_port_outl, RuntimeValue (*)(uint32_t, uint32_t));

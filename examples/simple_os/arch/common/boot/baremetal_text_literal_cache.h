@@ -28,10 +28,11 @@ static TextLiteralSlot g_text_literal_cache[TEXT_LITERAL_CACHE_SIZE];
 /* Lockless: a slot is claimed once by CAS, published by a release store and
  * never changed again. A lost race, a full probe window or bytes that changed
  * behind the address fall back to a fresh object, which is always correct. */
-RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
+/* `ptr` has the size of a pointer, as in the hosted runtime: on a 32-bit target
+ * compiled code passes 4 bytes for it and 8 for the length. */
+RuntimeValue rt_string_new_literal(uintptr_t ptr, RuntimeValue len_val)
 {
-    uintptr_t ptr = (uintptr_t)data;
-    if (ptr == 0 || len_val <= 0 || len_val > 0x100000) return rt_string_new(data, len_val);
+    if (ptr == 0 || len_val <= 0 || len_val > 0x100000) return rt_string_new(ptr, len_val);
     uint32_t len = (uint32_t)len_val;
     uint32_t hash = (uint32_t)(ptr ^ (ptr >> 12)) ^ (len * 0x9e3779b1u);
     for (uint32_t probe = 0; probe < TEXT_LITERAL_PROBES; probe++) {
@@ -44,7 +45,7 @@ RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
             break;
         }
         if (state == TEXT_LITERAL_CLAIMED) continue;
-        RuntimeValue value = rt_string_new(data, len_val);
+        RuntimeValue value = rt_string_new(ptr, len_val);
         uint32_t expected = TEXT_LITERAL_EMPTY;
         if (IS_HEAP(value) &&
             __atomic_compare_exchange_n(&slot->state, &expected, TEXT_LITERAL_CLAIMED, 0,
@@ -56,7 +57,7 @@ RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
         }
         return value;
     }
-    return rt_string_new(data, len_val);
+    return rt_string_new(ptr, len_val);
 }
 
 #endif
