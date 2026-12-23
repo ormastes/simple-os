@@ -12,3 +12,5 @@ Status: OPEN. Place: `examples/simple_os/arch/arm64/boot/baremetal_stubs.c`, sys
 - Harm: a program that unmaps a page to catch wrong accesses does not catch them. A program that maps and unmaps in a loop uses up the page pool.
 - Wanted: munmap takes the page out of the table, calls `rt_invlpg` and gives the page back; mprotect changes the entry and calls `rt_invlpg`. Until then munmap should answer -95 as well, once the run above passes with it.
 - Waits for it: `doc/08_tracking/todo/libc_malloc_returns_pages_2026-12-23.md`.
+- With `SIMPLE_MEM_GUARD_RATE` set, `rt_mem_guard_alloc_sampled` maps at least three pages, gets -95 from mprotect, calls munmap and falls back to a normal allocation. munmap keeps the pages, so every sampled allocation loses them. The guard is off by default.
+- mmap maps pages that cannot be executed, so generated code could not run here before mprotect refused either.

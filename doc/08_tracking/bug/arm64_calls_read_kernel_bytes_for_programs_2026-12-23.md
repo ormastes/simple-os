@@ -10,4 +10,4 @@ Status: FIXED in the commit of this record. Place: `examples/simple_os/arch/arm6
 Open:
 
 - A program linked above 0x20000000 would have its own pages replaced by mmap.
-- riscv64 and x86_64 leave the check to the caller of `rt_copy_user_byte`. `_ipc_read_user_u32` and the copy loop of the send call in `kernel/ipc/syscall_ipc.spl` show no such check in the lines read on 2026-12-23. Not tried in a running system.
+- riscv64 and x86_64 leave the check to the caller of `rt_copy_user_byte`. The send call did not check: a boot of main c71b5964 on x86_64 showed that a program could send kernel memory. That is repaired in #141 (d60358f8). Four calls without a check of their own are left: `syscall_process.spl` 769, 802 and 818 and `syscall_spm.spl` 460; the follow-up is 277886e7.
