@@ -2,11 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-RuntimeValue *runtime_array_items(RuntimeArray *array)
-{
-    return array->items;
-}
-
 RuntimeValue rt_value_to_string(RuntimeValue value)
 {
     return value;
@@ -49,11 +44,6 @@ RuntimeValue rt_string_concat(RuntimeValue left, RuntimeValue right)
     memcpy(out->data, a->data, a->len);
     memcpy(out->data + a->len, b->data, b->len + 1);
     return ENCODE_PTR(out);
-}
-
-RuntimeString *decode_string(RuntimeValue value)
-{
-    return (RuntimeString *)DECODE_PTR(value);
 }
 
 RuntimeValue rt_array_new(RuntimeValue capacity)

@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 typedef int64_t RuntimeValue;
+RuntimeValue rt_ptr_read_u8(RuntimeValue, RuntimeValue);
 RuntimeValue rt_ptr_read_i16(RuntimeValue, RuntimeValue);
 RuntimeValue rt_ptr_read_i32(RuntimeValue, RuntimeValue);
 RuntimeValue rt_ptr_read_i64(RuntimeValue, RuntimeValue);
@@ -42,6 +43,7 @@ int main(void)
     CHECK(rt_ptr_read_i32(base, 4) == 2054847231);
     rt_ptr_write_i32(base, 0, -5);
     CHECK(rt_ptr_read_i32(base, 0) == -5);
+    CHECK(rt_ptr_read_u8(base, 0) == 0xFB && rt_ptr_read_u8(base, 1) == 0xFF);
     rt_ptr_write_i64(base, 8, 0x0123456789ABCDEFLL);
     CHECK(mem[1] == 0x0123456789ABCDEFLL);
     CHECK(rt_ptr_read_i64(base, 8) == 0x0123456789ABCDEFLL);
