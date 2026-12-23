@@ -87,3 +87,15 @@ Concur with the most recent in-record triage; no fresh reproduction attempted
 and owner unchanged.
 Syscall 88/89 migration + VirtIO-GPU caller migration remain open feature work
 in the OS lane; not chaseable in a P3 bug lane.
+
+## 2026-12-23 (bugclose s1)
+
+Syscall 83 no longer trusts a physical address. The live x86_64 entry checked no
+capability at all: a ring-3 program without any capability mapped registers at
+`0xFEB00000` (`test/03_system/os/syscall_authority`, kernel of `204b30c`). Since
+`1567933` the range must lie in a BAR for which the caller holds the exact
+`DeviceBarMap`, and it is mapped as syscall 88 does; the same program now gets -1.
+Drivers inside the kernel keep the direct mapping.
+
+Still open: VirtIO-GPU inside the kernel resolves BARs itself and uses
+`bar_phys | offset`.

@@ -78,3 +78,12 @@ checklist.
 ## 2026-11-13 triage (live-P3 lane l1, work/live-p3-l1-20261113, base f790f7f266e)
 
 **LIVE — out of lane (confirmed)** — None of the four required-resolution items shows completion evidence at this base; item 4 (target QEMU C/assembly trap-route proof) is un-provable from a Windows host interpreter lane. Handed back to the OS-kernel lane with the AC table as the checklist; the host-side unit specs under `test/01_unit/os/kernel/` remain its host-side evidence base.
+
+## 2026-12-23 (bugclose s1)
+
+Device syscalls 80-82 and 84-87 had their check only in `syscall_dispatch`, which
+x86_64 programs do not reach. Since `937f7a7` the live entries call the same
+`_device_syscall_allowed`. Spec:
+`test/01_unit/os/kernel/ipc/syscall_map_bar_exact_authority_spec.spl` 5/5 (interpreter).
+Of these numbers only 83 was tried in a booted kernel. The other entries were not
+reviewed; the four items above stay open.
