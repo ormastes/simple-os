@@ -64,5 +64,8 @@ int main(int argc, char **argv)
     ptr = _ZnamSt11align_val_t(1U, 16U);
     if (!ptr) return 10;
     _ZdaPvmSt11align_val_t(ptr, 1U, 16U);
+    if (_ZnwmSt11align_val_tRKSt9nothrow_t(16U, 0U, NULL) != NULL) return 12;
+    if (_ZnwmSt11align_val_tRKSt9nothrow_t(16U, 24U, NULL) != NULL) return 13;
+    if (_ZnamSt11align_val_tRKSt9nothrow_t(16U, 24U, NULL) != NULL) return 14;
     return 0;
 }

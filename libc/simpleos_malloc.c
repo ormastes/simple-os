@@ -319,8 +319,9 @@ void *malloc(size_t size) {
     return result;
 }
 
-/* `align` is a power of two; checked by the callers in simpleos_alloc.c. */
+/* `align` must be a non-zero power of two; fail closed for all callers. */
 void *simpleos_malloc_aligned(size_t align, size_t size) {
+    if (align == 0 || (align & (align - 1)) != 0) return NULL;
     _allocator_lock();
     void *result = align <= 16 ? _malloc_locked(size) : _aligned_locked(align, size);
     _allocator_unlock();

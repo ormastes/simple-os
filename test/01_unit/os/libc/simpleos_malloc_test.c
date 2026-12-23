@@ -213,6 +213,7 @@ int main(void)
         }
     CHECK(simpleos_malloc_aligned((size_t)1 << 63, 1) == NULL && simpleos_malloc_aligned(4096, (size_t)-1) == NULL);
     CHECK(simpleos_malloc_aligned(4096, (size_t)-5000) == NULL && simpleos_malloc_aligned(4096, 0) == NULL);
+    CHECK(simpleos_malloc_aligned(0, 16) == NULL && simpleos_malloc_aligned(24, 16) == NULL && simpleos_malloc_aligned(3, 16) == NULL);
 
     /* a free list that points at itself ends the program, it does not spin */
     for (int k = 0; k < CLASSES; k++)
