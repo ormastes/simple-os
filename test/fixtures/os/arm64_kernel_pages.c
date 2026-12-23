@@ -3,6 +3,7 @@
  *   PROBE_EXIT   a program runs and leaves; page pool and arenas stay in RAM
  *   PROBE_JUMP   a program jumps into kernel code
  *   PROBE_WRITE  the kernel writes to its own code while translation is on
+ *   PROBE_PROTECT a program asks for a page to become read-only
  *   PROBE_MOVE   a mapped page moves to another frame, then rt_invlpg
  * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
 #include STUBS_FILE
@@ -20,6 +21,12 @@ __asm__(
     ".pushsection .rodata.user,\"a\"\n.balign 4\nuser_begin:\n"
 #ifdef PROBE_JUMP
     "ldr x9, 1f\nbr x9\n.balign 8\n1: .quad kernel_victim\n"
+#elif defined(PROBE_PROTECT)
+    /* mprotect(0x10000, 4096, PROT_READ); leaves with 7 for -95, with 8 for
+     * success, with 9 for anything else. */
+    "mov x0, #0x10000\nmov x1, #4096\nmov x2, #1\nmov x8, #12\nsvc #0\n"
+    "mov x1, #9\nmov x2, #8\ncmp x0, #0\ncsel x1, x2, x1, eq\n"
+    "mov x2, #7\ncmn x0, #95\ncsel x0, x2, x1, eq\nmov x8, #0\nsvc #0\nb .\n"
 #else
     "mov x0, #7\nmov x8, #0\nsvc #0\nb .\n"
 #endif
