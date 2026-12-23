@@ -112,7 +112,15 @@ kernel_syscall_entry_asm:
 
 .Lkse_ring3_return:
     /* Standard ring-3 return path: hardware restores CS/SS from STAR,
-     * RFLAGS from r11, RIP from rcx. */
+     * RFLAGS from r11, RIP from rcx. With an rcx that is not canonical sysretq
+     * faults in ring 0 on Intel CPUs, so a program that has one goes on at 0,
+     * where nothing is mapped for it: it faults in ring 3 and ends. An iretq
+     * would raise that fault in the kernel too. */
+    movq    %rcx, %rdx
+    shrq    $47, %rdx
+    jz      .Lkse_canonical
+    xorl    %ecx, %ecx
+.Lkse_canonical:
     movq    _kernel_syscall_scratch_rsp(%rip), %rsp
     sysretq
     .size kernel_syscall_entry_asm, . - kernel_syscall_entry_asm
