@@ -668,11 +668,28 @@ void rt_println_bool(RuntimeValue val)
     serial_putchar('\n');
 }
 
-RuntimeValue serial_println(RuntimeValue val)
+/* The LLVM C ABI passes a `text` argument of an extern as a borrowed pointer to
+ * NUL-terminated bytes; compiled code gets that pointer here. The value is a
+ * tagged text or already such a pointer into the kernel image. Every heap
+ * string in this file keeps a trailing NUL and never moves. */
+const char *rt_interp_cstr(RuntimeValue val)
 {
-    rt_print_value(val);
-    serial_putchar('\r');
-    serial_putchar('\n');
+    extern const uint8_t _kernel_start[] __attribute__((weak));
+    extern const uint8_t _kernel_end[] __attribute__((weak));
+    if (IS_HEAP(val)) {
+        uintptr_t object = (uintptr_t)DECODE_PTR(val);
+        if (object >= (uintptr_t)_heap && object < (uintptr_t)_heap + _heap_off)
+            return ((RuntimeString *)object)->hdr.type == HEAP_STRING ? ((RuntimeString *)object)->data : (const char *)0;
+    }
+    if (val < (uintptr_t)_kernel_start || val >= (uintptr_t)_kernel_end) return (const char *)0;
+    return (const char *)(uintptr_t)val;
+}
+
+/* `extern fn serial_println(msg: text)`. The argument is one 4-byte pointer. */
+RuntimeValue serial_println(const char *msg)
+{
+    if (msg) serial_puts(msg);
+    serial_puts("\r\n");
     return NIL_VALUE;
 }
 
