@@ -2092,15 +2092,17 @@ RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)
 }
 RuntimeValue rt_typed_words_u32_push(RuntimeValue array, RuntimeValue value)
 {
-    return rt_array_push(array, ENCODE_INT(arm32_raw_or_encoded_int(value)));
+    return rt_array_push(array, ENCODE_INT((uint32_t)value));
 }
+/* Compiled code gives and expects plain words here; the slot holds a tagged one. */
 RuntimeValue rt_typed_words_u32_at(RuntimeValue array, RuntimeValue index)
 {
-    return rt_array_get(array, index);
+    RuntimeValue slot = rt_array_get(array, index);
+    return slot == NIL_VALUE ? 0 : (uint32_t)(slot >> 3);
 }
 RuntimeValue rt_typed_words_u32_set(RuntimeValue array, RuntimeValue index, RuntimeValue value)
 {
-    return rt_array_set(array, index, value) == NIL_VALUE ? FALSE_VALUE : TRUE_VALUE;
+    return rt_array_set(array, index, ENCODE_INT((uint32_t)value)) != NIL_VALUE;
 }
 
 RuntimeValue rt_dma_alloc(RuntimeValue size, RuntimeValue dir_raw)
