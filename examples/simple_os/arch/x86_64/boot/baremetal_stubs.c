@@ -154,6 +154,10 @@ void rt_x86_print_exit_rc_line(int64_t rc)
      return *(const uint8_t*)(uintptr_t)ptr_addr;
  }
  
+ /* The only `syscall` instruction in kernel code. syscall_entry.s takes a
+  * caller for ring 0 only when it returns to the label right behind it, so a
+  * second one would come back in ring 3 (x86_64_image.shs refuses it). */
+ __attribute__((noinline))
  int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t a3, uint64_t a4) {
      int64_t result;
@@ -169,7 +173,9 @@ void rt_x86_print_exit_rc_line(int64_t rc)
          "movq %4, %%rdx\n\t"
          "movq %5, %%r10\n\t"
          "movq %6, %%r8\n\t"
-         "syscall\n\t"
+         "syscall\n"
+         ".globl _kernel_syscall_return\n"
+         "_kernel_syscall_return:\n\t"
          "movq %%rax, %0"
          : "=m"(result)
          : "m"(id), "m"(a0), "m"(a1), "m"(a2), "m"(a3), "m"(a4)
@@ -1317,21 +1323,16 @@ extern char _kernel_end[];
  * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
  * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
  * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
- * while a syscall is being dispatched; a RIP inside the kernel TEXT window is
- * ring 0 by the same rule the trampoline uses to pick jmp vs sysretq. */
+ * while a syscall is being dispatched; only the return address of the one
+ * `syscall` in rt_x86_syscall is ring 0, the rule the trampoline uses to pick
+ * jmp vs sysretq. Never a range of addresses: a program could lie in it. */
 extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
-extern char _kernel_text_end[] __attribute__((weak));
+extern char _kernel_syscall_return[];
 
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
     if (&_kernel_syscall_caller_rip == 0) return 0;
-    uint64_t rip = _kernel_syscall_caller_rip;
-    if (rip == 0) return 0;
-    uint64_t lo = (uint64_t)(uintptr_t)_kernel_start;
-    if (lo == 0) lo = 0x100000ULL;
-    uint64_t hi = (uint64_t)(uintptr_t)_kernel_text_end;
-    if (hi == 0) hi = (uint64_t)(uintptr_t)_kernel_end;
-    return (rip >= lo && rip < hi) ? 1 : 0;
+    return _kernel_syscall_caller_rip == (uint64_t)(uintptr_t)_kernel_syscall_return ? 1 : 0;
 }
 
 /* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
