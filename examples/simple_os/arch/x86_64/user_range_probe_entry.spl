@@ -1,0 +1,292 @@
+# Where may an x86-64 program place its pages? Diagnostic QEMU lane, run by
+# scripts/check/check-simpleos-x86_64-user-range.shs.
+#
+# It drives the REAL loader, user-page mapper, kernel-root mapper and PMM on
+# ELF images built in memory:
+#
+#   - an image in the user window [0x40000000,0x50000000) and one in the high
+#     range [0x8000000000,..) are mapped with no user leaf anywhere else, and
+#     run to exit in ring 3,
+#   - an image whose segment covers the kernel's own code is REFUSED, and every
+#     launch is refused while the kernel itself occupies the window,
+#   - the mappers refuse user pages outside the ranges and never write through
+#     a 2 MiB identity page,
+#   - the PMM hands out NO frame inside the window.
+#
+# Before the fix the kernel image was admitted and its bytes replaced the
+# running kernel.
+
+extern fn serial_println(msg: text)
+extern fn rt_debug_exit_success()
+extern fn pmm_alloc_page_raw() -> u64
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_user_heap_init_returning(base: u64, size: u64)
+extern fn rt_x86_exec_token_install(task_id: u64, generation: u64, expected_cr3: u64) -> i64
+extern fn rt_x86_exec_token_result_slot_acquire_v2() -> u64
+extern fn rt_x86_exec_token_take_result_v2(task_id: u64, generation: u64, expected_cr3: u64, result_ptr: i64) -> i64
+extern fn rt_x86_exec_token_result_slot_release_v2(output: u64) -> i64
+
+use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
+use os.kernel.arch.x86_64.context.{arch_x86_64_enter_user_scalars}
+use os.kernel.boot.mmio.{mmio_read64, mmio_write8, mmio_write16, mmio_write32, mmio_write64}
+use os.kernel.loader.x86_64_fs_exec_ring3.{_admit_raw_elf64, _map_pt_loads, _x86_64_fs_exec_enter_ring3}
+use os.kernel.boot.ports.{BootMemoryRegion, MemoryRegionKind}
+use os.kernel.ipc.syscall_shared.{_next_mmap_addr}
+use os.kernel.memory.memory_owned_pages.{memory_map_owned_pages, memory_release_owned_pages}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_regions_touch_x86_window, g_pmm, x86_user_window_safe, _pmm_reserve_x86_user_window}
+use os.kernel.memory.vmm_vma.{vmm_munmap}
+use os.kernel.types.vmspace_types.{ProcessVmSpace}
+use os.kernel.memory.sosix_mmap_v1.{_sosix_mmap_protect_v1}
+use os.kernel.memory.vmm.{vmm_init, vmm_map_page, vmm_read_pte, vmm_unmap_page}
+use os.kernel.memory.vmm_address_space.{
+    create_user_address_space, destroy_user_address_space, vmm_read_pte_in, vmm_clone_kernel_low_private, vmm_map_page_in, vmm_map_user_low_page, vmm_map_user_page_rw
+}
+use os.kernel.types.memory_types.{VmFlags, VirtAddr, PhysAddr}
+use os.kernel.types.task_types.{AddressSpace}
+
+fn _put(phys: u64, code: [u8]) -> u64:
+    var i: i64 = 0
+    while i < code.len():
+        mmio_write8(phys + (i as u64), code[i])
+        i = i + 1
+    code.len() as u64
+
+fn _user_code() -> [u8]:
+    # xor %eax,%eax (exit); mov $7,%edi; syscall; jmp .
+    [0x31, 0xC0, 0xBF, 7, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xFE]
+
+fn _put_segment(blob: u64, index: u64, file_offset: u64, va: u64, size: u64):
+    val ph = blob + 64 + index * 56
+    mmio_write32(ph, 1)        # PT_LOAD
+    mmio_write32(ph + 4, 5)    # PF_R | PF_X
+    mmio_write64(ph + 8, file_offset)
+    mmio_write64(ph + 16, va)
+    mmio_write64(ph + 24, va)
+    mmio_write64(ph + 32, size)
+    mmio_write64(ph + 40, size)
+    mmio_write64(ph + 48, 4096)
+
+fn _image(code_va: u64, overlay_va: u64) -> u64:
+    """Five contiguous physical pages: ELF header, code, and (if overlay_va) a
+    second segment aimed at overlay_va."""
+    var blob: u64 = 0
+    var n: u64 = 0
+    while n < 5:
+        val page = pmm_alloc_page_raw()
+        if blob == 0:
+            blob = page
+        if page == 0 or page != blob + n * 4096:
+            return 0
+        var i: u64 = 0
+        while i < 512:
+            mmio_write64(page + i * 8, 0)
+            i = i + 1
+        n = n + 1
+    mmio_write32(blob, 0x464C457F)
+    mmio_write32(blob + 4, 0x00010102)
+    mmio_write16(blob + 16, 2)     # ET_EXEC
+    mmio_write16(blob + 18, 62)    # EM_X86_64
+    mmio_write32(blob + 20, 1)
+    mmio_write64(blob + 24, code_va)
+    mmio_write64(blob + 32, 64)
+    mmio_write16(blob + 52, 64)
+    mmio_write16(blob + 54, 56)
+    mmio_write16(blob + 56, if overlay_va == 0: 1 else: 2)
+    _put_segment(blob, 0, 4096, code_va, 4096)
+    _put(blob + 4096, _user_code())
+    if overlay_va != 0:
+        val page_va = overlay_va & (~(4096 - 1))
+        _put_segment(blob, 1, 8192, page_va, 8192)
+    blob
+
+fn _user_leaf_outside(table: u64, level: u64, base: u64) -> u64:
+    """First +1 address reachable by ring 3 outside the two allowed ranges."""
+    val shift = 12 + 9 * level
+    var i: u64 = 0
+    val limit: u64 = if level == 3: 256 else: 512
+    while i < limit:
+        val entry = mmio_read64(table + i * 8)
+        val va = base + (i << shift)
+        if (entry & 5) == 5:
+            if level == 0 or (entry & 128) != 0:
+                if not ((va >= 0x40000000 and va < 0x50000000) or (va >= 0x8000000000 and va < 0xC000000000) or va >= 0x10000000000):
+                    return va + 1
+            else:
+                val found = _user_leaf_outside(entry & 0x000FFFFFFFFFF000, level - 1, va)
+                if found != 0:
+                    return found
+        i = i + 1
+    0
+
+fn _run(name: text, code_va: u64, overlay_va: u64):
+    val blob = _image(code_va, overlay_va)
+    if blob == 0:
+        serial_println("RANGE_FAIL {name}: no image memory")
+        return
+    if _admit_raw_elf64(blob, 20480, 20480, false) == 0:
+        serial_println("RANGE {name}: refused")
+        return
+    val space = create_user_address_space()
+    if space.phys_root < 2 or not vmm_clone_kernel_low_private(space.phys_root):
+        serial_println("RANGE_FAIL {name}: no address space")
+        return
+    if _map_pt_loads(space, blob, 20480, 20480, false) == 0:
+        serial_println("RANGE_FAIL {name}: admitted, then not mapped")
+        return
+    val outside = _user_leaf_outside(space.phys_root, 3, 0)
+    if outside != 0:
+        serial_println("RANGE_FAIL {name}: user leaf at 0x{outside - 1}")
+        return
+    serial_println("RANGE {name}: admitted")
+    if not vmm_map_user_low_page(space, VirtAddr(addr: 0x8FFFDFF000), PhysAddr(addr: pmm_alloc_page_raw()), VmFlags.user_rw()):
+        serial_println("RANGE_FAIL {name}: no stack")
+        return
+    val output = rt_x86_exec_token_result_slot_acquire_v2()
+    if output == 0 or rt_x86_exec_token_install(1, 1, space.phys_root) != 1:
+        serial_println("RANGE_FAIL {name}: no token")
+        return
+    arch_x86_64_enter_user_scalars(code_va, 0x8FFFDFFFF0, space.phys_root)
+    val taken = rt_x86_exec_token_take_result_v2(1, 1, space.phys_root, output as i64)
+    serial_println("RANGE {name}: ran taken={taken} rc={mmio_read64(output)}")
+    val released = rt_x86_exec_token_result_slot_release_v2(output)
+    destroy_user_address_space(space)
+
+fn _mapper(space: AddressSpace, va: u64) -> text:
+    val page = pmm_alloc_page_raw()
+    if vmm_map_user_low_page(space, VirtAddr(addr: va), PhysAddr(addr: page), VmFlags.user_rx()):
+        "mapped"
+    else:
+        "refused"
+
+fn _root(va: u64, flags: VmFlags) -> text:
+    if vmm_map_page(VirtAddr(addr: va), PhysAddr(addr: 0x20000000), flags): "mapped" else: "refused"
+
+fn _yes(v: bool) -> text:
+    if v: "true" else: "false"
+
+fn _region(base: u64, size: u64, kind: MemoryRegionKind) -> text:
+    _yes(pmm_regions_touch_x86_window([BootMemoryRegion(base: PhysAddr(addr: base), size: size, kind: kind)]))
+
+fn _window_state(name: text, total: u64, kernel_end: u64):
+    """Safety verdict for one memory layout."""
+    if not pmm_init_identity_range(total, 0x100000, kernel_end):
+        serial_println("RANGE_FAIL pmm")
+    serial_println("RANGE safe {name}: {_yes(x86_user_window_safe())}")
+
+fn _sweep(name: text):
+    """Allocate every frame and count those inside the user window."""
+    var frame = pmm_alloc_page_raw()
+    var inside: u64 = 0
+    var total: u64 = 0
+    while frame != 0 and total < 2000000:
+        if frame >= 0x40000000 and frame < 0x50000000:
+            inside = inside + 1
+        frame = pmm_alloc_page_raw()
+        total = total + 1
+    serial_println("RANGE frames {name}: inside={inside} plenty={_yes(total > 30000)}")
+
+fn spl_start():
+    arch_x86_64_early_init()
+    rt_x86_tss_init()
+    # A kernel that reaches into the window: every launch must be refused.
+    if not pmm_init_identity_range(0x80000000, 0x100000, 0x41000000):
+        serial_println("RANGE_FAIL pmm")
+    _run("kernel-in-window", 0x40000000, 0)
+    # The three mappers refuse by themselves, whatever the loader checked.
+    vmm_init(g_pmm, 0)
+    val blocked = create_user_address_space()
+    if not vmm_clone_kernel_low_private(blocked.phys_root):
+        serial_println("RANGE_FAIL no address space")
+    val spare = PhysAddr(addr: 0x60000000)
+    serial_println("RANGE unsafe low: {_mapper(blocked, 0x48000000)}")
+    serial_println("RANGE unsafe rw: {_yes(vmm_map_user_page_rw(blocked, VirtAddr(addr: 0x48000000), spare))}")
+    serial_println("RANGE unsafe in: {_yes(vmm_map_page_in(blocked, VirtAddr(addr: 0x48000000), spare, VmFlags.user_rw()))}")
+    serial_println("RANGE unsafe high: {_mapper(blocked, 0x8000400000)}")
+    _window_state("RAM ends inside", 0x48000000, 0x18000000)
+    _window_state("RAM ends below", 0x40000000, 0x18000000)
+    _window_state("2G", 0x80000000, 0x18000000)
+    serial_println("RANGE frames already used: {_yes(_pmm_reserve_x86_user_window())}")
+    if not pmm_init_identity_range(0x80000000, 0x100000, 0x18000000):
+        serial_println("RANGE_FAIL pmm")
+        rt_debug_exit_success()
+        return
+    vmm_init(g_pmm, 0)
+    serial_println("RANGE firmware: inside={_region(0x4FFFF000, 0x2000, MemoryRegionKind.Reserved)} below={_region(0x3FFFF000, 0x1000, MemoryRegionKind.Reserved)} above={_region(0x50000000, 0x1000, MemoryRegionKind.Reserved)} usable={_region(0x40000000, 0x1000, MemoryRegionKind.Usable)}")
+
+    _run("window", 0x40000000, 0)
+    _run("high", 0x8000400000, 0)
+    _run("kernel", 0x40000000, 0x8000000)
+    _run("crossing", 0x40000000, 0x4FFFF000)
+
+    val space = create_user_address_space()
+    if not vmm_clone_kernel_low_private(space.phys_root):
+        serial_println("RANGE_FAIL no address space")
+    serial_println("RANGE map 0x1000: {_mapper(space, 0x1000)}")
+    serial_println("RANGE map 0x3FFFF000: {_mapper(space, 0x3FFFF000)}")
+    serial_println("RANGE map 0x40000000: {_mapper(space, 0x40000000)}")
+    serial_println("RANGE map 0x4FFFF000: {_mapper(space, 0x4FFFF000)}")
+    serial_println("RANGE map 0x50000000: {_mapper(space, 0x50000000)}")
+    serial_println("RANGE map 0x7FFFFFF000: {_mapper(space, 0x7FFFFFF000)}")
+    serial_println("RANGE map 0x8000000000: {_mapper(space, 0x8000000000)}")
+    serial_println("RANGE map 0xBFFFFFF000: {_mapper(space, 0xBFFFFFF000)}")
+    serial_println("RANGE map 0xC000000000: {_mapper(space, 0xC000000000)}")
+    serial_println("RANGE map 0xFFFFFFF000: {_mapper(space, 0xFFFFFFF000)}")
+    serial_println("RANGE map 0x10000000000: {_mapper(space, 0x10000000000)}")
+    serial_println("RANGE map 0x7FFFFFFFF000: {_mapper(space, 0x7FFFFFFFF000)}")
+    val in_low = vmm_map_page_in(space, VirtAddr(addr: 0x600000), PhysAddr(addr: 0x20000000), VmFlags.user_rx())
+    serial_println("RANGE map_in 0x600000: {_yes(in_low)}")
+
+    serial_println("RANGE map_rw 0x1000: {_yes(vmm_map_user_page_rw(space, VirtAddr(addr: 0x1000), PhysAddr(addr: 0x20000000)))}")
+
+    # A window page belongs to one process: neither another address space nor
+    # the kernel root may see it, and it must be gone after teardown.
+    val other = create_user_address_space()
+    if not vmm_clone_kernel_low_private(other.phys_root):
+        serial_println("RANGE_FAIL no second address space")
+    val probe_va = VirtAddr(addr: 0x40000000)
+    serial_println("RANGE isolation: own={_yes((vmm_read_pte_in(space, probe_va) & 4) != 0)} other={_yes((vmm_read_pte_in(other, probe_va) & 4) != 0)} root={_yes((vmm_read_pte(probe_va) & 4) != 0)}")
+    val free_before = g_pmm.free_pages
+    destroy_user_address_space(other)
+    serial_println("RANGE teardown frees: {g_pmm.free_pages - free_before}")
+
+    # The kernel's own root: no user page in slot 0, and no 4 KiB edit of a
+    # 2 MiB identity page (it would write into the memory the page maps).
+    serial_println("RANGE root user 0x8000000: {_root(0x8000000, VmFlags.user_rx())}")
+    serial_println("RANGE root user 0x40000000: {_root(0x40000000, VmFlags.user_rw())}")
+    serial_println("RANGE root user 0x200000000: {_root(0x200000000, VmFlags.user_rw())}")
+    serial_println("RANGE root kernel 0x8000000: {_root(0x8000000, VmFlags.kernel_rw())}")
+    serial_println("RANGE root unmap 0x8000000: {_yes(vmm_unmap_page(VirtAddr(addr: 0x8000000)))}")
+    serial_println("RANGE root protect 0x8000000: {_sosix_mmap_protect_v1(0x8000000, true, false)}")
+    serial_println("RANGE mmap hint 0x8000000: {_yes(memory_map_owned_pages(0x8000000, 1, VmFlags.user_rw()))}")
+    serial_println("RANGE mmap auto: {_yes(memory_map_owned_pages(_next_mmap_addr, 2, VmFlags.user_rw()))} protect={_sosix_mmap_protect_v1(_next_mmap_addr, false, false)}")
+    memory_release_owned_pages(_next_mmap_addr, 2)
+    serial_println("RANGE protect kernel page: {_root(_next_mmap_addr, VmFlags.kernel_rw())} {_sosix_mmap_protect_v1(_next_mmap_addr, true, false)}")
+    # munmap must neither unmap a kernel page nor free its frame, and mmap must
+    # not replace it.
+    val kernel_pte = vmm_read_pte(VirtAddr(addr: _next_mmap_addr))
+    val free_kernel = g_pmm.free_pages
+    memory_release_owned_pages(_next_mmap_addr, 1)
+    serial_println("RANGE munmap kernel page: kept={_yes(vmm_read_pte(VirtAddr(addr: _next_mmap_addr)) == kernel_pte)} freed={g_pmm.free_pages - free_kernel}")
+    val shared_rc = vmm_munmap(ProcessVmSpace(pml4: 0, id: 9, vma_count: 0, areas: []), _next_mmap_addr, 4096)
+    serial_println("RANGE vma munmap kernel page: rc={shared_rc} kept={_yes(vmm_read_pte(VirtAddr(addr: _next_mmap_addr)) == kernel_pte)}")
+    serial_println("RANGE mmap kernel page: {_yes(memory_map_owned_pages(_next_mmap_addr, 1, VmFlags.user_rw()))} kept={_yes(vmm_read_pte(VirtAddr(addr: _next_mmap_addr)) == kernel_pte)}")
+
+    _sweep("2G")
+    # RAM ending below the window, and exactly at its end.
+    if not pmm_init_identity_range(0x20000000, 0x100000, 0x18000000):
+        serial_println("RANGE_FAIL pmm")
+    _sweep("512M")
+    if not pmm_init_identity_range(0x50000000, 0x100000, 0x18000000):
+        serial_println("RANGE_FAIL pmm")
+    _sweep("1280M")
+    serial_println("RANGE_DONE")
+
+    # Last, the production launch path with its 8 MiB stack. It has no exit
+    # token, so exit(7) is logged by the syscall layer but never resumes the
+    # kernel: the check waits for that log line and stops the guest.
+    if not pmm_init_identity_range(0x80000000, 0x100000, 0x18000000):
+        serial_println("RANGE_FAIL pmm")
+    vmm_init(g_pmm, 0)
+    rt_user_heap_init_returning(0x9000000000, 0)    # turns the syscall log on
+    val rc = _x86_64_fs_exec_enter_ring3("/PROBE", _image(0x40000000, 0), 20480, 20480, false, false, [], [])
+    serial_println("RANGE_FAIL loader returned {rc}")
