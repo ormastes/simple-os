@@ -16821,6 +16821,10 @@ extern uint64_t _kernel_syscall_stack_base[];
 /* Every system call that a program makes comes here (syscall_entry.s). */
 int64_t simpleos_syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                                    uint64_t a3, uint64_t a4, uint64_t a5) {
+    /* Spawn (2), EnterUserBlocking (14) and CapGrant (42) are for kernel code
+     * only. A program starts others by path (13) and gets its rights from its
+     * launcher. */
+    if (num == 2 || num == 14 || num == 42) return -1; /* EPERM */
     const uint64_t mark = 0x57AC6E4DULL;
     _kernel_syscall_stack_base[0] = mark;
     int64_t result = rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
@@ -16841,9 +16845,6 @@ int64_t simpleos_syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint6
  * -------------------------------------------------------------------------- */
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
-    /* Spawn (2) and CapGrant (42) are for kernel code only. A program starts
-     * others by path (13) and gets its rights from its launcher. */
-    if ((num == 2 || num == 42) && !rt_x86_syscall_caller_is_kernel()) return -1; /* EPERM */
     /* Bare-exec mode (installed by rt_x86_exec_token_install before a ring-3
      * handoff): route through the boot-layer handler FIRST. This is what
      * wires the exit(2)-resumes-the-kernel path on x86_64 — without it the
