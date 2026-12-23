@@ -2,7 +2,6 @@
  * the booted kernel, which maps its own memory one to one. */
 #include <stdint.h>
 typedef uint64_t u64;
-extern void serial_puts(const char *);
 extern int64_t rt_invlpg(u64), rt_lgdt(u64), rt_lidt(u64), rt_install_idt(u64), rt_write_cr3(u64);
 extern u64 rt_read_cr3(u64), rt_read_cr2(u64);
 
@@ -11,9 +10,19 @@ static u64 tables[3][512] __attribute__((aligned(4096)));
 static volatile u64 pages[2][512] __attribute__((aligned(4096)));
 static int64_t bad;
 
+/* Straight to COM1: serial_puts can be bound to a Simple function. */
+static void say(const char *s)
+{
+    for (; *s; s++) {
+        uint8_t ready;
+        do __asm__ volatile("inb %1, %0" : "=a"(ready) : "Nd"((uint16_t)0x3FD)); while (!(ready & 0x20));
+        __asm__ volatile("outb %0, %1" : : "a"((uint8_t)*s), "Nd"((uint16_t)0x3F8));
+    }
+}
+
 static void check(const char *name, int ok)
 {
-    serial_puts("[cpu] "); serial_puts(name); serial_puts(ok ? " ok\n" : " BAD\n");
+    say("[cpu] "); say(name); say(ok ? " ok\n" : " BAD\n");
     bad += !ok;
 }
 
@@ -83,7 +92,7 @@ int64_t cpu_register_checks(void)
     check("lgdt", now.base == want.base && now.limit == want.limit);
 
     /* Last: with a wrong address the kernel ends here. */
-    serial_puts("[cpu] write-cr3 next\n");
+    say("[cpu] write-cr3 next\n");
     rt_write_cr3(cr3);
     check("write-cr3", 1);
     __asm__ volatile("pushq %0; popfq" : : "r"(flags) : "cc");
