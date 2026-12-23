@@ -130,6 +130,19 @@ void rt_x86_print_exit_rc_line(int64_t rc)
     _serial_puts_impl("\r\n");
 }
  
+ /* rt_x86_syscall — C-ABI wrapper that actually emits the `syscall`
+  * instruction. The Simple-side asm-volatile block in
+  * src/os/userlib/syscall_raw.spl currently lowers to a no-op stub that
+  * simply returns a constant, so posix_spawn → syscall(13, ...) never
+  * traps. Until the Simple compiler lowers `asm volatile` to the real
+  * instruction, route through this extern.
+  *
+  * Register convention matches the x86_64 System V SYSCALL ABI:
+  *   rax = syscall number
+ *   rdi, rsi, rdx, r10, r8 = args 0..4  (r10 for arg3, NOT rcx — rcx
+ *     holds the caller's saved RIP post-SYSCALL)
+ *   rax = int64_t return value
+ */
 /* rt_copy_user_byte — single-byte copy from a user-mode virtual address.
  * The Simple-side `_copy_user_bytes` loop in src/os/kernel/ipc/syscall.spl
  * appears to miscompile in the baremetal freestanding build (args.arg1 = 22
@@ -141,6 +154,36 @@ void rt_x86_print_exit_rc_line(int64_t rc)
      return *(const uint8_t*)(uintptr_t)ptr_addr;
  }
  
+ /* The only `syscall` instruction in kernel code. syscall_entry.s takes a
+  * caller for ring 0 only when it returns to the label right behind it, so a
+  * second one would come back in ring 3 (x86_64_image.shs refuses it). */
+ __attribute__((noinline))
+ int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
+                        uint64_t a3, uint64_t a4) {
+     int64_t result;
+     /* Load every register explicitly from memory to avoid register-allocator
+      * reordering between the Sys V C ABI (arg3 in rcx, arg4 in r8, arg5 in
+      * r9) and the SYSCALL ABI (arg3 in r10, arg4 in r8). Memory operands are
+      * slower but unambiguous; the caller is in the kernel-stack path so the
+      * extra spill is negligible. */
+     __asm__ volatile(
+         "movq %1, %%rax\n\t"
+         "movq %2, %%rdi\n\t"
+         "movq %3, %%rsi\n\t"
+         "movq %4, %%rdx\n\t"
+         "movq %5, %%r10\n\t"
+         "movq %6, %%r8\n\t"
+         "syscall\n"
+         ".globl _kernel_syscall_return\n"
+         "_kernel_syscall_return:\n\t"
+         "movq %%rax, %0"
+         : "=m"(result)
+         : "m"(id), "m"(a0), "m"(a1), "m"(a2), "m"(a3), "m"(a4)
+         : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r10", "r11", "memory"
+    );
+    return result;
+}
+
 #else
 /* Stubs for non-x86 host analysis (never called at runtime) */
 static inline void outb(uint16_t p, uint8_t v) { (void)p; (void)v; }
@@ -1328,30 +1371,20 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
-/* 1 while the dispatcher works for kernel code. Set by rt_x86_syscall, cleared
- * by the SYSCALL entry (syscall_entry.s): a user program cannot influence it. */
-uint64_t _kernel_syscall_from_kernel;
-int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
-                            uint64_t a3, uint64_t a4, uint64_t a5);
-
-/* A system call by kernel code, for example the desktop shell or a pipe. It
- * calls the dispatcher like any function; the SYSCALL instruction is for ring 3
- * only: its entry starts at the top of the one system call stack. */
-int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
-                       uint64_t a3, uint64_t a4)
-{
-    uint64_t flags, before = _kernel_syscall_from_kernel;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
-    _kernel_syscall_from_kernel = 1;
-    int64_t result = rt_syscall_dispatch(id, a0, a1, a2, a3, a4, 0);
-    _kernel_syscall_from_kernel = before;
-    if (flags & 0x200) __asm__ volatile("sti");
-    return result;
-}
+/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
+ * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
+ * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
+ * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
+ * while a syscall is being dispatched; only the return address of the one
+ * `syscall` in rt_x86_syscall is ring 0, the rule the trampoline uses to pick
+ * jmp vs sysretq. Never a range of addresses: a program could lie in it. */
+extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
+extern char _kernel_syscall_return[];
 
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
-    return _kernel_syscall_from_kernel != 0;
+    if (&_kernel_syscall_caller_rip == 0) return 0;
+    return _kernel_syscall_caller_rip == (uint64_t)(uintptr_t)_kernel_syscall_return ? 1 : 0;
 }
 
 /* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
@@ -5553,14 +5586,20 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
             uint64_t path_ptr = simpleos_decode_path_data_ptr(a0, a1);
             uint64_t path_len = a1;
             /* Only kernel code links this function, and it dispatches without
-             * rt_x86_syscall. Record a kernel caller so the copy-in admits its
-             * kernel-heap path; a user pointer still needs a user mapping. */
-            uint64_t before = _kernel_syscall_from_kernel;
-            _kernel_syscall_from_kernel = 1;
+             * the trap that records the caller. Record a kernel caller so the
+             * copy-in admits its kernel-heap path; a user pointer still needs
+             * a user mapping. */
+            uint64_t saved_rip = 0;
+            if (&_kernel_syscall_caller_rip != 0) {
+                saved_rip = _kernel_syscall_caller_rip;
+                _kernel_syscall_caller_rip =
+                    (uint64_t)(uintptr_t)_kernel_syscall_return;
+            }
             int64_t spawned = kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
                 id, path_ptr, path_len, a2, a3, a4, 0
             );
-            _kernel_syscall_from_kernel = before;
+            if (&_kernel_syscall_caller_rip != 0)
+                _kernel_syscall_caller_rip = saved_rip;
             return spawned;
         }
         case 14: /* EnterUserBlocking — pid_hint in a0, noreturn on success */
@@ -16812,29 +16851,6 @@ int64_t rt_x86_tss_init(void) {
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
-}
-
-/* The lowest word of the system call stack (syscall_entry.s). A call that ran
- * past the stack has overwritten it; the memory below belongs to others. */
-extern uint64_t _kernel_syscall_stack_base[];
-
-/* Every system call that a program makes comes here (syscall_entry.s). */
-int64_t simpleos_syscall_from_user(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
-                                   uint64_t a3, uint64_t a4, uint64_t a5) {
-    /* Spawn (2), EnterUserBlocking (14) and CapGrant (42) are for kernel code
-     * only. A program starts others by path (13) and gets its rights from its
-     * launcher. */
-    if (num == 2 || num == 14 || num == 42) return -1; /* EPERM */
-    const uint64_t mark = 0x57AC6E4DULL;
-    _kernel_syscall_stack_base[0] = mark;
-    int64_t result = rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
-    if (_kernel_syscall_stack_base[0] != mark) {
-        _serial_puts_impl("[PANIC] the kernel stack overflowed in system call ");
-        serial_put_dec((int64_t)num);
-        _serial_puts_impl("\r\n");
-        for (;;) __asm__ volatile("cli; hlt");
-    }
-    return result;
 }
 
 /* ----------------------------------------------------------------------------
