@@ -16867,7 +16867,9 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 11: return spl_handle_munmap(a0, a1, a2, a3, a4, a5);
         case 12: return spl_handle_mprotect(a0, a1, a2, a3, a4, a5);
         case 13: return spl_handle_spawn_binary(a0, a1, a2, a3, a4, a5);
-        case 14: return spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5);
+        /* Only kernel code starts a program and waits for it. A program that did
+         * so would lose its own call: both would use the system call stack. */
+        case 14: return rt_x86_syscall_caller_is_kernel() ? spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5) : -1;
         case 15: return spl_handle_brk(a0, a1, a2, a3, a4, a5);
         case 16: return spl_handle_system_reboot(a0, a1, a2, a3, a4, a5);
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);

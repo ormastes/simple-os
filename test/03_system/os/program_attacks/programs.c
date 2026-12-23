@@ -25,9 +25,13 @@ __asm__(".pushsection .data\n.globl attack_start\nattack_start: .ascii \"ATTACK-
  "mp14: " CALL(1) EXIT(5)
  "mp15: xorl %esi, %esi; xorl %edx, %edx; xorl %r10d, %r10d; xorl %r8d, %r8d; xorl %r9d, %r9d; " CALL(1)
  "orq %rsi, %rdx; orq %rdx, %rdi; orq %r8, %rdi; orq %r9, %rdi; orq %r10, %rdi; jnz 1f\n" EXIT(7) "1:" EXIT(8)
- "mp16:\n.popsection\n");
-extern char mp0[],mp1[],mp2[],mp3[],mp4[],mp5[],mp6[],mp7[],mp8[],mp9[],mp10[],mp11[],mp12[],mp13[],mp14[],mp15[],mp16[],attack_start[];
-static char *const mp[] = {mp0,mp1,mp2,mp3,mp4,mp5,mp6,mp7,mp8,mp9,mp10,mp11,mp12,mp13,mp14,mp15,mp16};
+ "mp16: mp17:\n"
+ /* Starts itself again with call 14 (the task made last) and waits. */
+ "mp18: movabsq $0x8000100000, %rbx; incl (%rbx); cmpl $1, (%rbx); jne 2f; xorl %edi, %edi; movl $14, %eax; syscall; cmpq $-1, %rax; jne 1f\n" EXIT(7)
+ "1:" EXIT(8) "2:" CALL(1) EXIT(5)
+ "mp19:\n.popsection\n");
+extern char mp0[],mp1[],mp2[],mp3[],mp4[],mp5[],mp6[],mp7[],mp8[],mp9[],mp10[],mp11[],mp12[],mp13[],mp14[],mp15[],mp16[],mp17[],mp18[],mp19[],attack_start[];
+static char *const mp[] = {mp0,mp1,mp2,mp3,mp4,mp5,mp6,mp7,mp8,mp9,mp10,mp11,mp12,mp13,mp14,mp15,mp16,mp17,mp18,mp19};
 long attack_program(long n) { return (long)mp[n]; }
 long attack_program_size(long n) { return mp[n + 1] - mp[n]; }
 long attack_first(void) { return (attack_start[13] - '0') * 10 + attack_start[14] - '0'; }
@@ -94,6 +98,16 @@ long spl_handle_spawn_wait(u64 op, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
         return rt_x86_ring3_exit_rc();
     }
     return 0;
+}
+/* An entry into the kernel for SYSENTER, as firmware may leave one, and then the
+ * setup of the kernel. */
+void rt_write_msr(unsigned, u64);
+u64 rt_x86_install_syscall_entry_raw(void);
+static void sysenter_target(void) { __asm__ volatile("ud2"); }
+long attack_sysenter(void) {
+    static u64 stack[64] __attribute__((aligned(16)));
+    rt_write_msr(0x174, 8); rt_write_msr(0x175, (u64)&stack[64]); rt_write_msr(0x176, (u64)sysenter_target);
+    rt_x86_install_syscall_entry_raw(); return 0;
 }
 long attack_no_stack(void) { __asm__ volatile("movq $0x400000000000, %rsp; pushq $0"); return 0; }
 /* As the CPU reports a machine check while a program runs (CS 0x2b). */
