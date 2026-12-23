@@ -1,24 +1,35 @@
 # Boots the kernel's copies from and to a program with addresses and byte counts
 # that only a broken or hostile program passes: the kernel answers with an error,
 # writes nothing and goes on. test/03_system/os/oom_stop/boot_file_limit.shs reads
-# the lines. It uses only functions that main had before the limits, so that the
-# same probe shows the difference.
+# the lines. Then the same calls while a program's own page tables are in CR3,
+# from the kernel and from ring 3, with an image that covers those tables.
 use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
-use os.kernel.boot.mmio.{mmio_read64, mmio_write64}
+use os.kernel.abi.syscall_shim_ipc.{spl_handle_ipc_create_port, spl_handle_ipc_send}
+use os.kernel.abi.syscall_shim_process.{spl_handle_spawn_binary}
+use os.kernel.boot.mmio.{mmio_read64, mmio_write64, mmio_write8}
+use os.kernel.hal.runtime_hal.{hal_x86_64_read_cr3_raw, hal_x86_64_write_cr3_raw}
 use os.kernel.fd_table.{fd_table_init, fd_set, FD_TYPE_FAT32}
 use os.kernel.ipc.ipc.{IpcManager}
 use os.kernel.ipc.syscall_file.{_handle_file_read, _handle_file_write}
 use os.kernel.ipc.syscall_spm.{_handle_dataset_create_from_file, _handle_dataset_write}
 use os.kernel.memory.pmm.{pmm_init_identity_range, g_pmm}
 use os.kernel.memory.user_copy.{user_copyin_bytes, user_copyout_bytes}
-use os.kernel.memory.vmm.{vmm_init, vmm_map_page}
-use os.kernel.memory.vmm_copy.{vmm_copyin_bytes, vmm_verify_user_write}
+use os.kernel.memory.user_address_space.{create_user_address_space, map_user_page_in}
+use os.kernel.memory.vmm.{vmm_init, vmm_map_page, vmm_map_page_in, vmm_kernel_pml4_phys}
+use os.kernel.memory.vmm_copy.{vmm_copyin_bytes, vmm_verify_user_read, vmm_verify_user_write}
 use os.kernel.scheduler.scheduler.{Scheduler}
 use os.kernel.types.memory_types.{VmFlags, VirtAddr, PhysAddr}
 use os.kernel.types.syscall_types.{SyscallArgs}
+use os.kernel.types.task_types.{AddressSpace}
 
 extern fn serial_println(msg: text)
 extern fn pmm_alloc_page_raw() -> u64
+extern fn _get_kernel_start() -> u64
+extern fn _get_kernel_end() -> u64
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_x86_exec_token_install(task: u64, generation: u64, cr3: u64) -> i64
+extern fn rt_x86_exec_token_take_result(task: u64, generation: u64, cr3: u64) -> i64
+extern fn rt_x86_enter_user_first(rip: u64, rsp: u64, cs: u64, ss: u64, rflags: u64, cr3: u64)
 
 # An address of a user program, and a count that still ends below the limit of
 # user addresses.
@@ -95,13 +106,142 @@ fn _copies():
             untouched = untouched + 1
     _answer("untouched", untouched, 4)
 
+# A program with page tables of its own: code, data, and a page of the kernel
+# inside its range. And its image covers the address of its last page table with a
+# page it filled itself, which calls that kernel page the program's.
+val _CODE: u64 = 0x8000000000
+val _KPAGE: u64 = 0x8000002000
+val _DATA: u64 = 0x8000003000
+val _STACK: u64 = 0x8000004000
+val _NONE_OWN: u64 = 0x8000005000
+val _TABLE_BITS: u64 = 0x000FFFFFFFFFF000
+
+fn _map(space: AddressSpace, at: u64, phys: u64, flags: VmFlags) -> bool:
+    map_user_page_in(space, VirtAddr(addr: at), PhysAddr(addr: phys), flags)
+
+fn _emit(at: u64, bytes: [u8]) -> u64:
+    var next = at
+    for b in bytes:
+        mmio_write8(next, b)
+        next = next + 1
+    next
+
+fn _emit_u64(at: u64, value: u64) -> u64:
+    var i: u64 = 0
+    while i < 8:
+        mmio_write8(at + i, ((value >> (i * 8)) & 0xFF).to_u8())
+        i = i + 1
+    at + 8
+
+fn _emit_call(at: u64, number: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, answer: u64) -> u64:
+    var pc = _emit_u64(_emit(at, [0x48u8, 0xBFu8]), a0)         # rdi
+    pc = _emit_u64(_emit(pc, [0x48u8, 0xBEu8]), a1)             # rsi
+    pc = _emit_u64(_emit(pc, [0x48u8, 0xBAu8]), a2)             # rdx
+    pc = _emit_u64(_emit(pc, [0x49u8, 0xBAu8]), a3)             # r10
+    pc = _emit_u64(_emit(pc, [0x49u8, 0xB8u8]), a4)             # r8
+    pc = _emit(pc, [0x45u8, 0x31u8, 0xC9u8])                    # r9 = 0
+    pc = _emit_u64(_emit(pc, [0x48u8, 0xB8u8]), number)         # rax
+    pc = _emit(pc, [0x0Fu8, 0x05u8])                            # syscall
+    pc = _emit_u64(_emit(pc, [0x48u8, 0xBBu8]), answer)         # rbx
+    _emit(pc, [0x48u8, 0x89u8, 0x03u8])                         # [rbx] = rax
+
+fn _own_tables():
+    val space = create_user_address_space()
+    val root = space.phys_root
+    val code = pmm_alloc_page_raw()
+    val data = pmm_alloc_page_raw()
+    val secret = pmm_alloc_page_raw()
+    val stack = pmm_alloc_page_raw()
+    val forged = pmm_alloc_page_raw()
+    val cover = pmm_alloc_page_raw()
+    var mapped = (_map(space, _CODE, code, VmFlags.user_rx()) and _map(space, _DATA, data, VmFlags.user_rw()) and
+        _map(space, _STACK, stack, VmFlags.user_rw()) and
+        vmm_map_page_in(space, VirtAddr(addr: _KPAGE), PhysAddr(addr: secret), VmFlags.kernel_rw()))
+    val pdpt = mmio_read64(root + 8) & _TABLE_BITS
+    val pd = mmio_read64(pdpt) & _TABLE_BITS
+    val table = mmio_read64(pd) & _TABLE_BITS
+    var i: u64 = 0
+    while i < 512:
+        mmio_write64(forged + i * 8, mmio_read64(table + i * 8))
+        mmio_write64(cover + i * 8, 0x5858585858585858)
+        i = i + 1
+    mmio_write64(forged + 2 * 8, secret | 7)
+    # No program may cover them; put the pages there as the kernel.
+    _answer("over-table", if _map(space, table, forged, VmFlags.user_rw()): 1 else: 0, 0)
+    mapped = (mapped and vmm_map_page_in(space, VirtAddr(addr: table), PhysAddr(addr: forged), VmFlags.kernel_rw()) and
+        vmm_map_page_in(space, VirtAddr(addr: data), PhysAddr(addr: cover), VmFlags.kernel_rw()))
+    _answer("own-mapped", if mapped: 1 else: 0, 1)
+    _answer("over-kernel-start", if _map(space, _get_kernel_start(), forged, VmFlags.user_rx()): 1 else: 0, 0)
+    _answer("over-kernel-end", if _map(space, _get_kernel_end() - 1, forged, VmFlags.user_rw()): 1 else: 0, 0)
+    mmio_write64(secret, _MARK)
+    mmio_write64(data, _MARK)
+
+    # Prepared with the kernel's tables in CR3; an anonymous port of this task.
+    val port = spl_handle_ipc_create_port(0, 0, 0, 0, 0, 0) as u64
+    _answer("spawn-no-path", spl_handle_spawn_binary(0, 0, 0, 0, 0, 0), -22)
+    _answer("port", if (port as i64) > 0: 1 else: 0, 1)
+    val kernel_byte = _get_kernel_start() + 0x1000
+    var pc = code
+    var slot: u64 = 0
+    for bad in [_KPAGE, kernel_byte, _NONE_OWN, _DATA + 0x1000000000000]:
+        pc = _emit_call(pc, 13, bad, 8, 0, 0, 0, _DATA + 0x800 + slot * 8)
+        pc = _emit_call(pc, 20, port, port, bad, 8, 0xFFFFFFFFFFFFFFFF, _DATA + 0x808 + slot * 8)
+        pc = _emit_call(pc, 22, bad, 8, 0, 0, 0, _DATA + 0x810 + slot * 8)
+        pc = _emit_call(pc, 32, 1, bad, 8, 0, 0, _DATA + 0x818 + slot * 8)
+        slot = slot + 4
+    pc = _emit_call(pc, 20, port, port, _DATA, 8, 0xFFFFFFFFFFFFFFFF, _DATA + 0x800 + slot * 8)
+    pc = _emit_call(pc, 0, 7, 0, 0, 0, 0, _DATA)
+
+    # From the kernel, as a handler runs: on the program's tables.
+    val kernel_root = hal_x86_64_read_cr3_raw()
+    hal_x86_64_write_cr3_raw(root)
+    val covered = mmio_read64(table + 2 * 8) == (secret | 7) and mmio_read64(data) == 0x5858585858585858
+    val can_read = vmm_verify_user_read(_KPAGE, 8)
+    val can_write = vmm_verify_user_write(_KPAGE, 8)
+    val in_errno = _errno(_KPAGE, 8)
+    val out_answer = user_copyout_bytes(_KPAGE, _bytes(8))
+    val good = user_copyin_bytes(_DATA, 8)
+    val good_byte = good.bytes[7].to_i64()
+    val good_out = user_copyout_bytes(_DATA + 16, _bytes(8))
+    val back = hal_x86_64_read_cr3_raw() == root
+    hal_x86_64_write_cr3_raw(kernel_root)
+    _answer("own-covered", if covered: 1 else: 0, 1)
+    _answer("own-can-read", if can_read: 1 else: 0, 0)
+    _answer("own-can-write", if can_write: 1 else: 0, 0)
+    _answer("own-in", in_errno, 14)
+    _answer("own-out", out_answer, -14)
+    _answer("own-in-data", good_byte, 8)
+    _answer("own-out-data", good_out, 8)
+    _answer("own-out-arrived", if mmio_read64(data + 16) == 0xEEEEEEEEEEEEEEEE: 1 else: 0, 1)
+    _answer("own-root-back", if back: 1 else: 0, 1)
+
+    # And from ring 3.
+    if rt_x86_exec_token_install(7, 1, root) != 1:
+        serial_println("[limit] no program BAD")
+        return
+    rt_x86_enter_user_first(_CODE, _STACK + 0xFF0, 0x2B, 0x23, 0x2, root)
+    _answer("ring3-exit", rt_x86_exec_token_take_result(7, 1, root), 7)
+    slot = 0
+    for name in ["kernel-page", "kernel-image", "unmapped", "above"]:
+        _answer("ring3-spawn-{name}", mmio_read64(data + 0x800 + slot * 8) as i64, -22)
+        _answer("ring3-send-{name}", mmio_read64(data + 0x808 + slot * 8) as i64, -14)
+        _answer("ring3-port-{name}", mmio_read64(data + 0x810 + slot * 8) as i64, -14)
+        _answer("ring3-write-{name}", mmio_read64(data + 0x818 + slot * 8) as i64, -14)
+        slot = slot + 4
+    _answer("ring3-send-data", mmio_read64(data + 0x800 + slot * 8) as i64, 0)
+    _answer("own-untouched", if mmio_read64(secret) == _MARK: 1 else: 0, 1)
+
 fn _start():
     arch_x86_64_early_init()
     serial_println("[limit] start")
-    if not pmm_init_identity_range(0x20000000, 0x100000, 0x14000000):
+    # Above the kernel image, which holds a heap of 512 MiB.
+    if not pmm_init_identity_range(0x60000000, _get_kernel_start(), _get_kernel_end()):
         serial_println("[limit] no memory BAD")
         return
     vmm_init(g_pmm, 0)
+    # A copy goes by the tables that are in use: use the ones the pages are mapped in.
+    hal_x86_64_write_cr3_raw(vmm_kernel_pml4_phys())
+    rt_x86_tss_init()
     _copies()
     fd_table_init()
     fd_set(5, FD_TYPE_FAT32, 0, 0)
@@ -116,5 +256,6 @@ fn _start():
     _answer("dataset-write", _handle_dataset_write(data).value, -22)
     # The descriptor has no file behind it, so a read that returns says EBADF.
     _answer("read", _handle_file_read(args, scheduler, ipc).value, -9)
+    _own_tables()
     serial_println("[limit] end")
     while true: pass_dn
