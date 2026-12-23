@@ -150,6 +150,8 @@ static const uint32_t _aes_rcon[10] = {
   #endif
 #endif
 
+#include "../common/object_header.h"
+
 /* Normalize struct field access: .hdr vs .header, .items vs .data
  * Each arch can override these before including this header. */
 #ifndef CRYPTO_ARRAY_HDR_TYPE
@@ -238,7 +240,7 @@ static uint8_t _sha512_result[64];
 
 RV_INT rt_sha512_hash(RV_INT data_rv, RV_INT unused)
 {
-    if (!IS_HEAP(data_rv)) return -1;
+    if (!HAS_HEADER(data_rv)) return -1;
     HeapHeader *hdr = (HeapHeader *)DECODE_PTR(data_rv);
     if (!hdr || CRYPTO_ARRAY_HDR_TYPE(hdr) != HEAP_ARRAY) return -1;
     RuntimeArray *arr = (RuntimeArray *)hdr;
@@ -266,7 +268,7 @@ RV_INT rt_sha512_byte(RV_INT index)
 
 static uint8_t *_crypto_rv_to_bytes(RuntimeValue rv, uint32_t *out_len)
 {
-    if (!IS_HEAP(rv)) return (void*)0;
+    if (!HAS_HEADER(rv)) return (void*)0;
     HeapHeader *hdr = (HeapHeader *)DECODE_PTR(rv);
     if (!hdr || CRYPTO_ARRAY_HDR_TYPE(hdr) != HEAP_ARRAY) return (void*)0;
     RuntimeArray *arr = (RuntimeArray *)hdr;
@@ -281,7 +283,7 @@ static uint8_t *_crypto_rv_to_bytes(RuntimeValue rv, uint32_t *out_len)
 
 static int _crypto_bytes_to_rv(const uint8_t *src, uint32_t src_len, RuntimeValue rv)
 {
-    if (!IS_HEAP(rv)) return -1;
+    if (!HAS_HEADER(rv)) return -1;
     HeapHeader *hdr = (HeapHeader *)DECODE_PTR(rv);
     if (!hdr || CRYPTO_ARRAY_HDR_TYPE(hdr) != HEAP_ARRAY) return -1;
     RuntimeArray *arr = (RuntimeArray *)hdr;
@@ -293,7 +295,7 @@ static int _crypto_bytes_to_rv(const uint8_t *src, uint32_t src_len, RuntimeValu
 
 static RuntimeValue _crypto_make_byte_array(const uint8_t *src, uint32_t src_len)
 {
-    RuntimeArray *arr = (RuntimeArray *)malloc(sizeof(RuntimeArray) + (sizeof(RuntimeValue) * src_len));
+    RuntimeArray *arr = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + (sizeof(RuntimeValue) * src_len));
     if (!arr) return NIL_VALUE;
     arr->hdr.type = HEAP_ARRAY;
     arr->hdr.size = sizeof(RuntimeArray) + (sizeof(RuntimeValue) * src_len);

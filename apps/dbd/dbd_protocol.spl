@@ -15,6 +15,7 @@
 # verifiable with `simple run <spec>` without a network or a mounted disk.
 
 use std.nogc_sync_mut.redis.server.{RedisServer, parse_next_request}
+use std.common.convert.{try_parse_int}
 use std.common.crypto.sha256.{
     Sha256StreamV1, sha256_text, sha256_u8_hex, sha256_u8_hex_zeroizing,
     sha256_stream_v1_new}
@@ -166,6 +167,20 @@ pub class DbdPersistenceBudget:
             return false
         self.record_count = self.record_count + 1
         self.journal_bytes = self.journal_bytes + line_bytes
+        true
+
+    pub fn can_append_batch(record_count: i64, byte_count: i64) -> bool:
+        if not self.healthy or record_count <= 0 or byte_count <= 0:
+            return false
+        if record_count > DBD_MAX_JOURNAL_RECORDS - self.record_count:
+            return false
+        byte_count <= DBD_MAX_JOURNAL_BYTES - self.journal_bytes
+
+    pub me commit_verified_batch(record_count: i64, byte_count: i64) -> bool:
+        if not self.can_append_batch(record_count, byte_count):
+            return false
+        self.record_count = self.record_count + record_count
+        self.journal_bytes = self.journal_bytes + byte_count
         true
 
     pub me mark_unhealthy():
@@ -438,14 +453,21 @@ pub class DbdAuthSession:
         self.closed = true
 
 pub fn dbd_command_is_mutating(cmd: text) -> bool:
-    """A command mutates durable state (must be journaled) iff it is SET/DEL."""
+    """True unless the command is known to be read-only.
+
+    An unknown command counts as mutating. It has no journal record, so dbd
+    refuses it: a write command added to the engine later can never be
+    acknowledged and then lost on restart.
+    """
     val u = cmd.upper()
-    u == "SET" or u == "DEL"
+    not (u == "PING" or u == "ECHO" or u == "GET" or u == "EXISTS" or
+        u == "TTL" or u == "COMMAND" or u == "QUIT")
 
 fn dbd_command_has_durable_journal_semantics(cmd: text) -> bool:
-    """Only SET and DEL have canonical durable journal replay semantics."""
+    """True for the client commands DbdEngine.plan_journal can record."""
     val u = cmd.upper()
-    u == "SET" or u == "DEL"
+    (u == "SET" or u == "DEL" or u == "INCR" or u == "EXPIRE" or
+        u == "FLUSHALL")
 
 fn dbd_command_terminates_session(args: [text]) -> bool:
     """QUIT terminates the authenticated session after sending its reply."""
@@ -523,6 +545,11 @@ fn _dbd_journal_scalar_safe(value: text) -> bool:
     true
 
 pub fn dbd_journal_args_valid(args: [text]) -> bool:
+    """Validate one journal RECORD, which is not always a client command.
+
+    SETKEEPTTL and EXPIREAT exist only in the journal; INCR and EXPIRE never
+    appear there, because their effect depends on when they run.
+    """
     if args.len() == 0 or args.len().to_i64() > DBD_MAX_JOURNAL_ARGS:
         return false
     for arg in args:
@@ -532,15 +559,43 @@ pub fn dbd_journal_args_valid(args: [text]) -> bool:
     if cmd == "SET":
         args.len() == 3 and args[1].len() > 0
     elif cmd == "DEL":
-        args.len() == 2 and args[1].len() > 0
+        # One record for all keys keeps the command atomic on replay.
+        if args.len() < 2:
+            return false
+        for key in args.slice(1, args.len()):
+            if key.len() == 0:
+                return false
+        true
+    elif cmd == "SETKEEPTTL":
+        args.len() == 3 and args[1].len() > 0
+    elif cmd == "EXPIREAT":
+        args.len() == 3 and args[1].len() > 0 and _dbd_journal_deadline(args[2]) > 0
+    elif cmd == "FLUSHALL":
+        args.len() == 1
     else:
         false
 
-pub fn dbd_encode_journal_line(args: [text]) -> text:
-    """Encode one mutating command as a single journal line: SPACE-joined args.
+fn _dbd_canonical_int(value: text) -> i64?:
+    """Parse only the exact text that to_text() produces.
 
-    Returns "" (caller rejects) if any arg contains a space or newline, so the
-    line-oriented journal round-trips unambiguously through split(" ")/split("\\n").
+    The engine has its own, looser parser. Restricting input to the form both
+    read the same way keeps the record and the live result identical.
+    """
+    match try_parse_int(value):
+        case Some(number): if number.to_text() == value: Some(number) else: None
+        case None: None
+
+fn _dbd_journal_deadline(value: text) -> i64:
+    match _dbd_canonical_int(value):
+        case Some(seconds): seconds
+        case None: -1
+
+pub fn dbd_encode_journal_line(args: [text]) -> text:
+    """Encode one journal record as ``J1 <sha256> B<base64>...``.
+
+    Base64 keeps spaces and newlines unambiguous within a line, and the digest
+    covers the encoded arguments. Returns "" (caller rejects) for an invalid or
+    oversized record.
     """
     if not dbd_journal_args_valid(args):
         return ""
@@ -555,7 +610,7 @@ pub fn dbd_encode_journal_line(args: [text]) -> text:
 fn _dbd_decode_j1_journal_line(line: text) -> [text]:
     var rejected: [text] = []
     val fields = line.split(" ")
-    if fields.len() < 4 or fields[0] != "J1" or fields[1].len() != 64:
+    if fields.len() < 3 or fields[0] != "J1" or fields[1].len() != 64:
         return rejected
     var body = ""
     var args: [text] = []
@@ -578,14 +633,35 @@ fn _dbd_decode_j1_journal_line(line: text) -> [text]:
     args
 
 pub fn dbd_decode_journal_line(line: text) -> [text]:
-    """Decode one journal line back into command args (whitespace split)."""
-    var args: [text] = []
+    """Decode only an integrity-bound J1 record.
+
+    Pre-J1 scalar records are intentionally rejected. Accepting them beside
+    J1 would let an injected ``SET``/``DEL`` line bypass the record digest.
+    """
     if line.len() == 0 or line.len() > DBD_MAX_JOURNAL_LINE_BYTES:
-        return args
-    for tok in line.split(" "):
-        if tok.len() > 0:
-            args.push(tok)
-    args
+        return []
+    if not line.starts_with("J1 "):
+        return []
+    _dbd_decode_j1_journal_line(line)
+
+# A clock below this (2025-01-01) is unset or counts from boot. Deadlines
+# derived from it would be meaningless after a restart.
+val DBD_MIN_WALL_CLOCK_SECONDS: i64 = 1735689600
+
+pub struct DbdJournalPlanV1:
+    """Journal records that reproduce one client command.
+
+    A non-empty `reply` is the error to send; the command must not run then.
+    No records and no reply: the command cannot change anything, so just run it.
+    """
+    records: [[text]]
+    reply: text
+
+fn _dbd_plan(records: [[text]]) -> DbdJournalPlanV1:
+    DbdJournalPlanV1(records: records, reply: "")
+
+fn _dbd_refuse(reply: text) -> DbdJournalPlanV1:
+    DbdJournalPlanV1(records: [], reply: reply)
 
 pub class DbdEngine:
     """The real RESP store (RedisServer) plus journal replay.
@@ -603,9 +679,89 @@ pub class DbdEngine:
     me dispatch(args: [text]) -> text:
         self.engine.dispatch(args)
 
+    me set_clock(now_seconds: i64):
+        """Set the time that expiries are measured against."""
+        self.engine.now_seconds = now_seconds
+
+    me staged_copy() -> DbdEngine:
+        """An independent copy, so a transaction can run before it is durable."""
+        var copy = RedisServer.create()
+        var i: i64 = 0
+        while i < self.engine.skeys.len().to_i64():
+            copy.skeys.push(self.engine.skeys[i])
+            copy.svals.push(self.engine.svals[i])
+            copy.sexp.push(self.engine.sexp[i])
+            i = i + 1
+        copy.now_seconds = self.engine.now_seconds
+        DbdEngine(engine: copy)
+
+    me plan_journal(args: [text]) -> DbdJournalPlanV1:
+        """Records for one mutating client command, given the current state.
+
+        Call it directly before dispatch(args), with the clock already set.
+        """
+        val cmd = args[0].upper()
+        if cmd == "SET":
+            if args.len() == 3:
+                return _dbd_plan([["SET", args[1], args[2]]])
+            if args.len() > 3:
+                if args.len() != 5 or args[3].upper() != "EX":
+                    return _dbd_refuse("-ERR syntax error\r\n")
+                return self.plan_expiry(
+                    args[1], args[4], [["SET", args[1], args[2]]])
+        elif cmd == "DEL":
+            if args.len() >= 2:
+                return _dbd_plan([["DEL"] + args.slice(1, args.len())])
+        elif cmd == "INCR":
+            if args.len() >= 2:
+                return self.plan_incr(args[1])
+        elif cmd == "EXPIRE":
+            if args.len() > 3:
+                return _dbd_refuse("-ERR syntax error\r\n")
+            if args.len() == 3 and self.engine.has_key(args[1]):
+                return self.plan_expiry(args[1], args[2], [])
+        elif cmd == "FLUSHALL":
+            return _dbd_plan([["FLUSHALL"]])
+        _dbd_plan([])
+
+    me plan_incr(key: text) -> DbdJournalPlanV1:
+        val current = match self.engine.get_value(key):
+            case Some(value): value
+            case None: return _dbd_plan([["SET", key, "1"]])
+        val number = match _dbd_canonical_int(current):
+            case Some(value): value
+            case None: return _dbd_refuse("-ERR value is not an integer or out of range\r\n")
+        val record = if self.engine.ttl_key(key) == -1: "SET" else: "SETKEEPTTL"
+        _dbd_plan([[record, key, (number + 1).to_text()]])
+
+    me plan_expiry(key: text, seconds_text: text, before: [[text]]) -> DbdJournalPlanV1:
+        val seconds = match _dbd_canonical_int(seconds_text):
+            case Some(value): value
+            case None: return _dbd_refuse("-ERR value is not an integer or out of range\r\n")
+        val now = self.engine.now_seconds
+        if now < DBD_MIN_WALL_CLOCK_SECONDS:
+            return _dbd_refuse("-ERR wall clock unavailable\r\n")
+        if seconds < 0 - now or (before.len() > 0 and seconds <= 0):
+            return _dbd_refuse("-ERR invalid expire time\r\n")
+        if seconds <= 0:
+            return _dbd_plan([["DEL", key]])
+        _dbd_plan(before + [["EXPIREAT", key, (now + seconds).to_text()]])
+
+    me apply_record(record: [text]):
+        """Replay one record. The clock must be 0 so that nothing expires yet."""
+        if record[0].upper() == "EXPIREAT":
+            val _ = self.engine.expire_key(record[1], _dbd_journal_deadline(record[2]))
+        elif record[0].upper() == "SETKEEPTTL":
+            val deadline = self.engine.ttl_key(record[1])
+            self.engine.set_value(record[1], record[2])
+            if deadline > 0:
+                val _ = self.engine.expire_key(record[1], deadline)
+        else:
+            val _ = self.engine.dispatch(record)
+
     me replay_journal(log_text: text) -> i64:
-        """Replay a durable journal (newline-separated encoded commands) through
-        the real engine. Returns the number of commands replayed."""
+        """Replay a durable journal (newline-separated encoded records) through
+        the real engine. Returns the number of records replayed."""
         if log_text.len() > DBD_MAX_JOURNAL_BYTES:
             return -1
         if log_text.len() > 0 and not log_text.ends_with("\n"):
@@ -621,8 +777,13 @@ pub class DbdEngine:
                 if not dbd_journal_args_valid(args):
                     return -1
                 commands.push(args)
+        # At clock 0 a relative expiry equals its absolute deadline, and a
+        # deadline that has passed cannot remove a key a later record extends.
+        val now = self.engine.now_seconds
+        self.engine.now_seconds = 0
         for args in commands:
-            self.engine.dispatch(args)
+            self.apply_record(args)
+        self.engine.now_seconds = now
         commands.len().to_i64()
 
 pub fn dbd_parse_next_authenticated_command(

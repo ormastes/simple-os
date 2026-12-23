@@ -18,11 +18,12 @@
 #define TEXT_REPLACE_MAX 0x0FFFFFFFu
 #endif
 
+#include "../object_header.h"
 #ifndef TEXT_REPLACE_DECODE
 #define TEXT_REPLACE_DECODE(value) text_replace_decode(value)
 static RuntimeString *text_replace_decode(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return (RuntimeString *)0;
+    if (!HAS_HEADER(value)) return (RuntimeString *)0;
     RuntimeString *text = (RuntimeString *)DECODE_PTR(value);
     return text && text->hdr.type == HEAP_STRING ? text : (RuntimeString *)0;
 }
@@ -51,7 +52,11 @@ RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeVa
     if (count == 0) return str;
 
     uint64_t kept = text->len - count * old->len;
-    if (kept > TEXT_REPLACE_MAX || with_len > (TEXT_REPLACE_MAX - kept) / count) return str;
+    /* With both factors in range the product fits in 64 bits, so no division
+     * is needed. A 64-bit one would call __udivdi3 or __aeabi_uldivmod, which
+     * the 32-bit kernels do not link. */
+    if (kept > TEXT_REPLACE_MAX || count > TEXT_REPLACE_MAX || with_len > TEXT_REPLACE_MAX) return str;
+    if (count * with_len > TEXT_REPLACE_MAX - kept) return str;
     uint64_t result_len = kept + count * with_len;
     RuntimeString *result = (RuntimeString *)TEXT_REPLACE_ALLOC(sizeof(RuntimeString) + (size_t)result_len + 1);
     if (!result) return str;

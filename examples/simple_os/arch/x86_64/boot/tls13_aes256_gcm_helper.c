@@ -25,7 +25,7 @@ typedef struct {
 } X86RuntimeArray;
 SIMPLEOS_CHECK_ARRAY_LAYOUT(X86RuntimeArray);
 
-extern void *malloc(size_t size);
+#include "../../common/object_header.h"
 
 static inline spl_i64 *x86_runtime_array_inline_items(X86RuntimeArray *a)
 {
@@ -41,7 +41,7 @@ static spl_i64 x86_aes_helper_byte_array_new_len(spl_i64 encoded_len)
 {
     uint64_t len = ((uint64_t)encoded_len) >> 3;
     size_t bytes = sizeof(X86RuntimeArray) + (size_t)len * sizeof(spl_i64);
-    X86RuntimeArray *a = (X86RuntimeArray *)malloc(bytes);
+    X86RuntimeArray *a = (X86RuntimeArray *)rt_object_alloc(bytes);
     if (!a) return 0x3;
     a->hdr.type = X86_HEAP_ARRAY;
     a->hdr.gc_flags = 0;
@@ -56,7 +56,7 @@ static spl_i64 x86_aes_helper_byte_array_new_len(spl_i64 encoded_len)
 
 static spl_i64 x86_aes_helper_array_data_ptr(spl_i64 array_value)
 {
-    if ((((uint64_t)array_value) & X86_TAG_MASK) != X86_TAG_HEAP) return 0;
+    if (!HAS_HEADER(array_value)) return 0;
     X86RuntimeArray *a = (X86RuntimeArray *)((uint64_t)array_value & ~X86_TAG_MASK);
     if (!a || a->hdr.type != X86_HEAP_ARRAY) return 0;
     return (spl_i64)(uintptr_t)x86_runtime_array_items(a);
@@ -64,7 +64,7 @@ static spl_i64 x86_aes_helper_array_data_ptr(spl_i64 array_value)
 
 static spl_i64 x86_aes_helper_array_get(spl_i64 array_value, spl_i64 encoded_index)
 {
-    if ((((uint64_t)array_value) & X86_TAG_MASK) != X86_TAG_HEAP) return 0x3;
+    if (!HAS_HEADER(array_value)) return 0x3;
     X86RuntimeArray *a = (X86RuntimeArray *)((uint64_t)array_value & ~X86_TAG_MASK);
     uint64_t index = ((uint64_t)encoded_index) >> 3;
     if (!a || a->hdr.type != X86_HEAP_ARRAY || index >= a->len) return 0x3;
@@ -78,7 +78,7 @@ static spl_i64 x86_aes_helper_array_get(spl_i64 array_value, spl_i64 encoded_ind
 static spl_i64 x86_aes_out_new(uint64_t len)
 {
     size_t bytes = sizeof(X86RuntimeArray) + (size_t)len;
-    X86RuntimeArray *a = (X86RuntimeArray *)malloc(bytes);
+    X86RuntimeArray *a = (X86RuntimeArray *)rt_object_alloc(bytes);
     if (!a) return 0;
     a->hdr.type = X86_HEAP_ARRAY;
     a->hdr.gc_flags = X86_GC_BYTE_PACKED;

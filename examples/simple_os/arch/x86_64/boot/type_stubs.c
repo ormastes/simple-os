@@ -82,21 +82,8 @@ RuntimeValue task_alloc_id(RuntimeValue a, RuntimeValue b, RuntimeValue c, Runti
     return ENCODE_INT(next_id++);
 }
 
-/* Architecture-specific stubs */
-
-RuntimeValue _get_kernel_end(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    extern char _kernel_end[];
-    return ENCODE_INT((int64_t)(uintptr_t)&_kernel_end);
-}
-
-RuntimeValue _get_kernel_start(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d,
-        RuntimeValue e, RuntimeValue f, RuntimeValue g, RuntimeValue h) {
-    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;
-    extern char _kernel_start[];
-    return ENCODE_INT((int64_t)(uintptr_t)&_kernel_start);
-}
+/* Architecture-specific stubs. crt0.s owns _get_kernel_start/_get_kernel_end;
+ * the self-hosted linker takes both files and rejects a second definition. */
 
 /* ===================================================================
  * 4. Module-qualified type constructors - 1810 total
