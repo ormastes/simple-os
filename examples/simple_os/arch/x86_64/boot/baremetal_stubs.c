@@ -15938,8 +15938,11 @@ static void _x86_exec_token_complete_result(int64_t rc) {
     _bare_exec_mode = 0;
 }
 
-extern void rt_x86_ring3_resume(int64_t rc);
-extern int64_t rt_x86_ring3_resume_valid(void);
+/* Weak: defined next to rt_x86_enter_user_first in enter_user_first.s, which the
+ * self-hosted compiler does not link. A kernel without that file cannot have
+ * entered a program that way, so nobody waits for one. */
+extern void rt_x86_ring3_resume(int64_t rc) __attribute__((weak));
+extern int64_t rt_x86_ring3_resume_valid(void) __attribute__((weak));
 
 /* The user program is over, by exit or by a fault. Its result goes to whoever
  * holds the exec token (which is free again), and the kernel call that started
@@ -15947,7 +15950,7 @@ extern int64_t rt_x86_ring3_resume_valid(void);
 static void rt_x86_ring3_exit(int64_t status)
 {
     if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
-    if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid())
+    if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
 }
 

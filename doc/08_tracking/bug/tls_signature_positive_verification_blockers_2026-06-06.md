@@ -1,9 +1,9 @@
 # TLS Signature Positive Verification Blockers
 
-Status: closed (2026-12-23)
+Status: verification_pending
 
 **Filed:** 2026-06-06
-**Status:** closed 2026-12-23, see the last section.
+**Status:** verification_pending — Pure-Simple Ed25519 + SHA-256/384/512 RSA-PSS verified natively on ARM64 LLVM (`3de75f02069`); SFFI runtime functions `rt_ecdsa_p256_*`, `rt_rsa_pss_sha*_verify_checked`, and `rt_ed25519_sign_*` still absent from `runtime_crypto_sffi_v2_impl.h` (2026-12-17).
 **Area:** `src/os/tls13/`, `std.nogc_sync_mut.io.signature_sffi`, OS crypto system specs
 
 ## Summary
@@ -52,15 +52,12 @@ CertificateVerify and encrypted server flight for the valid fixture path.
 - Verified on `simple-seed-tip --mode=interpreter`: `os_tls_cert_chain_spec.spl` (5/5), `cert_verify_ed25519_spec.spl` (6/6), `cert_verify_ecdsa_spec.spl` (8/8), `server_accept_spec.spl` (37/37), `os_rt_ed25519_sign_spec.spl` (16/16), `os_rt_rsa_pss_verify_spec.spl` (12/12), `rsa_pss_sha256_kat_spec.spl` (7/7).
 - Held at `verification_pending`: Stage-2 ARM64 LLVM build of `os.tls13.cert_verify` fails at `ld.lld` link on missing `rt_ecdsa_p256_verify_checked`, and `src/runtime/runtime_crypto_sffi_v2_impl.h` only provides `rt_ed25519_verify_checked` (missing `rt_ecdsa_p256_*`, `rt_rsa_pss_sha*_verify_checked`, `rt_ed25519_sign_*`).
 
-## 2026-12-23 closed
+## 2026-12-23: Ed25519 repaired, RSA-PSS in the kernel undecided
 
-The C functions named above exist now (`simple` 21780d79257). The repository split had
-left out `3de75f02069`, so TLS used the Ed25519 of `os.crypto` again and
-`p384_point.spl` did not parse for Stage 2. Its `os/` part is restored. Built by
-Stage 2, that Ed25519 computes wrong points: it refused valid signatures and signed
-wrongly. Its key generation, signing and verification now use the std implementation.
+TLS takes Ed25519 from std again: the `os.crypto` point arithmetic gives wrong points when Stage 2 builds it.
+RSA-PSS stays with the `_checked` C functions, as `fd4e2c2c404` in `ormastes/simple` decided. No kernel runtime
+has an `rt_rsa_pss_*` function, so a kernel cannot verify RSA-PSS. **Owner decision needed:** the pure
+`crypto/rsa_pss.spl`, or a runtime function.
 
-`test/03_system/os/tls_native_check.spl`, built by the admitted Stage 2 (`eefba6a212f`)
-with LLVM on ARM64, passes 17 of 17 good and bad cases: certificate chain, P-256,
-Ed25519, and the C-backed RSA-PSS SHA-256/384/512 and Ed25519 signing. The arithmetic in
-`crypto/ed25519_ops.spl` itself is not repaired; its cause was not searched.
+`test/03_system/os/tls_native/tls_native.shs` builds and runs the native check. Status stays
+`verification_pending`: the native criteria name two specs, and Stage 2 cannot run specs.
