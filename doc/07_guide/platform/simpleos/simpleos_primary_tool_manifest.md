@@ -34,6 +34,26 @@ execution. The generic `launcher_launch_path_with_args` boundary also rejects
 all four canonical paths before process spawn, so async and non-shell launcher
 callers cannot bypass the tool-specific gates.
 
+The boundary compares the normalised path without regard to case, because FAT
+ignores case: `/usr/bin/./grep`, `//bin/cat` and `/USR/BIN/GREP` are refused as
+well. It also covers `/bin/simplebox`, `/bin/busybox` and all 41 SimpleBox names
+under `/bin`. FAT also finds a file by a short name such as `/bin/SIMPLE~1`, so
+every name with `~` and a digit in `/bin` and `/usr/bin` is refused. The shell applies the same check to every stage of a pipeline,
+because it spawns those directly.
+
+What this means at the SimpleOS prompt until the shell can use the signed
+launch: `rmdir` and `cmp` (they are not built into the shell), `run cat` and any
+SimpleBox program typed as a path, such as `/bin/cat`, end with exit 126 and
+`needs the signed launch`. The commands built into the shell are not affected.
+
+This is only the outer fence: it compares names. Open: the kernel's old,
+unauthenticated form of spawn syscall 13 has no such check, so a caller that does
+not go through the launcher is not stopped. These are `services/init/init_service.spl`
+(`_default_launcher`), `kernel/boot/boot_fs.spl` (init program and
+`boot_fs_spawn_executable`) and `userlib/process.spl` (`spawn_path`,
+`spawn_binary` and `spawn_binary_with_args`). The check belongs in the kernel, on the file it found and
+not on the text of the path.
+
 Promotion requires target-native bytes at the exact canonical path, a lower-case
 SHA-256 digest of those bytes, an evidence-service admission receipt, and a live
 loader-owned `ExecutableAuthorityTokenV1` consumed by the loader. Source

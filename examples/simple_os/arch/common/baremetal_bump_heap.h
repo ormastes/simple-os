@@ -41,10 +41,9 @@ static inline int rv_size_align16(size_t size, size_t *out){
  * every in-TU `rv_alloc(...)` call site bypass malloc entirely, so a full arena
  * returned NULL, the caller stored through it, and the only evidence was a
  * store fault at an unattributable address -- which is exactly how the riscv64
- * build-and-run row's failure read. A TU that can print defines
- * RV_HEAP_EXHAUSTED_REPORT(); the default is a no-op, so no other includer of
- * this header changes behaviour. The report does NOT change the return value:
- * callers still see NULL and fail exactly as before. */
+ * build-and-run row's failure read. A kernel defines RV_HEAP_EXHAUSTED_REPORT()
+ * to print and stop; `size` is the request at every use. With the default, a
+ * no-op, the functions return NULL. */
 #ifndef RV_HEAP_EXHAUSTED_REPORT
 #define RV_HEAP_EXHAUSTED_REPORT() ((void)0)
 #endif
@@ -82,7 +81,7 @@ static void *rv_alloc(size_t size){
 
 static inline void *rv_calloc(size_t count, size_t size){
     size_t total = 0;
-    if (!rv_size_mul(count, size, &total)) return 0;
+    if (!rv_size_mul(count, size, &total)) { RV_HEAP_EXHAUSTED_REPORT(); return 0; }
     volatile unsigned char *p = (volatile unsigned char *)rv_alloc(total);
     if (!p) return 0;
     volatile unsigned char *out = p;

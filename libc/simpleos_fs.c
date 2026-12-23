@@ -243,27 +243,45 @@ int fclose(FILE *fp) {
     return r < 0 ? EOF : 0;
 }
 
+/* read() and write() move at most 1 MiB in one call: go on until all is moved,
+ * the file ends or an error comes. */
 size_t fread(void *buf, size_t size, size_t nmemb, FILE *fp) {
     if (!fp || size == 0 || nmemb == 0) return 0;
-    size_t total = size * nmemb;
-    ssize_t r = read(fp->fd, buf, total);
-    if (r <= 0) {
-        if (r == 0) fp->eof = 1;
-        else        fp->error = 1;
+    if (nmemb > (size_t)-1 / size) {
+        fp->error = 1;
+        errno = EOVERFLOW;
         return 0;
     }
-    return (size_t)r / size;
+    size_t total = size * nmemb, done = 0;
+    while (done < total) {
+        ssize_t r = read(fp->fd, (char *)buf + done, total - done);
+        if (r <= 0) {
+            if (r == 0) fp->eof = 1;
+            else        fp->error = 1;
+            break;
+        }
+        done += (size_t)r;
+    }
+    return done / size;
 }
 
 size_t fwrite(const void *buf, size_t size, size_t nmemb, FILE *fp) {
     if (!fp || size == 0 || nmemb == 0) return 0;
-    size_t total = size * nmemb;
-    ssize_t r = write(fp->fd, buf, total);
-    if (r < 0) {
+    if (nmemb > (size_t)-1 / size) {
         fp->error = 1;
+        errno = EOVERFLOW;
         return 0;
     }
-    return (size_t)r / size;
+    size_t total = size * nmemb, done = 0;
+    while (done < total) {
+        ssize_t r = write(fp->fd, (const char *)buf + done, total - done);
+        if (r <= 0) {
+            fp->error = 1;
+            break;
+        }
+        done += (size_t)r;
+    }
+    return done / size;
 }
 
 int fseek(FILE *fp, long offset, int whence) {
