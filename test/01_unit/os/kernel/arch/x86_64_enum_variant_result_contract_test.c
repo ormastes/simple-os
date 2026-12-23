@@ -50,6 +50,16 @@ int main(void)
     /* DBFS checkpoint parsing uses `to_i64() ?? -1` throughout its header. */
     assert(rt_is_present(ENCODE_PTR(&result_ok)) == 1);
     assert(rt_is_present(ENCODE_PTR(&none)) == 0);
+    /* `Err(e).?` is absent, as in the hosted runtime: `if not r.?: return r`
+     * in the NVMe start-up went on to unwrap the Err and halted the kernel. */
+    SimpleOsFreestandingEnumV1 seed_err = make_enum(0, 1);
+    SimpleOsFreestandingEnumV1 seed_ok = make_enum(0, 0);
+    SimpleOsFreestandingEnumV1 typed_one = make_enum(7, 1);
+    assert(rt_is_present(ENCODE_PTR(&result_err)) == 0);
+    assert(rt_is_present(ENCODE_PTR(&seed_err)) == 0);
+    assert(rt_is_present(ENCODE_PTR(&seed_ok)) == 1);
+    /* Another enum's second variant is a value, not an error. */
+    assert(rt_is_present(ENCODE_PTR(&typed_one)) == 1);
     assert(rt_is_present(ENCODE_INT(1)) == 1);
     assert(rt_is_present(NIL_VALUE) == 0);
     return 0;
