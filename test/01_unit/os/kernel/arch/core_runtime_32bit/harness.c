@@ -90,9 +90,35 @@ extern char probe_stop_id[] __attribute__((weak));
 int64_t probe_stop(void) { return (int64_t)(uintptr_t)probe_stop_id; }
 uint64_t rt_string_new(uint64_t data, uint64_t len);
 uint64_t rt_assert(uint64_t condition);
+void rt_panic(const char *text, int64_t len);
 uint64_t rt_assert_eq(uint64_t a, uint64_t b);
 uint64_t rt_assert_ne(uint64_t a, uint64_t b);
 void rt_abort(uint64_t message);
+#endif
+static char zeros[5000];
+#if defined(__i386__)
+/* Timer ticks that write to the serial line: none may show up inside a message. */
+static volatile uint32_t ticks;
+static uint32_t idt[2 * 256];
+static void port(uint16_t p, uint8_t v) { __asm__ volatile("outb %%al, %%dx" : : "a"(v), "d"(p)); }
+__attribute__((used)) void probe_tick(void) { ticks++; put('!'); port(0x20, 0x20); }
+__attribute__((naked)) static void tick(void) { __asm__("pusha; cld; call probe_tick; popa; iret"); }
+static void start_ticks(void)
+{
+    struct { uint16_t limit; uint32_t base; } __attribute__((packed)) table = { sizeof(idt) - 1, (uint32_t)idt };
+    uint16_t cs;
+    __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+    idt[2 * 32] = ((uint32_t)cs << 16) | ((uint32_t)tick & 0xffffu);
+    idt[2 * 32 + 1] = ((uint32_t)tick & 0xffff0000u) | 0x8e00u;
+    port(0x20, 0x11); port(0x21, 32); port(0x21, 4); port(0x21, 1); port(0x21, 0xfe);
+    port(0xa1, 0xff);
+    port(0x43, 0x34); port(0x40, 1193 & 255); port(0x40, 1193 >> 8); /* 1000 a second */
+    __asm__ volatile("lidt %0; sti" : : "m"(table));
+    while (ticks < 3) { }
+    line("");
+}
+#else
+static void start_ticks(void) { }
 #endif
 /* The stops that no compiled program asks for. Calls that must return come first. */
 void probe_c_stop(int64_t id)
@@ -107,6 +133,9 @@ void probe_c_stop(int64_t id)
     if (id == 8) rt_assert(3);
     if (id == 9) rt_assert_eq(24, 32);
     if (id == 10) rt_assert_ne(24, 24);
+    for (uint32_t i = 0; i < sizeof(zeros); i++) zeros[i] = '0';
+    if (id == 11) rt_panic(zeros, (int64_t)(((uint64_t)0xdeadbeefu << 32) | 9u));
+    if (id == 12) { start_ticks(); rt_panic(zeros, 4000); }
 #endif
     (void)id;
 }

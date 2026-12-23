@@ -79,8 +79,11 @@ static inline void io_wait(void)
 
 static void serial_putchar(char c)
 {
-    /* Wait until transmit holding register is empty (bit 5 of LSR) */
-    while (!(inb(0x3F8 + 5) & 0x20)) {}
+    /* Wait until transmit holding register is empty (bit 5 of LSR), but not for ever: a
+     * panic must reach its halt without a serial port, too. */
+    for (uint32_t spin = 0; spin < 100000; spin++) {
+        if (inb(0x3F8 + 5) & 0x20) break;
+    }
     outb(0x3F8, (uint8_t)c);
 }
 
