@@ -5522,9 +5522,22 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         {
             uint64_t path_ptr = simpleos_decode_path_data_ptr(a0, a1);
             uint64_t path_len = a1;
-            return kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
+            /* Only kernel code links this function, and it dispatches without
+             * the trap that records the caller. Record a kernel caller so the
+             * copy-in admits its kernel-heap path; a user pointer still needs
+             * a user mapping. */
+            uint64_t saved_rip = 0;
+            if (&_kernel_syscall_caller_rip != 0) {
+                saved_rip = _kernel_syscall_caller_rip;
+                _kernel_syscall_caller_rip =
+                    (uint64_t)(uintptr_t)_kernel_syscall_return;
+            }
+            int64_t spawned = kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
                 id, path_ptr, path_len, a2, a3, a4, 0
             );
+            if (&_kernel_syscall_caller_rip != 0)
+                _kernel_syscall_caller_rip = saved_rip;
+            return spawned;
         }
         case 14: /* EnterUserBlocking — pid_hint in a0, noreturn on success */
             return kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
