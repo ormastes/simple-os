@@ -58,6 +58,9 @@ typedef long off_t;
 #ifndef O_CREAT
 #define O_CREAT 0x0040
 #endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0x10000  /* must match include/fcntl.h */
+#endif
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0x20000   /* must match include/fcntl.h */
 #endif
@@ -103,7 +106,7 @@ static int set_errno(int64_t r) {
     return -1;
 }
 
-/* Memory allocation: see simpleos_dlmalloc.c */
+/* Memory allocation: see simpleos_malloc.c */
 
 /* ====================================================================
  * 4. mmap / munmap
@@ -308,6 +311,7 @@ ssize_t read(int fd, void *buf, size_t count) {
 }
 
 int open(const char *path, int flags, ...) {
+    if (flags & O_DIRECTORY) return set_errno(-ENOTSUP);
     size_t pathlen = strlen(path);
     int64_t r = simpleos_syscall(30, (int64_t)(uintptr_t)path, (int64_t)pathlen,
                                   (int64_t)(flags & ~O_NOFOLLOW), 0, 0);

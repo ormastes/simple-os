@@ -12,7 +12,7 @@
  *       uint64_t rsp,       // rsi
  *       uint64_t cs,        // rdx  (must have RPL=3 for ring-3 target)
  *       uint64_t ss,        // rcx  (must have RPL=3)
- *       uint64_t rflags,    // r8
+ *       uint64_t rflags,    // r8   (IOPL and other system bits are dropped)
  *       uint64_t cr3_phys)  // r9
  *
  * All user GPRs are zeroed before the iretq — the user task's entry
@@ -20,10 +20,9 @@
  * top (`rsp` points at argc).
  *
  * Caveats (MVP):
- *   - Does NOT touch TSS.RSP0. Syscalls from CPL 3 go through the LSTAR
- *     trampoline which swaps to `_kernel_syscall_stack_top` directly.
- *     TSS.RSP0 is only needed for hardware interrupts / page faults from
- *     CPL 3, which this MVP does not exercise.
+ *   - Syscalls from CPL 3 go through the LSTAR trampoline, which swaps to
+ *     `_kernel_syscall_stack_top` directly. Faults from CPL 3 use TSS.RSP0,
+ *     loaded here through rt_x86_tss_init.
  *   - Does NOT return. If the user calls exit (syscall 0) the baremetal
  *     dispatcher exits QEMU via isa-debug-exit.
  *   - Assumes cr3_phys maps the kernel image at its HHDM/identity range,
@@ -35,6 +34,30 @@
     .type rt_x86_enter_user_first, @function
     .align 16
 rt_x86_enter_user_first:
+    /* A fault from ring 3 needs TSS.RSP0. Loaded here, before any state is
+     * saved, so no launcher can forget it (idempotent, cannot fail). */
+    pushq   %rdi
+    pushq   %rsi
+    pushq   %rdx
+    pushq   %rcx
+    pushq   %r8
+    pushq   %r9
+    subq    $8, %rsp                /* 16-byte alignment for the call */
+    call    rt_x86_tss_init
+    addq    $8, %rsp
+    popq    %r9
+    popq    %r8
+    popq    %rcx
+    popq    %rdx
+    popq    %rsi
+    popq    %rdi
+
+    /* The one place that decides which flags ring 3 starts with: arithmetic,
+     * direction and IF pass, everything else is dropped. Above all IOPL: no
+     * launcher can hand out I/O ports or cli/sti. NT would fault the iretq. */
+    andl    $0xED5, %r8d
+    orl     $2, %r8d
+
     /* Stash CR3 into a callee-saved register before any stack push so the
      * stack writes happen before we swap address spaces. The pushes below
      * write to the kernel stack, which must still be mapped after cr3 load

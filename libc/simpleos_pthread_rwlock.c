@@ -6,7 +6,7 @@
  * function body, so clang rejected it outright ("use of undeclared identifier
  * 'ENOSYS'" x9, "'EINVAL'" x9) and it HAS NEVER COMPILED — the same defect
  * class as the sibling never-compiled libc files fixed alongside it
- * (simpleos_process.c's duplicate getgid/geteuid/getegid, simpleos_dlmalloc.c's
+ * (simpleos_process.c's duplicate getgid/geteuid/getegid, simpleos_malloc.c's
  * undefined _checked_add/_checked_round_up). errno.h is present in this libc's
  * own include/ directory and defines both macros; nothing else was missing.
  */

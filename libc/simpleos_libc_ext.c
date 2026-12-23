@@ -20,6 +20,11 @@
 off_t ftello(FILE *f) { return (off_t)ftell(f); }
 int fseeko(FILE *f, off_t off, int whence) { return fseek(f, (long)off, whence); }
 
+/* No formatted input: end of file with ENOSYS, and nothing is stored. */
+int scanf(const char *fmt, ...) { (void)fmt; errno = ENOSYS; return EOF; }
+int fscanf(FILE *f, const char *fmt, ...) { (void)f; (void)fmt; errno = ENOSYS; return EOF; }
+int sscanf(const char *s, const char *fmt, ...) { (void)s; (void)fmt; errno = ENOSYS; return EOF; }
+
 /* ========== unistd: note — ftruncate lives in simpleos_fs.c as of Wave 4.
  *            DO NOT re-define here. */
 
@@ -293,6 +298,23 @@ void *dlsym(void *handle, const char *name) {
         return NULL;
     }
     return (void *)(uintptr_t)ret;
+}
+
+/* Programs are linked statically, so the only object is the program itself.
+ * Only addresses of its code resolve: the runtime asks this before it calls an
+ * address, and a data address must not pass. The bounds come from simpleos.ld;
+ * without them nothing resolves. The path and the symbol name are unknown. */
+extern const char __text_start[] __attribute__((weak));
+extern const char __text_end[] __attribute__((weak));
+
+int dladdr(const void *addr, Dl_info *info) {
+    uintptr_t a = (uintptr_t)addr;
+    if (a < (uintptr_t)__text_start || a >= (uintptr_t)__text_end) return 0;
+    info->dli_fname = "";
+    info->dli_fbase = (void *)(uintptr_t)__text_start;
+    info->dli_sname = NULL;
+    info->dli_saddr = NULL;
+    return 1;
 }
 
 int dlclose(void *handle) {
