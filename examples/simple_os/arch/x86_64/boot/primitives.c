@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../../common/baremetal_runtime.h"
+extern RuntimeValue rt_value_as_u64(RuntimeValue value);
 
 /* ===================================================================
  * External dependencies
@@ -585,7 +586,7 @@ RuntimeValue array_set(RuntimeValue arr, RuntimeValue i, RuntimeValue v)
     int64_t idx = (int64_t)i;
     if (idx < 0 || (uint64_t)idx >= a->len) return NIL_VALUE;
     if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[idx] = (uint8_t)DECODE_INT(v);
-    else a->items[idx] = v;
+    else a->items[idx] = a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? rt_value_as_u64(v) : v;
     return v;
 }
 

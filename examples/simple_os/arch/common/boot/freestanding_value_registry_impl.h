@@ -108,7 +108,7 @@ static SimpleOsFreestandingWideValueV1 *simpleos_fv_as_uint(RuntimeValue value)
     SimpleOsFreestandingWideValueV1 *box = (SimpleOsFreestandingWideValueV1 *)raw;
     if (box->magic != SIMPLEOS_FV_UINT_MAGIC ||
         box->abi_version != SIMPLEOS_FV_ABI_VERSION ||
-        box->kind != SIMPLEOS_FV_KIND_UINT) return 0;
+        (box->kind != SIMPLEOS_FV_KIND_UINT && box->kind != SIMPLEOS_FV_KIND_INT)) return 0;
     return box;
 }
 
@@ -131,6 +131,22 @@ RuntimeValue rt_value_u64(RuntimeValue bits)
     box->kind = SIMPLEOS_FV_KIND_UINT;
     box->payload = (uint64_t)bits;
     return ENCODE_PTR(box);
+}
+
+/* An i64 that a tagged integer cannot hold (rt_value_int). */
+RuntimeValue simpleos_wide_int(int64_t value)
+{
+    RuntimeValue boxed = rt_value_u64((RuntimeValue)value);
+    simpleos_fv_as_uint(boxed)->kind = SIMPLEOS_FV_KIND_INT;
+    return boxed;
+}
+
+int simpleos_is_wide_int(RuntimeValue value) { return simpleos_fv_as_uint(value) != 0; }
+
+int simpleos_is_wide_unsigned(RuntimeValue value)
+{
+    SimpleOsFreestandingWideValueV1 *box = simpleos_fv_as_uint(value);
+    return box && box->kind == SIMPLEOS_FV_KIND_UINT;
 }
 
 RuntimeValue rt_value_as_u64(RuntimeValue value)

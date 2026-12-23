@@ -11,6 +11,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "../../common/baremetal_runtime.h"
+extern RuntimeValue simpleos_wide_int(int64_t value), rt_value_as_u64(RuntimeValue value); /* freestanding_value_registry_impl.h */
+extern int simpleos_is_wide_int(RuntimeValue value);
+extern RuntimeValue rt_array_new_with_cap_u64(int64_t cap);
 
 /* ===================================================================
  * 1. Shared types, macros, forward declarations
@@ -97,8 +100,9 @@ static RuntimeArray *_decode_arr(RuntimeValue v) {
 
 /* ---- rt_value_* (Value boxing/unboxing) ---- */
 
+/* A tagged integer holds 61 bits; more needs a box. */
 RuntimeValue rt_value_int(RuntimeValue i) {
-    return ENCODE_INT(i);
+    return DECODE_INT(ENCODE_INT(i)) == i ? ENCODE_INT(i) : simpleos_wide_int(i);
 }
 
 /* Real f64 ABI, as compiled code calls it (runtime_sffi.rs: rt_value_float
@@ -116,8 +120,7 @@ RuntimeValue rt_value_bool(RuntimeValue b) {
 }
 
 RuntimeValue rt_value_as_int(RuntimeValue v) {
-    if (IS_INT(v)) return DECODE_INT(v);
-    return 0;
+    return IS_INT(v) || simpleos_is_wide_int(v) ? rt_value_as_u64(v) : 0;
 }
 
 double rt_value_as_float(RuntimeValue v) {
@@ -145,7 +148,7 @@ RuntimeValue rt_value_is_nil(RuntimeValue v) {
 }
 
 RuntimeValue rt_value_is_int(RuntimeValue v) {
-    return IS_INT(v) ? 1 : 0;
+    return IS_INT(v) || simpleos_is_wide_int(v);
 }
 
 RuntimeValue rt_value_is_float(RuntimeValue v) {
@@ -1238,6 +1241,7 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
         if (stride < 0 && s > e) count = (s - e - 1) / -stride + 1;
         int packed = (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) != 0;
         RuntimeValue result = packed ? rt_bytes_alloc_packed_cap(ENCODE_INT(count))
+                            : a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? rt_array_new_with_cap_u64(count)
                                      : rt_array_new(ENCODE_INT(count));
         for (int64_t i = s; count > 0; count--, i += stride)
             rt_array_push(result, i < len ? runtime_array_element(a, (uint64_t)i) : NIL_VALUE);
@@ -1632,7 +1636,7 @@ static int8_t _typed_set(RuntimeValue array, int64_t index, uint64_t value) {
     RuntimeArray *a = _decode_arr(array);
     if (!a || index < 0 || (uint64_t)index >= a->len) return 0;
     if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[index] = (uint8_t)value;
-    else a->items[index] = ENCODE_INT(value);
+    else a->items[index] = a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? (RuntimeValue)value : ENCODE_INT(value);
     return 1;
 }
 int64_t rt_bytes_u32_le_at(RuntimeValue a, int64_t i) { int ok; return (int64_t)_typed_le(a, i, 4, &ok); }

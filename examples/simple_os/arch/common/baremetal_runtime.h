@@ -43,7 +43,7 @@ typedef int64_t RuntimeValue;
 #define TAG_SPECIAL 0x3ULL
 
 #define ENCODE_INT(v)  ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | TAG_INT))
-#define DECODE_INT(v)  ((int64_t)((uint64_t)(v) >> 3))
+#define DECODE_INT(v)  ((int64_t)(v) >> 3) /* arithmetic shift: keeps the sign */
 
 #define ENCODE_PTR(p)  ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
 #define DECODE_PTR(v)  ((void*)((uint64_t)(v) & ~TAG_MASK))
@@ -104,6 +104,7 @@ static inline void runtime_heap_header_init(HeapHeader *header, uint8_t type) {
 }
 
 #define BAREMETAL_GC_BYTE_PACKED 0x08u
+#define BAREMETAL_GC_WORDS_PACKED 0x10u /* [u64] of raw words, x86_64 only */
 
 /* len MUST be uint64_t (data therefore at offset 16). Codegen inlines
  * `text.len()` as an i64 load at offset 8 and emits string objects with a
@@ -143,10 +144,18 @@ typedef struct {
 } RuntimeArray;
 #endif
 
+RuntimeValue rt_value_u64(RuntimeValue bits);
+
 /* One element as a tagged value; a packed [u8] stores raw bytes. */
 static inline RuntimeValue runtime_array_element(const RuntimeArray *array, uint64_t index) {
     if (array->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED)
         return ENCODE_INT(((const uint8_t *)array->items)[index]);
+#if defined(__x86_64__) || defined(SIMPLEOS_TEST_X86_64_LAYOUT)
+    if (array->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED) {
+        uint64_t word = (uint64_t)array->items[index];
+        return word >> 60 ? rt_value_u64((RuntimeValue)word) : ENCODE_INT(word);
+    }
+#endif
     return array->items[index];
 }
 

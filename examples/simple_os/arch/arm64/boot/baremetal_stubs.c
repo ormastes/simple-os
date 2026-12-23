@@ -81,7 +81,7 @@ static void serial_puthex(uint32_t v) {
 #define TAG_SPECIAL 0x3ULL
 
 #define ENCODE_INT(v)  ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | TAG_INT))
-#define DECODE_INT(v)  ((int64_t)((uint64_t)(v) >> 3))
+#define DECODE_INT(v)  ((int64_t)(v) >> 3) /* arithmetic shift: keeps the sign */
 
 #define ENCODE_PTR(p)  ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
 #define DECODE_PTR(v)  ((void*)((uint64_t)(v) & ~TAG_MASK))
@@ -1167,9 +1167,11 @@ RuntimeValue rt_time_now_unix_micros(void)
 }
 
 /* --- value-as-int (from x86_64 rt_extras.c) --- */
+RuntimeValue rt_value_unbox_int(RuntimeValue value);
 RuntimeValue rt_value_as_int(RuntimeValue v)
 {
     if (IS_INT(v)) return DECODE_INT(v);
+    if (IS_HEAP(v) && rt_value_unbox_int(v) != v) return rt_value_unbox_int(v); /* a boxed wide integer */
     return 0;
 }
 
