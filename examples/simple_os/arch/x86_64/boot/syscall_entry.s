@@ -5,7 +5,8 @@
  *   rcx = caller RIP, r11 = caller RFLAGS, rax = system call number
  *   rdi, rsi, rdx, r10, r8, r9 = arguments 0..5 (r10, because rcx is taken)
  *   CS and SS of the kernel from MSR_STAR; MSR_SFMASK has cleared the flags the
- *   caller must not choose for the kernel (IF, TF, DF, NT, AC).
+ *   caller must not choose for the kernel (IF, TF, DF, NT, AC,
+ *   IOPL).
  *
  * Only user programs come here, and SYSRETQ always goes back to ring 3. Kernel
  * code calls the dispatcher through rt_x86_syscall (baremetal_stubs.c) and never
