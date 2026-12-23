@@ -246,6 +246,16 @@ static int text(void)
     while (s[n]) { if (s[n] != abc[n % 3]) return 51; n++; }
     return n == 3 * REPEATS ? 0 : 52;
 }
+#ifdef TEXT_BYTES
+/* More bytes than the first array holds: none may be missing. */
+extern i64 rt_text_to_bytes(i64 text);
+static int text_bytes(void)
+{
+    i64 t = rt_string_repeat(rt_string_new((i64)(size)"abc", 3), 400000);
+    return rt_array_len(rt_text_to_bytes(t)) == 1200000 ? 0 : 50;
+}
+ENTRY(text_bytes)
+#endif
 static int text_full(void)
 {
     static const char abc[] = "abc";
