@@ -82,6 +82,8 @@ It knows no socket. Two callers move the bytes:
   connections at once, limits for each address, an orderly stop in which a
   transfer or command may finish. It is the only file that knows the pump. The
   host program uses it, and so will the ring-3 program on SimpleOS.
+  The program for Linux is `hosted/sshd/main.spl` (guide: `doc/07_guide/app/sshd/sshd_linux.md`),
+  its start conditions are in `sshd_start.spl` beside it.
 - `sshd.spl`, the loop of the old kernel server: one connection
   at a time, ended after 60 s without a packet. Goes with that server.
 
