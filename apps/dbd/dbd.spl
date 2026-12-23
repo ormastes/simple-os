@@ -29,7 +29,7 @@
 # serve_connection()'s buffering logic (drain all complete commands per read,
 # retain a trailing partial fragment) on top of the freestanding primitives.
 
-use os.apps.dbd.dbd_protocol.{DbdEngine, DbdSessionBudget, DbdPersistenceBudget, DbdCredentialProvider, DbdBootCredentialOwnerV1, DbdTransactionOwnerV1, DbdTransactionQueueStatusV1, dbd_command_is_mutating, dbd_command_has_durable_journal_semantics, dbd_command_terminates_session, dbd_encode_journal_lines, dbd_journal_header, dbd_parse_next_authenticated_command, dbd_redact_diagnostic, DBD_MAX_JOURNAL_BYTES, DBD_MAX_JOURNAL_RECORDS}
+use os.apps.dbd.dbd_protocol.{DbdEngine, DbdSessionBudget, DbdPersistenceBudget, DbdCredentialProvider, DbdBootCredentialOwnerV1, DbdTransactionOwnerV1, DbdTransactionQueueStatusV1, dbd_command_is_mutating, dbd_command_has_durable_journal_semantics, dbd_command_terminates_session, dbd_encode_journal_lines, dbd_journal_header, dbd_read_journal, dbd_parse_next_authenticated_command, dbd_redact_diagnostic, DBD_MAX_JOURNAL_BYTES, DBD_MAX_JOURNAL_RECORDS}
 use os.apps.dbd.dbd_auth_ingress.{
     DbdMutableAuthRequestOwnerV1, DbdAuthIngressStatusV1
 }
@@ -38,7 +38,8 @@ use os.apps.dbd.dbd_command_ingress.{
 }
 use os.apps.dbd.dbd_dbfs_adapter.{
     DbdDbfsAdapter, dbd_dbfs_adapter_from_driver,
-    dbd_dbfs_adapter_from_filesystem_vfs, DBD_DBFS_JOURNAL_PATH_V1
+    dbd_dbfs_adapter_from_filesystem_vfs, DBD_DBFS_JOURNAL_PATH_V1,
+    DBD_DBFS_QUARANTINE_PATH_V1, DBD_DBFS_RECOVER_PATH_V1
 }
 use os.apps.dbd.dbd_provisioning.{DbdProvisioningOwnerV1}
 use os.apps.dbd.dbd_close_owner.{
@@ -53,6 +54,7 @@ use os.tls13.server.{
 }
 use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleState, ServerLifecycleV1, server_lifecycle_v1_default}
 use std.common.string_core.{text_to_bytes}
+use std.common.crypto.sha256.{sha256_u8_hex}
 use os.userlib.server_startup.{server_startup_evidence_consume_v1}
 
 extern fn serial_println(msg: text)
@@ -94,12 +96,13 @@ fn _dbd_decode_i64(raw: i64) -> i64:
         return raw >> 3
     raw
 
-fn _dbd_journal_wire_bytes_valid(bytes: [u8]) -> bool:
-    """Admit only printable ASCII record bytes and LF record boundaries."""
+fn _dbd_journal_printable_bytes(bytes: [u8]) -> [u8]:
+    """A journal holds only printable ASCII and LF. Any other byte becomes "?",
+    which no record can hold, so its record counts as damaged and is named."""
+    var out: [u8] = []
     for byte in bytes:
-        if byte != 10u8 and (byte < 32u8 or byte > 126u8):
-            return false
-    true
+        out.push(if byte != 10u8 and (byte < 32u8 or byte > 126u8): 63u8 else: byte)
+    out
 
 fn _dbd_byte_window(bytes: [u8], start: u64, maximum: u64) -> [u8]:
     var out: [u8] = []
@@ -348,24 +351,77 @@ impl DbdServer:
                 _dbd_log("[dbd] DBFS recovery blocked reason=" + recovered.unwrap_err())
                 return
             val recovered_bytes = recovered.unwrap()
-            if not _dbd_journal_wire_bytes_valid(recovered_bytes):
-                self.persistence = DbdPersistenceBudget.restored(
-                    0, recovered_bytes.len().to_i64())
-                self.persistence.mark_unhealthy()
-                val _ = self.dbfs_adapter.quarantine(
-                    "dbfs-recovery-noncanonical-journal-bytes")
-                return
-            self.log_text = rt_string_from_byte_array(recovered_bytes)
+            self.log_text = rt_string_from_byte_array(
+                _dbd_journal_printable_bytes(recovered_bytes))
             val replayed = self.engine.replay_journal(self.log_text)
             if replayed < 0:
-                self.persistence = DbdPersistenceBudget.restored(0, self.log_text.len())
-                self.persistence.mark_unhealthy()
-                val _ = self.dbfs_adapter.quarantine("dbfs-recovery-corrupt-journal")
+                self.recover_damaged_journal(recovered_bytes)
                 return
             self.persistence = DbdPersistenceBudget.restored(replayed, self.log_text.len())
             _dbd_log("[dbd] backend=dbfs-engine replayed={replayed}")
             return
         self.persistence.mark_unhealthy()
+
+    me recover_damaged_journal(damaged: [u8]):
+        """Refuse to serve a damaged journal, unless the operator chose its start.
+
+        The server never drops records by itself. It logs what is damaged and
+        one line for the operator: the number of good records and the digest of
+        the damaged file. When exactly this line is in DBD_DBFS_RECOVER_PATH_V1
+        at the next start, the damaged file is kept as
+        DBD_DBFS_QUARANTINE_PATH_V1 and the server goes on with those records.
+        The digest makes the permission valid for this one file only.
+        """
+        val read = dbd_read_journal(self.log_text)
+        self.persistence = DbdPersistenceBudget.restored(0, damaged.len().to_i64())
+        self.persistence.mark_unhealthy()
+        val choice = read.records.len().to_text() + " " + sha256_u8_hex(damaged)
+        _dbd_log("[dbd] journal damaged: " + read.damage + "; " +
+            read.records.len().to_text() + " good records before it")
+        val permission = self.dbfs_adapter.read_existing_bounded(
+            DBD_DBFS_RECOVER_PATH_V1, 128)
+        if permission.is_err() or
+            rt_string_from_byte_array(_dbd_journal_printable_bytes(permission.unwrap())).trim() != choice:
+            _dbd_log("[dbd] nothing changed; to start with the good records put this line into " +
+                DBD_DBFS_RECOVER_PATH_V1 + ": " + choice)
+            val _ = self.dbfs_adapter.quarantine("dbfs-recovery-corrupt-journal")
+            return
+        # Keep the damaged file first. Another one that is kept already is
+        # evidence too and is never replaced.
+        val kept = self.dbfs_adapter.read_existing_bounded(
+            DBD_DBFS_QUARANTINE_PATH_V1, DBD_MAX_JOURNAL_BYTES)
+        val kept_now = if kept.is_ok():
+            kept.unwrap() == damaged
+        else:
+            kept.unwrap_err() == "dbfs-recovery-journal-not-found" and
+                self.dbfs_adapter.commit_and_sync(DBD_DBFS_QUARANTINE_PATH_V1, damaged).is_ok()
+        val count = read.records.len().to_i64()
+        val good = dbd_journal_header(count) + dbd_encode_journal_lines(read.records, 1)
+        if not kept_now or self.engine.replay_journal(good) != count or
+            self.dbfs_adapter.commit_and_sync(DBD_LOG_PATH, rt_string_to_byte_array(good)).is_err():
+            _dbd_log("[dbd] recovery refused: the damaged journal could not be kept in " +
+                DBD_DBFS_QUARANTINE_PATH_V1 + " or the new one not written")
+            val _ = self.dbfs_adapter.quarantine("dbfs-recovery-corrupt-journal")
+            return
+        self.log_text = good
+        self.persistence = DbdPersistenceBudget.restored(count, good.len().to_i64())
+        _dbd_log("[dbd] started with " + choice + " by the operator's choice")
+
+    me journal_is_ours() -> bool:
+        """Whether the journal on the disk is still the one this server wrote.
+
+        A second server on the same journal would otherwise answer OK and
+        replace it, and the writes of the first would be lost.
+        # ponytail: a check before the write, not a lock: two servers that pass
+        # it at the same moment still collide. DBFS has to compare and replace
+        # in one step to close that; add it when tasks run in parallel.
+        """
+        val found = self.dbfs_adapter.read_existing_bounded(
+            DBD_LOG_PATH, DBD_MAX_JOURNAL_BYTES)
+        if found.is_err():
+            return self.log_text == "" and
+                found.unwrap_err() == "dbfs-recovery-journal-not-found"
+        found.unwrap() == rt_string_to_byte_array(self.log_text)
 
     me publish_records(records: [[text]]) -> DbdPublishStatusV1:
         """Make all records durable with one journal replacement, or none."""
@@ -401,6 +457,10 @@ impl DbdServer:
             if (record_count > 0 and live_lines == "") or
                 updated.len().to_i64() > DBD_MAX_JOURNAL_BYTES:
                 return DbdPublishStatusV1.LimitReached
+        if not self.journal_is_ours():
+            self.persistence.mark_unhealthy()
+            _dbd_log("[dbd] the journal cannot be read or is not the one this server wrote (a second server?); no further writes")
+            return DbdPublishStatusV1.Failed
         val committed = self.dbfs_adapter.commit_and_sync(
             DBD_LOG_PATH, rt_string_to_byte_array(updated))
         if committed.is_err():

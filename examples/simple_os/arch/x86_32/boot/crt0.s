@@ -20,13 +20,20 @@
 .align 4
 
 .set MB_MAGIC, 0x1BADB002
-.set MB_FLAGS, 0x00000003
+.set MB_FLAGS, 0x00000007     /* page-align modules, memory map, video mode */
 
 .global _multiboot_header
 _multiboot_header:
     .long MB_MAGIC
     .long MB_FLAGS
-    .long 0xE4524FFB          /* checksum: -(magic + flags) & 0xFFFFFFFF */
+    .long 0xE4524FF7          /* checksum: -(magic + flags) & 0xFFFFFFFF */
+    /* Address fields: unused for ELF images (flag bit 16 is clear), but they
+     * hold the place of the video fields that flag bit 2 requests. */
+    .long 0, 0, 0, 0, 0
+    .long 0                   /* mode_type: linear framebuffer */
+    .long 1024                /* width */
+    .long 768                 /* height */
+    .long 32                  /* depth */
 
 /* ==================================================================
  * 32-bit entry point

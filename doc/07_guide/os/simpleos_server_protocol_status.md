@@ -25,3 +25,31 @@ loopback specs and the SSH QEMU specs from their in-file operator instructions.
 The production servers also do not yet publish the architecture's canonical
 capability manifest; that wiring remains tracked and must precede any unified
 protocol advertisement.
+
+## dbd: damaged journal and second server
+
+The database keeps its data in `/srv/data/db/DBD.LOG`. The server checks the
+whole file at the start. When it is damaged, the server answers every command
+with an error, changes nothing on the disk, and logs three things: what is
+damaged (the record number), how many good records are before it, and one line
+such as
+
+```
+[dbd] nothing changed; to start with the good records put this line into /srv/data/db/DBD.LOG.RECOVER: 41 <sha256 of the damaged file>
+```
+
+To go on with the good records, and to lose every record after them:
+
+1. Write exactly that line (`41 <sha256>`) into `/srv/data/db/DBD.LOG.RECOVER`.
+2. Start the server again. It first copies the damaged file to
+   `/srv/data/db/DBD.LOG.QUARANTINE`, then writes a new `DBD.LOG` with the good
+   records, and serves them.
+
+The line is valid for this one damaged file only, so it may stay on the disk.
+A different file that is already in `DBD.LOG.QUARANTINE` is never replaced: the
+server refuses until it is moved away.
+
+Before every write the server compares `DBD.LOG` with what it wrote last. If
+another server changed it, the write fails, the log says so, and this server
+answers only errors until it is started again. Two servers that compare at the
+same moment can still collide: run one server for each disk.
