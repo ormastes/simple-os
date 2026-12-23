@@ -70,7 +70,7 @@ boundary. Unsupported protection modes return an explicit error.
 The independent anonymous allowance is not signed total memory, RSS or a
 capacity promise. The private user VA window is finite, and selection checks
 real mapping emptiness, original load runs and the policy's stack/guard bounds.
-The region bound is 4096 to match the selected `simpleos_dlmalloc.c` owner;
+The region bound is 4096 to match the selected `simpleos_malloc.c` owner;
 that provider already records a real workload failure at its former 256-region
 cap. Its free list does not invoke syscall 11. Other callers of unsupported
 memory operations invalidate capture instead of receiving a fake success.

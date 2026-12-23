@@ -9,13 +9,13 @@ unsafe extern "C" {
     fn free(ptr: *mut c_void);
     fn realloc(ptr: *mut c_void, new_size: usize) -> *mut c_void;
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
+    fn posix_memalign(memptr: *mut *mut c_void, align: usize, size: usize) -> i32;
 }
 
 unsafe impl GlobalAlloc for System {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // libsimpleos_c `malloc` guarantees `max_align_t` alignment only; if a
-        // caller asks for more we fall back to the usual over-allocate trick.
+        // libsimpleos_c `malloc` guarantees `max_align_t` alignment only.
         if layout.align() <= MIN_ALIGN && layout.align() <= layout.size() {
             unsafe { malloc(layout.size()) as *mut u8 }
         } else {
@@ -59,16 +59,13 @@ const MIN_ALIGN: usize = 16;
 const MIN_ALIGN: usize = 8;
 
 unsafe fn aligned_malloc(layout: &Layout) -> *mut u8 {
-    // Over-allocate, then round up and stash the base pointer just below the
-    // returned pointer so `dealloc`/`realloc` can recover it.
-    let size = layout.size() + layout.align();
-    let base = unsafe { malloc(size) as *mut u8 };
-    if base.is_null() {
+    // The result is an ordinary block: `dealloc` hands it to `free` as it is.
+    let mut out = ptr::null_mut();
+    let align = layout.align().max(core::mem::size_of::<usize>());
+    if unsafe { posix_memalign(&mut out, align, layout.size()) } != 0 {
         return ptr::null_mut();
     }
-    let aligned = ((base as usize + layout.align()) & !(layout.align() - 1)) as *mut u8;
-    unsafe { (aligned as *mut *mut u8).offset(-1).write(base) };
-    aligned
+    out as *mut u8
 }
 
 fn realloc_fallback(alloc: &System, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {

@@ -17,6 +17,14 @@
 extern "C" {
 #endif
 
+typedef struct {
+    const char *dli_fname;  /* path of the object; "" on SimpleOS: not known */
+    void       *dli_fbase;  /* where its code starts */
+    const char *dli_sname;  /* always NULL */
+    void       *dli_saddr;  /* always NULL */
+} Dl_info;
+
+int   dladdr(const void *addr, Dl_info *info);
 void *dlopen(const char *path, int mode);
 void *dlsym(void *handle, const char *name);
 int   dlclose(void *handle);

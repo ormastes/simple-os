@@ -174,7 +174,7 @@ listed here is not SOSIX V1 and must be probed or avoided.
   line-discipline owner exists yet — see the module doc's flag-by-flag
   contract). The guest C facades (`src/os/libc/simpleos_termios.c`) keep
   their ENOSYS fail-closed stance until a kernel tty path exists.
-- **malloc**: guest libc dlmalloc arena over anonymous `mmap` (id 10); the
+- **malloc**: guest libc malloc (libc/simpleos_malloc.c) over anonymous `mmap` (id 10); the
   arm64 heap is still the bump arena on the live dispatch path — the
   free-list arena (vertical 3) replaces it when the id-10 case arm flips.
 - **string**: guest libc string/memory functions (no kernel involvement).
