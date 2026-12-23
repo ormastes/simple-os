@@ -21,3 +21,10 @@ A repair needs one fixed record per entry (time, level, facility, pid, sequence,
 length, message bytes), the checked copies in both directions in the two
 handlers, the decoder in `userlib`, and the comparison turned round. The spec
 must write a message through call 90 and get the same message back through 91.
+
+## Conditions for the repair (coordinator, 2026-12-24; after M)
+
+1. The right (SystemPrivilege) is checked on every way into calls 90 and 91,
+   for programs with and without a task, before call 91 hands out any text.
+2. The kernel's own lines have a ring of their own. No program, with or without
+   the right, can push out a security message.
