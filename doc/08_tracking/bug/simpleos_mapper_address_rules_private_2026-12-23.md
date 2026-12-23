@@ -14,3 +14,9 @@ images are not affected: native builds link the call.
 
 Specs, in `test/01_unit/os/kernel/memory/`: `vmm_mapper_address_rules_repro_spec.spl`
 and `memory_rule_visibility_prevention_spec.spl`.
+
+Now visible behind this error: in ormastes/simple (release/1.0.0),
+`test/02_integration/os/memory_leveling_vmm_effects_spec.spl` and
+`test/02_integration/os/memory_swap_fault_spec.spl` get past the private call
+and stop at "called unwrap on None". Cause not known. Eight of the 28 memory
+specs run there do not finish in 420 s.
