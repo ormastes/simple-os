@@ -144,7 +144,6 @@ void *realloc(void *pointer, size_t size) {
     return result;
 }
 
-/* Minimal ring-0 providers required by the shared NVMe/storage closure. */
 /* This board has no calibrated time source yet: no time. Only for the link of
  * the shared clock, which boot_monotonic_no_clock() keeps from being read. */
 long gettimeofday(void *time, void *zone) {
@@ -153,6 +152,7 @@ long gettimeofday(void *time, void *zone) {
     return -1;
 }
 
+/* Minimal ring-0 providers required by the shared NVMe/storage closure. */
 int64_t syscall(uint64_t id, uint64_t arg0, uint64_t arg1, uint64_t arg2,
                 uint64_t arg3, uint64_t arg4) {
     (void)id; (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4;
