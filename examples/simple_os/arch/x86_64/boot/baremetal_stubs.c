@@ -5264,6 +5264,7 @@ static struct {
     int      valid;
     int32_t  status;
     int32_t  value;
+    int      length;    /* 4 when there is no value: the end of a stream has no data */
 } _ipc_reply;
 
 /* Available bytes in socket receive buffer */
@@ -5328,6 +5329,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
     _ipc_reply.valid = 1;
     _ipc_reply.status = 0;
     _ipc_reply.value = 0;
+    _ipc_reply.length = 8;
 
     switch (ipc_method) {
     case 1: { /* NET_SOCKET: payload = [method(4)] + [proto_byte(1)] */
@@ -5447,7 +5449,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
             _tcp_send_segment(fd, TCP_ACK | TCP_PSH, data + sent, chunk);
             sent += chunk;
         }
-        _ipc_reply.status = (int32_t)sent;
+        _ipc_reply.value = (int32_t)sent;
         break;
     }
     case 7: { /* NET_RECV: payload = [method(4)] + [fd(4)] + [max_len(4)] */
@@ -5467,7 +5469,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
         uint32_t avail = _tcp_rx_available(fd);
         if (avail == 0) {
             if (_sockets[fd].state != TCP_ESTABLISHED) {
-                _ipc_reply.status = 0; /* EOF */
+                _ipc_reply.length = 4; /* EOF: status 0 and no data */
             } else {
                 _ipc_reply.status = -11; /* EAGAIN */
             }
@@ -5527,14 +5529,14 @@ static int64_t _ipc_recv_handler(uint64_t port, uint64_t buf_addr, uint64_t max_
 
     /* For NET_RECV with data, copy data into reply buffer */
     /* The data was already stored in reply_data by IPC_SEND handler */
-    int total = 8;
+    int total = _ipc_reply.length;
 
     /* Check if any socket has pending reply data */
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (_sockets[i].has_reply && _sockets[i].reply_data_len > 0) {
             int copy_len = _sockets[i].reply_data_len + 4; /* status + data */
-            if ((uint64_t)(total + copy_len) <= max_len) {
-                /* Copy status + data into reply */
+            if ((uint64_t)copy_len <= max_len) {
+                /* Status + data take the place of status + value */
                 __builtin_memcpy(reply_buf, _sockets[i].reply_data, copy_len);
                 total = copy_len;
             }
