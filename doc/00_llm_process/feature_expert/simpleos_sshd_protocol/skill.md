@@ -15,8 +15,9 @@ Do not copy commit `e75f73ce22f` of ormastes/simple (the old `src/os` copy of
 sshd) into this repository: it adds a second password format and a fallback
 that compares plaintext.
 All sessions of a daemon share one `SshLoginGuard`; everything before the login
-has one time limit. Without a role an account gets SFTP inside its home and
-nothing else, whatever its name. The role `ssh-shell` permits a terminal and a
+has one time limit. Without a role an account can log in and do nothing, whatever its
+name: `ssh-sftp` permits SFTP inside its home, so an FTP-only account has none.
+An existing accounts file needs that role added. The role `ssh-shell` permits a terminal and a
 shell, `ssh-exec` permits commands; roles are read at login. SimpleOS has no
 user separation: a program gets the account's name and home in its environment
 but is not confined to them, so either role is full trust.
@@ -27,6 +28,11 @@ both. The 64 MiB of a check are now made once, at the start, where a full-size
 known answer also proves them. Remove the limit when
 `password_checks_probe_entry.spl` (x86_64) prints PASS on a booted image: 100
 checks, the same used heap after the first and the last.
+
+The files of SFTP are a value (`SftpFiles` in `apps/sshd/ssh_sftp_v3.spl`): the VFS on
+SimpleOS (`services/sshd/sftp_vfs_files.spl`),
+`hosted/sshd/linux_sftp_files.spl` on a Linux host. The latter opens step by step
+below a held home (std `fs.confined_home`), so there the next paragraph does not apply.
 
 SFTP confinement (`account/sftp_jail.spl`) is a path filter in the server, not
 a right of the kernel: file operations run with the rights of the kernel. The
@@ -82,6 +88,8 @@ It knows no socket. Two callers move the bytes:
   connections at once, limits for each address, an orderly stop in which a
   transfer or command may finish. It is the only file that knows the pump. The
   host program uses it, and so will the ring-3 program on SimpleOS.
+  The program for Linux is `hosted/sshd/main.spl` (guide: `doc/07_guide/app/sshd/sshd_linux.md`),
+  its start conditions are in `sshd_start.spl` beside it.
 - `sshd.spl`, the loop of the old kernel server: one connection
   at a time, ended after 60 s without a packet. Goes with that server.
 
