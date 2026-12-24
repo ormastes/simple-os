@@ -77,7 +77,7 @@ with guest-side effect.
 | `[wm-input-irq]` | keyboard edge accepted: `input_seq=<n> scancode=87 kind=press` / `scancode=215 kind=release` |
 | `[wm-state]` | resulting WM state for that `input_seq`: action, window, maximized, x/y/width/height |
 | `[wm-frame]` | `input_seq=<n> generation=<positive>` — the render that the input caused |
-| `[wm-pointer-irq]` | pointer edge: `input_seq`, x, y, `button_code`, `kind_code` |
+| `[wm-pointer-irq]` | pointer edge: `input_seq`, x, y, `button_code`, `kind_code`. A plain move (`kind_code=3`) writes none of the three pointer lines unless `_WM_TRACE` is on: their text stays in the kernel heap |
 | `[wm-pointer-state]` | pointer outcome: `input_seq`, window, and the `[simpleos-wm] loop-step` command marker |
 | `[wm-pointer-frame]` | `input_seq=<n> generation=<n>` for the pointer-driven render |
 
