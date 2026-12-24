@@ -765,6 +765,7 @@ typedef struct {
     uint32_t     discriminant;
     RuntimeValue payload;
 } RuntimeEnum;
+#define DISC_SOME 4053299545U    /* the compiler's hash of "Some" */
 #define DISC_NONE 2371748697U    /* the compiler's hash of "None" */
 #define ENUM_IS_NONE 1u           /* hdr.reserved: a None of any enum */
 
@@ -9222,6 +9223,15 @@ RuntimeValue rt_lt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == -1 ?
 RuntimeValue rt_gt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == 1 ? TRUE_VALUE : FALSE_VALUE; }
 RuntimeValue rt_le(RuntimeValue a, RuntimeValue b) { return _order(a, b) <= 0 ? TRUE_VALUE : FALSE_VALUE; }
 RuntimeValue rt_ge(RuntimeValue a, RuntimeValue b) { int o = _order(a, b); return o == 0 || o == 1 ? TRUE_VALUE : FALSE_VALUE; }
+
+/* The same for operands of unknown type; the comparisons answer 0 or 1. */
+int64_t rt_any_sub(RuntimeValue a, RuntimeValue b) { return rt_sub(a, b); }
+int64_t rt_any_mul(RuntimeValue a, RuntimeValue b) { return rt_mul(a, b); }
+int64_t rt_any_div(RuntimeValue a, RuntimeValue b) { return rt_div(a, b); }
+int64_t rt_any_lt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == -1; }
+int64_t rt_any_gt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == 1; }
+int64_t rt_any_le(RuntimeValue a, RuntimeValue b) { return _order(a, b) <= 0; }
+int64_t rt_any_ge(RuntimeValue a, RuntimeValue b) { int o = _order(a, b); return o == 0 || o == 1; }
 
 static int _truthy(RuntimeValue v)
 {
@@ -19197,6 +19207,66 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue value)
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.object_type != HEAP_ENUM || e->enum_id != 1u) return value;
     return e->payload;
+}
+
+/* Optional numbers (hosted: runtime_native.c). Without these the link stub
+ * answered 0, which is a present value: every fraction read as 0.0, so a
+ * colour with an alpha was no colour and every window content was refused. */
+
+/* 0 nil, 4 None, 1 Some, 2 a bare float; present when (tag & 3) != 0. A boxed
+ * payload (hosted: 3) also reads as 1: here its word is the number itself. */
+int64_t rt_option_float_tag(RuntimeValue value)
+{
+    if (rt_enum_id(value) == 1) return rt_is_none(value) ? 4 : 1;
+    return IS_NIL(value) ? 0 : 2;
+}
+
+/* The bits of a present number. */
+int64_t rt_option_float_bits(RuntimeValue value)
+{
+    if (rt_enum_id(value) == 1) return rt_enum_payload(value);
+    double number = rt_value_as_float(value);
+    int64_t bits;
+    __builtin_memcpy(&bits, &number, sizeof(bits));
+    return bits;
+}
+
+/* The one-word form. `cached` is the word built before, or 0; tag | 8 asks for
+ * the bare number or nil. */
+RuntimeValue rt_option_float_pack(RuntimeValue cached, int64_t tag, double number)
+{
+    if (cached != 0) return cached;
+    if (tag & 8) return (tag & 3) ? rt_value_float(number) : NIL_VALUE;
+    int64_t bits;
+    __builtin_memcpy(&bits, &number, sizeof(bits));
+    switch (tag) {
+    case 1: return rt_enum_new(1, DISC_SOME, bits);
+    case 2: return rt_value_float(number);
+    case 3: return rt_enum_new(1, DISC_SOME, rt_value_float(number));
+    case 4: return rt_enum_new(1, DISC_NONE, NIL_VALUE);
+    default: return NIL_VALUE;
+    }
+}
+
+/* text.parse_i64(): the whole text without outer blanks, or nil. */
+RuntimeValue rt_string_parse_int(RuntimeValue value)
+{
+    RuntimeString *s = _bm_as_string(value);
+    if (!s) return NIL_VALUE;
+    uint64_t at = 0, end = s->len, number = 0;
+    while (at < end && _bm_is_space(s->data[at])) at++;
+    while (end > at && _bm_is_space(s->data[end - 1])) end--;
+    int negative = at < end && s->data[at] == '-';
+    if (at < end && (negative || s->data[at] == '+')) at++;
+    if (at == end) return NIL_VALUE;
+    uint64_t limit = (uint64_t)INT64_MAX + (uint64_t)negative;
+    for (; at < end; at++) {
+        if (s->data[at] < '0' || s->data[at] > '9') return NIL_VALUE;
+        uint64_t digit = (uint64_t)(s->data[at] - '0');
+        if (number > (limit - digit) / 10ULL) return NIL_VALUE;
+        number = number * 10ULL + digit;
+    }
+    return rt_value_int((int64_t)(negative ? 0ULL - number : number));
 }
 
 /* ---- text ---- */

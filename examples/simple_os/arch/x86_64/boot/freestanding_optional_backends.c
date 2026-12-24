@@ -28,6 +28,13 @@ src__lib__nogc_sync_mut__fs_driver__block_device__BlockDevice_dot_flush(int64_t 
                        rt_string_new_literal(message, (int64_t)(sizeof(message) - 1)));
 }
 
+/* Compiled code calls this for `floor(x)`; the link stub gave x back. */
+double floor(double value) {
+    if (!(value > -4503599627370496.0 && value < 4503599627370496.0)) return value;
+    double whole = (double)(int64_t)value;
+    return __builtin_copysign(whole > value ? whole - 1.0 : whole, value);
+}
+
 double ceil(double value) {
     if (value != value || value >= 9223372036854775807.0 ||
         value <= -9223372036854775807.0) return value;
