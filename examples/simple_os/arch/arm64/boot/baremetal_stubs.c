@@ -6028,6 +6028,9 @@ extern char _kernel_end[];
 extern char __arm64_ram_end[];
 #define ARM64_UAS_REGION_SIZE 0x00200000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
+/* What a program can fill: the rest of its region, without the last page, which
+ * the start check can use as a stack. The next region starts with page tables. */
+#define ARM64_UAS_IMAGE_BYTES (ARM64_UAS_REGION_SIZE - ARM64_UAS_TABLE_BYTES - 4096ULL)
 #define ARM64_UAS_MAX_SPACES 16U
 #define ARM64_MAX_RECORDED_HANDOFFS 64U
 #define ARM64_PTE_VALID (1ULL << 0)
@@ -7698,14 +7701,33 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
     uint64_t count = (uint64_t)rt_arm_elf64_pt_load_count(bytes_val);
     if (count == 0) return 0;
 
-    uint64_t min_vaddr = UINT64_MAX;
+    uint64_t len = arm64_elf_len(bytes_val);
+    uint64_t min_vaddr = UINT64_MAX, max_end = 0;
     for (uint32_t idx = 0; idx < count; idx++) {
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
+        /* Every segment is checked before the first byte is copied. */
+        uint64_t file_off = arm64_elf_u64(bytes_val, ph + 8ULL);
+        uint64_t filesz = arm64_elf_u64(bytes_val, ph + 32ULL);
+        uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
+        if (filesz > memsz) return 0;
+        if (filesz > len || file_off > len - filesz) return 0;
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
+        if (memsz == 0) continue;
+        if (memsz > UINT64_MAX - vaddr) return 0;
         if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (vaddr + memsz > max_end) max_end = vaddr + memsz;
     }
+    if (max_end == 0) return 0;
     min_vaddr &= ~4095ULL;
+    if (max_end - min_vaddr > ARM64_UAS_IMAGE_BYTES) {
+        serial_puts("[arm64-user] program refused: it needs ");
+        serial_put_dec((int64_t)(max_end - min_vaddr));
+        serial_puts(" bytes of memory, the limit is ");
+        serial_put_dec((int64_t)ARM64_UAS_IMAGE_BYTES);
+        serial_puts("\r\n");
+        return 0;
+    }
 
     for (uint32_t idx = 0; idx < count; idx++) {
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
@@ -7714,9 +7736,7 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
         uint64_t filesz = arm64_elf_u64(bytes_val, ph + 32ULL);
         uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
-        if (filesz > memsz) return 0;
-        if (file_off + filesz > arm64_elf_len(bytes_val)) return 0;
-        if (vaddr < min_vaddr) return 0;
+        if (memsz == 0) continue;
         volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)(dst_phys + (vaddr - min_vaddr));
         for (uint64_t i = 0; i < filesz; i++) {
             dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, file_off + i);
@@ -7766,7 +7786,7 @@ RuntimeValue rt_arm64_user_as_map_elf64(RuntimeValue root_val, RuntimeValue dst_
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
-        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (arm64_elf_u64(bytes_val, ph + 40ULL) != 0 && vaddr < min_vaddr) min_vaddr = vaddr;
     }
     min_vaddr &= ~4095ULL;
 
@@ -7779,6 +7799,7 @@ RuntimeValue rt_arm64_user_as_map_elf64(RuntimeValue root_val, RuntimeValue dst_
         }
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
         uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
+        if (memsz == 0) continue;
         uint32_t pf = arm64_elf_u32(bytes_val, ph + 4ULL);
         uint64_t va = vaddr & ~4095ULL;
         uint64_t end = (vaddr + memsz + 4095ULL) & ~4095ULL;
@@ -7816,7 +7837,7 @@ RuntimeValue rt_arm_elf64_direct_entry(RuntimeValue dst_phys_val, RuntimeValue b
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
         uint64_t vaddr = arm64_elf_u64(bytes_val, ph + 16ULL);
-        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (arm64_elf_u64(bytes_val, ph + 40ULL) != 0 && vaddr < min_vaddr) min_vaddr = vaddr;
     }
     min_vaddr &= ~4095ULL;
     if (entry < min_vaddr) return 0;
@@ -7845,7 +7866,7 @@ RuntimeValue rt_arm_elf64_direct_entry_bytes_ok(RuntimeValue dst_phys_val, Runti
         uint64_t filesz = arm64_elf_u64(bytes_val, ph + 32ULL);
         uint64_t memsz = arm64_elf_u64(bytes_val, ph + 40ULL);
         if (filesz > memsz) return 0;
-        if (vaddr < min_vaddr) min_vaddr = vaddr;
+        if (arm64_elf_u64(bytes_val, ph + 40ULL) != 0 && vaddr < min_vaddr) min_vaddr = vaddr;
         if (entry >= vaddr && entry < vaddr + filesz) entry_ph = ph;
     }
     if (entry_ph == UINT64_MAX) return 0;
@@ -7904,22 +7925,6 @@ RuntimeValue rt_arm64_context_switch(RuntimeValue from_ptr_val, RuntimeValue to_
     rt_arm64_context_save(from_ptr_val);
     rt_arm64_context_restore(to_ptr_val);
     return NIL_VALUE;
-}
-
-RuntimeValue rt_arm_stage_raw_image(RuntimeValue dst_phys_val, RuntimeValue bytes_val)
-{
-    uint64_t dst_phys = (uint64_t)dst_phys_val;
-    RuntimeArray *bytes = (RuntimeArray *)(IS_HEAP(bytes_val) ? DECODE_PTR(bytes_val) : (void *)(uintptr_t)(uint64_t)bytes_val);
-    if (!dst_phys || !bytes || bytes->hdr.type != HEAP_ARRAY || bytes->len > bytes->cap) return 0;
-    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)dst_phys;
-    for (uint64_t i = 0; i < bytes->len; i++) {
-        dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, i);
-    }
-    uint64_t padded = (bytes->len + 4095ULL) & ~4095ULL;
-    for (uint64_t i = bytes->len; i < padded; i++) {
-        dst[i] = 0;
-    }
-    return (RuntimeValue)((bytes->len + 4095ULL) / 4096ULL);
 }
 
 RuntimeValue arm_fs_exec_trace(RuntimeValue id_val)
@@ -9712,15 +9717,46 @@ int64_t rt_entropy_hardware_ready(void)
     return (features >> 60) != 0;
 }
 
-/* RNDR sets Z when it has no random number. After ten refusals, or on a CPU
- * without RNDR, the kernel stops: there is no weaker source to fall back to. */
-uint64_t rt_rndr(void)
+/* RNDR sets Z when it has no random number. 0 after ten refusals, or on a CPU
+ * without RNDR: there is no weaker source to fall back to. */
+static int _rndr_word(uint64_t *value)
 {
     for (int attempt = 0; rt_entropy_hardware_ready() && attempt < 10; attempt++) {
-        uint64_t value, ok;
-        __asm__ volatile("mrs %0, s3_3_c2_c4_0; cset %1, ne" : "=r"(value), "=r"(ok) :: "cc");
-        if (ok) return value;
+        uint64_t ok;
+        __asm__ volatile("mrs %0, s3_3_c2_c4_0; cset %1, ne" : "=r"(*value), "=r"(ok) :: "cc");
+        if (ok) return 1;
     }
+    return 0;
+}
+
+/* The kernel stops without a random number. */
+uint64_t rt_rndr(void)
+{
+    uint64_t value;
+    if (_rndr_word(&value)) return value;
     serial_puts("FATAL: no hardware random numbers\r\n");
     for (;;) __asm__ volatile("wfe");
+}
+
+/* `count` fresh bytes as [u8], or NIL when there is no source or it is stuck on
+ * one value. At most 1 MiB, as in the hosted runtime. */
+RuntimeValue rt_entropy_fill(uint64_t count)
+{
+    if (count > (1u << 20)) return NIL_VALUE;
+    uint64_t word = 0, previous = 0;
+    if (!_rndr_word(&previous)) return NIL_VALUE;
+    RuntimeValue result = rt_byte_array_new_len((RuntimeValue)count);
+    if (result == NIL_VALUE) return NIL_VALUE;
+    RuntimeArray *array = (RuntimeArray *)DECODE_PTR(result);
+    for (uint64_t i = 0; i < count; i++) {
+        if (i % 8 == 0) {
+            if (!_rndr_word(&word) || word == previous) {
+                for (uint64_t k = 0; k < i; k++) array->items[k] = ENCODE_INT(0);
+                return NIL_VALUE;
+            }
+            previous = word;
+        }
+        array->items[i] = ENCODE_INT((word >> (8 * (i % 8))) & 0xFF);
+    }
+    return result;
 }

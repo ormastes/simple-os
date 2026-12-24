@@ -84,6 +84,10 @@ void __attribute__((weak)) __simple_call_module_inits(void);
 void rv64_boot_install_trap_vector(void);
 void rv64_stack_guard_paint(void);
 
+/* baremetal_runtime_core.inc.c: takes the rate of the time counter from the
+ * device tree. Weak for images without that file. */
+void __attribute__((weak)) rv64_clock_start(unsigned long dtb);
+
 void boot_entry(unsigned long hartid, unsigned long dtb)
 {
     /* FIRST, before anything that can fault: without this the guest has no
@@ -92,6 +96,9 @@ void boot_entry(unsigned long hartid, unsigned long dtb)
     rv64_stack_guard_paint();
     g_rv64_boot_hartid = hartid;
     g_rv64_boot_dtb = dtb;
+    if (rv64_clock_start) {
+        rv64_clock_start(dtb);
+    }
     if (__simple_call_module_inits) {
         __simple_call_module_inits();
     }

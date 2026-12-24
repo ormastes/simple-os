@@ -1,7 +1,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-static unsigned char g_heap[64] __attribute__((aligned(16)));
+/* 32: the offsets below assume that the start is aligned for the 32-byte request. */
+static unsigned char g_heap[64] __attribute__((aligned(32)));
 static uintptr_t g_heap_off = 0;
 
 #define BAREMETAL_ENABLE_ALIGNED_ALLOC 1

@@ -495,6 +495,19 @@ int64_t rt_array_data_ptr(RuntimeValue v)
 
 static inline RuntimeValue _array_get(RuntimeArray *a, uint64_t i);
 
+/* The length of an array that holds nothing but bytes, else -22. */
+int64_t rt_array_bytes_validate(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return -22;
+    if (a->hdr.gc_flags & BYTE_PACKED) return (int64_t)a->len;
+    for (uint64_t i = 0; i < a->len; i++) {
+        uint64_t raw = (uint64_t)_array_get(a, i);
+        if ((raw & TAG_MASK) != TAG_INT || (raw >> 3) > 255) return -22;
+    }
+    return (int64_t)a->len;
+}
+
 int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
 {
     RuntimeArray *a = runtime_array_from_abi(v);
@@ -794,6 +807,18 @@ int64_t rt_x86_64_heap_used_bytes(void)
     return (int64_t)_heap_off;
 }
 
+/* The two counters of the library's memory meter: the live objects, and the
+ * bytes of all other live blocks (the buffers of arrays, texts and maps). */
+int64_t rt_heap_registry_count(void)
+{
+    return (int64_t)_heap_state.objects;
+}
+
+int64_t rt_heap_aux_live_bytes(void)
+{
+    return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes);
+}
+
 uint64_t rt_baremetal_heap_reserved_end(void)
 {
     return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
@@ -873,7 +898,7 @@ void free(void *p)
 void *rt_object_alloc(size_t bytes)
 {
     void *p = malloc(bytes);
-    if (p) ((SimpleosHeapBlock *)p - 1)->span_flags |= SIMPLEOS_HEAP_OBJECT;
+    if (p) simpleos_reclaim_mark_object(&_heap_state, p);
     return p;
 }
 
@@ -1821,8 +1846,9 @@ again:
                 if (!_elements_equal(xa, xb, i)) return 0;
             return 1;
         }
-        /* Same enum, same variant, equal payload. Each use of a variant is its
-         * own allocation, so the address says nothing. Loops: no stack use. */
+        /* Same enum, same variant, equal payload. A variant with a
+         * payload is a new object at each use, so the address says nothing.
+         * Loops: no stack use. */
         if (ha && hb && ha->object_type == HEAP_ENUM && hb->object_type == HEAP_ENUM) {
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
@@ -3949,7 +3975,26 @@ static struct {
     uint32_t tx_count;      /* total frames sent */
     uint32_t arp_replies;   /* ARP replies sent */
     uint32_t icmp_replies;  /* ICMP echo replies sent */
+    int      card;          /* its PCI address while this driver has it, see _vnet_card */
 } _vnet;
+
+/* The card the Simple driver runs (kernel/net/virtio_net_pci_start.spl), or -1.
+ * Two drivers on one card overwrite each other's rings: the first keeps it. */
+static int _vnet_claimed = -1;
+
+static int _vnet_card(int64_t bus, int64_t dev, int64_t func)
+{
+    return (int)((bus << 8) | (dev << 3) | func);
+}
+
+/* 0: the card is the caller's from now on; -16 (EBUSY): this driver runs it. */
+int64_t simpleos_virtio_net_claim(int64_t bus, int64_t dev, int64_t func)
+{
+    int card = _vnet_card(bus, dev, func);
+    if (_vnet.initialized && _vnet.card == card) return -16;
+    _vnet_claimed = card;
+    return 0;
+}
 
 static inline uint32_t _vnet_rd32(uint16_t off) {
     return inl(_vnet.iobase + off);
@@ -4528,19 +4573,27 @@ static int _virtio_net_init(void)
      *   Legacy device IDs: 0x1000 (net), 0x1041 (modern net)
      *   Or any 0x1AF4 device with class=02 (network controller)
      */
-    int net_idx = -1;
+    int net_idx = -1, skipped = 0;
     for (int i = 0; i < _pci_cache_count; i++) {
         if (_pci_cache[i].vendor == 0x1AF4) {
             /* VirtIO vendor — check if it's a network device */
             if (_pci_cache[i].cls == 0x02 ||
                 _pci_cache[i].devid == 0x1000 ||
                 _pci_cache[i].devid == 0x1041) {
+                if (_vnet_card(_pci_cache[i].bus, _pci_cache[i].dev, _pci_cache[i].func) == _vnet_claimed) {
+                    skipped = 1;
+                    continue;
+                }
                 net_idx = i;
                 break;
             }
         }
     }
 
+    if (net_idx < 0 && skipped) {
+        serial_puts("[net] the Simple driver runs this card, the C driver stays off\r\n");
+        return -16; /* EBUSY */
+    }
     if (net_idx < 0) {
         serial_puts("[net] No VirtIO-net device found on PCI bus\r\n");
         serial_puts("[net] PCI devices:\r\n");
@@ -4565,6 +4618,8 @@ static int _virtio_net_init(void)
     serial_puts(" (vendor="); serial_put_hex(_pci_cache[net_idx].vendor);
     serial_puts(" device="); serial_put_hex(_pci_cache[net_idx].devid);
     serial_puts(")\r\n");
+
+    _vnet.card = _vnet_card(_pci_cache[net_idx].bus, _pci_cache[net_idx].dev, _pci_cache[net_idx].func);
 
     /* Step 1: Read BAR0 — must be an I/O BAR for legacy VirtIO */
     uint32_t pci_addr = 0x80000000
@@ -13934,18 +13989,62 @@ S2(rt_array_zip)
 S1(rt_array_uniq)
 S1(rt_array_compact)
 
+/* Variants without a payload, one object for each type and variant, as in the
+ * hosted runtime (enum_new_unit_singleton, runtime_native.c). Compiled code
+ * builds the right side of `state == State.Closed` at every comparison and
+ * nobody releases it. nil, 0, true, false and the untagged 1 (a bool in a
+ * native Option) count as "no payload". Nothing but the None mark is written
+ * after an enum is built, and a release function that comes later must leave
+ * these alone. The desktop kernel has 1,442 places that build one from nil or
+ * 0. A value that finds no slot in 64 probes is a new object each time, as
+ * before, and the log says so once. No lock: a slot is claimed (1), then published. An interrupt
+ * or another CPU that meets a claimed slot passes it; at worst there are two
+ * equal objects, and equality compares type, variant and payload. */
+#define SHARED_ENUMS 2048u /* a power of two */
+#define SHARED_ENUM_PROBES 64u
+static struct {
+    uint32_t     enum_id;
+    uint32_t     discriminant;
+    RuntimeValue payload;
+    RuntimeValue value; /* 0 free, 1 claimed, else the object */
+} _shared_enums[SHARED_ENUMS];
+static int _shared_enums_full;
+
 /* rt_enum_new(enum_id, discriminant, payload) → heap-allocated RuntimeEnum.
  * Calling convention: (i32, i32, i64) → i64 (ENCODE_PTR).
  * Matches Rust runtime RuntimeEnum layout (24 bytes). */
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
+    uint32_t enum_id = (uint32_t)(int32_t)enum_id_rv, discriminant = (uint32_t)(int32_t)disc_rv;
+    int shared = payload == NIL_VALUE || payload == 0 || payload == 1 || payload == TRUE_VALUE || payload == FALSE_VALUE;
+    uint32_t at = ((enum_id * 31u + discriminant) * 31u + (uint32_t)payload) * 2654435769u >> 21;
+    uint32_t probe = 0;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue value = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+        if (value == 0) break;
+        if (value != 1 && slot->enum_id == enum_id && slot->discriminant == discriminant && slot->payload == payload)
+            return value;
+    }
     RuntimeEnum *e = (RuntimeEnum *)rt_object_alloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = enum_id;
+    e->discriminant = discriminant;
     e->payload = payload;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue expected = 0;
+        if (!__atomic_compare_exchange_n(&slot->value, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        slot->enum_id = enum_id;
+        slot->discriminant = discriminant;
+        slot->payload = payload;
+        __atomic_store_n(&slot->value, ENCODE_PTR(e), __ATOMIC_RELEASE);
+        break;
+    }
+    if (shared && probe == SHARED_ENUM_PROBES && !__atomic_exchange_n(&_shared_enums_full, 1, __ATOMIC_RELAXED))
+        serial_puts("[runtime] no slot for a shared enum value; such values now use heap at each use\r\n");
     return ENCODE_PTR(e);
 }
 
@@ -14544,7 +14643,6 @@ S2(rt_register_isr)
 S1(rt_send_eoi)
 S0(rt_get_interrupt_flag)
 
-S0(rt_time_now_nanos)
 S0(rt_time_monotonic)
 S1(rt_sleep_ms)
 S1(rt_timer_create)
@@ -17908,7 +18006,6 @@ __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_memsz(RuntimeValue a, Ru
 __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_offset(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_vaddr(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 __attribute__((weak)) RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a;(void)b;(void)c; return 0; }
-__attribute__((weak)) RuntimeValue rt_arm_stage_raw_image(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 
 /* rt_arm_virtio_blk_* / rt_arm_virtq_* — ARM VirtIO block device */
 __attribute__((weak)) RuntimeValue rt_arm_virtio_blk_configure_queue(RuntimeValue a) { (void)a; return 0; }
@@ -18640,6 +18737,11 @@ RuntimeValue rt_memory_barrier(void)
 
 /* Monotonic, counted from the start of the kernel: no real-time clock is read
  * yet, so this is no calendar time. */
+RuntimeValue rt_time_now_nanos(void)
+{
+    return (RuntimeValue)(_bm_uptime_us() * 1000ULL);
+}
+
 RuntimeValue rt_time_now_unix_micros(void)
 {
     return (RuntimeValue)_bm_uptime_us();
@@ -19368,7 +19470,8 @@ RuntimeValue rt_file_is_char_device(RuntimeValue path)
 RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t discriminant, RuntimeValue payload)
 {
     RuntimeValue value = rt_enum_new(enum_id, discriminant, payload);
-    if (HAS_HEADER(value)) ((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved |= ENUM_IS_NONE;
+    /* The object may be shared; the mark is the same for each of its holders. */
+    if (HAS_HEADER(value)) __atomic_fetch_or(&((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved, ENUM_IS_NONE, __ATOMIC_RELAXED);
     return value;
 }
 

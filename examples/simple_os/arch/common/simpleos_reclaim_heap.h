@@ -31,6 +31,10 @@ typedef struct {
     size_t used;
     SimpleosHeapBlock *last;
     SimpleosHeapBlock *bins[SIMPLEOS_HEAP_BINS];
+    /* What is allocated now, block headers included; `used` is only the top. */
+    size_t live_bytes;
+    size_t object_bytes;    /* of these in blocks marked SIMPLEOS_HEAP_OBJECT */
+    size_t objects;
 } SimpleosReclaimHeap;
 
 _Static_assert(sizeof(SimpleosHeapBlock) % SIMPLEOS_HEAP_ALIGNMENT == 0,
@@ -84,6 +88,15 @@ static inline int simpleos_reclaim_needed(size_t bytes, size_t *span)
     return 1;
 }
 
+static inline void simpleos_reclaim_mark_object(SimpleosReclaimHeap *heap, void *pointer)
+{
+    SimpleosHeapBlock *block = (SimpleosHeapBlock *)pointer - 1;
+    if (block->span_flags & SIMPLEOS_HEAP_OBJECT) return;
+    block->span_flags |= SIMPLEOS_HEAP_OBJECT;
+    heap->object_bytes += simpleos_reclaim_span(block);
+    ++heap->objects;
+}
+
 static inline void *simpleos_reclaim_alloc(SimpleosReclaimHeap *heap, size_t bytes)
 {
     size_t needed;
@@ -108,6 +121,7 @@ static inline void *simpleos_reclaim_alloc(SimpleosReclaimHeap *heap, size_t byt
             simpleos_reclaim_insert(heap, tail);
         }
         block->span_flags |= SIMPLEOS_HEAP_LIVE;
+        heap->live_bytes += simpleos_reclaim_span(block);
         return block + 1;
     }
     if (heap->used > heap->capacity || needed > heap->capacity - heap->used) return NULL;
@@ -117,6 +131,7 @@ static inline void *simpleos_reclaim_alloc(SimpleosReclaimHeap *heap, size_t byt
     block->free_next = block->free_previous = NULL;
     heap->last = block;
     heap->used += needed;
+    heap->live_bytes += needed;
     return block + 1;
 }
 
@@ -124,6 +139,11 @@ static inline void simpleos_reclaim_free(SimpleosReclaimHeap *heap, void *pointe
 {
     if (!pointer) return;
     SimpleosHeapBlock *block = (SimpleosHeapBlock *)pointer - 1;
+    heap->live_bytes -= simpleos_reclaim_span(block);
+    if (block->span_flags & SIMPLEOS_HEAP_OBJECT) {
+        heap->object_bytes -= simpleos_reclaim_span(block);
+        --heap->objects;
+    }
     block->span_flags &= ~SIMPLEOS_HEAP_FLAGS;
     SimpleosHeapBlock *next = simpleos_reclaim_next(heap, block);
     if (next && !(next->span_flags & SIMPLEOS_HEAP_LIVE)) {
@@ -176,6 +196,7 @@ static inline void *simpleos_reclaim_realloc(SimpleosReclaimHeap *heap,
             tail->span_flags = (old_span - needed) | SIMPLEOS_HEAP_LIVE;
             tail->previous = block;
             block->span_flags = needed | flags;
+            if (flags & SIMPLEOS_HEAP_OBJECT) heap->object_bytes -= old_span - needed;
             SimpleosHeapBlock *after = simpleos_reclaim_next(heap, tail);
             if (after) after->previous = tail;
             else heap->last = tail;
@@ -186,12 +207,14 @@ static inline void *simpleos_reclaim_realloc(SimpleosReclaimHeap *heap,
     /* Preserve the common append path without allocating another live buffer. */
     if (heap->last == block && needed - old_span <= heap->capacity - heap->used) {
         heap->used += needed - old_span;
+        heap->live_bytes += needed - old_span;
+        if (flags & SIMPLEOS_HEAP_OBJECT) heap->object_bytes += needed - old_span;
         block->span_flags = needed | flags;
         return pointer;
     }
     void *replacement = simpleos_reclaim_alloc(heap, bytes);
     if (!replacement) return NULL; /* Failed realloc retains the original owner. */
-    ((SimpleosHeapBlock *)replacement - 1)->span_flags |= flags;
+    if (flags & SIMPLEOS_HEAP_OBJECT) simpleos_reclaim_mark_object(heap, replacement);
     size_t copy = old_span - sizeof(SimpleosHeapBlock);
     if (copy > bytes) copy = bytes;
     for (size_t i = 0; i < copy; ++i)
