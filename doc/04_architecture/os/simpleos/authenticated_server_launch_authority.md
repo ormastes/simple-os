@@ -58,3 +58,58 @@ The task-capability adoption wiring for the new DBD recipe uses one shared
 filesystem-exec pouch owner on ARM64 and RV64. This is deliberately not a
 claim of x86 runtime launch parity: x86 authenticated adoption receives
 caller-owned capabilities and has no local minting seam to replace safely.
+
+## Secret files: the reserved tree /SYS/SECRET/<SERVICE>/
+
+FAT32 has no file modes. On such a volume the kernel grant is the only thing
+that keeps a host key, account file or token store from other programs.
+
+- `CapabilityKind.SecretTree(service, rights)` is the only grant that opens
+  the tree. Every File, Mount and ambient grant is void there, whatever prefix
+  it names and whoever minted it (`reserved_path_class` and
+  `capability_kind_allows` in `capability_types.spl`).
+- No code on main builds this grant yet, so today the tree is closed to every
+  program. Direct grant, C-space delegation, reply transfer, `fork_cspace` and
+  `mint_task_capability_set` refuse to pass it on.
+- The rule is checked on the resolved place. `.` and `..` are resolved, `..` above
+  the root stays there. A raw path that enters the tree and leaves it with `..` is
+  refused too: it would show whether the folder on the way exists. The file system
+  calls shorten the path first and never touch the tree then. Case, a trailing dot or
+  space and short names like `SECRET~1` count as the tree. Inside it only the canonical
+  spelling with upper-case 8.3 names is served; other spellings are refused, not repaired.
+  `/` and `/SYS` can be read, but not renamed or removed.
+- Opening by position (`vfs_state_positioned_open`, used by SFTP) and reading a program
+  to start it (`resolve_executable_bytes`) are closed to the tree for everybody.
+- A refusal in the tree is ENOENT in the file system calls and in the VFS service, and
+  a listing of `/SYS` leaves the name out (`path_is_reserved`, `path_listing_hides`),
+  so nobody learns what exists there. The number is -2 in every call, also for exec,
+  dlopen and spawn, and the VFS service says "not found" for every missing name. A task
+  without the right to start a program outside the tree still gets EACCES (-13). The
+  rule itself can be noticed: making a folder there is "missing" where it would work
+  elsewhere. `secret_tree_every_call_spec.spl` drives each call that takes a path; it
+  fails when a handler copies a path and is not in its table.
+- `SECRET~1`, a short name with a hash such as `SE1A2B~1`, and both with any other
+  number count as the tree, though FAT may have given them to another folder of
+  `/SYS`. The check sees only the text, and refusing a rare short name does no harm.
+  That folder opens by its long name.
+- The VFS service sees only a client's port, so it serves the tree to nobody.
+  It follows links itself (at most 40) and refuses a link it cannot read.
+
+Not protected, by design:
+
+- Offline access: whoever can read or write the disk outside the running
+  system can read and replace everything on it.
+- A replaced server program. The file-exec path does not check a content hash
+  at each start, so the server executables, their directory and every directory
+  above must be writable by the installer only, until such a check exists.
+- The same disk mounted at a second place: the rule goes by the absolute path.
+- Kernel code that reads or writes the disk without a file check: `simpleos_fat32_stream_open`,
+  `g_vfs_read_file_text`, `g_vfs_read_file_bytes`, `g_vfs_file_size`, `g_vfs_file_exists`,
+  `g_vfs_write_file_*` and `g_vfs_delete_file`. The `cat` of the x86_64 serial shell uses
+  them for any path. A program must not be able to choose the path of such a call.
+
+Logs may name the path and the task, never the content.
+
+A failed `chmod` never means "this volume has no modes". No server may store a
+secret in the tree until a boot has shown that other programs cannot list or
+open it; until then a server that needs one does not start from FAT32.
