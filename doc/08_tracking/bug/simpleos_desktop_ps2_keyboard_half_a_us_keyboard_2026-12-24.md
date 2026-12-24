@@ -32,4 +32,4 @@ Covered now: `test/01_unit/os/compositor/ps2_us_keyboard_spec.spl`.
   widget windows.
 - The hosted route (`ps2_wm_scancode_from_canon`) still hands only the old
   set to an owner port.
-- Proven by unit cases only; no key of the new ones was pressed in QEMU yet.
+- Pressed in QEMU: `/`, Shift with `/` and `-`, Up, Delete, Caps Lock, Super+T. The other new keys have unit cases only.
