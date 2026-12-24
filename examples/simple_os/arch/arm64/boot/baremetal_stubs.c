@@ -8205,9 +8205,10 @@ void rt_dma_sync_for_cpu(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; }
 void rt_dma_sync_for_device(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; }
 RuntimeValue rt_dma_virt_of(RuntimeValue p) { return p; }
 
+/* -> u64: the bits themselves, heap tag included, not a tagged number. */
 RuntimeValue unsafe_addr_of(RuntimeValue v)
 {
-    return ENCODE_INT((int64_t)(uint64_t)v);
+    return v;
 }
 
 RuntimeValue rt_memcpy(RuntimeValue dst, RuntimeValue src, RuntimeValue n)

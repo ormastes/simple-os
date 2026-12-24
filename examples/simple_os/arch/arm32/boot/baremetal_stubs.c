@@ -2042,7 +2042,6 @@ RuntimeValue rt_mmio_write_u64(RuntimeValue addr, RuntimeValue val)
     return NIL_VALUE;
 }
 
-RuntimeValue unsafe_addr_of(RuntimeValue v) { return ENCODE_INT((int32_t)(uint32_t)v); }
 RuntimeValue rt_memcpy(RuntimeValue dst, RuntimeValue src, RuntimeValue n)
 {
     void *d = (void *)(uintptr_t)(uint32_t)dst;
