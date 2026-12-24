@@ -1051,7 +1051,7 @@ RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
     if (!IS_HEAP(str)) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
     int64_t i = (int64_t)idx;
-    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
+    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint64_t)i >= s->len) return NIL_VALUE;
     return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
 }
 
@@ -1223,7 +1223,7 @@ RuntimeValue str_byte_at_impl(RuntimeValue str, RuntimeValue idx)
     if (!IS_HEAP(str)) return 0;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
     int64_t i = (int64_t)idx;
-    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint32_t)i >= s->len) return 0;
+    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint64_t)i >= s->len) return 0;
     return (RuntimeValue)(uint8_t)s->data[i];
 }
 
