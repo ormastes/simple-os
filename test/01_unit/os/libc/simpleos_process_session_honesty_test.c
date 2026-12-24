@@ -29,20 +29,16 @@ int64_t simpleos_syscall(int64_t number, int64_t a, int64_t b, int64_t c, int64_
 #include "src/os/libc/simpleos_process.c"
 
 int main(void) {
+    /* One user, number 0, as the owner that stat reports. */
+    if (simpleos_test_getuid() != 0 || simpleos_test_getgid() != 0) return 1;
+    if (simpleos_test_geteuid() != 0 || simpleos_test_getegid() != 0) return 2;
     errno = 0;
-    if (simpleos_test_getuid() != (uid_t)-1 || errno != ENOSYS) return 1;
+    if (simpleos_test_getsid(1) != -1 || errno != ESRCH) return 3;
+    /* Only what is true already: a process leads its own group. */
+    syscall_result = 1;
+    if (simpleos_test_setpgid(0, 0) != 0) return 4;
     errno = 0;
-    if (simpleos_test_getgid() != (gid_t)-1 || errno != ENOSYS) return 2;
-    errno = 0;
-    if (simpleos_test_geteuid() != (uid_t)-1 || errno != ENOSYS) return 3;
-    errno = 0;
-    if (simpleos_test_getegid() != (gid_t)-1 || errno != ENOSYS) return 4;
-    errno = 0;
-    if (simpleos_test_setsid() != -1 || errno != ENOSYS) return 5;
-    errno = 0;
-    if (simpleos_test_getsid(1) != -1 || errno != ENOSYS) return 6;
-    errno = 0;
-    if (simpleos_test_setpgid(0, 0) != -1 || errno != ENOSYS) return 7;
+    if (simpleos_test_setpgid(0, 7) != -1 || errno != EPERM) return 5;
     errno = 0;
     if (simpleos_test_alarm(5) != 5 || errno != ENOSYS) return 8;
     if (simpleos_test_alarm(0) != 0) return 9;

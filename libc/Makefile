@@ -53,7 +53,7 @@ $(TARGET): $(OBJS)
 # bypass the freestanding linker's --gc-sections policy.
 $(OBJS): Makefile
 
-%.o: %.c simpleos_libc.h simpleos_file_internal.h
+%.o: %.c simpleos_libc.h include/simpleos_file.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 %.o: %.S

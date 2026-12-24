@@ -47,6 +47,16 @@ _entry32:
     movl %eax, %edx
     movl %ebx, %esi
 
+    /* Compiled Simple code moves 8-byte values through SSE registers: clear CR0.EM, set
+     * CR0.MP and CR4.OSFXSR/OSXMMEXCPT. Without that the first one is an invalid opcode. */
+    movl %cr0, %eax
+    andl $~0x4, %eax
+    orl $0x2, %eax
+    movl %eax, %cr0
+    movl %cr4, %eax
+    orl $0x600, %eax
+    movl %eax, %cr4
+
     /* Set up 32-bit stack */
     movl $_stack_top, %esp
 
@@ -59,6 +69,7 @@ _entry32:
     rep stosl
 
     /* Call C _start(multiboot_magic, multiboot_info) */
+    subl $8, %esp             /* the stack is 16-byte aligned at the call */
     pushl %esi
     pushl %edx
     call _start

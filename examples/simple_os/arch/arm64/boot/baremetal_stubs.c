@@ -8205,9 +8205,10 @@ void rt_dma_sync_for_cpu(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; }
 void rt_dma_sync_for_device(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; }
 RuntimeValue rt_dma_virt_of(RuntimeValue p) { return p; }
 
+/* -> u64: the bits themselves, heap tag included, not a tagged number. */
 RuntimeValue unsafe_addr_of(RuntimeValue v)
 {
-    return ENCODE_INT((int64_t)(uint64_t)v);
+    return v;
 }
 
 RuntimeValue rt_memcpy(RuntimeValue dst, RuntimeValue src, RuntimeValue n)
@@ -9110,7 +9111,11 @@ int64_t rt_any_to_int(int64_t value)
 }
 
 int64_t rt_value_int_wide(int64_t value) { return (int64_t)rt_value_int((RuntimeValue)value); }
-int64_t rt_value_as_int_wide(int64_t value) { return (int64_t)rt_value_unbox_int((RuntimeValue)value); }
+int64_t rt_value_as_int_wide(int64_t value)
+{
+    /* nil reads as 0, as on the host */
+    return IS_NIL((RuntimeValue)value) ? 0 : (int64_t)rt_value_unbox_int((RuntimeValue)value);
+}
 
 int64_t rt_raw_bool_to_string(int64_t value)
 {

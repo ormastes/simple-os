@@ -82,3 +82,7 @@ SECTIONS {
         *(.ARM.exidx*)
     }
 }
+
+/* Refuses a kernel of the Rust seed: arch/README.md, "Arrays on 32-bit". */
+ASSERT(!DEFINED(simpleos_array_items_by_pointer) || DEFINED(simpleos_compiler_is_self_hosted),
+       "32-bit SimpleOS kernels need a self-hosted compiler: the Rust seed reads array items at the wrong address. A build script for a self-hosted compiler passes --defsym=simpleos_compiler_is_self_hosted=1")

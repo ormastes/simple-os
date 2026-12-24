@@ -67,7 +67,7 @@ typedef long off_t;
 
 /* Forward declarations for functions defined in other libc .c files
    or later in this file. Needed because we don't include full headers. */
-#include "simpleos_file_internal.h"   /* the ONE definition of struct __simpleos_FILE */
+#include "include/simpleos_file.h"   /* the ONE definition of struct __simpleos_FILE */
 typedef struct __simpleos_FILE FILE;
 extern void *malloc(size_t);
 extern void free(void *);
@@ -112,12 +112,21 @@ static int set_errno(int64_t r) {
  * 4. mmap / munmap
  * ==================================================================== */
 
-#ifndef MAP_FAILED
-#define MAP_FAILED ((void *)-1)
-#endif
+#include "include/sys/mman.h"
 
+/* Kernel call 10 gives private, zeroed memory at an address of its own choice.
+ * Refuse everything else: a file map of zeros or a shared map that nobody shares
+ * looks like success and loses data. Callers get an error; LLVM then
+ * reads or writes the file. */
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    (void)flags; (void)fd; (void)offset;
+    int refused = 0;
+    if (!(flags & MAP_ANONYMOUS)) refused = fd < 0 ? EBADF : EOPNOTSUPP;
+    else if (!(flags & (MAP_PRIVATE | MAP_SHARED)) || offset != 0) refused = EINVAL;
+    else if (flags & (MAP_SHARED | MAP_FIXED)) refused = EOPNOTSUPP;
+    if (refused) {
+        errno = refused;
+        return MAP_FAILED;
+    }
     int64_t r = simpleos_syscall(10, (int64_t)(uintptr_t)addr, (int64_t)length,
                                   (int64_t)prot, 0, 0);
     if (r < 0) {
@@ -271,7 +280,7 @@ int memcmp(const void *s1, const void *s2, size_t n) {
  * 7. I/O — FILE wrappers + POSIX file syscalls
  * ==================================================================== */
 
-/* struct __simpleos_FILE is defined once, in simpleos_file_internal.h (included
+/* struct __simpleos_FILE is defined once, in include/simpleos_file.h (included
  * at the top of this file). Do NOT redeclare it here — the three statics below
  * must be sized by the same layout that fopen/fread/fwrite in simpleos_fs.c
  * use, or those writes run past the end of these objects. */
