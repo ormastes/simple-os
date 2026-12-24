@@ -161,23 +161,29 @@ static volatile i64 *slots(i64 array)
 {
 #ifdef INLINE_SLOTS
     return (volatile i64 *)(AT(array) + 16);
+#elif defined(ITEMS_PTR32)
+    return (volatile i64 *)(size)*(volatile unsigned *)(AT(array) + 16);
 #else
     return *(volatile i64 **)(AT(array) + 24);
 #endif
 }
 static u64 length(i64 array)
 {
-#ifdef INLINE_SLOTS
+#if defined(INLINE_SLOTS) || defined(ITEMS_PTR32)
     return *(volatile unsigned *)(AT(array) + 8);
 #else
     return *(volatile u64 *)(AT(array) + 8);
 #endif
 }
-/* Compiled code takes the result as the array where the array itself moves. */
+/* Compiled code takes the result as the array where the array itself moves. With
+ * ITEMS_PTR32 it ignores the result: the header must stay. */
 static i64 push(i64 a, i64 v)
 {
 #ifdef MOVING
     return rt_array_push(a, v);
+#elif defined(ITEMS_PTR32)
+    rt_array_push(a, v);
+    return a;
 #else
     return (rt_array_push(a, v) & 0xff) == 1 ? a : 0;
 #endif

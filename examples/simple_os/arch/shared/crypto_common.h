@@ -295,12 +295,16 @@ static int _crypto_bytes_to_rv(const uint8_t *src, uint32_t src_len, RuntimeValu
 
 static RuntimeValue _crypto_make_byte_array(const uint8_t *src, uint32_t src_len)
 {
+#ifdef SIMPLEOS_BAREMETAL_ARRAYS_H
+    RuntimeArray *arr = array_new(src_len);
+#else
     RuntimeArray *arr = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + (sizeof(RuntimeValue) * src_len));
     if (!arr) return NIL_VALUE;
     arr->hdr.type = HEAP_ARRAY;
     arr->hdr.size = sizeof(RuntimeArray) + (sizeof(RuntimeValue) * src_len);
-    arr->len = src_len;
     arr->cap = src_len;
+#endif
+    arr->len = src_len;
     for (uint32_t i = 0; i < src_len; i++)
         CRYPTO_ARRAY_ITEMS(arr)[i] = ENCODE_INT((RV_INT)src[i]);
     return ENCODE_PTR(arr);

@@ -33,6 +33,8 @@ static volatile i64 *slots(i64 array)
     char *p = (char *)(u64)(array & ~7LL);
 #ifdef INLINE_SLOTS
     return (volatile i64 *)(p + 16);
+#elif defined(ITEMS_PTR32)
+    return (volatile i64 *)(u64)*(volatile unsigned *)(p + 16);
 #else
     return *(volatile i64 **)(p + 24);
 #endif
@@ -45,13 +47,17 @@ static int same(i64 array, i64 a, i64 b, i64 c, i64 d, i64 e)
 }
 
 #ifdef BUILT_ARRAY
-/* The heap of this runtime is at a physical address, so build the array here. */
+/* For a runtime whose heap is at a physical address, and for the arm32 source, whose
+ * layout the arm64 runtime does not have. */
 static __attribute__((aligned(8))) unsigned char memory[128];
 static i64 new_array(void)
 {
     memory[0] = 2;
-#ifdef INLINE_SLOTS
+#if defined(INLINE_SLOTS) || defined(ITEMS_PTR32)
     *(unsigned *)(memory + 8) = 5; *(unsigned *)(memory + 12) = 8;
+#ifdef ITEMS_PTR32
+    *(unsigned *)(memory + 16) = (unsigned)(u64)(memory + 32); /* linked below 4 GiB */
+#endif
 #else
     *(u64 *)(memory + 8) = 5; *(u64 *)(memory + 16) = 8; *(void **)(memory + 24) = memory + 32;
 #endif

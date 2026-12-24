@@ -15,6 +15,8 @@ static void panic_begin(const char *kind)
 {
 #if defined(__arm__)
     __asm__ volatile("cpsid if");
+#elif defined(__riscv)
+    __asm__ volatile("csrci sstatus, 2");
 #else
     __asm__ volatile("cli");
 #endif
@@ -24,7 +26,7 @@ static void panic_begin(const char *kind)
 static __attribute__((noreturn)) void panic_halt(void)
 {
     serial_puts("\r\n");
-#if defined(__arm__)
+#if defined(__arm__) || defined(__riscv)
     for (;;) __asm__ volatile("wfi");
 #else
     for (;;) __asm__ volatile("hlt");
