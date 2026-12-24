@@ -14,6 +14,7 @@
 extern RuntimeValue simpleos_wide_int(int64_t value), rt_value_as_u64(RuntimeValue value); /* freestanding_value_registry_impl.h */
 extern int simpleos_is_wide_int(RuntimeValue value);
 extern RuntimeValue rt_array_new_with_cap_u64(int64_t cap);
+extern int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count);
 
 /* ===================================================================
  * 1. Shared types, macros, forward declarations
@@ -1234,6 +1235,7 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
         RuntimeValue result = packed ? rt_bytes_alloc_packed_cap(ENCODE_INT(count))
                             : a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? rt_array_new_with_cap_u64(count)
                                      : rt_array_new(ENCODE_INT(count));
+        if (stride == 1 && simpleos_array_append_block(result, collection, (uint64_t)s, (uint64_t)count)) return result;
         for (int64_t i = s; count > 0; count--, i += stride)
             if (i < len && a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED) rt_typed_words_u64_push(result, a->items[i]);
             else rt_array_push(result, i < len ? runtime_array_element(a, (uint64_t)i) : NIL_VALUE);

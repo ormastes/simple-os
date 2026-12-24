@@ -30,11 +30,11 @@
 
 #ifndef _SSIZE_T_DEFINED
 #define _SSIZE_T_DEFINED
-typedef long ssize_t;
+typedef int64_t ssize_t;
 #endif
 #ifndef _OFF_T_DEFINED
 #define _OFF_T_DEFINED
-typedef long off_t;
+typedef int64_t off_t;
 #endif
 
 #ifndef ENOMEM

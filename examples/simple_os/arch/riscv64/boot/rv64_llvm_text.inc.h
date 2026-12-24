@@ -1,6 +1,8 @@
 #ifndef SIMPLEOS_RV64_LLVM_TEXT_INC_H
 #define SIMPLEOS_RV64_LLVM_TEXT_INC_H
 
+#include "../../common/boot/text_code_at.h"
+
 /* Included by rv64_codegen_calls.inc.h. LLVM passes both tagged strings and
  * raw literals. A borrowed rt_interp_cstr pointer into either bump arena
  * retains its owner's counted length, including embedded NUL bytes. */
@@ -57,6 +59,39 @@ int64_t __simple_rt_string_byte_at(int64_t value, int64_t index)
     Rv64TextView text = rv64_text_view(value);
     if ((uint64_t)index >= text.len) return 0;
     return (unsigned char)text.data[index];
+}
+
+/* A length in bytes. rt_string_char_count is the len() of the language. */
+RuntimeValue rt_string_len(RuntimeValue value)
+{
+    return (RuntimeValue)rv64_text_view(value).len;
+}
+
+RuntimeValue rt_string_data(RuntimeValue value)
+{
+    return (RuntimeValue)(uintptr_t)rv64_text_view(value).data;
+}
+
+/* Tagged slots, as every byte array of this runtime has: its readers untag, and
+ * take a raw byte that divides by 8 (P is 80) for a tagged number. */
+RuntimeValue rt_string_bytes(RuntimeValue value)
+{
+    Rv64TextView text = rv64_text_view(value);
+    RuntimeValue arr = rt_array_new(ENCODE_INT((int64_t)text.len));
+    for (size_t i = 0; i < text.len; i++)
+        arr = rt_array_push_handle(arr, ENCODE_INT((int64_t)(uint8_t)text.data[i]));
+    return arr;
+}
+
+RuntimeValue rt_string_char_code_at(RuntimeValue value, RuntimeValue index)
+{
+    Rv64TextView text = rv64_text_view(value);
+    return simpleos_text_code_at(text.data, text.len, index);
+}
+
+int64_t __simple_rt_string_char_code_at(int64_t value, int64_t index)
+{
+    return rt_string_char_code_at(value, index);
 }
 
 int64_t rt_string_contains(int64_t value, int64_t needle)
