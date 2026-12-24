@@ -134,41 +134,9 @@ of its own lists. riscv64, arm32 and x86_32 need it before any release can work.
 
 ## The older copies in the top-level `arch/`
 
-**Update:** a88ebf0 (on main in c4b122b) removed the sources in
-`arch/x86_64/boot` that nothing builds, among them `baremetal_stubs.c`. The
-x86_64 rows below describe 994e389. The copies for the other architectures are
-still there.
-
-The kernels built by `scripts/qemu/x86_64_image.shs` use
-`examples/simple_os/arch`. The top-level `arch/` holds older copies of the same
-runtimes. **They cannot simply be deleted:** `.github/workflows/release.yml`
-packs `arch` into the target kit (line 678) and requires
-`arch/x86_64/entry.spl` and `linker.ld`, the README builds from them, and fixes
-still land in both trees. So the kit ships the older runtimes. Whether a kernel
-builds from the kit was not tried.
-
-| File | Lines, against `examples/simple_os/arch` |
-|---|---|
-| `arch/x86_64/boot/baremetal_stubs.c` | 15354, 19403 |
-| `arch/x86_64/boot/rt_extras.c` | 3990, 1665 |
-| `arch/x86_64/boot/primitives.c` | 1077, 928 |
-| `arch/x86_64/boot/type_stubs.c` | 12897, 11014 |
-| `arch/x86_64/boot/auto_stubs.c` | 4033, 4042 |
-| `arch/x86_64/boot/collections.c`, `hashmap.c` | same length, different text |
-| `arch/x86_64/boot/curve25519_ring_helper.c` | 363, 243 |
-| `arch/x86_64/boot/ed25519_verify_helper.c` | 124, 133 |
-| `arch/arm64/boot/baremetal_stubs.c` | 3488, 9662 |
-| `arch/riscv64/boot/baremetal_stubs.c` | 1806, 2895 |
-| `arch/riscv64/boot/ghdl_boot_info_runtime.c` | 468, 558 |
-| `arch/riscv32/boot/baremetal_stubs.c` | 628, 393 |
-| `arch/arm32/boot/baremetal_stubs.c` | 1906, 3598 |
-| `arch/x86_32/boot/baremetal_stubs.c` | 1429, 2856 |
-| `arch/common/baremetal_bump_heap.h` | 26, 134 |
-| `arch/common/baremetal_runtime.h` | 127, 190 |
-
-Proposal: fill `arch/` of the kit from `examples/simple_os/arch`, change the
-README, then delete these copies. `arch/x86_64/boot/ovmf_gop_wm_efi_entry.c`
-stays: it has no counterpart, and `scripts/qualify_ovmf_live_wm.shs` builds it.
+Deleted on 2026-12-25. The release kit and the README use
+`examples/simple_os/arch`, and `ovmf_gop_wm_efi_entry.c` moved there, to
+`x86_64/efi/`.
 
 ## When the heap is full
 
