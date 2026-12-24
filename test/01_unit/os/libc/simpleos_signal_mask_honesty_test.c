@@ -26,13 +26,16 @@ int main(void) {
     sigaddset(&set, SIGTERM);
     oldset.__bits[0] = 0xfeedUL;
     errno = 0;
-    if (simpleos_test_sigprocmask(SIG_BLOCK, &set, &oldset) != -1 || errno != ENOSYS) return 1;
-    if (oldset.__bits[0] != 0xfeedUL) return 2;
+    /* It answers success and blocks nothing: lld needs that (row
+     * simpleos_sigprocmask_blocks_nothing_2026-12-24). The mask it hands back is
+     * always the empty one, also after a call that asked to block a signal. */
+    if (simpleos_test_sigprocmask(SIG_BLOCK, &set, &oldset) != 0) return 1;
+    if (oldset.__bits[0] != 0) return 2;
     errno = 0;
     if (simpleos_test_sigprocmask(99, 0, 0) != -1 || errno != EINVAL) return 3;
     oldset.__bits[0] = 0xfeedUL;
     errno = 0;
-    if (simpleos_test_sigprocmask(SIG_SETMASK, 0, &oldset) != -1 || errno != ENOSYS || oldset.__bits[0] != 0xfeedUL) return 4;
+    if (simpleos_test_sigprocmask(SIG_SETMASK, 0, &oldset) != 0 || oldset.__bits[0] != 0) return 4;
     action.sa_handler = SIG_DFL;
     action.sa_mask = set;
     action.sa_flags = 0;

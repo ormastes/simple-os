@@ -112,12 +112,21 @@ static int set_errno(int64_t r) {
  * 4. mmap / munmap
  * ==================================================================== */
 
-#ifndef MAP_FAILED
-#define MAP_FAILED ((void *)-1)
-#endif
+#include "include/sys/mman.h"
 
+/* Kernel call 10 gives private, zeroed memory at an address of its own choice.
+ * Refuse everything else: a file map of zeros or a shared map that nobody shares
+ * looks like success and loses data. Callers get an error; LLVM then
+ * reads or writes the file. */
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    (void)flags; (void)fd; (void)offset;
+    int refused = 0;
+    if (!(flags & MAP_ANONYMOUS)) refused = fd < 0 ? EBADF : EOPNOTSUPP;
+    else if (!(flags & (MAP_PRIVATE | MAP_SHARED)) || offset != 0) refused = EINVAL;
+    else if (flags & (MAP_SHARED | MAP_FIXED)) refused = EOPNOTSUPP;
+    if (refused) {
+        errno = refused;
+        return MAP_FAILED;
+    }
     int64_t r = simpleos_syscall(10, (int64_t)(uintptr_t)addr, (int64_t)length,
                                   (int64_t)prot, 0, 0);
     if (r < 0) {
