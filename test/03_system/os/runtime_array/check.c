@@ -184,6 +184,7 @@ extern i64 byte_at(i64 text, i64 index) __asm__("str.byte_at");
 #define NO_CODE -1
 #endif
 extern i64 rt_string_substr(i64 text, i64 start), rt_string_char_code_at(i64 text, i64 index);
+extern i64 __simple_rt_string_char_code_at(i64 text, i64 index);
 #endif
 extern i64 rt_string_char_at(i64 text, i64 index);
 #if defined(__x86_64__)
@@ -202,6 +203,11 @@ static int text(void)
 #else
     i64 t = rt_string_from_cstr("hello");
     WANT(rt_string_char_code_at(t, 4) == 'o');
+    /* Self-hosted code counts characters: 1, 2, 3 and 4 bytes, and one more. */
+    static const i64 codes[] = { 'h', 0xe9, 0x20ac, 0x1f600, 'P', 0 };
+    i64 words = rt_string_from_cstr("h\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80P");
+    for (int i = 0; i < 6; i++) WANT(__simple_rt_string_char_code_at(words, i) == codes[i]);
+    WANT(__simple_rt_string_char_code_at(words, -1) == 0);
 #endif
     for (int i = 0; i < 3; i++) {
         i64 at = outside[i];

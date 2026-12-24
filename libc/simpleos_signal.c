@@ -134,6 +134,20 @@ int sigpending(sigset_t *set) {
  * kill / raise
  * ==================================================================== */
 
+/* Kernel call 7 does not take POSIX numbers: it reads 0=Term, 1=Kill, 2=Stop,
+ * 3=Cont, 4=Int (kernel/ipc/syscall_proc_ext.spl). -1 is a signal it cannot
+ * express. */
+static int kernel_signal(int sig) {
+    switch (sig) {
+    case SIGTERM: return 0;
+    case SIGKILL: return 1;
+    case SIGSTOP: return 2;
+    case SIGCONT: return 3;
+    case SIGINT:  return 4;
+    default:      return -1;
+    }
+}
+
 int kill(pid_t pid, int sig) {
     /* POSIX signal 0 is a liveness/permission probe and must never terminate
      * the task. GetTaskInfo accepts null output buffers, so the scheduler is
@@ -144,7 +158,9 @@ int kill(pid_t pid, int sig) {
         if (probe < 0) { errno = ESRCH; return -1; }
         return 0;
     }
-    int64_t r = simpleos_syscall(7, (int64_t)pid, (int64_t)sig, 0, 0, 0);
+    int kind = kernel_signal(sig);
+    if (kind < 0) { errno = EINVAL; return -1; }
+    int64_t r = simpleos_syscall(7, (int64_t)pid, (int64_t)kind, 0, 0, 0);
     if (r < 0) { errno = (int)(-r); return -1; }
     return 0;
 }
