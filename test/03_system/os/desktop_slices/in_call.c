@@ -64,11 +64,17 @@ __asm__(
 "slice_p5: xorl %edi, %edi; xorl %esi, %esi; movl $22, %eax; syscall; movq %rax, %rbx; subq $512, %rsp\n"
 "1: movq %rbx, %rdi; movq %rsp, %rsi; movl $512, %edx; xorl %r10d, %r10d; xorl %r8d, %r8d; xorl %r9d, %r9d\n"
 "  movl $133, %eax; syscall; movl $4, %eax; syscall; movl $1, %eax; syscall; jmp 1b\n"
-"slice_p6: .previous\n");
-extern const unsigned char slice_p0[], slice_p1[], slice_p2[], slice_p3[], slice_p4[], slice_p5[], slice_p6[];
+/* 6: receives with a time limit, a call that blocks: yields, then 7 if it said -EAGAIN. */
+"slice_p6: xorl %edi, %edi; xorl %esi, %esi; movl $22, %eax; syscall; movq %rax, %rdi\n"
+"  movl $1000, %esi; xorl %edx, %edx; xorl %r10d, %r10d; xorl %r8d, %r8d; xorl %r9d, %r9d\n"
+"  movl $21, %eax; syscall; movq %rax, %rbx; movl $1, %eax; syscall\n"
+"  cmpq $-11, %rbx; jne 9f; movl $7, %edi; xorl %eax, %eax; syscall; ud2\n"
+"9: movl $8, %edi; xorl %eax, %eax; syscall; ud2\n"
+"slice_p7: .previous\n");
+extern const unsigned char slice_p0[], slice_p1[], slice_p2[], slice_p3[], slice_p4[], slice_p5[], slice_p6[], slice_p7[];
 
 /* One byte of a program, -1 behind its end. */
 long slice_probe_code(long program, long at) {
-    const unsigned char *p[] = {slice_p0, slice_p1, slice_p2, slice_p3, slice_p4, slice_p5, slice_p6};
+    const unsigned char *p[] = {slice_p0, slice_p1, slice_p2, slice_p3, slice_p4, slice_p5, slice_p6, slice_p7};
     return p[program] + at < p[program + 1] ? p[program][at] : -1;
 }
