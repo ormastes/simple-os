@@ -6873,8 +6873,8 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     serial_puts("\r\n");
     int fd = svc_fd_alloc();
     if (fd < 0) return -24; /* EMFILE */
+    int ri = svc_ram_find(path);
     if ((flags & SVC_O_CREAT) != 0) {
-        int ri = svc_ram_find(path);
         if (ri < 0) {
             ri = -1;
             for (int i = 0; i < SVC_MAX_RAM_FILES; i++)
@@ -6888,13 +6888,15 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
             if (!g_svc_ram_files[ri].ram) { g_svc_ram_files[ri].used = 0; return -12; }
             g_svc_ram_files[ri].size = 0;
         }
-        if ((flags & SVC_O_TRUNC) != 0) {
-            /* Zeros, so that a descriptor further on leaves no old bytes in a gap. */
-            __builtin_memset(g_svc_ram_files[ri].ram, 0, g_svc_ram_files[ri].size);
-            g_svc_ram_files[ri].size = 0;
-            for (int i = 0; i < SVC_MAX_FDS; i++)
-                if (g_svc_fds[i].used && g_svc_fds[i].ram_index == ri) g_svc_fds[i].size = 0;
-        }
+    }
+    if (ri >= 0 && (flags & SVC_O_TRUNC) != 0) {
+        /* Zeros, so that a descriptor further on leaves no old bytes in a gap. */
+        __builtin_memset(g_svc_ram_files[ri].ram, 0, g_svc_ram_files[ri].size);
+        g_svc_ram_files[ri].size = 0;
+        for (int i = 0; i < SVC_MAX_FDS; i++)
+            if (g_svc_fds[i].used && g_svc_fds[i].ram_index == ri) g_svc_fds[i].size = 0;
+    }
+    if ((flags & SVC_O_CREAT) != 0) {
         g_svc_fds[fd].used = 1;
         g_svc_fds[fd].owner_root = svc_caller_root();
         g_svc_fds[fd].writable = 1;
@@ -6907,7 +6909,6 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     }
     /* Read path: RAM file first (a guest-created output read back), then the
      * image's FAT32. */
-    int ri = svc_ram_find(path);
     if (ri >= 0) {
         g_svc_fds[fd].used = 1;
         g_svc_fds[fd].owner_root = svc_caller_root();
@@ -6930,6 +6931,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     if (cluster < 2U) return -2; /* ENOENT — see the stat handler: the
         truthful errno for an absent path; clang's __has_include probe
         requires it (-ENOSYS reads as "exists", R7 boot-4/5). */
+    if ((flags & SVC_O_TRUNC) != 0) return -30; /* EROFS: the image is not written here */
     g_svc_fds[fd].used = 1;
     g_svc_fds[fd].owner_root = svc_caller_root();
     g_svc_fds[fd].writable = 0;
