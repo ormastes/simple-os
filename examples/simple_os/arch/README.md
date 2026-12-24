@@ -30,6 +30,14 @@ passes it to the linker:
 `arch/x86_32/build_probe.shs` builds a small kernel that way, and
 `test/01_unit/os/kernel/arch/core_runtime_32bit/run.shs` one for each architecture. Both
 let the compiler make only the object (`native-build --emit-object`) and link it
-themselves: for bare i686 a self-hosted `native-build` links its own start files instead
-of those in `boot/`, and ignores `--linker-script` without a message (row
-`native_build_i686_ignores_linker_script_2026-12-24` in ormastes/simple).
+themselves, because `native-build` leaves out the files in `boot/`.
+
+**`os build` does not link a kernel for these two yet.** A self-hosted `native-build`
+ignores `--linker-script` for bare i686 and arm32 without a message, and links its own
+start files. The link then stops on functions that only `boot/` has, such as
+`rt_port_outb` (row `native_build_i686_ignores_linker_script_2026-12-24` in
+ormastes/simple). It stops there before the check of the linker script matters, also when
+`SIMPLE_BAREMETAL_LINKER_SCRIPT` forces that script. `os build` already passes the symbol,
+for the day when the boot files are linked: `native-build` has no option for it, so
+`os build` writes `<output>.self_hosted.ld`, which sets the symbol and includes the real
+script.
