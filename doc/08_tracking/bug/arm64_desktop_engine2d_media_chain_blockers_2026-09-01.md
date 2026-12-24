@@ -80,7 +80,9 @@ at `gui_entry_desktop.spl`), while
 `test/01_unit/os/qemu_runner_extended_spec.spl:301` and
 `test/03_system/gui/arm64_wm_qemu_contract_spec.spl:156` assert the opposite —
 `target.entry == ".../arm64/wm_entry.spl"`. These cannot both hold.
-`src/os/qemu_runner_part2.spl:628` carries a duplicate of the same predicate.
+`_is_arm64_wm_qemu_target` in `src/os/_QemuRunner/os_build_run.spl` names
+`wm_entry.spl` as well (its copy in `qemu_runner_part2.spl` was removed on
+2026-12-24).
 Repointing the shared `arm64-wm-ramfb` lane is NOT required to build the
 Engine2D kernel, so it was not done; the conflict is recorded for whoever owns
 that lane to settle.
