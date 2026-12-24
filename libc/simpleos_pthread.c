@@ -12,6 +12,7 @@
 
 #include "include/pthread.h"
 #include "include/errno.h"
+#include "include/stdio.h"
 #include "include/stdlib.h"
 #include "include/string.h"
 
@@ -27,6 +28,15 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     (void)thread; (void)attr; (void)start_routine; (void)arg;
     return ENOSYS;
 }
+
+/* A FILE has no lock and no buffer. With pthread_create above refusing, the only
+ * thread has every stream. ponytail: before pthread_create may start a thread,
+ * pthread_self must tell threads apart (it always answers 1) and FILE needs an
+ * owner and a count, because a thread may lock twice.
+ * simpleos_stream_locks_test.c fails as soon as pthread_create answers anything else. */
+void flockfile(FILE *stream)    { (void)stream; }
+int  ftrylockfile(FILE *stream) { (void)stream; return 0; }
+void funlockfile(FILE *stream)  { (void)stream; }
 
 int pthread_join(pthread_t thread, void **retval) {
     (void)thread; (void)retval;

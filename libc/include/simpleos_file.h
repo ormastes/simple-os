@@ -1,10 +1,11 @@
-#ifndef SIMPLEOS_FILE_INTERNAL_H
-#define SIMPLEOS_FILE_INTERNAL_H
+#ifndef SIMPLEOS_FILE_H
+#define SIMPLEOS_FILE_H
 /*
- * The ONE definition of the opaque FILE object for the SimpleOS libc.
+ * The ONE definition of the FILE object for the SimpleOS libc. <stdio.h> includes
+ * it, because programs may take sizeof(FILE), as the Simple runtime does. Its
+ * fields are for the libc only.
  *
- * `FILE` is `typedef struct __simpleos_FILE FILE;` in <stdio.h>, i.e. opaque to
- * every consumer. Before 2026-08-06 the tag was defined TWICE with incompatible
+ * Before 2026-08-06 the tag was defined TWICE with incompatible
  * layouts — a 4-byte `{ int fd; }` in simpleos_libc.c (which sized the
  * stdin/stdout/stderr statics) and a 16-byte `{ fd; eof; error; mode; }` in
  * simpleos_fs.c (which fopen/fread/fwrite/feof/ferror actually used). Any
@@ -38,4 +39,4 @@ _Static_assert(sizeof(struct __simpleos_FILE) == 16,
                "as statics of this exact type");
 #endif
 
-#endif /* SIMPLEOS_FILE_INTERNAL_H */
+#endif /* SIMPLEOS_FILE_H */

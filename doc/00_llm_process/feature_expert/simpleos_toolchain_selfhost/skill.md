@@ -277,11 +277,11 @@ misleading signal with the check that separates it from the real cause.
    diagnose it; `fread`/`fwrite`/`fclose` write up to 12 bytes past the 4-byte
    `_stdin_f`/`_stdout_f`/`_stderr_f` statics, and `fclose(stdout)` would
    `free()` a non-heap pointer. As of 2026-08-06 the prescribed fix appears
-   applied — a single definition now lives in the (untracked)
-   `src/os/libc/simpleos_file_internal.h` and both local copies are gone — while
+   applied — a single definition now lives in
+   `src/os/libc/include/simpleos_file.h` (part of `stdio.h` since 2026-12-24) and both local copies are gone — while
    the bug doc still reads OPEN.
    → **Check (also the cheap durable regression guard):**
-   `grep -c 'struct __simpleos_FILE {' src/os/libc/*.c src/os/libc/*.h` — the
+   `grep -c 'struct __simpleos_FILE {' src/os/libc/*.c src/os/libc/*.h src/os/libc/include/*.h` — the
    total must be exactly 1, and it must be in the header. Confirm and close the
    bug doc rather than re-deriving the defect.
 4. **A log marker that does not identify its WRITER cannot distinguish two

@@ -785,13 +785,6 @@ RuntimeValue spl_i64_is_zero(RuntimeValue v)
     return rt_value_is_int(v) && rt_value_as_int(v) == 0 ? TRUE_VALUE : FALSE_VALUE;
 }
 
-RuntimeValue unsafe_addr_of(RuntimeValue v)
-{
-    /* Return the raw RuntimeValue bits as an integer.
-     * This exposes the tagged pointer/int/float encoding. */
-    return simpleos_word_value((uint64_t)v);
-}
-
 /* ===================================================================
  * 5. Synchronization stubs (no-ops for single-threaded baremetal)
  * =================================================================== */
