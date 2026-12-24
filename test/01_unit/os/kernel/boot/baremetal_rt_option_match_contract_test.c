@@ -31,8 +31,14 @@ static void *test_malloc(size_t n)
 #ifdef NUMBER_OPTIONS
 static int64_t boxed_int;
 RuntimeValue rt_value_int(RuntimeValue i) { boxed_int = i; return ENCODE_INT(i); }
+int simpleos_int_compare(RuntimeValue a, RuntimeValue b)
+{
+    int64_t x = DECODE_INT(a), y = DECODE_INT(b);
+    return (x > y) - (x < y);
+}
 static RuntimeString *decode_string(RuntimeValue v)
 {
+    if (!HAS_HEADER(v)) return NULL;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(v);
     return s->hdr.object_type == HEAP_STRING ? s : NULL;
 }
@@ -114,6 +120,28 @@ int main(void)
     CHECK(rt_unwrap_or_self(rt_option_float_pack(0, 1, number)) == bits);
     CHECK(rt_unwrap_or_self(rt_option_float_pack(0, 3, number)) == flat);
     CHECK(rt_option_float_pack(0, 9, number) == flat && rt_option_float_pack(0, 12, number) == NIL_VALUE);
+
+    RuntimeValue seven = ENCODE_INT(7), minus_two = ENCODE_INT(-2), half = rt_value_float(0.5);
+    CHECK(rt_any_sub(seven, minus_two) == ENCODE_INT(9) && rt_any_sub(seven, half) == rt_value_float(6.5));
+    CHECK(rt_any_mul(seven, minus_two) == ENCODE_INT(-14) && rt_any_mul(seven, half) == rt_value_float(3.5));
+    CHECK(rt_any_div(seven, minus_two) == ENCODE_INT(-3) && rt_any_div(seven, half) == rt_value_float(14.0));
+    CHECK(rt_any_div(seven, ENCODE_INT(0)) == ENCODE_INT(0));
+    CHECK(rt_any_lt(minus_two, seven) == 1 && rt_any_lt(seven, seven) == 0 && rt_any_lt(seven, half) == 0);
+    CHECK(rt_any_gt(seven, half) == 1 && rt_any_gt(seven, seven) == 0);
+    CHECK(rt_any_le(seven, seven) == 1 && rt_any_le(seven, half) == 0);
+    CHECK(rt_any_ge(seven, seven) == 1 && rt_any_ge(half, seven) == 0);
+
+    static const double floors[][2] = {
+        {2.7, 2}, {2.0, 2}, {-2.2, -3}, {-2.0, -2}, {0.3, 0}, {-0.3, -1}, {0, 0},
+        {9007199254740993.0, 9007199254740993.0}, {-1e300, -1e300}, {4503599627370495.5, 4503599627370495.0},
+    };
+    for (size_t i = 0; i < sizeof(floors) / sizeof(floors[0]); i++) {
+        if (kernel_floor(floors[i][0]) != floors[i][1]) {
+            printf("FAIL floor(%g)\n", floors[i][0]);
+            failures++;
+        }
+    }
+    CHECK(__builtin_signbit(kernel_floor(-0.0)));
 
     static const struct { const char *text; int ok; int64_t value; } ints[] = {
         {"16", 1, 16}, {" -7\n", 1, -7}, {"+3", 1, 3}, {"0", 1, 0},

@@ -9224,6 +9224,15 @@ RuntimeValue rt_gt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == 1 ? 
 RuntimeValue rt_le(RuntimeValue a, RuntimeValue b) { return _order(a, b) <= 0 ? TRUE_VALUE : FALSE_VALUE; }
 RuntimeValue rt_ge(RuntimeValue a, RuntimeValue b) { int o = _order(a, b); return o == 0 || o == 1 ? TRUE_VALUE : FALSE_VALUE; }
 
+/* The same for operands of unknown type; the comparisons answer 0 or 1. */
+int64_t rt_any_sub(RuntimeValue a, RuntimeValue b) { return rt_sub(a, b); }
+int64_t rt_any_mul(RuntimeValue a, RuntimeValue b) { return rt_mul(a, b); }
+int64_t rt_any_div(RuntimeValue a, RuntimeValue b) { return rt_div(a, b); }
+int64_t rt_any_lt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == -1; }
+int64_t rt_any_gt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == 1; }
+int64_t rt_any_le(RuntimeValue a, RuntimeValue b) { return _order(a, b) <= 0; }
+int64_t rt_any_ge(RuntimeValue a, RuntimeValue b) { int o = _order(a, b); return o == 0 || o == 1; }
+
 static int _truthy(RuntimeValue v)
 {
     return simpleos_is_wide_int(v) ? rt_value_as_int(v) != 0 : simpleos_bool_or_integer_truthy((uint64_t)v);
