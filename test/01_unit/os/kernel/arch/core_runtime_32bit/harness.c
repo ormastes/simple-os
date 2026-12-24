@@ -1,14 +1,11 @@
 /* What the probe needs beside the boot file and the core runtime: three arrays in
- * the layout of the architecture, the functions that the riscv32 boot file does not
+ * the layout of baremetal_arrays.h, the functions that the riscv32 boot file does not
  * have yet, and the report on the serial line. */
 #include <stdint.h>
 
 #if defined(__riscv)
 #define UART ((volatile uint8_t *)0x10000000u)
 static void put(char c) { while (!(UART[5] & 0x20)) { } UART[0] = (uint8_t)c; }
-typedef struct { uint32_t type, size, len, cap, data; uint64_t items[2] __attribute__((aligned(8))); } Array;
-#define ARRAY(a, b) { 2, sizeof(Array), 2, 2, 0, { a, b } }
-#define HANDLE(x) ((x).data = (uint32_t)(uintptr_t)(x).items, (uint32_t)(uintptr_t)&(x) | 1u)
 #else
 #if defined(__arm__)
 #define UART ((volatile uint32_t *)0x09000000u)
@@ -21,10 +18,10 @@ static void put(char c)
     __asm__ volatile("outb %%al, %%dx" : : "a"((uint8_t)c), "d"((uint16_t)0x3f8));
 }
 #endif
-typedef struct { uint32_t type, size, len, cap; uint64_t items[2]; } Array;
-#define ARRAY(a, b) { 2, sizeof(Array), 2, 2, { a, b } }
-#define HANDLE(x) ((uint32_t)(uintptr_t)&(x) | 1u)
 #endif
+typedef struct { uint32_t type, size, len, cap, data; uint64_t items[2] __attribute__((aligned(8))); } Array;
+#define ARRAY(a, b) { 2, sizeof(Array), 2, 2, 0, { a, b } }
+#define HANDLE(x) ((x).data = (uint32_t)(uintptr_t)(x).items, (uint32_t)(uintptr_t)&(x) | 1u)
 
 /* Every item is a tagged integer, in the typed word arrays too. */
 #define WORD(x) ((x) << 3)
@@ -80,21 +77,20 @@ const char *rt_interp_cstr(int64_t v)
     const uint32_t *s = (const uint32_t *)(uintptr_t)((uint32_t)v & ~7u);
     return ((uint32_t)v & 7) == 1 && s[0] == 1 ? (const char *)&s[3] : "(no text)";
 }
-int64_t rt_array_len(uintptr_t a) { return ((const Array *)(a & ~7u))->len; }
-void rt_panic(const char *m, int64_t n) { (void)m; (void)n; line("[core] panic"); line("[core] end"); for (;;) { } }
-int64_t __simple_intrinsic_bounds_check(int64_t i, int64_t n) { if (i < 0 || i >= n) rt_panic("", 0); return i; }
-int64_t probe_stop(void) { return 0; }
-#else
+#endif
 /* Which stop to try is an address that the linker gets on its command line. */
 extern char probe_stop_id[] __attribute__((weak));
 int64_t probe_stop(void) { return (int64_t)(uintptr_t)probe_stop_id; }
+#if defined(__riscv)
+uint64_t rt_string_new(uintptr_t data, int64_t len);
+#else
 uint64_t rt_string_new(uint64_t data, uint64_t len);
+#endif
 uint64_t rt_assert(uint64_t condition);
 void rt_panic(const char *text, int64_t len);
 uint64_t rt_assert_eq(uint64_t a, uint64_t b);
 uint64_t rt_assert_ne(uint64_t a, uint64_t b);
 void rt_abort(uint64_t message);
-#endif
 static char zeros[5000];
 #if defined(__i386__)
 /* Timer ticks that write to the serial line: none may show up inside a message. */
@@ -123,7 +119,6 @@ static void start_ticks(void) { }
 /* The stops that no compiled program asks for. Calls that must return come first. */
 void probe_c_stop(int64_t id)
 {
-#if !defined(__riscv)
     rt_assert(1); rt_assert(8); rt_assert(11);
     rt_assert_eq(24, 24); rt_assert_ne(24, 32);
     line("[core] passed");
@@ -134,10 +129,8 @@ void probe_c_stop(int64_t id)
     if (id == 9) rt_assert_eq(24, 32);
     if (id == 10) rt_assert_ne(24, 24);
     for (uint32_t i = 0; i < sizeof(zeros); i++) zeros[i] = '0';
-    if (id == 11) rt_panic(zeros, (int64_t)(((uint64_t)0xdeadbeefu << 32) | 9u));
-    if (id == 12) { start_ticks(); rt_panic(zeros, 4000); }
-#endif
-    (void)id;
+    if (id == 12) rt_panic(zeros, (int64_t)(((uint64_t)0xdeadbeefu << 32) | 9u));
+    if (id == 13) { start_ticks(); rt_panic(zeros, 4000); }
 }
 void probe_went_on(void) { line("[core] went on"); line("[core] end"); for (;;) { } }
 
@@ -159,6 +152,9 @@ int64_t rt_typed_words_u32_at(uint64_t a, int64_t i);
 uint64_t rt_raw_i64_to_string(int64_t v);
 uint32_t rt_strcat_tagged(uint32_t a, uint32_t b);
 int64_t rt_string_free(int64_t s);
+int8_t rt_numeric_contains_u64(int64_t a, int64_t v);
+int64_t rt_array_data_ptr(int64_t a);
+int64_t rt_typed_bytes_u8_data_at(int64_t data, int64_t index);
 
 static uint32_t length(const char *s) { uint32_t n = 0; while (s[n]) n++; return n; }
 static uint32_t text(const char *s) { return (uint32_t)rt_string_new((uint32_t)(uintptr_t)s, length(s)); }
@@ -192,6 +188,11 @@ static void arm32_checks(void)
     rt_typed_words_u64_push(DIRTY(a), 320);
     probe_check(39, rt_typed_words_u64_at(DIRTY(a), 2), 40);
     probe_check(40, rt_typed_words_u64_at(DIRTY(a), 3), 320);
+    probe_check(42, rt_numeric_contains_u64((int64_t)a, 320), 1);
+    probe_check(43, rt_numeric_contains_u64((int64_t)a, 321), 0);
+    /* The address of the items alone still leads to the length. */
+    probe_check(44, rt_typed_bytes_u8_data_at(rt_array_data_ptr((int64_t)a) | 1, 2), 40);
+    probe_check(45, rt_typed_bytes_u8_data_at(rt_array_data_ptr((int64_t)a) | 1, 4), 0);
     a = (uint32_t)rt_typed_words_u32_push(DIRTY(rt_array_new_with_cap(1u << 3)), 0xfffffff8);
     probe_check(31, rt_typed_words_u32_at(DIRTY(a), 0), 0xfffffff8);
     check_text(32, rt_raw_i64_to_string(0), "0");
@@ -210,3 +211,12 @@ static void arm32_checks(void)
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }
 int64_t rt_value_int_wide(int64_t v) { return v << 3; }
 int64_t rt_array_free(uint32_t a) { (void)a; return 0; }
+/* The compiler of 2026-12-24 calls neither function for an integer array. */
+int8_t rt_array_insert(uint64_t a, int64_t i, uint64_t v);
+int64_t probe_insert(uint32_t a, int64_t i, int64_t v) { return rt_array_insert(a, i, (uint64_t)v << 3); }
+int64_t rt_array_last_index_of(uint64_t a, uint64_t v);
+int64_t probe_last_index_of(uint32_t a, int64_t v) { return rt_array_last_index_of(a, (uint64_t)v << 3); }
+#if !defined(__arm__)
+int64_t rt_array_get(uint32_t a, int64_t i);
+int64_t rt_bytes_u8_at(uint32_t a, int64_t i) { return rt_array_get(a, i) >> 3; }
+#endif

@@ -135,7 +135,7 @@ Verify SimpleOS provides the minimum POSIX surface for libuv:
   - divergence: planned plain `send`/`recv`; shipped datagram-style `net_send_to`/`net_recv_from` only.
 - [x] `poll` — verified src/os/kernel/abi/syscall_shim_file.spl:524 `spl_handle_poll`; referenced from the handler-address sum syscall_shim.spl:210 (dispatch table not located)
 - [ ] `pipe`, `dup2`, `fcntl` (O_NONBLOCK, F_GETFL, F_SETFL)
-- [x] `mmap`, `mprotect`, `munmap` (for QuickJS memory) — verified src/os/kernel/abi/syscall_shim_g11g12g13.spl:164 `spl_handle_sys_mmap` (munmap :183), src/os/kernel/abi/syscall_shim_process.spl:286 `spl_handle_mprotect`; referenced from the handler-address sum syscall_shim.spl:168,240 (dispatch table not located)
+- [x] `mmap`, `mprotect`, `munmap` (for QuickJS memory) — verified src/os/kernel/ipc/syscall_memory.spl:231 `_handle_sys_mmap_with_quota` (munmap :243), src/os/kernel/abi/syscall_shim_process.spl:286 `spl_handle_mprotect`; referenced from the handler-address sum syscall_shim.spl (dispatch table not located)
 - [ ] `pthread_create`, `pthread_join`, `pthread_mutex_*`, `pthread_cond_*`
 - [x] `clock_gettime`, `sleep` — verified src/os/kernel/abi/syscall_shim_time_log_sysinfo.spl:26 `spl_handle_clock_gettime`, :44 `spl_handle_sleep`; referenced from the handler-address sum syscall_shim.spl:202-203 (dispatch table not located)
   - divergence: planned `nanosleep`; shipped a `sleep` syscall handler (no `nanosleep` symbol).

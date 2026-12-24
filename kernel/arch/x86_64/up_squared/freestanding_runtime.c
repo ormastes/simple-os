@@ -151,7 +151,6 @@ int64_t syscall(uint64_t id, uint64_t arg0, uint64_t arg1, uint64_t arg2,
     return -38;
 }
 
-uint64_t unsafe_addr_of(int64_t value) { return (uint64_t)value; }
 
 static inline int64_t up2_vread(int64_t address, int width) {
     uintptr_t p = (uintptr_t)address;
