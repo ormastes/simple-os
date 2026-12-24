@@ -43,8 +43,12 @@ the meantime.
 
 `create_port` had no limit per task and the table has 1024 places for everybody. A
 program without any right could take them all with call 22. After that no service could
-start and no client got a port for its answer, until that program ended. L29's door
+start and no client got a port for its answer. L29's door
 does not change this.
 
 Repaired: `create_port_authorized_v1` gives one task at most 64 ports and then answers
 -EMFILE. `ipc_ports_per_task_spec` fills one task and shows that another still gets a port.
+
+The ports of a program that ended stayed in the table as well
+(`simpleos_ports_of_ended_programs_stay_open_2026-12-24`). When a place or a name is
+wanted and not free, call 22 takes back the ports whose owner has ended and tries again.
