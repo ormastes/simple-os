@@ -24,7 +24,9 @@
  *
  * Kernel code calls the dispatcher through rt_x86_syscall (baremetal_stubs.c)
  * and never executes SYSCALL. So nothing has to be guessed from the caller's
- * address, and a program that such a call starts has this stack for itself.
+ * address, and a program that such a call starts has this stack for itself. A
+ * kernel call during a program's call is part of that call and lies on this stack
+ * above it. A program cannot be started from there (enter_user_first.s).
  *
  * Symbols exported:
  *   kernel_syscall_entry_asm      - the trampoline itself (goes in LSTAR)
@@ -35,7 +37,7 @@
  *   rt_syscall_dispatch           - C-side scalar dispatcher
  *                                   (baremetal_stubs.c)
  *   _kernel_syscall_stack_top     - top of the global kernel stack
- *   _kernel_syscall_scratch_rsp   - scratch slot for caller rsp
+ *   _kernel_syscall_scratch_rsp   - holds caller rsp until it is on the stack
  *   _kernel_syscall_from_kernel   - 1 while kernel code is the caller
  *                                   (baremetal_stubs.c)
  *   _clean_fpu_state              - crt0.s
@@ -61,10 +63,11 @@ kernel_syscall_entry_asm:
      * System V C wants:
      *   rdi=num, rsi=a0, rdx=a1, rcx=a2, r8=a3, r9=a4, stack=a5
      */
+    pushq   _kernel_syscall_scratch_rsp(%rip)
     pushq   %rcx            /* caller RIP */
     pushq   %r11            /* caller RFLAGS */
     /* The floating point registers and settings belong to the program. */
-    subq    $512, %rsp
+    subq    $520, %rsp      /* 512 bytes at a multiple of 16 */
     fxsave  (%rsp)
     fxrstor _clean_fpu_state(%rip)
     subq    $8, %rsp        /* keep 16-byte alignment with one stack arg */
@@ -80,7 +83,7 @@ kernel_syscall_entry_asm:
 
     addq    $16, %rsp       /* discard a5 and alignment pad */
     fxrstor (%rsp)
-    addq    $512, %rsp
+    addq    $520, %rsp
     popq    %r11            /* restore caller RFLAGS */
     popq    %rcx            /* restore caller RIP */
 
@@ -101,7 +104,7 @@ kernel_syscall_entry_asm:
     xorl    %r8d, %r8d
     xorl    %r9d, %r9d
     xorl    %r10d, %r10d
-    movq    _kernel_syscall_scratch_rsp(%rip), %rsp
+    popq    %rsp
     sysretq
     .size kernel_syscall_entry_asm, . - kernel_syscall_entry_asm
 
@@ -115,13 +118,14 @@ get_kernel_syscall_entry_addr:
     ret
     .size get_kernel_syscall_entry_addr, . - get_kernel_syscall_entry_addr
 
-/* Global kernel syscall stack (8 KiB and the FXSAVE area). SMP-unsafe but single-CPU SimpleOS.
+/* Global kernel syscall stack (64 KiB: the kernel's own calls during a
+ * program's call lie on it too). SMP-unsafe but single-CPU SimpleOS.
  * _kernel_syscall_stack_top (in .data) points at the high end. */
     .section .bss
     .align 16
     .globl _kernel_syscall_stack_base
 _kernel_syscall_stack_base:
-    .skip 8192 + 512
+    .skip 65536
     .globl _kernel_syscall_stack_end
 _kernel_syscall_stack_end:
 
