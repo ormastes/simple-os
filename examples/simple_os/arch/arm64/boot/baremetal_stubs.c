@@ -9195,9 +9195,14 @@ int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
     return rt_string_byte_at(str, index); /* tagged or raw C string */
 }
 
+#include "../../common/boot/text_code_at.h"
+
+/* Counts characters, as len() of a text does in code that calls this. */
 int64_t __simple_rt_string_char_code_at(int64_t str, int64_t index)
 {
-    return __simple_rt_string_byte_at(str, index);
+    const char *p = (const char *)0;
+    uint64_t len = 0;
+    return _rt_str_view(str, &p, &len) ? simpleos_text_code_at(p, len, index) : 0;
 }
 
 int64_t spl_str_ptr(const char *s) { return (int64_t)(uintptr_t)s; }
