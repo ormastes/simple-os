@@ -96,5 +96,18 @@ int64_t rt_bytes_u8_at(RuntimeValue bytes, int64_t index)
     return simpleos_raw_or_encoded_int(runtime_array_items(array)[index]) & 0xff;
 }
 
+/* [value; count] of compiled code: a tagged element and a raw count. */
+int64_t rt_array_repeat(int64_t value, int64_t count)
+{
+    if (count < 0) count = 0;
+    if ((uint64_t)count > RV_HEAP_SIZE / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
+    RuntimeValue arr = rt_array_new(ENCODE_INT(count));
+    for (int64_t i = 0; i < count; i++) rt_array_push(arr, value);
+    return arr;
+}
+
+/* The boot heap takes nothing back. */
+void rt_free(void *ptr) { (void)ptr; }
+
 #include "rv64_llvm_text.inc.h"
 #endif
