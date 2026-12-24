@@ -67,6 +67,12 @@ static int64_t run(void)
     return rt_x86_ring3_exit_rc();
 }
 
+/* This image has no table of rights, and the calls here are not about rights. */
+int64_t spl_syscall_admit(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    return 0;
+}
+
 /* Without an exec token the dispatcher leaves both calls to these handlers. */
 int64_t spl_handle_exit(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
