@@ -2355,6 +2355,9 @@ spl_i64 rt_typed_words_u32_at(spl_i64 array_value, spl_i64 index_value) {
         return rt_int(0);
     }
     spl_i64 i = index_value;
+    if (i < 0) {
+        i = (spl_i64)arr->len + i;
+    }
     if (i < 0 || (spl_u64)i >= arr->len) {
         return rt_int(0);
     }
@@ -2367,6 +2370,9 @@ spl_i64 rt_typed_words_u64_at(spl_i64 array_value, spl_i64 index_value) {
         return rt_int(0);
     }
     spl_i64 i = index_value;
+    if (i < 0) {
+        i = (spl_i64)arr->len + i;
+    }
     if (i < 0 || (spl_u64)i >= arr->len) {
         return rt_int(0);
     }

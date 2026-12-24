@@ -1519,7 +1519,9 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!h) return NIL_VALUE;
     if (h->object_type == HEAP_STRING) {
         if (!rt_is_int(idx)) return NIL_VALUE;
-        return rt_string_char_at(v, (RuntimeValue)rt_value_as_int(idx));
+        int64_t i = rt_value_as_int(idx);
+        if (i < 0) i += (int64_t)((RuntimeString *)h)->len;
+        return rt_string_char_at(v, (RuntimeValue)i);
     }
     if (h->object_type == HEAP_ARRAY) {
         if (!rt_is_int(idx)) return NIL_VALUE;
@@ -10573,6 +10575,7 @@ int64_t rt_bytes_u8_at(RuntimeValue arr_rv, int64_t idx)
     if (!HAS_HEADER(arr_rv)) return 0;
     RuntimeArray *arr = (RuntimeArray *)DECODE_PTR(arr_rv);
     if (!arr || arr->hdr.object_type != HEAP_ARRAY) return 0;
+    if (idx < 0) idx += (int64_t)arr->len;
     if (idx < 0 || (uint64_t)idx >= arr->len) return 0;
     return (int64_t)_rt_bytes_get(arr, (uint32_t)idx);
 }

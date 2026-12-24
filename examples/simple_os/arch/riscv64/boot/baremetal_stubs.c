@@ -586,6 +586,7 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     int64_t i = (int64_t)idx;
+    if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     return runtime_array_items(a)[i];
 }
@@ -595,6 +596,7 @@ int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue value)
     if (!IS_HEAP(arr)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     int64_t i = (int64_t)idx;
+    if (a && i < 0) i += (int64_t)a->len;
     if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return 0;
     runtime_array_items(a)[i] = value;
     return 1;
@@ -635,12 +637,12 @@ RuntimeValue rt_tuple_new(RuntimeValue len_rv)
 
 RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index)
 {
-    return rt_array_get(tuple, index);
+    return (int64_t)index < 0 ? NIL_VALUE : rt_array_get(tuple, index);
 }
 
 RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue value)
 {
-    return rt_array_set(tuple, index, value);
+    return (int64_t)index < 0 ? 0 : rt_array_set(tuple, index, value);
 }
 
 uint8_t rt_mmio_read_u8(uint64_t addr)
@@ -728,7 +730,11 @@ RuntimeValue rt_index_get(RuntimeValue value, RuntimeValue index)
      * NOTE: this TU, not baremetal_runtime_core.inc.c, is the definition that
      * actually WINS the link -- verified by objdump on kernel.elf. Fixing only
      * the .inc.c copy changed nothing in-guest. */
-    if (hdr->type == HEAP_STRING) return rt_string_char_at(value, (RuntimeValue)DECODE_INT(index));
+    if (hdr->type == HEAP_STRING) {
+        int64_t i = DECODE_INT(index);
+        if (i < 0) i += (int64_t)((RuntimeString *)hdr)->len;
+        return rt_string_char_at(value, (RuntimeValue)i);
+    }
     return NIL_VALUE;
 }
 
