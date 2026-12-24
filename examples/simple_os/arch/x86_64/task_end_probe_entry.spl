@@ -1,0 +1,322 @@
+# Ring-3 programs, tasks of the scheduler, that end by themselves, by a fault or
+# before their first run. Each is collected as its parent does it, and the number
+# of free frames is compared with the one before the program was made. Built and
+# judged by test/03_system/os/task_end/task_end.shs.
+# One line for each program: lost above 0 is a leak, below 0 is a frame that was
+# given back twice.
+extern fn serial_println(msg: text)
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_read_cr3_raw() -> u64
+extern fn rt_write_cr3_raw(value: u64)
+extern fn _get_kernel_start() -> u64
+
+use os.kernel.abi.syscall_shim.{shim_init}
+use os.kernel.abi.syscall_shim_state.{g_shim_scheduler, g_shim_ipc}
+use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
+use os.kernel.arch.x86_64.context.{arch_x86_64_enter_user_scalars}
+use os.kernel.boot.mmio.{mmio_read64, mmio_write64}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
+use os.kernel.fd_table.{fd_table_init, fd_activate_task, fd_task_context_exists}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.interrupts.irq_routing.{irq_route_is_active}
+use os.kernel.ipc.capability.{task_vmspace_of}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.notif_global.{g_notification_table}
+use os.kernel.ipc.notification.{notification_create}
+use os.kernel.ipc.syscall_device.{_handle_device_grant, _handle_alloc_dma, _handle_free_dma}
+use os.kernel.ipc.syscall_device_bar.{_handle_map_device_bar}
+use os.kernel.ipc.syscall_proc_ext.{_handle_signal}
+use os.kernel.ipc.syscall_shared.{_next_mmap_addr}
+use os.kernel.lifecycle.device_mapping_resources.{device_mapping_resource_owner_has_any}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.memory.memory_dma_syscall_owner.{memory_dma_owned_allocate, memory_dma_owned_release}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_free_pages, pmm_alloc_pages, pmm_free_page_range, pmm_lost_pages, g_pmm, _bitmap_test}
+use os.kernel.memory.vmm.{vmm_init}
+use os.kernel.memory.vmm_core.{vmm_kernel_pml4_phys}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.scheduler_types.{TaskControlBlock, wait_collect_result_error, wait_collect_result_status}
+use os.kernel.types.capability_types.{CapabilitySet, CapabilityKind, CapabilityToken}
+use os.kernel.types.memory_types.{PhysAddr}
+use os.kernel.types.syscall_types.{SyscallArgs}
+use os.kernel.types.task_types.{TaskId, TaskPriority, TaskState, UserLoadSegment, UserProcessImage}
+
+val HIGH: u64 = 0x8000000000
+val LOW: u64 = 0x40000000         # inside the kernel's own 512 GiB: its 2 MiB page is split
+val STACK_TOP: u64 = 0x00007FFFFFFFF000
+val STACK: u64 = 0x00007FFFFFFFEFF0
+val FRAME: u64 = 0x000FFFFFFFFFF000
+
+fn _exits() -> [u8]:
+    # mov edi, 7; xor eax, eax; syscall. This probe has no next task, so call 0
+    # comes back into the program: ud2 leaves it.
+    [0xBF, 7, 0, 0, 0, 0x31, 0xC0, 0x0F, 0x05, 0x0F, 0x0B, 0xEB, 0xFE]
+
+fn _faults() -> [u8]:
+    [0x0F, 0x0B, 0xEB, 0xFE]
+
+fn _little(bytes: [u8], value: u64, count: i64) -> [u8]:
+    var out = bytes
+    var rest = value
+    var i = 0
+    while i < count:
+        out.push((rest & 255).to_u8())
+        rest = rest >> 8
+        i = i + 1
+    out
+
+fn _elf(at: u64, code: [u8]) -> [u8]:
+    var elf: [u8] = [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    elf = _little(elf, 2, 2)             # ET_EXEC
+    elf = _little(elf, 62, 2)            # x86_64
+    elf = _little(elf, 1, 4)
+    elf = _little(elf, at, 8)            # entry
+    elf = _little(elf, 64, 8)            # program headers
+    elf = _little(elf, 0, 8)
+    elf = _little(elf, 0, 4)
+    elf = _little(elf, 64, 2)
+    elf = _little(elf, 56, 2)
+    elf = _little(elf, 1, 2)
+    elf = _little(elf, 0, 6)
+    elf = _little(elf, 1, 4)             # PT_LOAD
+    elf = _little(elf, 5, 4)             # readable, executable
+    elf = _little(elf, 0x1000, 8)
+    elf = _little(elf, at, 8)
+    elf = _little(elf, at, 8)
+    elf = _little(elf, code.len().to_u64(), 8)
+    elf = _little(elf, code.len().to_u64(), 8)
+    elf = _little(elf, 0x1000, 8)
+    while elf.len() < 0x1000:
+        elf.push(0u8)
+    elf + code
+
+fn _image(at: u64, code: [u8]) -> UserProcessImage:
+    UserProcessImage(
+        binary_path: "/bin/one", entry: at,
+        stack_top: STACK_TOP, stack_size: 65536,
+        argv: ["/bin/one"], envp: [],
+        segments: [UserLoadSegment(
+            virt_addr: at, file_offset: 0u64, mem_size: 4096u64,
+            file_size: code.len().to_u64(), flags: 5, align: 0x1000, data: code
+        )],
+        segment_count: 1, file_bytes: code,
+        initial_sp: STACK, initial_stack_bytes: [1u8, 2u8, 3u8, 4u8]
+    )
+
+fn _taken(address: u64) -> i64:
+    if _bitmap_test(g_pmm, (address & FRAME) / 4096): 1 else: 0
+
+fn _kernel_tables() -> i64:
+    """How many of the kernel's own low tables are still taken: root, the table
+    below it, and the ones for the first and the second GiB."""
+    val root = vmm_kernel_pml4_phys()
+    val below = mmio_read64(root) & FRAME
+    _taken(root) + _taken(below) + _taken(mmio_read64(below)) + _taken(mmio_read64(below + 8))
+
+# how: "run" enters the program, "file" makes it from the bytes of a file and ends
+# it before its first run, "loaded" ends it while its page table is in use.
+fn _case(name: text, how: text, at: u64, code: [u8]):
+    var scheduler = Scheduler.new()
+    val free = pmm_free_pages().to_i64()
+    val pid = if how == "file":
+        scheduler.create_user_task_from_bytes_pid(
+            "/bin/one", _elf(at, code), Architecture.X86_64, TaskPriority.Normal, CapabilitySet.full())
+    else:
+        scheduler.create_user_task_pid(_image(at, code), TaskPriority.Normal, CapabilitySet.full())
+    val id = TaskId(id: pid)
+    if pid == 0:
+        serial_println("[task-end] {name}: no program")
+        return
+    # The number, not the record: in compiled code that is the scheduler's own.
+    val root: u64 = scheduler.get_task(id).unwrap().address_space
+    val used = free - pmm_free_pages().to_i64()
+    if how == "run":
+        scheduler.schedule()
+    shim_init(scheduler, IpcManager.new(), KernelLog.new(8))
+    if how == "run":
+        fd_activate_task(pid)
+        arch_x86_64_enter_user_scalars(at, STACK, root)
+    # Does nothing for a program that has ended itself with call 0.
+    g_shim_scheduler.exit_task_by_id(id, 139)
+    val kernel_root = rt_read_cr3_raw()
+    if how == "loaded":
+        rt_write_cr3_raw(root)
+    val collected = g_shim_scheduler.wait_for_collect(TaskId(id: 0u64), id, false)
+    val table = if _taken(root) == 1: "kept" else: "freed"
+    if how == "loaded":
+        rt_write_cr3_raw(kernel_root)
+    val known = task_vmspace_of(pid.to_u32())
+    val remembered = if known == nil: "none" else: "{known.unwrap().pml4}"
+    val lost = free - pmm_free_pages().to_i64()
+    serial_println("[task-end] {name}: collected={wait_collect_result_error(collected)} status={wait_collect_result_status(collected)} used={used} lost={lost} table={table} kernel_tables={_kernel_tables()} remembered={remembered}")
+
+val DISK: u64 = 0x1F02                # 00:1f.2, the disk controller of every q35 machine
+val OTHERS: u64 = 60                  # notifications that belong to someone else
+
+fn _call(id: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> SyscallArgs:
+    SyscallArgs(id: id, arg0: a0, arg1: a1, arg2: a2, arg3: a3, arg4: 0, arg5: 0)
+
+# A program that holds a device: its interrupt, a DMA buffer and its registers. The
+# calls are made for it, with its page table in use; then it ends by call 0, or it
+# is killed. how: "exit", "killed", or "freed" for one that frees its buffer first.
+# The frames of a buffer that is not freed must stay out of use.
+fn _devices(how: text):
+    val name = "devices-{how}"
+    val lost_before = pmm_lost_pages().to_i64()
+    var scheduler = Scheduler.new()
+    val free = pmm_free_pages().to_i64()
+    val pid = scheduler.create_user_task_pid(_image(HIGH, _exits()), TaskPriority.Normal, CapabilitySet.full())
+    val id = TaskId(id: pid)
+    if pid == 0:
+        serial_println("[task-end] {name}: no program")
+        return
+    val root: u64 = scheduler.get_task(id).unwrap().address_space
+    scheduler.schedule()
+    shim_init(scheduler, IpcManager.new(), KernelLog.new(8))
+    fd_activate_task(pid)
+    val page = STACK_TOP - 4096
+    val kernel_root = rt_read_cr3_raw()
+    rt_write_cr3_raw(root)
+    val granted = _handle_device_grant(_call(82, DISK, page, 0, 0), g_shim_scheduler, id).value
+    val vector = (mmio_read64(page + 40) & 0xFFFFFFFF).to_u32()
+    val dma = _handle_alloc_dma(_call(84, 8192, page + 256, 0, 0), id).value
+    val buffer: u64 = mmio_read64(page + 256)
+    val mapped = _handle_map_device_bar(_call(88, DISK, 5, 0, 4096), id).value
+    var freed: i64 = 0
+    if how == "freed":
+        freed = _handle_free_dma(_call(85, dma.to_u64(), 8192, 0, 0), id).value
+    rt_write_cr3_raw(kernel_root)
+    val route = irq_route_is_active(vector)
+    serial_println("[task-end] {name} has: grant={granted} dma={dma > 0} mapping={mapped > 0} route={route} freed={freed} vector={vector}")
+    if how == "killed":
+        val _killed = _handle_signal(_call(7, pid, 1, 0, 0), g_shim_scheduler)
+    else:
+        arch_x86_64_enter_user_scalars(HIGH, STACK, root)
+    g_shim_scheduler.exit_task_by_id(id, 139)
+    # Someone else takes two pages now. They must not be given away once more when
+    # the program is collected.
+    val other = pmm_alloc_pages(2).unwrap().addr
+    val collected = g_shim_scheduler.wait_for_collect(TaskId(id: 0u64), id, false)
+    val still = _taken(other) + _taken(other + 4096)
+    pmm_free_page_range(PhysAddr(addr: other), 2)
+    val lost = free - pmm_free_pages().to_i64()
+    val counted = pmm_lost_pages().to_i64() - lost_before
+    val kept = _taken(buffer) + _taken(buffer + 4096)
+    val held = device_mapping_resource_owner_has_any(pid)
+    val routed = irq_route_is_active(vector)
+    serial_println("[task-end] {name}: collected={wait_collect_result_error(collected)} mapping={held} route={routed} others={g_notification_table.count} descriptors={fd_task_context_exists(pid)} still={still} buffer={kept} counted={counted} lost={lost}")
+
+# In the stack page of the program that asks: the task it names, then the answers.
+val TARGET: u64 = STACK_TOP - 4096 + 512
+val ANSWER: u64 = TARGET + 8
+
+fn _asks(code: [u8], number: u64, a0: u64, a1: u64, a2: u64, a3: u64, answer: u64) -> [u8]:
+    """One system call; a0 = 0 stands for the number at TARGET."""
+    var out = if a0 == 0:
+        _little(code + [0x48, 0xA1], TARGET, 8) + [0x48, 0x89, 0xC7]     # mov rax, [TARGET]; mov rdi, rax
+    else:
+        _little(code + [0x48, 0xBF], a0, 8)            # mov rdi
+    out = _little(out + [0x48, 0xBE], a1, 8)           # mov rsi
+    out = _little(out + [0x48, 0xBA], a2, 8)           # mov rdx
+    out = _little(out + [0x49, 0xBA], a3, 8)           # mov r10
+    out = out + [0x45, 0x31, 0xC0]                     # xor r8d, r8d
+    out = _little(out + [0xB8], number, 4) + [0x0F, 0x05]                # mov eax; syscall
+    _little(out + [0x48, 0xA3], answer, 8)             # mov [answer], rax
+
+fn _task(id: TaskId) -> TaskControlBlock:
+    g_shim_scheduler.get_task(id).unwrap()
+
+fn _ended(id: TaskId) -> bool:
+    match _task(id).state:
+        case TaskState.Zombie: true
+        case _: false
+
+fn _make_current(id: TaskId):
+    g_shim_scheduler.finish_adopted_user_task_v1(TaskId(id: 0u64), id, 0)
+
+fn _program(starter: TaskId, code: [u8]) -> TaskId:
+    _make_current(starter)
+    TaskId(id: g_shim_scheduler.create_user_task_pid(_image(HIGH, code), TaskPriority.Normal, CapabilitySet.full()))
+
+fn _run(id: TaskId, target: TaskId) -> [i64]:
+    """The program in ring 3 until it faults, which no scheduler hears of. Its answers."""
+    val root = _task(id).address_space
+    val kernel_root = rt_read_cr3_raw()
+    rt_write_cr3_raw(root)
+    mmio_write64(TARGET, target.id)
+    rt_write_cr3_raw(kernel_root)
+    _make_current(id)
+    fd_activate_task(id.id)
+    arch_x86_64_enter_user_scalars(HIGH, STACK, root)
+    var answers: [i64] = []
+    rt_write_cr3_raw(root)
+    while answers.len() < 4:
+        answers.push(mmio_read64(ANSWER + answers.len().to_u64() * 8) as i64)
+    rt_write_cr3_raw(kernel_root)
+    answers
+
+# Call 7 made by programs in ring 3. The kernel's scheduler is looked at right after
+# it, before anything else ends the task: a change that got lost shows as ended=false.
+fn _signals():
+    val lost_before = pmm_lost_pages().to_i64()
+    shim_init(Scheduler.new(), IpcManager.new(), KernelLog.new(8))
+    val kill = _asks([], 7, 0, 1, 0, 0, ANSWER) + _faults()
+    val none = TaskId(id: 0u64)
+    val starter = _program(none, kill)
+    val driver = _program(starter, _exits())
+    val stranger = _program(none, kill)
+    val page = STACK_TOP - 4096
+    val kernel_root = rt_read_cr3_raw()
+    rt_write_cr3_raw(_task(driver).address_space)
+    val granted = _handle_device_grant(_call(82, DISK, page, 0, 0), g_shim_scheduler, driver).value
+    val vector = (mmio_read64(page + 40) & 0xFFFFFFFF).to_u32()
+    val dma = _handle_alloc_dma(_call(84, 8192, page + 256, 0, 0), driver).value
+    val mapped = _handle_map_device_bar(_call(88, DISK, 5, 0, 4096), driver).value
+    rt_write_cr3_raw(kernel_root)
+    serial_println("[task-end] signal has: device={granted == 0 and dma > 0 and mapped > 0}")
+    val refused = _run(stranger, driver)
+    serial_println("[task-end] signal-stranger: answer={refused[0]} ended={_ended(driver)} mapping={device_mapping_resource_owner_has_any(driver.id)} route={irq_route_is_active(vector)} counted={pmm_lost_pages().to_i64() - lost_before}")
+    val done = _run(starter, driver)
+    serial_println("[task-end] signal-starter: answer={done[0]} ended={_ended(driver)} mapping={device_mapping_resource_owner_has_any(driver.id)} route={irq_route_is_active(vector)} counted={pmm_lost_pages().to_i64() - lost_before}")
+    # A driver that kills itself and runs on. It has the rights: the first call works.
+    var code = _asks([], 84, 8192, page + 256, DISK, 0, ANSWER)
+    code = _asks(code, 7, 0, 1, 0, 0, ANSWER + 8)
+    code = _asks(code, 84, 8192, page + 256, DISK, 0, ANSWER + 16)
+    code = _asks(code, 88, DISK, 5, 0, 4096, ANSWER + 24)
+    val own = _program(none, code + _faults())
+    g_shim_ipc.cap_manager.init_task(own, CapabilitySet(is_pledged: true, caps: [
+        CapabilityToken(kind: CapabilityKind.DeviceDma(bdf_bus: 0u8, bdf_device: 31u8, bdf_func: 2u8, max_bytes: 65536u64), generation: 1, owner: own.id),
+        CapabilityToken(kind: CapabilityKind.DeviceBarMap(bdf_bus: 0u8, bdf_device: 31u8, bdf_func: 2u8, bar_index: 5u8), generation: 1, owner: own.id)]))
+    val after = _run(own, own)
+    serial_println("[task-end] signal-self: before={after[0] > 0} answer={after[1]} ended={_ended(own)} dma={after[2]} window={after[3]} mapping={device_mapping_resource_owner_has_any(own.id)}")
+
+fn _start():
+    arch_x86_64_early_init()
+    if not pmm_init_identity_range(0x80000000, _get_kernel_start(), boot_kernel_end()):
+        serial_println("[task-end] no memory")
+        return
+    vmm_init(g_pmm, 0)
+    rt_x86_tss_init()
+    fd_table_init()
+    _case("exit-1", "run", HIGH, _exits())
+    _case("exit-2", "run", HIGH, _exits())
+    _case("exit-3", "run", HIGH, _exits())
+    _case("fault", "run", HIGH, _faults())
+    _case("low-exit", "run", LOW, _exits())
+    _case("low-fault", "run", LOW, _faults())
+    _case("never-ran", "file", LOW, _exits())
+    _case("table-in-use", "loaded", HIGH, _exits())
+    _case("after-all", "run", LOW, _exits())
+    # The first page there makes tables in the kernel's own table, and they stay.
+    val first = memory_dma_owned_allocate(7, _next_mmap_addr, 4096)
+    val _back = memory_dma_owned_release(first.allocation_id, 7, first.virt_addr, first.phys_addr, 1)
+    var made: u64 = 0
+    while made < OTHERS:
+        val _notification = notification_create(g_notification_table)
+        made = made + 1
+    _devices("exit")
+    _devices("killed")
+    _devices("freed")
+    _signals()
+    serial_println("[task-end] end")
+    while true:
+        pass_dn
