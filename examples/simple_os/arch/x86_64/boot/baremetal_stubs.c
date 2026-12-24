@@ -16067,6 +16067,7 @@ int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
     uint64_t flags;
     uint32_t mxcsr;
     uint16_t fcw;
+    int halt_on_exit = _bare_exec_halt_on_exit;
     if (!rt_x86_enter_user_first || !rt_x86_on_syscall_stack || !rt_x86_ring3_exit_rc ||
         !rt_x86_ring3_resume_valid)
         return -38;
@@ -16080,6 +16081,7 @@ int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
     _slice_pid = pid;
     rt_x86_enter_user_first(rip, rsp, 0x2B, 0x23, 0x2, cr3);
     _slice_pid = 0;
+    _bare_exec_halt_on_exit = halt_on_exit;
     __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
     if (flags & 0x200) __asm__ volatile("sti");
     return rt_x86_ring3_exit_rc();
