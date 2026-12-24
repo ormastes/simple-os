@@ -9183,12 +9183,7 @@ int64_t rt_unwrap_or_self(int64_t value)
 
 int64_t rt_is_interpreter_runtime(void) { return 0; }
 
-int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len)
-{
-    if (index < 0) return 0;
-    if (len > 0 && index >= len) return len - 1;
-    return index;
-}
+#include "../../common/boot/baremetal_index_stop.h"
 
 int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
 {

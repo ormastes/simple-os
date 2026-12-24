@@ -1571,6 +1571,7 @@ static void print_text_value(RuntimeValue str)
     }
 }
 
+#include "../../common/boot/baremetal_index_stop.h"
 #include "../../common/boot/baremetal_print_text.h"
 
 static void print_int_value(RuntimeValue val)

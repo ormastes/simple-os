@@ -6,40 +6,9 @@
 #define SIMPLEOS_BAREMETAL_PANIC_H
 
 #include <stdint.h>
+#include "baremetal_index_stop.h"
 
 RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
-
-/* First in every path that stops: no handler may run, and no other task, in the middle of
- * the message. */
-static void panic_begin(const char *kind)
-{
-#if defined(__arm__)
-    __asm__ volatile("cpsid if");
-#elif defined(__riscv)
-    __asm__ volatile("csrci sstatus, 2");
-#else
-    __asm__ volatile("cli");
-#endif
-    serial_puts(kind);
-}
-
-static __attribute__((noreturn)) void panic_halt(void)
-{
-    serial_puts("\r\n");
-#if defined(__arm__) || defined(__riscv)
-    for (;;) __asm__ volatile("wfi");
-#else
-    for (;;) __asm__ volatile("hlt");
-#endif
-}
-
-static void panic_put_int(int64_t value)
-{
-    if (value == (int32_t)value) { serial_put_dec((int32_t)value); return; }
-    serial_put_hex((uint32_t)((uint64_t)value >> 32));
-    serial_puts(":");
-    serial_put_hex((uint32_t)value);
-}
 
 #define PANIC_TEXT_MAX 4096
 
@@ -52,16 +21,6 @@ __attribute__((noreturn)) void rt_panic(const char *text, int64_t len)
     panic_begin("[PANIC] ");
     rt_print_str(text, cut ? PANIC_TEXT_MAX : len);
     if (cut) serial_puts(" [text cut]");
-    panic_halt();
-}
-
-int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len)
-{
-    if (index >= 0 && index < len) return 0;
-    panic_begin("[PANIC] index ");
-    panic_put_int(index);
-    serial_puts(" out of range, length ");
-    panic_put_int(len);
     panic_halt();
 }
 
