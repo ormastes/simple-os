@@ -16871,6 +16871,11 @@ int64_t rt_x86_tss_init(void) {
  * -------------------------------------------------------------------------- */
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
+    /* Spawn (2), EnterUserBlocking (14), Reboot (16) and CapGrant (42) are for
+     * kernel code only. A program starts others by path (13) and gets its rights
+     * from its launcher. */
+    if ((num == 2 || num == 14 || num == 16 || num == 42) && !rt_x86_syscall_caller_is_kernel())
+        return -1; /* EPERM */
     /* Bare-exec mode (installed by rt_x86_exec_token_install before a ring-3
      * handoff): route through the boot-layer handler FIRST. This is what
      * wires the exit(2)-resumes-the-kernel path on x86_64 — without it the
@@ -16933,8 +16938,16 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 48: return spl_handle_chdir(a0, a1, a2, a3, a4, a5);
         case 50: return spl_handle_clock_gettime(a0, a1, a2, a3, a4, a5);
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
-        case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
-        case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
+        case 57:
+            /* Parent and child would share page tables that nothing counts: the
+             * first to end frees them for both. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_fork(a0, a1, a2, a3, a4, a5);
+        case 59:
+            /* No way yet to enter the new program: exec would free the page
+             * tables in use and return into the old one. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_exec(a0, a1, a2, a3, a4, a5);
         /* Lane B3 — SpawnWait, syscall 120 (moved down here with the other
          * high numbers; 70 is already net_socket). Deliberately NOT 57/59: on the FS-exec ring-3
          * path those two are unreachable (the process is not a scheduler Task,

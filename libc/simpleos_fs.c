@@ -34,12 +34,12 @@ extern int errno;
  * FILE struct definition
  *
  * NOT defined here. The single definition lives in
- * simpleos_file_internal.h and is shared with simpleos_libc.c, which
+ * include/simpleos_file.h and is shared with simpleos_libc.c, which
  * allocates the stdin/stdout/stderr statics from the SAME layout. Do not
  * add a local definition back — see the header for why.
  * ==================================================================== */
 
-#include "simpleos_file_internal.h"
+#include "include/simpleos_file.h"
 
 /* ====================================================================
  * 1. stat family
@@ -187,7 +187,7 @@ FILE *fopen(const char *path, const char *mode) {
  *
  * (Historically this had to live in this TU because simpleos_libc.c declared an
  * incompatible 4-byte FILE. That ODR split is fixed — both TUs now share
- * simpleos_file_internal.h — so the placement is no longer load-bearing.)
+ * include/simpleos_file.h — so the placement is no longer load-bearing.)
  */
 FILE *fdopen(int fd, const char *mode) {
     if (fd < 0) { errno = EBADF; return NULL; }
