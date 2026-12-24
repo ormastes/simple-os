@@ -3,11 +3,12 @@
 use os.drivers.nvme.nvme_driver.*
 use os.kernel.types.device_mem_types.{DeviceGrant}
 use os.kernel.boot.mmio.{mmio_read8, mmio_read32, mmio_write32, mmio_read64, mmio_write64}
-use os.drivers.nvme.nvme_queue.{NvmeQueuePair}
+use os.drivers.nvme.nvme_queue.{NvmeQueuePair, nvme_start_number, nvme_next_start_number}
 use os.drivers.nvme.nvme_queue_notify.*
 use os.drivers.nvme.nvme_queue_resources.{NvmeQueueResources, nvme_queue_pair_from_resources, nvme_cq_doorbell_addr, nvme_dstrd_to_doorbell_stride_bytes}
-use os.drivers.nvme.nvme_admin_command.{nvme_admin_identify_controller, nvme_admin_identify_namespace, nvme_admin_set_num_queues, nvme_admin_create_io_completion_queue, nvme_admin_create_io_submission_queue}
-use os.drivers.nvme.nvme_controller_contract.{NvmeControllerRegs, nvme_controller_facts, nvme_controller_refusal_reason, nvme_cap_dstrd, nvme_namespace_facts, nvme_namespace_refusal_reason}
+use os.drivers.nvme.nvme_wait.{NvmeWait}
+use os.drivers.nvme.nvme_admin_command.{NvmeAdminCommand, nvme_admin_identify_controller, nvme_admin_identify_namespace, nvme_admin_set_num_queues, nvme_admin_create_io_completion_queue, nvme_admin_create_io_submission_queue}
+use os.drivers.nvme.nvme_controller_contract.{NvmeControllerRegs, nvme_controller_facts, nvme_controller_refusal_reason, nvme_cap_dstrd, nvme_ready_limit_us, nvme_namespace_facts, nvme_namespace_refusal_reason}
 use os.drivers.nvme.nvme_storage_model.{nvme_queue_is_system_reserved}
 use os.drivers.nvme._NvmeDriver.dma_allocation.{nvme_alloc_dma}
 use os.kernel.log.klog_api.{log_info}
@@ -62,6 +63,9 @@ var g_nvme_system_queue_nsids: [u32; 8] = [0; 8]
 # completed. This is deliberately not persisted across reboot.
 var g_nvme_current_device_identity: u64 = 0u64
 var g_nvme_current_device_generation: u64 = 0u64
+# True from the moment the controller is told to stop until it confirms that it
+# has. Until then it may still write into the memory of an unanswered command.
+var g_nvme_may_still_write: bool = false
 
 fn _nvme_identify_ascii(base: u64, offset: u64, width: u64) -> text:
     """Read a fixed-width, space-padded NVMe Identify ASCII field.
@@ -94,6 +98,10 @@ pub fn nvme_current_device_identity() -> u64:
 
 pub fn nvme_current_device_generation() -> u64:
     g_nvme_current_device_generation
+
+pub fn nvme_may_still_write() -> bool:
+    """True: memory that was given to the controller must not be used again."""
+    g_nvme_may_still_write
 
 fn nvme_next_device_generation(current: u64) -> Result<u64, text>:
     if current == 18446744073709551615u64:
@@ -143,7 +151,8 @@ impl NvmeDriver:
             device_identity: 0u64,
             device_generation: 0u64,
             db_stride: 0,
-            initialized: false
+            initialized: false,
+            start_number: nvme_start_number()
         )
 
     # ========================================================================
@@ -417,20 +426,24 @@ impl NvmeDriver:
         self.initialized = false
         self.device_identity = 0u64
         g_nvme_current_device_identity = 0u64
+        nvme_next_start_number()
+        g_nvme_may_still_write = true
         val cc = mmio_read32(self.bar0_virt + 0x14)
         val cc_disabled = cc & (0xFFFFFFFF ^ 1)
         mmio_write32(self.bar0_virt + 0x14, cc_disabled)
 
         # Wait for CSTS.RDY to clear
-        var i: u32 = 0
-        while i < READY_TIMEOUT:
+        var wait = NvmeWait.begin(nvme_ready_limit_us(mmio_read64(self.bar0_virt)))
+        var last_look = false
+        while not last_look:
+            last_look = wait.expired()
             val csts = mmio_read32(self.bar0_virt + 0x1C)
             if (csts & 1) == 0:
+                g_nvme_may_still_write = false
                 log_info("[nvme] " + "NVMe: controller disabled")
                 return Result.Ok(true)
             if (csts & 2) != 0:
                 return Result.Err("NVMe: controller fatal status during disable")
-            i = i + 1
         Result.Err("NVMe: timeout waiting for controller disable")
 
     me enable_controller() -> Result<bool, text>:
@@ -439,14 +452,19 @@ impl NvmeDriver:
         mmio_write32(self.bar0_virt + 0x14, cc)
 
         # Wait for CSTS.RDY to set
-        var i: u32 = 0
-        while i < READY_TIMEOUT:
+        var wait = NvmeWait.begin(nvme_ready_limit_us(mmio_read64(self.bar0_virt)))
+        var last_look = false
+        while not last_look:
+            last_look = wait.expired()
             val csts = mmio_read32(self.bar0_virt + 0x1C)
             if (csts & 1) != 0:
+                # A new start: its queues are made anew, all others are refused.
+                self.start_number = nvme_next_start_number()
+                self.admin_queue.start_number = self.start_number
+                self.user_io_queues = []
                 return Result.Ok(true)
             if (csts & 2) != 0:
                 return Result.Err("NVMe: controller fatal status during enable")
-            i = i + 1
         val final_csts = mmio_read32(self.bar0_virt + 0x1C)
         val final_cc = mmio_read32(self.bar0_virt + 0x14)
         val final_aqa = mmio_read32(self.bar0_virt + 0x24)
@@ -460,9 +478,37 @@ impl NvmeDriver:
             " acq=" + final_acq.to_text()
         )
 
+    me give_up(reason: text) -> text:
+        """Stop a controller that did not answer in time; returns `reason`.
+
+        Nothing is sent to it again before the next successful enable, through
+        any driver object. The caller gives memory of the command back only when
+        nvme_may_still_write() is false: a late answer would write into it.
+        """
+        # Another object started it anew: that start is not ours to stop.
+        if self.start_number != nvme_start_number():
+            return reason
+        if self.disable_controller().is_err():
+            log_info("[nvme] controller does not stop; its memory stays reserved")
+        reason
+
     # ========================================================================
     # Admin Commands
     # ========================================================================
+
+    me run_admin_command(cmd: NvmeAdminCommand, what: text) -> Result<bool, text>:
+        """Send one admin command and wait for its answer."""
+        if self.start_number != nvme_start_number():
+            return Result.Err("NVMe: " + what + ": controller was given up or started anew")
+        val cmd_id = self.admin_queue.submit_command(
+            cmd.opcode, cmd.nsid, cmd.prp1, cmd.prp2,
+            cmd.cdw10, cmd.cdw11, cmd.cdw12
+        )
+        if cmd_id == 0xFFFFu16:
+            return Result.Err("NVMe: " + what + " submit failed")
+        if not self.admin_queue.wait_completion_for_command(cmd_id, CMD_TIMEOUT):
+            return Result.Err(self.give_up("NVMe: " + what + " timeout"))
+        Result.Ok(true)
 
     me identify_controller() -> Result<bool, text>:
         """Issue Identify Controller command (CNS=1).
@@ -480,13 +526,9 @@ impl NvmeDriver:
         if cmd_result.is_err():
             return Result.Err("NVMe: identify controller " + cmd_result.unwrap_err())
         val cmd = cmd_result.unwrap()
-        self.admin_queue.submit_command(
-            cmd.opcode, cmd.nsid, cmd.prp1, cmd.prp2,
-            cmd.cdw10, cmd.cdw11, cmd.cdw12
-        )
-
-        if not self.admin_queue.wait_completion(CMD_TIMEOUT):
-            return Result.Err("NVMe: identify controller timeout")
+        val answered = self.run_admin_command(cmd, "identify controller")
+        if answered.is_err():
+            return answered
         dma_raw_sync_for_cpu(buf.handle, 1)
         val namespace_count = mmio_read32(buf.virt + IDENTITY_CONTROLLER_NN_OFFSET)
         if namespace_count > 0u32:
@@ -520,13 +562,9 @@ impl NvmeDriver:
         if cmd_result.is_err():
             return Result.Err("NVMe: identify namespace " + cmd_result.unwrap_err())
         val cmd = cmd_result.unwrap()
-        self.admin_queue.submit_command(
-            cmd.opcode, cmd.nsid, cmd.prp1, cmd.prp2,
-            cmd.cdw10, cmd.cdw11, cmd.cdw12
-        )
-
-        if not self.admin_queue.wait_completion(CMD_TIMEOUT):
-            return Result.Err("NVMe: identify namespace timeout")
+        val answered = self.run_admin_command(cmd, "identify namespace")
+        if answered.is_err():
+            return answered
         dma_raw_sync_for_cpu(buf.handle, 1)
 
         val nsze = mmio_read64(buf.virt + IDENTITY_NAMESPACE_NSZE_OFFSET)
@@ -560,13 +598,9 @@ impl NvmeDriver:
             return Result.Err("NVMe: set num queues " + cmd_result.unwrap_err())
         val cmd = cmd_result.unwrap()
 
-        self.admin_queue.submit_command(
-            cmd.opcode, cmd.nsid, cmd.prp1, cmd.prp2,
-            cmd.cdw10, cmd.cdw11, cmd.cdw12
-        )
-
-        if not self.admin_queue.wait_completion(CMD_TIMEOUT):
-            return Result.Err("NVMe: set num queues timeout")
+        val answered = self.run_admin_command(cmd, "set num queues")
+        if answered.is_err():
+            return answered
         Result.Ok(true)
 
     me create_io_completion_queue() -> Result<bool, text>:
@@ -594,13 +628,9 @@ impl NvmeDriver:
             return Result.Err("NVMe: create I/O CQ " + cmd_result.unwrap_err())
         val cmd = cmd_result.unwrap()
 
-        self.admin_queue.submit_command(
-            cmd.opcode, cmd.nsid, cmd.prp1, cmd.prp2,
-            cmd.cdw10, cmd.cdw11, cmd.cdw12
-        )
-
-        if not self.admin_queue.wait_completion(CMD_TIMEOUT):
-            return Result.Err("NVMe: create I/O CQ timeout")
+        val answered = self.run_admin_command(cmd, "create I/O CQ")
+        if answered.is_err():
+            return answered
         Result.Ok(true)
 
     me create_io_submission_queue() -> Result<bool, text>:
@@ -641,13 +671,9 @@ impl NvmeDriver:
             return Result.Err("NVMe: create I/O SQ " + cmd_result.unwrap_err())
         val cmd = cmd_result.unwrap()
 
-        self.admin_queue.submit_command(
-            cmd.opcode, cmd.nsid, cmd.prp1, cmd.prp2,
-            cmd.cdw10, cmd.cdw11, cmd.cdw12
-        )
-
-        if not self.admin_queue.wait_completion(CMD_TIMEOUT):
-            return Result.Err("NVMe: create I/O SQ timeout")
+        val answered = self.run_admin_command(cmd, "create I/O SQ")
+        if answered.is_err():
+            return answered
         Result.Ok(true)
 
     me ensure_user_data_queue(queue_id: u16, depth: u16) -> Result<bool, text>:
