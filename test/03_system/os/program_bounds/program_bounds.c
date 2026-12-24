@@ -11,8 +11,8 @@ static void put(uint32_t at, uint64_t v, int n) { for (int i = 0; i < n; i++) fi
 #ifdef ARM64
 typedef uint64_t RuntimeValue;
 #define MACHINE 183
-#define ROOM 0xff000u /* 1 MiB without the last page */
-static uint8_t page[0x400000]; /* two regions, so that a copy past one is no crash here */
+#define ROOM 0x6ff000u /* 7 MiB without the last page */
+static uint8_t page[0x1000000]; /* two regions, so that a copy past one is no crash here */
 static void serial_puts(const char *s) { (void)s; }
 static void serial_put_dec(int64_t v) { (void)v; }
 static uint64_t arm64_elf_len(RuntimeValue b) { (void)b; return FILE_BYTES; }
