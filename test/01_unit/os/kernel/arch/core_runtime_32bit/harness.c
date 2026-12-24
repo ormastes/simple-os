@@ -167,6 +167,7 @@ uint64_t rt_arm_array_get_byte_u32(uint64_t a, uint64_t i);
 uint64_t rt_arm_array_get_u16_le(uint64_t a, uint64_t i);
 uint64_t rt_arm_array_get_u32_le(uint64_t a, uint64_t i);
 uint64_t rt_arm_array_len_u32(uint64_t a);
+uint64_t rt_tuple_get(uint64_t t, uint64_t i);
 
 static uint32_t length(const char *s) { uint32_t n = 0; while (s[n]) n++; return n; }
 static uint32_t text(const char *s) { return (uint32_t)rt_string_new((uint32_t)(uintptr_t)s, length(s)); }
@@ -235,6 +236,9 @@ static void arm32_checks(void)
     for (uint32_t i = 0; i < 4; i++)
         others |= (uint32_t)(rt_bytes_u8_at(DIRTY(b), i) | rt_bytes_u8_at(b - 1, i) | rt_bytes_u8_at(5 << 3, i) | rt_bytes_u8_at(3, i));
     probe_check(153, others, 0);
+    probe_check(161, (int64_t)rt_arm_array_get_u16_le(DIRTY(a), ~(uint64_t)0), 0);
+    probe_check(162, (int64_t)rt_arm_array_get_u32_le(DIRTY(a), ~(uint64_t)0), 0);
+    probe_check(163, (int64_t)rt_tuple_get(DIRTY(a), ((uint64_t)1 << 32) + 1), 3);
     probe_check(154, (int64_t)(rt_arm_array_len_u32(DIRTY(a)) << 8 | rt_arm_array_len_u32(DIRTY(b))), 2 << 8);
 }
 #endif

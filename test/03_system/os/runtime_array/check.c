@@ -157,6 +157,7 @@ static int bytes(void)
     for (i64 i = 5; i < 30; i++) seen |= rt_bytes_u8_at(a, i) | rt_bytes_u8_at(a - 1, i) | rt_array_get_byte_raw(a, INT(i));
     WANT(seen == 0);
     WANT(rt_arm_array_get_u16_le(a, 4) == 5 && rt_arm_array_get_u32_le(a, 3) == 0x504);
+    WANT(rt_arm_array_get_u16_le(a, -1) == 0 && rt_arm_array_get_u32_le(a, -1) == 0 && rt_arm_array_get_u32_le(a, -3) == 0);
     WANT(!rt_bytes_u8_at(a, -1) && !rt_arm_array_get_byte_u32(a, far) && !rt_arm_array_get_byte_u32(a, -1));
     i64 text = rt_string_from_cstr("a text of some length, longer than its header");
     for (i64 i = 0; i < 4; i++) seen |= rt_bytes_u8_at(text, i) | rt_bytes_u8_at(text - 1, i) | rt_bytes_u8_at(INT(5), i) | rt_bytes_u8_at(3, i) | rt_bytes_u8_at(0, i);
@@ -223,6 +224,21 @@ static int text(void)
     return 0;
 }
 void check_text(void) { leave(text()); }
+#endif
+
+/* A width past the end of the pixels copies the rest of the row, in every row. */
+#ifdef __x86_64__
+extern void rt_fb_blit_array32(i64 to, i64 to_stride, i64 pixels, i64 stride, i64 width, i64 height);
+static int blit(void)
+{
+    int step = 0;
+    static unsigned screen[24];
+    rt_fb_blit_array32((i64)screen, 8, new_array(), 1, -1, 2);
+    WANT(screen[0] == INT(1) && screen[4] == INT(5) && screen[5] == 0);
+    WANT(screen[8] == INT(2) && screen[11] == INT(5) && screen[12] == 0);
+    return 0;
+}
+void check_blit(void) { leave(blit()); }
 #endif
 
 /* The contract of rt_any_cast_int in runtime_native.c of ormastes/simple. */

@@ -1573,6 +1573,7 @@ RuntimeValue rt_arm_array_len_u32(RuntimeValue arr)
 RuntimeValue rt_arm_array_get_u16_le(RuntimeValue arr, RuntimeValue idx_val)
 {
     uint64_t idx = idx_val;
+    if ((int64_t)idx < 0) return 0;
     uint32_t lo = arm32_array_byte_at_raw_index(arr, idx);
     uint32_t hi = arm32_array_byte_at_raw_index(arr, idx + 1U);
     return (RuntimeValue)(lo | (hi << 8));
@@ -1581,6 +1582,7 @@ RuntimeValue rt_arm_array_get_u16_le(RuntimeValue arr, RuntimeValue idx_val)
 RuntimeValue rt_arm_array_get_u32_le(RuntimeValue arr, RuntimeValue idx_val)
 {
     uint64_t idx = idx_val;
+    if ((int64_t)idx < 0) return 0;
     uint32_t b0 = arm32_array_byte_at_raw_index(arr, idx);
     uint32_t b1 = arm32_array_byte_at_raw_index(arr, idx + 1U);
     uint32_t b2 = arm32_array_byte_at_raw_index(arr, idx + 2U);
@@ -1697,7 +1699,7 @@ RuntimeValue arm_fs_exec_trace(RuntimeValue id_val)
 
 static int64_t arm32_raw_or_encoded_int(RuntimeValue value)
 {
-    return IS_INT(value) ? DECODE_INT(value) : (int64_t)(int32_t)value;
+    return IS_INT(value) ? DECODE_INT(value) : (int64_t)value;
 }
 
 RuntimeValue rt_raw_u64_to_string(RuntimeValue raw)

@@ -1730,7 +1730,7 @@ void rt_fb_blit_array32(RuntimeValue dst_addr, RuntimeValue dst_stride_pixels,
         if (src_row >= src->len) break;
 
         uint64_t row_count = w;
-        if (src_row + row_count > src->len) {
+        if (row_count > src->len - src_row) {
             row_count = src->len - src_row;
         }
 
