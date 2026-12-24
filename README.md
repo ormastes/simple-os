@@ -73,6 +73,10 @@ sh test/03_system/os/syscall_authority/syscall_authority.shs <ormastes/simple ch
 sh scripts/check/check-simpleos-x86_64-nested-system-call.shs <ormastes/simple checkout>
 ```
 
+## Userland development
+
+See the [userland and library completion plan](doc/03_plan/os/simpleos_userland_and_library_completion_plan.md) and its [architecture](doc/04_architecture/simpleos_userland_library_architecture.md) for Ubuntu and common-tool coverage, implementation order, and installed qualification.
+
 ## License
 
 Apache-2.0; see [LICENSE](LICENSE).
