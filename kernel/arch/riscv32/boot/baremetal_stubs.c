@@ -9,22 +9,17 @@
  * RV32 policy, linker-symbol access, and optional firmware selection live in
  * Pure Simple.  Keep this wrapper in the separate foreign ABI denominator
  * until native-build can name the shared runtime source directly.
+ *
+ * The shared runtime also writes to the serial port (rt_riscv_uart_put, at
+ * RT_RISCV_UART_BASE).
  */
 #include "../../riscv64/boot/freestanding_runtime.c"
-
-#ifndef RV32_DIRECT_UART_BASE
-#define RV32_DIRECT_UART_BASE 0x10000000U
-#endif
-
-void rt_riscv_uart_put(rv32_abi_u64 byte) {
-    *(volatile rv32_abi_u8 *)RV32_DIRECT_UART_BASE = (rv32_abi_u8)byte;
-}
 
 /* The linker keeps this word outside the BSS-clear span.  Every hart checks
  * in with amoadd.w before hart 0 clears BSS. */
 extern volatile unsigned int _smp_online_count;
-rv32_abi_u64 rt_rv32_smp_online_count(void) {
-    return (rv32_abi_u64)_smp_online_count;
+spl_u64 rt_rv32_smp_online_count(void) {
+    return (spl_u64)_smp_online_count;
 }
 
 long long rt_rv32_boot_optional_nvme_fw_selftest(void) __attribute__((weak));
