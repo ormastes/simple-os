@@ -1725,6 +1725,7 @@ static int64_t arm64_svc_file_open(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_read(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_write(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_close(uint64_t);
+static int64_t arm64_svc_file_sync(uint64_t);
 static int64_t arm64_svc_file_stat(uint64_t, uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_clock_gettime(uint64_t, uint64_t);
 static int64_t arm64_svc_file_lseek(uint64_t, uint64_t, uint64_t);
@@ -1837,7 +1838,7 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         case 39: return arm64_svc_file_unlink(a0, a1);
         case 43: return arm64_svc_file_ftruncate(a0, a1);
         case 44: return arm64_svc_file_rename(a0, a1, a2, a3);
-        case 78: return arm64_dispatch_file_shim(78, spl_handle_file_sync, a0, 0, 0, 0, 0);
+        case 78: return arm64_svc_file_sync(a0);
         /* Ring-3 server payloads have no ambient hardware authority. Device
          * enumeration/grant/BAR/DMA remain kernel-only until the canonical
          * Device* capability shims replace these historical raw shortcuts. */
@@ -7018,6 +7019,20 @@ static int64_t arm64_svc_file_close(uint64_t fd_v)
     if (fd < 3 || !svc_fd_visible(fd)) return -9;
     svc_fd_close(fd);
     return 0;
+}
+
+/* syscall 78: fsync(fd). A descriptor of this table hides the kernel descriptor
+ * with the same number. Nothing of a read-only image file waits to be written; a
+ * file in memory cannot be made durable, which the shared ramfs says as well. The
+ * owner of the mounted disk answers for its own descriptors. */
+static int64_t arm64_svc_file_sync(uint64_t fd)
+{
+    if (fd > INT32_MAX) return -9; /* before it is cut to an i32 */
+    if (fd < SVC_MAX_FDS && g_svc_fds[fd].used) {
+        if (!svc_fd_visible((int)fd)) return -9;
+        return g_svc_fds[fd].ram_index >= 0 ? -95 : 0; /* EOPNOTSUPP */
+    }
+    return arm64_dispatch_file_shim(78, spl_handle_file_sync, fd, 0, 0, 0, 0);
 }
 
 /* syscall 39: unlink(path, len). RAM-backed guest files only — image files

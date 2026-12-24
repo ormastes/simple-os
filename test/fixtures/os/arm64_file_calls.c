@@ -13,6 +13,20 @@ int64_t spl_shim_file_path_authorize(uint64_t operation, uint64_t user_path, uin
     return svc_copy_path(user_path, len, (char *)(uintptr_t)out, cap) < 0 ? -14 : (int64_t)len;
 }
 
+/* The owner of the mounted disk says that everything is durable and counts. */
+static int syncs;
+int64_t spl_shim_file_capability_check(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    (void)id; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    return 0;
+}
+int64_t spl_handle_file_sync(uint64_t fd, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)fd; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    syncs++;
+    return 0;
+}
+
 /* The program: one entry of 64 bytes for each call, a call number of -1 ends
  * the list. The first 8 bytes it reads from a file are kept with the answer. */
 #define CALLS_VA 0x10000
@@ -167,13 +181,24 @@ static void files(void)
     reads(3, "ABCD", 4);
     run("a number that is too large names no file and no place");
 
-    static const char *const names[] = { "/ro", "/ro2", "/wo", "/del", "/old", "/third", "/zero", "/size", "/flags", "/num" };
+    int fine;
+    begin();
+    open_("/sync", CREAT | RDWR, 3); write_(3, "ABCD", 4); call(78, 3, 0, 0, -95);
+    call(78, 9, 0, 0, 0); call(78, 10, 0, 0, -9); call(78, (1ULL << 32) + 11, 0, 0, -9); call(78, 11, 0, 0, 0);
+    g_svc_fds[9].used = g_svc_fds[10].used = 1;       /* a file of the image, a file of another program */
+    g_svc_fds[9].ram_index = g_svc_fds[10].ram_index = -1;
+    g_svc_fds[9].owner_root = program;
+    fine = run(0) && syncs == 1;
+    say(fine, "fsync asks the owner of the mounted disk about its own files only");
+    __builtin_memset(&g_svc_fds[10], 0, sizeof(g_svc_fds[10]));
+
+    static const char *const names[] = { "/ro", "/ro2", "/wo", "/del", "/old", "/third", "/zero", "/size", "/flags", "/num", "/sync" };
     begin();
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) unlink_(names[i]);
     run("every file can be deleted");
 
     size_t before = _heap_off;
-    int fine = no_file_left();
+    fine = no_file_left();
     for (int round = 0; round < 40; round++) {
         begin();
         open_("/a", CREAT | RDWR, 3); write_(3, "ABCD", 4); close_(3, 0); unlink_("/a");
