@@ -3,7 +3,8 @@
 
 /* The code of character `index` of a UTF-8 text, or 0 outside of it: the rule of
  * rt_string_char_code_at in runtime_native.c of ormastes/simple. text.len()
- * counts characters too, so a loop over 0..len() sees every character. */
+ * counts characters too, so a loop over 0..len() sees every character of a well-formed
+ * text; of a character that is cut off, each byte has a place here, and len() counts one. */
 static int64_t simpleos_text_code_at(const char *text, uint64_t len, int64_t index)
 {
     typedef uint64_t __attribute__((may_alias)) word;
