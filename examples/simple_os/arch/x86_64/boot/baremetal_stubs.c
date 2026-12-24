@@ -1170,7 +1170,7 @@ RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
     RuntimeString *s = decode_string(str);
     if (!s) return NIL_VALUE;
     int64_t i = (int64_t)idx;
-    if (i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
+    if (i < 0 || (uint64_t)i >= s->len) return NIL_VALUE;
     return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
 }
 
@@ -5693,7 +5693,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     }
     if (mode == 1) {
         /* Mode 1: fill DeviceInfoBuf at buf_addr for device[index] */
-        if ((int)index >= _pci_cache_count) return -22; /* EINVAL */
+        if (index >= (uint64_t)_pci_cache_count) return -22; /* EINVAL */
         uint8_t *buf = (uint8_t *)(uintptr_t)buf_addr;
         int i = (int)index;
         buf[0] = _pci_cache[i].bus;
@@ -5724,7 +5724,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
          *   bits [23:16] = prog_if
          *   bits [31:24] = irq_line
          */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].bus) |
@@ -5737,7 +5737,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     }
     if (mode == 3) {
         /* Mode 3: return device_id + extras for device[index] */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].devid) |
@@ -5750,7 +5750,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
          * buf_addr = field selector:
          *   0=bus, 1=device, 2=func, 3=class, 4=subclass, 5=vendor, 6=devid, 7=irq
          */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         switch ((int)buf_addr) {
             case 0: return (int64_t)_pci_cache[i].bus;
@@ -5767,7 +5767,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     if (mode == 5) {
         /* Mode 5: Read PCI BAR0 for device at index.
          * Returns physical base address of BAR0 (type bits masked off). */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         uint32_t addr = 0x80000000 | ((uint32_t)_pci_cache[i].bus << 16)
                       | ((uint32_t)_pci_cache[i].dev << 11) | 0x10;
@@ -8099,12 +8099,10 @@ RuntimeValue rt_net_last_ssh_plain_payload_slice(int64_t start_i64, int64_t leng
     serial_puts("[tcp-ssh-plain] last-payload-slice start\r\n");
     if (start_i64 < 0) start_i64 = 0;
     if (length_i64 < 0) length_i64 = 0;
+    if (start_i64 > (int64_t)_ssh_last_plain_payload_len) start_i64 = _ssh_last_plain_payload_len;
     uint32_t start = (uint32_t)start_i64;
+    if (length_i64 > (int64_t)(_ssh_last_plain_payload_len - start)) length_i64 = _ssh_last_plain_payload_len - start;
     uint32_t length = (uint32_t)length_i64;
-    if (start > _ssh_last_plain_payload_len) start = _ssh_last_plain_payload_len;
-    if (length > _ssh_last_plain_payload_len - start) {
-        length = _ssh_last_plain_payload_len - start;
-    }
     serial_puts("[tcp-ssh-plain] last-payload-slice len=");
     serial_put_dec(length);
     serial_puts("\r\n");
@@ -9568,7 +9566,7 @@ RuntimeValue rt_string_substr(RuntimeValue str, RuntimeValue start)
     if (!s) return NIL_VALUE;
     int64_t a = rt_value_as_int(start);
     if (a < 0) a = 0;
-    if ((uint32_t)a >= s->len) {
+    if ((uint64_t)a >= s->len) {
         return rt_string_from_cstr("");
     }
     return rt_string_slice(str, a, s->len);

@@ -504,10 +504,10 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     if (!IS_HEAP(str)) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
     if (!s) return NIL_VALUE;
-    int32_t a = DECODE_INT(start);
-    int32_t b = DECODE_INT(end);
+    int64_t a = DECODE_INT(start);
+    int64_t b = DECODE_INT(end);
     if (a < 0) a = 0;
-    if (b > (int32_t)s->len) b = (int32_t)s->len;
+    if (b > (int64_t)s->len) b = (int64_t)s->len;
     if (a >= b) {
         RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + 1);
         if (!r) return NIL_VALUE;
@@ -550,13 +550,13 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!IS_HEAP(v)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_STRING) {
         return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+        if (i < 0 || i >= a->len) return NIL_VALUE;
         return a->items[i];
     }
     return NIL_VALUE;
@@ -567,10 +567,10 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     if (!IS_HEAP(v)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+        if (i < 0 || i >= a->len) return NIL_VALUE;
         a->items[i] = val;
         return val;
     }
@@ -1695,9 +1695,9 @@ RuntimeValue arm_fs_exec_trace(RuntimeValue id_val)
     return NIL_VALUE;
 }
 
-static int32_t arm32_raw_or_encoded_int(RuntimeValue value)
+static int64_t arm32_raw_or_encoded_int(RuntimeValue value)
 {
-    return IS_INT(value) ? DECODE_INT(value) : (int32_t)value;
+    return IS_INT(value) ? DECODE_INT(value) : (int64_t)(int32_t)value;
 }
 
 RuntimeValue rt_raw_u64_to_string(RuntimeValue raw)
@@ -1978,8 +1978,8 @@ RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index)
 {
     if (!IS_HEAP(tuple)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(tuple);
-    int32_t i = arm32_raw_or_encoded_int(index);
-    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    int64_t i = arm32_raw_or_encoded_int(index);
+    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || i >= a->len) return NIL_VALUE;
     return a->items[i];
 }
 
@@ -1987,8 +1987,8 @@ RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue v
 {
     if (!IS_HEAP(tuple)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(tuple);
-    int32_t i = arm32_raw_or_encoded_int(index);
-    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint32_t)i >= a->len) return 0;
+    int64_t i = arm32_raw_or_encoded_int(index);
+    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || i >= a->len) return 0;
     a->items[i] = value;
     return 1;
 }

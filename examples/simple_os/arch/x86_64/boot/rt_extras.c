@@ -730,14 +730,14 @@ RuntimeValue rt_generator_mark_done(RuntimeValue gen) {
 
 RuntimeValue rt_generator_load_slot(RuntimeValue gen, RuntimeValue index) {
     RuntimeGenerator *g = _decode_gen(gen);
-    uint32_t i = (uint32_t)(int64_t)index;
+    uint64_t i = (uint64_t)index;
     if (!g || i >= g->slot_count) return NIL_VALUE;
     return g->slots[i];
 }
 
 RuntimeValue rt_generator_store_slot(RuntimeValue gen, RuntimeValue index, RuntimeValue val) {
     RuntimeGenerator *g = _decode_gen(gen);
-    uint32_t i = (uint32_t)(int64_t)index;
+    uint64_t i = (uint64_t)index;
     if (!g || i >= g->slot_count) return NIL_VALUE;
     g->slots[i] = val;
     return NIL_VALUE;

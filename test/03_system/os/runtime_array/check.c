@@ -170,6 +170,61 @@ static int bytes(void)
 void check_bytes(void) { leave(bytes()); }
 #endif
 
+/* Reads of a text just past its end and at an index of more than 32 bits. */
+#ifdef TEXT_READS
+#if defined(__riscv)
+/* The heap of these runtimes is at a physical address. */
+static __attribute__((aligned(8))) struct { unsigned type, size; u64 len; char data[8]; } word = { 1, 24, 5, "hello" };
+extern i64 byte_at(i64 text, i64 index) __asm__("str.byte_at");
+#else
+#if defined(__x86_64__)
+#define NO_CODE 0
+#else
+#define NO_CODE -1
+#endif
+extern i64 rt_string_substr(i64 text, i64 start), rt_string_char_code_at(i64 text, i64 index);
+#endif
+extern i64 rt_string_char_at(i64 text, i64 index);
+#if defined(__x86_64__)
+extern i64 string_byte_at(i64 text, i64 index), string_char_at(i64 text, i64 index);
+extern i64 string_char_code(i64 text, i64 index), rt_text_find(i64 text, i64 part, i64 start);
+#elif defined(__aarch64__)
+extern i64 rt_array_set_len_known_text(i64 array, i64 len);
+#endif
+static int text(void)
+{
+    int step = 0;
+    const i64 outside[] = { 5, 1LL << 32, (1LL << 32) + 1 };
+#if defined(__riscv)
+    i64 t = (i64)&word | 1;
+    WANT(byte_at(t, 4) == 'o');
+#else
+    i64 t = rt_string_from_cstr("hello");
+    WANT(rt_string_char_code_at(t, 4) == 'o');
+#endif
+    for (int i = 0; i < 3; i++) {
+        i64 at = outside[i];
+#if defined(__riscv)
+        WANT(byte_at(t, at) == 0);
+#ifndef BYTE_AT_ONLY
+        WANT(rt_string_char_at(t, at) == 3);
+#endif
+#else
+        WANT(rt_string_char_at(t, at) == 3 && rt_string_char_code_at(t, at) == NO_CODE);
+        WANT(*(u64 *)((rt_string_substr(t, INT(at)) & ~7LL) + 8) == 0);
+#endif
+#if defined(__x86_64__)
+        WANT(string_byte_at(t, at) == 0 && string_char_at(t, at) == 3 && string_char_code(t, at) == 0);
+        WANT(rt_text_find(t, rt_string_from_cstr("e"), at) == -1);
+#elif defined(__aarch64__)
+        WANT(rt_array_set_len_known_text(new_array(), 1LL << 32) != rt_array_set_len_known_text(new_array(), 2));
+#endif
+    }
+    return 0;
+}
+void check_text(void) { leave(text()); }
+#endif
+
 /* The contract of rt_any_cast_int in runtime_native.c of ormastes/simple. */
 static int cast(void)
 {

@@ -53,11 +53,17 @@ void probe_text(const char *s)
 #if defined(__arm__)
 static void arm32_checks(void);
 #endif
+#if !defined(__riscv)
+static void index_checks(void);
+#endif
 void probe_check(int64_t id, int64_t got, int64_t want)
 {
     if (id == 0) {
 #if defined(__arm__)
         arm32_checks();
+#endif
+#if !defined(__riscv)
+        index_checks();
 #endif
         number("[core] checks=", checks);
         number("[core] failures=", failures);
@@ -230,6 +236,23 @@ static void arm32_checks(void)
         others |= (uint32_t)(rt_bytes_u8_at(DIRTY(b), i) | rt_bytes_u8_at(b - 1, i) | rt_bytes_u8_at(5 << 3, i) | rt_bytes_u8_at(3, i));
     probe_check(153, others, 0);
     probe_check(154, (int64_t)(rt_arm_array_len_u32(DIRTY(a)) << 8 | rt_arm_array_len_u32(DIRTY(b))), 2 << 8);
+}
+#endif
+#if !defined(__riscv)
+/* An index of more than 32 bits names no item. */
+uint64_t rt_index_get(uint64_t a, uint64_t i);
+uint64_t rt_index_set(uint64_t a, uint64_t i, uint64_t v);
+uint64_t rt_string_slice(uint64_t s, uint64_t start, uint64_t end);
+static void index_checks(void)
+{
+    uint64_t far = (uint64_t)1 << 35; /* 2^32, tagged */
+    uint32_t a = HANDLE(ints), hello = (uint32_t)rt_string_new((uint32_t)(uintptr_t)"hello", 5);
+    probe_check(155, (int64_t)rt_index_get(a, 2 << 3), 3);
+    probe_check(156, (int64_t)rt_index_get(a, far), 3);
+    probe_check(157, (int64_t)rt_index_set(a, far, 72), 3);
+    probe_check(158, (int64_t)ints.items[0], 11 << 3);
+    probe_check(159, ((uint32_t *)((uint32_t)rt_string_slice(hello, 0, far) & ~7u))[2], 5);
+    probe_check(160, ((uint32_t *)((uint32_t)rt_string_slice(hello, far, far + 8) & ~7u))[2], 0);
 }
 #endif
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }

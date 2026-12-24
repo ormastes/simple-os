@@ -1190,7 +1190,7 @@ RuntimeValue rt_string_char_code_at(RuntimeValue value, RuntimeValue index_value
     /* Raw-i64 arg per the freestanding extern ABI (see rt_string_char_at). */
     int64_t index = (int64_t)index_value;
     if (index < 0) index = (int64_t)s->len + index;
-    if (index < 0 || (uint32_t)index >= s->len) return (RuntimeValue)(-1);
+    if (index < 0 || (uint64_t)index >= s->len) return (RuntimeValue)(-1);
     /* RAW return per the same ABI — the x86_64 sibling returns
      * (RuntimeValue)(uint8_t)s->data[i]. ENCODE_INT here tagged the code
      * (byte<<3), so every compiled caller's range check on the result (e.g.
@@ -1268,7 +1268,7 @@ RuntimeValue rt_array_set_len_known_text(RuntimeValue arr, RuntimeValue len)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return FALSE_VALUE;
     int64_t n = (int64_t)len;
-    if (n < 0 || (uint32_t)n > a->cap) return FALSE_VALUE;
+    if (n < 0 || (uint64_t)n > a->cap) return FALSE_VALUE;
     a->len = (uint32_t)n;
     return TRUE_VALUE;
 }
@@ -1613,7 +1613,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
 
     if (mode == 0) return (int64_t)_pci_cache_count;
     if (mode == 1) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         uint8_t *buf = (uint8_t *)(uintptr_t)buf_addr;
         int i = (int)index;
         buf[0] = _pci_cache[i].bus;
@@ -1630,7 +1630,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         return 0;
     }
     if (mode == 2) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].bus) |
@@ -1642,7 +1642,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         );
     }
     if (mode == 3) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].devid) |
@@ -1651,7 +1651,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         );
     }
     if (mode == 4) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         switch ((int)buf_addr) {
             case 0: return (int64_t)_pci_cache[i].bus;
@@ -1666,7 +1666,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         }
     }
     if (mode == 5) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         return (int64_t)_pci_cache[(int)index].bar0;
     }
     return -38;
@@ -2159,7 +2159,7 @@ RuntimeValue rt_string_last_index_of(RuntimeValue str, RuntimeValue needle) {
 RuntimeValue rt_string_substr(RuntimeValue str, RuntimeValue start) {
     RuntimeString *s = decode_string(str); if (!s) return NIL_VALUE;
     int64_t a = DECODE_INT(start); if (a < 0) a = 0;
-    if ((uint32_t)a >= s->len) return rt_string_from_cstr("");
+    if ((uint64_t)a >= s->len) return rt_string_from_cstr("");
     return rt_string_slice(str, start, ENCODE_INT(s->len));
 }
 
