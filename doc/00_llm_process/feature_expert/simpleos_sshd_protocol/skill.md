@@ -29,7 +29,8 @@ known answer also proves them. Remove the limit when
 `password_checks_probe_entry.spl` (x86_64) prints PASS on a booted image: 100
 checks, the same used heap after the first and the last.
 
-The files of SFTP are a value (`apps/sshd/sftp_files.spl`): the VFS on SimpleOS,
+The files of SFTP are a value (`SftpFiles` in `apps/sshd/ssh_sftp_v3.spl`): the VFS on
+SimpleOS (`services/sshd/sftp_vfs_files.spl`),
 `hosted/sshd/linux_sftp_files.spl` on a Linux host. The latter opens step by step
 below a held home (std `fs.confined_home`), so there the next paragraph does not apply.
 
