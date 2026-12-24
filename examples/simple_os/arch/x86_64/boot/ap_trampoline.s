@@ -70,7 +70,7 @@ simpleos_ap_trampoline_lm64:
 
     movq    %cr0, %rax
     andq    $~(1 << 2), %rax
-    orq     $(1 << 1), %rax
+    orq     $((1 << 1) | (1 << 5)), %rax    /* MP | NE */
     movq    %rax, %cr0
     movq    %cr4, %rax
     orq     $((1 << 9) | (1 << 10)), %rax

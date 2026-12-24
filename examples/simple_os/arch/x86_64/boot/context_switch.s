@@ -20,6 +20,11 @@ rt_x86_64_context_switch:
     /* rdi=from_ptr, rsi=to_ptr */
     movq    %rdi, %rax
 
+    /* "The caller is the kernel" belongs to the context that is in the call. A
+     * new context starts without it, a resumed one takes its own back. */
+    pushq   _kernel_syscall_from_kernel(%rip)
+    movq    $0, _kernel_syscall_from_kernel(%rip)
+
     movq    %rbx, 8(%rax)
     movq    %rbp, 48(%rax)
     movq    %rsp, 56(%rax)
@@ -49,6 +54,7 @@ rt_x86_64_context_switch:
     jmp     *128(%rax)
 
 .Lswitch_resume:
+    popq    _kernel_syscall_from_kernel(%rip)
     ret
     .size rt_x86_64_context_switch, . - rt_x86_64_context_switch
 

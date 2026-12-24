@@ -20,20 +20,11 @@
  *      changing the C-side ABI).
  *   2. Adapts the SYSCALL register convention to the System V C ABI.
  *   3. Calls rt_syscall_dispatch(num, a0..a5) which returns int64_t in rax.
- *   4. Returns via SYSRETQ for ring-3 callers, or plain jmp+popfq for
- *      ring-0 callers (see "Ring-0-safe return" below).
+ *   4. Returns via SYSRETQ, always: only ring 3 comes here.
  *
- * Ring-0-safe return:
- *   Kernel-internal code issues `syscall` from ring 0 (e.g. desktop_e2e's
- *   launcher path → posix_spawn → syscall(13, ...)). Hardware does not
- *   record the caller's CPL. All of that code goes through the one `syscall`
- *   instruction of rt_x86_syscall (baremetal_stubs.c), so a caller is ring 0
- *   exactly when it returns to _kernel_syscall_return, the label behind it.
- *   That byte is kernel code, which no program can map. Ring-0 callers return
- *   via `jmp *%rcx`; every other caller gets `sysretq`, i.e. CPL 3.
- *
- *   Until 2026-12-23 any address inside the kernel image counted as ring 0,
- *   and a program linked there came back from its first call in ring 0.
+ * Kernel code calls the dispatcher through rt_x86_syscall (baremetal_stubs.c)
+ * and never executes SYSCALL. So nothing has to be guessed from the caller's
+ * address, and a program that such a call starts has this stack for itself.
  *
  * Symbols exported:
  *   kernel_syscall_entry_asm      - the trampoline itself (goes in LSTAR)
@@ -45,9 +36,9 @@
  *                                   (baremetal_stubs.c)
  *   _kernel_syscall_stack_top     - top of the global kernel stack
  *   _kernel_syscall_scratch_rsp   - scratch slot for caller rsp
- *   _kernel_syscall_return        - behind the kernel's `syscall` instruction
- *                                   (baremetal_stubs.c); not weak, so a kernel
- *                                   without it does not link
+ *   _kernel_syscall_from_kernel   - 1 while kernel code is the caller
+ *                                   (baremetal_stubs.c)
+ *   _clean_fpu_state              - crt0.s
  */
 
     .section .text
@@ -60,11 +51,8 @@ kernel_syscall_entry_asm:
      * lands, replace with per-CPU GS-base scratch (see comment at top). */
     movq    %rsp, _kernel_syscall_scratch_rsp(%rip)
     movq    _kernel_syscall_stack_top(%rip), %rsp
-    /* Publish the caller RIP for the duration of the dispatch so the kernel
-     * can tell a ring-0 caller (in-kernel desktop shell/WM) from a ring-3
-     * one when it copies a name buffer (rt_x86_syscall_caller_is_kernel).
-     * Cleared again right after the dispatcher returns. */
-    movq    %rcx, _kernel_syscall_caller_rip(%rip)
+    /* A program may run inside a kernel call that waits for it. */
+    movq    $0, _kernel_syscall_from_kernel(%rip)
 
     /* Preserve SYSRET state and call the scalar C dispatcher:
      *   rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5)
@@ -75,6 +63,10 @@ kernel_syscall_entry_asm:
      */
     pushq   %rcx            /* caller RIP */
     pushq   %r11            /* caller RFLAGS */
+    /* The floating point registers and settings belong to the program. */
+    subq    $512, %rsp
+    fxsave  (%rsp)
+    fxrstor _clean_fpu_state(%rip)
     subq    $8, %rsp        /* keep 16-byte alignment with one stack arg */
     pushq   %r9             /* C arg6: a5 */
     movq    %r8, %r9        /* C arg5: a4 */
@@ -85,32 +77,13 @@ kernel_syscall_entry_asm:
     movq    %rax, %rdi      /* C arg0: syscall number */
     call    rt_syscall_dispatch
     /* rax now holds the int64_t return value from the dispatcher. */
-    movq    $0, _kernel_syscall_caller_rip(%rip)
 
     addq    $16, %rsp       /* discard a5 and alignment pad */
+    fxrstor (%rsp)
+    addq    $512, %rsp
     popq    %r11            /* restore caller RFLAGS */
     popq    %rcx            /* restore caller RIP */
 
-    /* sysretq (ring-3 caller) or plain jmp (ring-0 caller): see "Ring-0-safe
-     * return" above. rax holds the dispatcher return value and must be
-     * preserved through both paths, so compare through rdx. */
-    leaq    _kernel_syscall_return(%rip), %rdx
-    cmpq    %rdx, %rcx
-    jne     .Lkse_ring3_return
-
-    /* Ring-0 return: restore RFLAGS from r11, restore the caller's RSP,
-     * and jump to the saved RIP. Keeps CPL=0; sysretq would forcibly
-     * transition to CPL=3 into a kernel-text address and crash.
-     *
-     * popfq on a value pushed from r11 is safe — the kernel's SFMASK
-     * cleared IF before entry, but the caller's saved r11 has the
-     * original IF bit. */
-    pushq   %r11
-    popfq
-    movq    _kernel_syscall_scratch_rsp(%rip), %rsp
-    jmpq    *%rcx
-
-.Lkse_ring3_return:
     /* Standard ring-3 return path: hardware restores CS/SS from STAR,
      * RFLAGS from r11, RIP from rcx. With an rcx that is not canonical sysretq
      * faults in ring 0 on Intel CPUs, so a program that has one goes on at 0,
@@ -121,6 +94,13 @@ kernel_syscall_entry_asm:
     jz      .Lkse_canonical
     xorl    %ecx, %ecx
 .Lkse_canonical:
+    /* The program must not see values of the kernel. */
+    xorl    %edx, %edx
+    xorl    %esi, %esi
+    xorl    %edi, %edi
+    xorl    %r8d, %r8d
+    xorl    %r9d, %r9d
+    xorl    %r10d, %r10d
     movq    _kernel_syscall_scratch_rsp(%rip), %rsp
     sysretq
     .size kernel_syscall_entry_asm, . - kernel_syscall_entry_asm
@@ -135,24 +115,19 @@ get_kernel_syscall_entry_addr:
     ret
     .size get_kernel_syscall_entry_addr, . - get_kernel_syscall_entry_addr
 
-/* Global kernel syscall stack (8 KiB). SMP-unsafe but single-CPU SimpleOS.
+/* Global kernel syscall stack (8 KiB and the FXSAVE area). SMP-unsafe but single-CPU SimpleOS.
  * _kernel_syscall_stack_top (in .data) points at the high end. */
     .section .bss
     .align 16
     .globl _kernel_syscall_stack_base
 _kernel_syscall_stack_base:
-    .skip 8192
+    .skip 8192 + 512
     .globl _kernel_syscall_stack_end
 _kernel_syscall_stack_end:
 
     .align 8
     .globl _kernel_syscall_scratch_rsp
 _kernel_syscall_scratch_rsp:
-    .skip 8
-
-    .align 8
-    .globl _kernel_syscall_caller_rip
-_kernel_syscall_caller_rip:
     .skip 8
 
     .section .data

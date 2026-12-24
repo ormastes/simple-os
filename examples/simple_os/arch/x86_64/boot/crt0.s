@@ -280,11 +280,12 @@ long_mode_entry:
 
     /* Enable SSE/SSE2 — Cranelift generates xmm instructions (movq, xorpd, etc.)
      * Without this, any SSE instruction triggers #UD or #NM fault.
-     *   CR0: clear EM (bit 2), set MP (bit 1)
+     *   CR0: clear EM (bit 2), set MP (bit 1) and NE (bit 5: an x87 error is
+     *        an exception, not an interrupt of the old controller)
      *   CR4: set OSFXSR (bit 9), set OSXMMEXCPT (bit 10) */
     movq %cr0, %rax
     andq $~(1 << 2), %rax          /* clear CR0.EM */
-    orq  $(1 << 1), %rax           /* set CR0.MP   */
+    orq  $((1 << 1) | (1 << 5)), %rax  /* set CR0.MP | CR0.NE */
     movq %rax, %cr0
     movq %cr4, %rax
     orq  $((1 << 9) | (1 << 10)), %rax  /* set CR4.OSFXSR | CR4.OSXMMEXCPT */
@@ -388,7 +389,9 @@ _fault_handler:
     je .harden_text_probe_fault
     movq %rsp, %rdi
     movq %rbp, %rsi
-    cld
+    pushq $2                     /* the CPU keeps DF and AC of a program */
+    popfq
+    fxrstor _clean_fpu_state(%rip)  /* a program may have unmasked exceptions */
     andq $-16, %rsp
     call simpleos_fault
 
@@ -492,12 +495,12 @@ _get_kernel_end:
  *   0x00: null
  *   0x08: kernel CS  — SYSCALL loads CS=0x08, SS=0x10
  *   0x10: kernel SS/DS
- *   0x18: user CS 32-bit compat — SYSRET compat loads CS=0x1B (0x18|3)
+ *   0x18: empty (no 32-bit programs); the base of MSR_STAR for SYSRET
  *   0x20: user SS/DS            — SYSRET loads SS=0x23 (0x20|3)
  *   0x28: user CS 64-bit        — SYSRET 64-bit loads CS=0x2B (0x28|3)
  *   0x30: TSS (16-byte system descriptor) — filled + ltr'd by rt_x86_tss_init
  *
- * MSR_STAR value: (USER_CS_32 | 3) << 48 | KERNEL_CS << 32
+ * MSR_STAR value: (0x18 | 3) << 48 | KERNEL_CS << 32
  *              = 0x001B_0008_0000_0000
  *
  * The table lives in .data (writable): rt_x86_tss_init patches the TSS base
@@ -526,13 +529,10 @@ gdt64:
     .byte 0xCF                 /* flags: G=1, D=1 (ignored in 64-bit mode) */
     .byte 0x00
 
-    /* 0x18: user CS 32-bit compat — SYSRET compat target, DPL=3 */
-    .word 0xFFFF               /* limit low */
-    .word 0x0000               /* base low */
-    .byte 0x00                 /* base mid */
-    .byte 0xFA                 /* access: present, DPL=3, code, exec/read */
-    .byte 0xCF                 /* flags: G=1, D=1, L=0 (32-bit compat) */
-    .byte 0x00                 /* base high */
+    /* 0x18: empty. STAR counts from here (SYSRETQ takes +8 and +16), but a
+     * 32-bit code segment would let a program run in compatibility mode, where
+     * SYSCALL goes to CSTAR. */
+    .quad 0
 
     /* 0x20: user SS/DS — user data segment, DPL=3 */
     .word 0xFFFF               /* limit low */
@@ -605,3 +605,14 @@ boot_high_pd:
     .space 4096    /* 512 entries * 8 bytes = 4 KiB for 1 GiB high-MMIO map */
 boot_text_pt:
     .space 4096    /* 512 4 KiB entries for runtime W^X text probe */
+
+    /* FXRSTOR image: all registers zero, every exception masked. Loaded on every
+     * way in from ring 3 and before a program starts. */
+    .section .data
+    .align 16
+    .globl _clean_fpu_state
+_clean_fpu_state:
+    .word 0x37F                /* x87 control word */
+    .skip 22
+    .long 0x1F80               /* MXCSR */
+    .skip 512 - 28
