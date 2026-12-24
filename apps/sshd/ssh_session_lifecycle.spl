@@ -1,104 +1,205 @@
-# SSH session terminal lifecycle owner.
+# SSH session: start, input, time and end of one connection.
 
-use os.apps.sshd.ssh_session.{SshSession, SshSessionState}
-use os.apps.sshd.ssh_channel.{ChannelTable, SSH_INVALID_CHANNEL_ID}
-use os.apps.sshd.ssh_sftp_v3.{SftpSessionV3}
+use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshKexStep, SSH_SFTP_STEPS_PER_EVENT, ssh_keep_bytes}
+use os.apps.sshd.ssh_channel.{SSH_INVALID_CHANNEL_ID}
+use os.apps.sshd.ssh_identification.{ssh_identification_bytes_trim_crlf, ssh_identification_bytes_valid_ssh2}
+use os.apps.sshd.ssh_transport.{ssh_build_version_string}
+
+# RFC 4253 section 4.2, line end included.
+val _VERSION_LINE_MAX: u64 = 255
+# How often a running program is asked for output while the client is silent.
+# ponytail: a poll; a program with a descriptor could wake the session instead.
+val _PROGRAM_POLL_MS: i64 = 20
+val _DISCONNECT_BY_APPLICATION: u32 = 11
 
 impl SshSession:
+
+    pub me begin(peer_addr: text, now_ms: i64, login_limit_ms: i64):
+        """Start a connection from nothing, whatever this session did before."""
+        self.reset()
+        self.now_ms = now_ms
+        self.login_deadline_ms = now_ms + login_limit_ms
+        self.peer.append(peer_addr.bytes())
+        val line = ssh_build_version_string()
+        if self.server_version_bytes.len() == 0:
+            ssh_keep_bytes(self.server_version_bytes, line, line.len() - 2u64)
+        self.out.append(line)
+
+    pub me receive(data: [u8], now_ms: i64):
+        """Take bytes of the client, in any pieces, and handle what is whole."""
+        if self.state == SshSessionState.Closed:
+            return
+        self.now_ms = now_ms
+        if not self.recv_ring.push_bytes(data):
+            self.fail_transport()
+            return
+        self._new_event()
+
+    pub me sent(queued: i64, now_ms: i64):
+        """`queued` bytes that were taken from `out` still wait for the client."""
+        self.queued = queued
+        self.now_ms = now_ms
+        self._new_event()
+
+    pub me tick(now_ms: i64):
+        """The time due_ms() asked for has come."""
+        self.now_ms = now_ms
+        if self.held_login.len() > 0 and now_ms >= self.held_until_ms and self.state != SshSessionState.Closed:
+            self.retry_login()
+        self._new_event()
+
+    pub fn due_ms() -> i64:
+        """When the session wants tick(), 0 for not at all."""
+        if self.state == SshSessionState.Closed: 0
+        elif self.held_login.len() > 0: self.held_until_ms
+        elif self.sftp_steps <= 0: self.now_ms + 1
+        elif self.program >= 0: self.now_ms + _PROGRAM_POLL_MS
+        else: 0
+
+    pub fn takes_input() -> bool:
+        """False while the client has to wait: for the answers it does not read,
+        or for its turn at the login."""
+        self.state != SshSessionState.Closed and self.held_login.len() == 0 and self.has_reply_room()
+
+    pub me login_timed_out():
+        if self.state != SshSessionState.Interactive:
+            self.disconnect(_DISCONNECT_BY_APPLICATION, "login time limit exceeded")
+
+    pub me finish():
+        """The server stops: a transfer or a command that runs comes first."""
+        self.finishing = true
+        self._new_event()
+
+    pub me advance():
+        """Handle whole packets while there is room for their answers, then send
+        what the client can take."""
+        if self.login_deadline_ms != 0 and self.now_ms >= self.login_deadline_ms:
+            self.login_timed_out()
+        while self.takes_input() and self._handle_next(): ()
+        # Between the KEXINITs and the end of an exchange only its own messages
+        # may be sent (RFC 4253 section 7.1).
+        if self.state == SshSessionState.Interactive and self.kex_step == SshKexStep.Idle:
+            self.pump_channels()
+        if self.finishing and not self._is_busy():
+            self.disconnect(_DISCONNECT_BY_APPLICATION, "the server is stopping")
+
+    me _new_event():
+        self.sftp_steps = SSH_SFTP_STEPS_PER_EVENT
+        self.advance()
+
+    fn _is_busy() -> bool:
+        self.state == SshSessionState.Interactive and (self.program >= 0 or self.kex_step != SshKexStep.Idle or
+            self.sftp.has_open_handles() or self.sftp_tx_head < self.sftp_tx_pending.len().to_u64())
+
+    me _handle_next() -> bool:
+        """False when more bytes are needed or the session has ended."""
+        if self.state == SshSessionState.VersionExchange:
+            return self._take_version()
+        val payload = self.next_packet()
+        if payload.len() == 0:
+            return false
+        if self.kex_step != SshKexStep.Idle:
+            return self.kex_message(payload)
+        if self.state == SshSessionState.Interactive:
+            return self.handle_connection_message(payload)
+        self.handle_before_login(payload)
+
+    me _take_version() -> bool:
+        var size: u64 = 0u64
+        val held = self.recv_ring.len()
+        while size < held and size < _VERSION_LINE_MAX and self.recv_ring.byte_at(size) != 10u8:
+            size = size + 1u64
+        if size == held:
+            return false
+        # The exchange hash covers these exact bytes, without the line end.
+        val line = if size == _VERSION_LINE_MAX: [] else: ssh_identification_bytes_trim_crlf(self.recv_ring.take_front(size + 1u64))
+        if not ssh_identification_bytes_valid_ssh2(line):
+            self.fail_transport()
+            return false
+        ssh_keep_bytes(self.client_version_bytes, line, line.len())
+        self.state = SshSessionState.KexInit
+        self.kex_begin()
+
     pub me transition_transport_failed():
         """Invalidate encrypted transport ownership after authentication failure.
 
-        An AEAD/MAC failure is terminal for an SSH connection.  Keeping the
-        cipher active after returning an empty payload lets outer protocol
-        loops mistake authentication failure for an incomplete read and retry
-        with the same key/sequence state.  Clear all peer-controlled buffered
-        bytes and traffic secrets before publishing Closed.
+        An AEAD/MAC failure is terminal for an SSH connection. Clear all
+        peer-controlled buffered bytes and traffic secrets before publishing
+        Closed.
         """
+        self._forget_keys()
+        self.transition_closed()
+
+    me _forget_keys():
         self.recv_ring.clear()
         self.cipher.active = false
-        self.enc_key_c2s = []
-        self.enc_key_s2c = []
-        self.iv_c2s = []
-        self.iv_s2c = []
-        self.mac_key_c2s = []
-        self.mac_key_s2c = []
-        self.ctr_counter_c2s = []
-        self.ctr_counter_s2c = []
-        self.transition_closed()
+        self.kex_step = SshKexStep.Idle
+        val nothing: [u8] = []
+        ssh_keep_bytes(self.enc_key_c2s, nothing, 0u64)
+        ssh_keep_bytes(self.enc_key_s2c, nothing, 0u64)
+        ssh_keep_bytes(self.iv_c2s, nothing, 0u64)
+        ssh_keep_bytes(self.iv_s2c, nothing, 0u64)
+        ssh_keep_bytes(self.next_key_c2s, nothing, 0u64)
+        ssh_keep_bytes(self.next_iv_c2s, nothing, 0u64)
 
-    pub me transition_closed():
-        """Close SFTP objects and clear ownership before entering Closed."""
-        # Terminal invalidation precedes publication of Closed.  This owner is
-        # presently consumed only by ARM64; x86/RV session behavior is otherwise
-        # unchanged and no loader adapter is reachable through this core seam.
-        match self.arm64_request_contexts:
-            case Some(owner):
-                owner.daemon_drain()
-                self.arm64_request_contexts = Some(owner)
-            case None: ()
-        self.sftp.close_all()
+    me stop_sftp():
+        if self.sftp_enabled:
+            self.sftp.close_all()
         self.sftp_enabled = false
         self.sftp_local_channel_id = SSH_INVALID_CHANNEL_ID
-        self.sftp_tx_pending = []
-        self.sftp_tx_head = 0u64
-        self.exec_tx = []
-        # A transport failure or final connection close cannot receive the
-        # next SCP ACK/WINDOW_ADJUST. Release the retained file before Closed
-        # is observable rather than waiting for socket-owner finalization.
-        self.scp_pending = false
-        self.scp_stage = 0u32
-        self.scp_local_id = 0u32
-        self.scp_remote_id = 0u32
-        self.scp_file_bytes = []
-        self.scp_file_name = ""
+        self.sftp_tx_pending.clear()
+        self.sftp_tx_head = 0
+        self.sftp_rx_pending.clear()
+        self.sftp_rx_head = 0
+
+    pub me transition_closed():
+        """Release files, programs and the place at the login, then be Closed."""
+        self.stop_program()
+        self.stop_sftp()
+        self.leave_login_queue()
+        self.drop_held_login("client left")
+        self.held_until_ms = 0
         self.state = SshSessionState.Closed
 
-    pub me release_terminal_resources():
-        """Release all connection-owned state after the socket is closed.
-
-        `transition_closed` deliberately preserves deferred-exec fields: the
-        shallow daemon frame must consume them after the deep protocol loop
-        exits.  Once the daemon closes the socket, however, no channel, shell,
-        transfer, authentication, or traffic-secret state may remain owned by
-        the session.  Keeping this as a distinct terminal boundary preserves
-        deferred execution while making repeated final cleanup idempotent.
-        """
+    pub me reset():
+        """Forget the connection: nothing of a client may reach the next one."""
         self.transition_closed()
-        self.channels = ChannelTable.new()
-        self.shell = nil
-        self.sftp = SftpSessionV3.new()
-
-        self.pending_ring3_exec = false
-        self.pending_ring3_exec_exit_code = 0u32
-        self.pending_ring3_exec_stdout = []
-        self.pending_ring3_exec_stdout_truncated = false
-        self.pending_ring3_exec_admitted = false
-        self.pending_ring3_exec_want_reply = false
-        self.pending_ring3_exec_remote_id = 0u32
-        self.pending_ring3_exec_local_id = 0u32
-        self.pending_ring3_exec_command = ""
-
-        self.scp_pending = false
-        self.scp_stage = 0u32
-        self.scp_local_id = 0u32
-        self.scp_remote_id = 0u32
-        self.scp_file_bytes = []
-        self.scp_file_name = ""
-
+        self._forget_keys()
+        self.out.clear()
+        self.queued = 0
+        self.channels.reset()
+        ssh_keep_bytes(self.session_id, [], 0u64)
+        self.client_version_bytes.clear()
+        self.server_kexinit_payload.clear()
+        self.client_kexinit_payload.clear()
+        self.cipher.packets_c2s = 0u32
+        self.cipher.packets_s2c = 0u32
+        self.send_seq = 0u32
+        self.recv_seq = 0u32
+        self.kex_skipped = 0
+        self.strict_kex = false
+        self.rekey_count = 0u32
         self.authenticated_user = ""
+        self.roles = []
         self.capability_authenticated = false
         self.capability_channel_opened = false
         self.capability_sftp_opened = false
         self.active_remote_channel_id = 0u32
-        self.recv_ring.clear()
+        self.login_budget.restart()
+        self.login_deadline_ms = 0
+        self.control_packets = 0u32
+        self.control_rekeys = 0u32
+        self.peer.clear()
+        self.finishing = false
+        self.end_reason = 0
+        self.no_more_sessions = false
+        self.program_channel = 0u32
+        self.terminal_columns = 0u32
+        self.terminal_rows = 0u32
+        self.sftp_steps = SSH_SFTP_STEPS_PER_EVENT
+        self.state = SshSessionState.VersionExchange
 
-        self.cipher.active = false
-        self.session_id = []
-        self.enc_key_c2s = []
-        self.enc_key_s2c = []
-        self.iv_c2s = []
-        self.iv_s2c = []
-        self.mac_key_c2s = []
-        self.mac_key_s2c = []
-        self.ctr_counter_c2s = []
-        self.ctr_counter_s2c = []
+    pub me release_terminal_resources():
+        """Release all connection-owned state after the socket is closed."""
+        self.reset()
+        self.state = SshSessionState.Closed

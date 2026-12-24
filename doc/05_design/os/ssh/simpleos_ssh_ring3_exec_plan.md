@@ -11,6 +11,15 @@ The OS-side execution path is **DONE and verified** (see
 built and de-risked. **One blocker remains, and it is now root-caused to a core
 compiler/runtime ABI bug** (not a sshd bug) — see "Critical path" below.
 
+> **2026-12-23: treat the x86_64 SSH results below as doubtful.** In this
+> repository the x86_64 kernel refuses every AES-256-GCM call on arrays built in
+> Simple code (`rt_array_len` returns 0 for packed arrays), so no encrypted SSH
+> packet can pass before that fix lands. The transcripts named here are not in
+> the repository, the rv64 ones included.
+> The account `root` with the password `simpleos` is gone; a command now needs
+> an account with the role `ssh-exec`, and the built-in `getfile` and `scp -f`
+> are removed.
+
 ## Progress ledger (2026-07-08)
 
 | Piece | State | Evidence |
@@ -154,6 +163,8 @@ it; item 4 is out of scope for `ssh guest run /ELF`. Items proven this session
 are no longer risks.
 
 ## 2026-07-10 status — SSH login DONE, one blocker left on the demo
+
+(Doubtful since 2026-12-23; see the note at the top.)
 
 The blocker in "Critical path" above is **RESOLVED**. The x64 `[u8]` C↔Simple ABI
 was root-caused (packed-byte vs tagged-slot representation) and fixed

@@ -149,7 +149,7 @@ always the exact file
 | REQ-009 | `test/03_system/os/simpleos_deploy_image_simple_toolchain_spec.spl` |
 | REQ-011 | `test/03_system/os/os_shell_userland_tools_spec.spl` |
 | REQ-012, REQ-013, REQ-014, REQ-016, NFR-010 | `test/03_system/os/server/simpleos_server_execution_matrix_spec.spl` |
-| REQ-015 | `test/03_system/os/os_ssh_spec.spl` |
+| REQ-015 | `test/02_integration/os/apps/sshd/sshd_production_packet_transcript_spec.spl` |
 | REQ-017 | `test/03_system/os/wm/simpleos_wm_behavior_evidence_spec.spl` |
 | REQ-018, NFR-002, NFR-003 | `test/03_system/os/wm/simple_wm_performance_spec.spl` |
 | REQ-019, NFR-008 | `test/03_system/app/cli/duplicate_check_contract_spec.spl` |

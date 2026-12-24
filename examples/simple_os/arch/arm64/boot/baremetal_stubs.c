@@ -8681,6 +8681,16 @@ RuntimeValue rt_closure_func_ptr(RuntimeValue closure)
     return (RuntimeValue)c->func_ptr;
 }
 
+/* The compiler tells here what the entry of a closure does with boxed f64
+ * values, so that a caller may free them early. This runtime frees neither
+ * closures nor f64 boxes, so nothing is kept: 0 is "nothing known"
+ * (runtime_native.c). */
+int64_t rt_closure_set_boundary_facts(RuntimeValue closure, int64_t facts)
+{
+    (void)closure; (void)facts;
+    return 0;
+}
+
 /* Thread/mutex shim for the freestanding ARM64 kernel: real atomic spinlock
  * handles backed by arm64_mutex_owned[] so concurrent or IRQ-reentrant locks
  * never silently pass unlocked. */

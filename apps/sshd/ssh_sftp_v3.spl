@@ -1,11 +1,11 @@
 #![allow(REQC004)]
 # Bounded SFTP v3 negotiation, framing, and positioned filesystem owner.
 
-use os.apps.sshd.ssh_packet.{ssh_get_u32, ssh_put_u32, ssh_put_string, ssh_put_text}
+use os.apps.sshd.ssh_packet.{ssh_has_bytes, ssh_get_u32, ssh_put_u32, ssh_put_string, ssh_put_text, ssh_get_text}
 use os.apps.sshd.ssh_sftp_namespace_v3.{
     SSH_FXP_REMOVE_V3, SSH_FXP_MKDIR_V3, SSH_FXP_RMDIR_V3,
     SSH_FXP_RENAME_V3, SSH_FXP_READLINK_V3, SSH_FXP_SYMLINK_V3,
-    SftpNamespaceKindV3, sftp_namespace_decode_v3,
+    SftpNamespaceKindV3, SftpNamespaceRequestV3, sftp_namespace_decode_v3,
     sftp_namespace_request_id_v3, sftp_namespace_status_v3,
     sftp_namespace_readlink_name_v3
 }
@@ -19,15 +19,18 @@ use os.userlib.fs_mutation.{
     vfs_rename_checked, vfs_chmod_checked, vfs_symlink_checked,
     vfs_readlink_checked
 }
-use os.userlib.fs.{VfsFileStat, file_stat_bounded, file_lstat_bounded, file_fstat_bounded}
-use os.services.vfs.vfs_positioned_ops.{g_vfs_positioned_open, g_vfs_positioned_close, g_vfs_positioned_ftruncate, g_vfs_positioned_read_at, g_vfs_positioned_write_at}
-use os.services.vfs.vfs_write_ops.{g_vfs_readdir}
+use os.userlib.fs.{VfsFileStat, list_directory_bounded, file_stat_bounded, file_lstat_bounded, file_fstat_bounded}
+use os.services.vfs.vfs_positioned_ops.{g_vfs_positioned_open, g_vfs_positioned_close, g_vfs_fsync, g_vfs_positioned_ftruncate, g_vfs_positioned_read_at, g_vfs_positioned_write_at}
 use os.kernel.types.fs_types.{DirEntry, FsNode, FsNodeKind}
 use std.fs_driver.error.{FsError}
 use std.fs_driver.types.{OpenFlags}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear, text_to_bytes_linear}
 use std.common.path_pure.{path_basename, path_dirname}
+use os.apps.sshd.account.sftp_names.{sftp_long_name, SFTP_LONG_NAME_REFUSAL, sftp_name_would_change}
 use os.apps.sshd.ssh_identification.{ssh_text_starts_with_bytes}
+use os.apps.sshd.account.sftp_jail.{SftpComponent, sftp_jail_refusal, sftp_jail_name_refusal, vfs_mode_unsupported}
+use os.apps.sshd.ssh_auth.{SshUserDb}
+use os.kernel.log.klog_api.{log_info}
 
 val SSH_FXP_INIT: u8 = 1
 val SSH_FXP_VERSION: u8 = 2
@@ -42,6 +45,9 @@ val SSH_FXP_STAT: u8 = 17
 val SSH_FXP_OPENDIR: u8 = 11
 val SSH_FXP_READDIR: u8 = 12
 val SSH_FXP_STATUS: u8 = 101
+val SSH_FXP_EXTENDED: u8 = 200
+val _POSIX_RENAME: text = "posix-rename@openssh.com"
+val _FSYNC: text = "fsync@openssh.com"
 val SSH_FXP_HANDLE: u8 = 102
 val SSH_FXP_DATA: u8 = 103
 val SSH_FXP_NAME: u8 = 104
@@ -61,8 +67,12 @@ val SSH_FXF_TRUNC: u32 = 16
 val SSH_FXF_EXCL: u32 = 32
 val SSH_FXF_ALL: u32 = 63
 val SFTP_V3: u32 = 3
+val SSH_FXA_PERMISSIONS: u32 = 4
 val SFTP_MAX_PACKET: u32 = 35000
 val SFTP_MAX_PATH: u64 = 4096
+# FAT32 without long names stores a cut name. The client must not take that for
+# success. The cut file stays: removing it by a name that is wrong is worse.
+val _NAME_LOST: text = "the volume did not keep the name"
 val SFTP_MAX_IO: u64 = 32768
 val SFTP_MAX_HANDLES: u64 = 32
 val SFTP_MAX_DIR_ENTRIES: u64 = 1024
@@ -80,6 +90,12 @@ pub struct SftpAccumulatorWorkV3:
     saturated: bool
 
 class SftpSessionV3:
+    root: text              # account home; "" refuses every path
+    principal: text
+    lookup: fn(text) -> SftpComponent    # what a name is, without following a link
+    list_names: fn(text) -> Result<[DirEntry], text>
+    denied_requests: u64
+    last_refusal: text
     initialized: bool
     client_version: u32
     rx_ring: [u8]
@@ -101,12 +117,25 @@ class SftpSessionV3:
     directory_offsets: [u64]
 
     pub static fn new() -> SftpSessionV3:
+        """A session with no account home: it negotiates but refuses every path."""
+        SftpSessionV3.rooted("", "")
+
+    pub static fn for_account(accounts: SshUserDb, name: text) -> SftpSessionV3:
+        SftpSessionV3.rooted(accounts.home_of(name), name)
+
+    pub static fn rooted(root: text, principal: text) -> SftpSessionV3:
         var directory_entries: [[DirEntry]] = []
         var slot: u64 = 0
         while slot < SFTP_MAX_HANDLES:
             directory_entries.push([])
             slot = slot + 1u64
         SftpSessionV3(
+            root: root,
+            principal: principal,
+            lookup: _sftp_lookup_no_follow,
+            list_names: _sftp_list,
+            denied_requests: 0u64,
+            last_refusal: "",
             initialized: false,
             client_version: 0,
             rx_ring: [],
@@ -127,6 +156,13 @@ class SftpSessionV3:
             directory_entries: directory_entries,
             directory_offsets: [0u64; SFTP_MAX_HANDLES.to_i64()]
         )
+
+# Drivers count in i64: a range must end below 2^63. The top bit is tested
+# alone, so that no comparison depends on its sign.
+fn _file_range_fits(offset: u64, length: u64) -> bool:
+    if (offset >> 63u64) != 0u64:
+        return false
+    offset <= 0x7FFFFFFFFFFFFFFFu64 - length
 
 fn _record_work(current: u64, added: u64) -> (u64, bool):
     if added > SFTP_COUNTER_MAX - current:
@@ -251,6 +287,39 @@ fn _stat_error_status(error: text) -> u32:
         return SSH_FX_NO_SUCH_FILE
     SSH_FX_FAILURE
 
+fn _sftp_lookup_no_follow(path: text) -> SftpComponent:
+    match file_lstat_bounded(path):
+        Ok(stat):
+            match stat.kind:
+                case FsNodeKind.Symlink: SftpComponent.Symlink
+                case FsNodeKind.Directory: SftpComponent.Directory
+                case _: SftpComponent.File
+        Err(error):
+            if _stat_error_status(error) == SSH_FX_NO_SUCH_FILE:
+                SftpComponent.Missing
+            else:
+                SftpComponent.Unknown
+
+fn _sftp_list(path: text) -> Result<[DirEntry], text>:
+    """The names of a folder, from the service that also makes and removes them.
+    It answers names and kinds only, so size and mode are asked for each."""
+    var out: [DirEntry] = []
+    # Two steps: "f()?.x" is an optional in native code, not the value.
+    val listed = list_directory_bounded(path)?
+    for entry in listed.entries:
+        match file_lstat_bounded(if path == "/": "/" + entry.name else: path + "/" + entry.name):
+            case Ok(stat):
+                out.push(DirEntry(name: entry.name, node: FsNode(id: 0u64, kind: stat.kind, size: stat.size,
+                    permissions: (stat.mode & 0o7777u32).to_u16(), owner: stat.uid, group: stat.gid,
+                    created_ns: 0u64, modified_ns: stat.mtime_ns)))
+            case Err(_): out.push(entry)
+    Ok(out)
+
+fn _has_name(entries: [DirEntry], name: text) -> bool:
+    for entry in entries:
+        if entry.name == name: return true
+    false
+
 fn _path_is_admitted(bytes: [u8]) -> bool:
     if bytes.len() == 0u64 or bytes.len() > SFTP_MAX_PATH or bytes[0] != 47u8:
         return false
@@ -329,6 +398,111 @@ fn _open_flags(pflags: u32) -> OpenFlags:
     flags
 
 impl SftpSessionV3:
+    me _deny(request_id: u32, reason: text) -> [u8]:
+        # The path is client-chosen and may hold control bytes: log the reason.
+        self.denied_requests = self.denied_requests + 1u64
+        self.last_refusal = reason
+        log_info("[app.sshd] [audit] sftp denied principal={self.principal} reason={reason}")
+        _status(request_id, SSH_FX_PERMISSION_DENIED, "permission denied")
+
+    fn _refusal(path: text, follow_final: bool) -> text:
+        sftp_jail_refusal(self.root, path, follow_final, self.lookup)
+
+    fn _long_name_status(request_id: u32, path: text, changes: bool) -> [u8]:
+        """Empty when the volume keeps `path` as it is. A longer name is never
+        given to an operation that changes something; one that only reads may
+        use it when a listing shows exactly this name."""
+        # The caller refuses names outside the home, without a look at the disk.
+        if not sftp_name_would_change(path) or sftp_jail_name_refusal(self.root, path) != "":
+            return []
+        if changes:
+            return _status(request_id, SSH_FX_OP_UNSUPPORTED, SFTP_LONG_NAME_REFUSAL)
+        var parent = ""
+        for name in path.split("/")[1:]:
+            if sftp_name_would_change(name):
+                val listed = match self._entries_of(if parent == "": "/" else: parent):
+                    case Ok(entries): _has_name(entries, name)
+                    case Err(_): false
+                if not listed:
+                    return _status(request_id, SSH_FX_NO_SUCH_FILE, "no such name")
+            parent = parent + "/" + name
+        []
+
+    fn _entries_of(path: text) -> Result<[DirEntry], text>:
+        val list_names = self.list_names
+        val listed: Result<[DirEntry], text> = list_names(path)
+        listed
+
+    fn _kind_of(path: text) -> SftpComponent:
+        val lookup = self.lookup
+        val kind: SftpComponent = lookup(path)
+        kind
+
+    fn _new_name_refusal(path: text) -> text:
+        """Version 3 never replaces a file by a rename, but the VFS does. FAT
+        takes names that differ only in case for one name."""
+        val present = match self._kind_of(path):
+            case SftpComponent.Missing: false
+            case _: true
+        if present:
+            return "the new name exists"
+        val parent = path_dirname(path)
+        match self._entries_of(if parent == "": "/" else: parent):
+            case Err(_): "the new name cannot be checked"
+            case Ok(entries):
+                val name = path_basename(path).to_lower()
+                for entry in entries:
+                    if entry.name.to_lower() == name: return "the new name exists"
+                ""
+
+    fn _replace_refusal(from: text, to: text) -> text:
+        """posix-rename replaces a file by a file and nothing else."""
+        val moved = self._kind_of(from)
+        match self._kind_of(to):
+            case SftpComponent.Missing: ""
+            case SftpComponent.Directory: "a directory is never replaced"
+            case _:
+                match moved:
+                    case SftpComponent.Directory: "a directory cannot replace a file"
+                    case _: ""
+
+    fn _namespace_refusal(request: SftpNamespaceRequestV3) -> text:
+        var paths = [request.path]
+        val has_second_path = match request.kind:
+            case SftpNamespaceKindV3.Rename: true
+            # A relative target cannot hold "..", so it stays below its link.
+            case SftpNamespaceKindV3.Symlink: ssh_text_starts_with_bytes(request.second_path, "/")
+            case _: false
+        if has_second_path:
+            paths.push(request.second_path)
+        # Judge every name before any filesystem lookup.
+        for path in paths:
+            val refusal = sftp_jail_name_refusal(self.root, path)
+            if refusal != "": return refusal
+            if path == self.root: return "the account home itself"
+        for path in paths:
+            val refusal = self._refusal(path, false)
+            if refusal != "": return refusal
+        ""
+
+    pub me open_home(root: text, principal: text):
+        """Start a client of an account in this session, which may have served
+        another one."""
+        self.close_all()
+        self.root = root
+        self.principal = principal
+        self.denied_requests = 0u64
+        self.last_refusal = ""
+        self.admitted_ingress_bytes = 0
+        self.copied_bytes = 0
+        self.header_scan_bytes = 0
+        self.complete_frames = 0
+        self.peak_retained_bytes = 0
+        self.work_counter_saturated = false
+
+    pub fn has_open_handles() -> bool:
+        self.handle_active.contains(true)
+
     pub me close_all():
         var slot: u64 = 0
         while slot < SFTP_MAX_HANDLES:
@@ -360,7 +534,7 @@ impl SftpSessionV3:
         token
 
     fn _decode_handle(frame: [u8], offset: u64) -> i64:
-        if offset + 16u64 != frame.len():
+        if not ssh_has_bytes(frame, offset, 16u64) or frame.len() - offset != 16u64:
             return -1
         if ssh_get_u32(frame, offset) != 12u32:
             return -1
@@ -401,18 +575,14 @@ impl SftpSessionV3:
             slot = slot + 1u64
         -1
 
-    fn _lookup_node(path: text) -> Result<Option<FsNode>, text>:
-        if path == "/": return Ok(nil)
-        var parent = path_dirname(path)
-        if parent == "": parent = "/"
-        val base = path_basename(path)
-        if base == "": return Ok(nil)
-        match g_vfs_readdir(parent):
-            Err(error): Err(error)
-            Ok(entries):
-                for entry in entries:
-                    if entry.name == base: return Ok(Some(entry.node))
-                Ok(nil)
+    fn _absolute(path_bytes: [u8]) -> [u8]:
+        # A relative name starts at the account home.
+        if path_bytes[0] == 47u8:
+            return path_bytes
+        var absolute = text_to_bytes_linear(self.root)
+        absolute.push(47u8)
+        for byte in path_bytes: absolute.push(byte)
+        absolute
 
     me _handle_realpath(frame: [u8], request_id: u32) -> [u8]:
         if frame.len() < 13u64:
@@ -420,7 +590,7 @@ impl SftpSessionV3:
                 "truncated realpath request")
         val path_len = ssh_get_u32(frame, 9u64).to_u64()
         if path_len == 0u64 or path_len > SFTP_MAX_PATH or
-            13u64 + path_len != frame.len():
+            path_len != frame.len() - 13u64:
             return _status(request_id, SSH_FX_BAD_MESSAGE,
                 "invalid realpath framing")
         var path_bytes: [u8] = []
@@ -432,7 +602,13 @@ impl SftpSessionV3:
             Err(_): _status(request_id, SSH_FX_BAD_MESSAGE,
                 "path is not valid UTF-8")
             Ok(_):
-                if val canonical = _canonical_absolute_path(path_bytes):
+                if val canonical = _canonical_absolute_path(self._absolute(path_bytes)):
+                    match validated_utf8_bytes_to_text_linear(canonical):
+                        Err(_): return self._deny(request_id, "unsafe path component")
+                        Ok(path):
+                            val refusal = sftp_jail_name_refusal(self.root, path)
+                            if refusal != "":
+                                return self._deny(request_id, refusal)
                     # V3 NAME requires filename, longname, and ATTRS.  Empty
                     # ATTRS truthfully reports no filesystem metadata because
                     # lexical canonicalization did not perform a lookup.
@@ -443,40 +619,38 @@ impl SftpSessionV3:
                     body = ssh_put_string(body, canonical)
                     body = ssh_put_u32(body, 0u32)
                     return _frame(body)
-                _status(request_id, SSH_FX_PERMISSION_DENIED,
-                    "path escapes absolute namespace")
+                self._deny(request_id, "outside the account home")
 
     me _handle_opendir(frame: [u8], request_id: u32) -> [u8]:
         if frame.len() < 13u64:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "truncated opendir request")
         val path_len = ssh_get_u32(frame, 9u64).to_u64()
-        if path_len == 0u64 or path_len > SFTP_MAX_PATH or 13u64 + path_len != frame.len():
+        if path_len == 0u64 or path_len > SFTP_MAX_PATH or path_len != frame.len() - 13u64:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid opendir framing")
         var path_bytes: [u8] = []
         var i: u64 = 0
-        while i < path_len:
+        # "ls dir" of the stock client asks for "dir/".
+        val kept = if path_len > 1u64 and frame[12u64 + path_len] == 47u8: path_len - 1u64 else: path_len
+        while i < kept:
             path_bytes.push(frame[13u64 + i])
             i = i + 1u64
         if not _path_is_admitted(path_bytes):
-            return _status(request_id, SSH_FX_PERMISSION_DENIED, "path denied")
+            return self._deny(request_id, "unsafe path component")
         match validated_utf8_bytes_to_text_linear(path_bytes):
             Err(_): _status(request_id, SSH_FX_BAD_MESSAGE, "path is not valid UTF-8")
             Ok(path):
-                if path != "/":
-                    match self._lookup_node(path):
-                        Err(error):
-                            return _status(request_id,
-                                _namespace_error_status(error),
-                                "directory lookup failed")
-                        Ok(maybe_node):
-                            if val node = maybe_node:
-                                if node.kind != FsNodeKind.Directory:
-                                    return _status(request_id, SSH_FX_FAILURE,
-                                        "path is not a directory")
-                            else:
-                                return _status(request_id, SSH_FX_NO_SUCH_FILE,
-                                    "directory not found")
-                match g_vfs_readdir(path):
+                val long_name = self._long_name_status(request_id, path, false)
+                if long_name.len() > 0: return long_name
+                val refusal = self._refusal(path, true)
+                if refusal != "":
+                    return self._deny(request_id, refusal)
+                match self._kind_of(path):
+                    case SftpComponent.Missing:
+                        return _status(request_id, SSH_FX_NO_SUCH_FILE, "directory not found")
+                    case SftpComponent.File:
+                        return _status(request_id, SSH_FX_FAILURE, "path is not a directory")
+                    case _: pass_dn
+                match self._entries_of(path):
                     Err(error): _status(request_id,
                         _namespace_error_status(error), "opendir failed")
                     Ok(entries):
@@ -517,7 +691,8 @@ impl SftpSessionV3:
             val name = text_to_bytes_linear(entry.name)
             var encoded: [u8] = []
             encoded = ssh_put_string(encoded, name)
-            encoded = ssh_put_string(encoded, name)
+            encoded = ssh_put_string(encoded, text_to_bytes_linear(sftp_long_name(
+                _node_mode(entry.node), entry.node.owner, entry.node.group, entry.node.size, entry.name)))
             encoded = _put_attrs(encoded, entry.node)
             # type + id + count + entry payload must fit the negotiated cap.
             if 13u64 + encoded_entries.len() + encoded.len() > SFTP_MAX_PACKET.to_u64():
@@ -534,6 +709,17 @@ impl SftpSessionV3:
         self.directory_offsets[index] = cursor
         _frame(body)
 
+    fn _made(request_id: u32, path: text) -> [u8]:
+        """The answer after a name was made: is it there under that name?"""
+        if self._is_missing(path):
+            return sftp_namespace_status_v3(request_id, SSH_FX_FAILURE, _NAME_LOST)
+        sftp_namespace_status_v3(request_id, SSH_FX_OK, "ok")
+
+    fn _is_missing(path: text) -> bool:
+        match self._kind_of(path):
+            case SftpComponent.Missing: true
+            case _: false
+
     me _handle_open(frame: [u8], request_id: u32) -> [u8]:
         if frame.len() < 21u64:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "truncated open request")
@@ -542,7 +728,7 @@ impl SftpSessionV3:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid path length")
         val path_start = 13u64
         val flags_at = path_start + path_len
-        if flags_at + 8u64 != frame.len():
+        if not ssh_has_bytes(frame, flags_at, 8u64):
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid open framing")
         var path_bytes: [u8] = []
         var i: u64 = 0
@@ -550,7 +736,7 @@ impl SftpSessionV3:
             path_bytes.push(frame[path_start + i])
             i = i + 1u64
         if not _path_is_admitted(path_bytes):
-            return _status(request_id, SSH_FX_PERMISSION_DENIED, "path denied")
+            return self._deny(request_id, "unsafe path component")
         val pflags = ssh_get_u32(frame, flags_at)
         if pflags == 0u32 or (pflags & (0xFFFFFFFFu32 ^ SSH_FXF_ALL)) != 0u32:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid open flags")
@@ -559,16 +745,42 @@ impl SftpSessionV3:
         if ((pflags & (SSH_FXF_CREAT | SSH_FXF_TRUNC | SSH_FXF_APPEND)) != 0u32) and
             (pflags & SSH_FXF_WRITE) == 0u32:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "write flag required")
-        # Only the empty v3 ATTRS encoding is supported: flags == 0 and no tail.
-        if ssh_get_u32(frame, flags_at + 4u64) != 0u32:
+        if (pflags & SSH_FXF_APPEND) != 0u32:
+            # A size and a write at that offset are two steps; no driver appends.
+            return _status(request_id, SSH_FX_OP_UNSUPPORTED, "append unsupported")
+        # Supported v3 ATTRS: none, or PERMISSIONS alone (what OpenSSH put sends).
+        val attr_flags = ssh_get_u32(frame, flags_at + 4u64)
+        if attr_flags != 0u32 and attr_flags != SSH_FXA_PERMISSIONS:
             return _status(request_id, SSH_FX_OP_UNSUPPORTED, "open attributes unsupported")
+        val has_mode = attr_flags == SSH_FXA_PERMISSIONS
+        if frame.len() - flags_at != (if has_mode: 12u64 else: 8u64):
+            return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid open framing")
         val decoded = validated_utf8_bytes_to_text_linear(path_bytes)
         match decoded:
             Err(_): _status(request_id, SSH_FX_BAD_MESSAGE, "path is not valid UTF-8")
             Ok(path):
+                val long_name = self._long_name_status(request_id, path, pflags != SSH_FXF_READ)
+                if long_name.len() > 0: return long_name
+                val refusal = self._refusal(path, true)
+                if refusal != "":
+                    return self._deny(request_id, refusal)
+                # Like open(2), the mode applies only to a file this call creates.
+                val creates = (pflags & SSH_FXF_CREAT) != 0u32 and self._is_missing(path)
                 match g_vfs_positioned_open(path, _open_flags(pflags)):
                     Err(error): _status(request_id, _fs_status(error), "open failed")
                     Ok(file_object):
+                        if creates and self._is_missing(path):
+                            val _closed = g_vfs_positioned_close(file_object)
+                            return _status(request_id, SSH_FX_FAILURE, _NAME_LOST)
+                        if creates and has_mode:
+                            val mode = (ssh_get_u32(frame, flags_at + 8u64) & 0o777u32).to_u16()
+                            match vfs_chmod_checked(path, mode):
+                                Err(error):
+                                    if not vfs_mode_unsupported(error):
+                                        val _closed = g_vfs_positioned_close(file_object)
+                                        return _status(request_id, SSH_FX_FAILURE,
+                                            "open mode application failed")
+                                Ok(_): pass_dn
                         val slot = self._alloc_handle(file_object,
                             (pflags & SSH_FXF_READ) != 0u32,
                             (pflags & SSH_FXF_WRITE) != 0u32)
@@ -605,7 +817,7 @@ impl SftpSessionV3:
             return _status(request_id, SSH_FX_PERMISSION_DENIED, "handle is not readable")
         val offset = _get_u64(frame, 25u64)
         val length = ssh_get_u32(frame, 33u64).to_u64()
-        if length == 0u64 or length > SFTP_MAX_IO or offset > SFTP_COUNTER_MAX - length:
+        if length == 0u64 or length > SFTP_MAX_IO or not _file_range_fits(offset, length):
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid read range")
         match g_vfs_positioned_read_at(self.file_objects[index], offset, length):
             Err(error): _status(request_id, _fs_status(error), "read failed")
@@ -623,7 +835,7 @@ impl SftpSessionV3:
         if frame.len() < 37u64 or ssh_get_u32(frame, 9u64) != 12u32:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid write framing")
         val data_len = ssh_get_u32(frame, 33u64).to_u64()
-        if data_len == 0u64 or data_len > SFTP_MAX_IO or 37u64 + data_len != frame.len():
+        if data_len == 0u64 or data_len > SFTP_MAX_IO or data_len != frame.len() - 37u64:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid write length")
         val slot = self._decode_handle(frame.slice(0u64, 25u64), 9u64)
         if slot < 0:
@@ -632,7 +844,7 @@ impl SftpSessionV3:
         if not self.handle_writable[index]:
             return _status(request_id, SSH_FX_PERMISSION_DENIED, "handle is not writable")
         val offset = _get_u64(frame, 25u64)
-        if offset > SFTP_COUNTER_MAX - data_len:
+        if not _file_range_fits(offset, data_len):
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid write range")
         var data: [u8] = []
         var i: u64 = 0
@@ -651,7 +863,7 @@ impl SftpSessionV3:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "truncated stat request")
         val path_len = ssh_get_u32(frame, 9u64).to_u64()
         if path_len == 0u64 or path_len > SFTP_MAX_PATH or
-            13u64 + path_len != frame.len():
+            path_len != frame.len() - 13u64:
             return _status(request_id, SSH_FX_BAD_MESSAGE, "invalid stat framing")
         var path_bytes: [u8] = []
         var i: u64 = 0
@@ -659,11 +871,16 @@ impl SftpSessionV3:
             path_bytes.push(frame[13u64 + i])
             i = i + 1u64
         if not _path_is_admitted(path_bytes):
-            return _status(request_id, SSH_FX_PERMISSION_DENIED, "path denied")
+            return self._deny(request_id, "unsafe path component")
         match validated_utf8_bytes_to_text_linear(path_bytes):
             Err(_): _status(request_id, SSH_FX_BAD_MESSAGE,
                 "path is not valid UTF-8")
             Ok(path):
+                val long_name = self._long_name_status(request_id, path, false)
+                if long_name.len() > 0: return long_name
+                val refusal = self._refusal(path, follow_links)
+                if refusal != "":
+                    return self._deny(request_id, refusal)
                 if not follow_links:
                     match file_lstat_bounded(path):
                         Err(error): return _status(request_id,
@@ -689,13 +906,50 @@ impl SftpSessionV3:
             Err(error): _status(request_id, _fs_status(error), "fstat failed")
             Ok(stat): _attrs(request_id, stat)
 
-    me _handle_namespace(frame: [u8]) -> [u8]:
+    me _handle_extended(frame: [u8], request_id: u32) -> [u8]:
+        val name = match ssh_get_text(frame, 9u64):
+            Ok(field): field
+            Err(_): return _status(request_id, SSH_FX_BAD_MESSAGE, "truncated extended request")
+        # What follows the name has the form of a RENAME or of a CLOSE request.
+        val id_and_rest = frame[5:9] + frame[name.next_offset:frame.len()]
+        if name.value == _POSIX_RENAME:
+            return self._handle_namespace(_frame([SSH_FXP_RENAME_V3] + id_and_rest), true)
+        if name.value == _FSYNC:
+            return self._handle_fsync(_frame([SSH_FXP_CLOSE] + id_and_rest), request_id)
+        _status(request_id, SSH_FX_OP_UNSUPPORTED, "sftp operation unsupported")
+
+    fn _handle_fsync(frame: [u8], request_id: u32) -> [u8]:
+        val slot = self._decode_handle(frame, 9u64)
+        if slot < 0:
+            return _status(request_id, SSH_FX_FAILURE, "invalid handle")
+        if self.handle_directory[slot.to_u64()]:
+            return _status(request_id, SSH_FX_OP_UNSUPPORTED, "directory fsync unsupported")
+        match g_vfs_fsync(self.file_objects[slot.to_u64()]):
+            Err(error): _status(request_id, _fs_status(error), "fsync failed")
+            Ok(_): _status(request_id, SSH_FX_OK, "ok")
+
+    me _handle_namespace(frame: [u8], replaces: bool) -> [u8]:
         val fallback_request_id = sftp_namespace_request_id_v3(frame)
         match sftp_namespace_decode_v3(frame):
             Err(error):
+                if error == "path denied":
+                    return self._deny(fallback_request_id, "unsafe path component")
                 sftp_namespace_status_v3(fallback_request_id,
                     SSH_FX_BAD_MESSAGE, error)
             Ok(request):
+                val reads = match request.kind:
+                    case SftpNamespaceKindV3.Readlink: true
+                    case _: false
+                var long_name = self._long_name_status(request.request_id, request.path, not reads)
+                val renames = match request.kind:
+                    case SftpNamespaceKindV3.Rename: true
+                    case _: false
+                if renames and long_name.len() == 0:
+                    long_name = self._long_name_status(request.request_id, request.second_path, true)
+                if long_name.len() > 0: return long_name
+                val refusal = self._namespace_refusal(request)
+                if refusal != "":
+                    return self._deny(request.request_id, refusal)
                 match request.kind:
                     case SftpNamespaceKindV3.Remove:
                         match vfs_unlink_checked(request.path):
@@ -712,6 +966,8 @@ impl SftpSessionV3:
                                 match vfs_chmod_checked(request.path,
                                     request.directory_mode.to_u16()):
                                     Err(error):
+                                        if vfs_mode_unsupported(error):
+                                            return self._made(request.request_id, request.path)
                                         # MKDIR is acknowledged only after its
                                         # requested mode is installed.  Undo
                                         # the newly-created empty directory on
@@ -726,20 +982,33 @@ impl SftpSessionV3:
                                                 request.request_id,
                                                 _namespace_error_status(error),
                                                 "mkdir mode application failed")
-                                    Ok(_): sftp_namespace_status_v3(
-                                        request.request_id, SSH_FX_OK, "ok")
+                                    Ok(_): self._made(request.request_id, request.path)
                     case SftpNamespaceKindV3.Rmdir:
+                        # The FAT32 library removes a folder with its content
+                        # (lane L26), which SFTP does not allow.
+                        match self._entries_of(request.path):
+                            Err(error): return sftp_namespace_status_v3(request.request_id,
+                                _namespace_error_status(error), "rmdir failed")
+                            Ok(entries):
+                                for entry in entries:
+                                    if entry.name != "." and entry.name != "..":
+                                        return sftp_namespace_status_v3(request.request_id,
+                                            SSH_FX_FAILURE, "directory is not empty")
                         match vfs_rmdir_checked(request.path):
                             Err(error): sftp_namespace_status_v3(request.request_id,
                                 _namespace_error_status(error), "rmdir failed")
                             Ok(_): sftp_namespace_status_v3(request.request_id,
                                 SSH_FX_OK, "ok")
                     case SftpNamespaceKindV3.Rename:
+                        val taken = if replaces: self._replace_refusal(request.path, request.second_path)
+                            else: self._new_name_refusal(request.second_path)
+                        if taken != "":
+                            return sftp_namespace_status_v3(request.request_id, SSH_FX_FAILURE, taken)
                         match vfs_rename_checked(request.path, request.second_path):
                             Err(error): sftp_namespace_status_v3(request.request_id,
-                                _namespace_error_status(error), "rename failed")
-                            Ok(_): sftp_namespace_status_v3(request.request_id,
-                                SSH_FX_OK, "ok")
+                                _namespace_error_status(error),
+                                if error.contains("exists"): "the volume cannot replace a file" else: "rename failed")
+                            Ok(_): self._made(request.request_id, request.second_path)
                     case SftpNamespaceKindV3.Readlink:
                         match vfs_readlink_checked(request.path):
                             Err(error): sftp_namespace_status_v3(request.request_id,
@@ -757,13 +1026,15 @@ impl SftpSessionV3:
                         match vfs_symlink_checked(request.second_path, request.path):
                             Err(error): sftp_namespace_status_v3(request.request_id,
                                 _namespace_error_status(error), "symlink failed")
-                            Ok(_): sftp_namespace_status_v3(request.request_id,
-                                SSH_FX_OK, "ok")
+                            Ok(_): self._made(request.request_id, request.path)
 
     me _handle_setstat(frame: [u8]) -> [u8]:
         val fallback_request_id = sftp_setstat_request_id_v3(frame)
         match sftp_setstat_decode_v3(frame):
-            Err(error): _status(fallback_request_id, SSH_FX_BAD_MESSAGE, error)
+            Err(error):
+                if error == "SETSTAT path denied":
+                    return self._deny(fallback_request_id, "unsafe path component")
+                _status(fallback_request_id, SSH_FX_BAD_MESSAGE, error)
             Ok(request):
                 match request.target_kind:
                     case SftpSetstatTargetKindV3.Handle:
@@ -801,6 +1072,11 @@ impl SftpSessionV3:
                                 _fs_status(error), "fsetstat size failed")
                             Ok(_): _status(request.request_id, SSH_FX_OK, "ok")
                     case SftpSetstatTargetKindV3.Path:
+                        val long_name = self._long_name_status(request.request_id, request.path, true)
+                        if long_name.len() > 0: return long_name
+                        val refusal = self._refusal(request.path, true)
+                        if refusal != "":
+                            return self._deny(request.request_id, refusal)
                         # No canonical transaction combines truncate and chmod.
                         # Reject the pair before either mutation so a later
                         # failure cannot leave an unacknowledged partial update.
@@ -900,6 +1176,9 @@ impl SftpSessionV3:
             saturated: self.work_counter_saturated
         )
 
+    pub fn retained_input_bytes() -> u64:
+        self.rx_count
+
     pub me handle_packet(packet: [u8]) -> [u8]:
         # One authoritative ring owner retains coalesced bytes by advancing a
         # head offset. Retained remainders are never copied between calls.
@@ -941,6 +1220,8 @@ impl SftpSessionV3:
             val version_bytes = _u32(SFTP_V3)
             for byte in version_bytes:
                 version.push(byte)
+            for word in [_POSIX_RENAME, "1", _FSYNC, "1"]:
+                version = ssh_put_text(version, word)
             return _frame(version)
         if not self.initialized or frame.len() < 9u64:
             return _status(0, SSH_FX_OP_UNSUPPORTED, "sftp not initialized")
@@ -970,7 +1251,9 @@ impl SftpSessionV3:
         if kind == SSH_FXP_REMOVE_V3 or kind == SSH_FXP_MKDIR_V3 or
             kind == SSH_FXP_RMDIR_V3 or kind == SSH_FXP_RENAME_V3 or
             kind == SSH_FXP_READLINK_V3 or kind == SSH_FXP_SYMLINK_V3:
-            return self._handle_namespace(frame)
+            return self._handle_namespace(frame, false)
+        if kind == SSH_FXP_EXTENDED:
+            return self._handle_extended(frame, request_id)
         _status(request_id, SSH_FX_OP_UNSUPPORTED,
             "sftp operation unsupported")
 

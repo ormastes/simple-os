@@ -10,6 +10,8 @@
 #if !defined(__riscv)
 SAME_TYPE(rt_print_str, void (*)(const char *, int64_t));
 SAME_TYPE(rt_println_str, void (*)(const char *, int64_t));
+SAME_TYPE(rt_panic, void (__attribute__((noreturn)) *)(const char *, int64_t));
+SAME_TYPE(__simple_intrinsic_bounds_check, int64_t (*)(int64_t, int64_t));
 /* Compiled code passes each text as a pointer. */
 SAME_TYPE(rt_string_replace, RuntimeValue (*)(uintptr_t, uintptr_t, uintptr_t));
 #endif

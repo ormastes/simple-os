@@ -1124,8 +1124,8 @@ S2(rt_expect_contains) S2(rt_expect_throws)
 S0(rt_bdd_suite_start) S0(rt_bdd_suite_end) S0(rt_bdd_report)
 
 S1(rt_hash) S2(rt_hash_combine) S1(rt_debug_print) S1(rt_debug_dump)
-S0(rt_debug_break) S1(rt_panic) S1(rt_assert) S2(rt_assert_eq)
-S2(rt_assert_ne) S1(rt_abort)
+#include "../../common/boot/baremetal_panic.h"
+S0(rt_debug_break)
 S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
 S1(rt_typeof)
 
@@ -2092,15 +2092,17 @@ RuntimeValue rt_typed_bytes_u8_push(RuntimeValue array, RuntimeValue value)
 }
 RuntimeValue rt_typed_words_u32_push(RuntimeValue array, RuntimeValue value)
 {
-    return rt_array_push(array, ENCODE_INT(arm32_raw_or_encoded_int(value)));
+    return rt_array_push(array, ENCODE_INT((uint32_t)value));
 }
+/* Compiled code gives and expects plain words here; the slot holds a tagged one. */
 RuntimeValue rt_typed_words_u32_at(RuntimeValue array, RuntimeValue index)
 {
-    return rt_array_get(array, index);
+    RuntimeValue slot = rt_array_get(array, index);
+    return slot == NIL_VALUE ? 0 : (uint32_t)(slot >> 3);
 }
 RuntimeValue rt_typed_words_u32_set(RuntimeValue array, RuntimeValue index, RuntimeValue value)
 {
-    return rt_array_set(array, index, value) == NIL_VALUE ? FALSE_VALUE : TRUE_VALUE;
+    return rt_array_set(array, index, ENCODE_INT((uint32_t)value)) != NIL_VALUE;
 }
 
 RuntimeValue rt_dma_alloc(RuntimeValue size, RuntimeValue dir_raw)

@@ -1,0 +1,256 @@
+# sshd in the connection pump of the library: the one file that knows both.
+# The protocol, the accounts and the files are in the session (ssh_session.spl),
+# which knows neither sockets nor the pump.
+#
+# Password checks run in the event loop, one at a time: every other connection
+# waits for the length of one Argon2id computation. They move to a thread when
+# the library has its password pool.
+
+use os.apps.sshd.account.auth_conversation.{SshLoginGuard, SSH_PREAUTH_LIMIT_US, SSH_AUTH_MAX_FAILURES, SSH_AUTH_WINDOW_MS, SSH_AUTH_LOCK_MS}
+use os.apps.sshd.ssh_auth.{SshUserDb}
+use os.apps.sshd.ssh_kex_random.{SshKexRandom}
+use os.apps.sshd.ssh_program.{SshProgramLauncher}
+use os.apps.sshd.ssh_recv_ring.{SSH_RECV_RING_CAPACITY}
+use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshLoginEnd, SSH_SEND_QUEUE_BYTES, SSH_END_TRANSPORT_FAILED, SSH_END_NOT_RECORDED}
+use os.crypto.entropy.{crypto_entropy_bytes}
+use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1}
+use std.io_runtime.{file_delete, file_exists, file_write_bytes}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit}
+use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
+use std.nogc_async_mut.net_service.limits.{SvcLimits}
+use std.nogc_async_mut.net_service.pump.{ServicePump}
+use std.nogc_async_mut.net_service.pump_core.{PUMP_DENIALS_PER_SECOND}
+use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSession, SvcDeadline, SvcChildEvent}
+use std.nogc_sync_mut.io.file_ops.{package_chmod, file_create_exclusive, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1}
+@when(os="linux"):
+use std.nogc_sync_mut.io.linux_agent_bootstrap_environment_v1.{linux_agent_bootstrap_umask_take_v1, linux_agent_bootstrap_umask_restore_v1}
+@end
+
+# One read; with a pending packet of the largest size it still fits in the ring.
+val _RECEIVE_BYTES: i64 = 8192
+val _THROTTLE_SECRET_BYTES: i64 = 32
+val _DISCONNECT_BY_APPLICATION: u32 = 11
+
+# What all connections of one server share. Complete before the pump starts.
+pub class SshServer:
+    accounts: SshUserDb
+    host_seed: [u8]
+    host_public: [u8]
+    guard: SshLoginGuard
+    kex_random: SshKexRandom
+    launcher: SshProgramLauncher
+    opened: i64                                  # connections so far
+    ended: fn(i64, SshSession) -> ()             # number and session of each that ends
+    audit: fn(SvcAuditEvent) -> Result<(), text>
+    save_throttle: fn(AuthThrottle, i64) -> bool # after every login that was checked
+    away_second: i64                             # logins turned away in this second
+    away: i64
+    away_untold: i64
+
+    static fn new(accounts: SshUserDb, host_seed: [u8], host_public: [u8]) -> SshServer:
+        SshServer(accounts: accounts, host_seed: host_seed, host_public: host_public, guard: SshLoginGuard.new(-1),
+            kex_random: SshKexRandom.platform(), launcher: SshProgramLauncher.unavailable(), opened: 0,
+            ended: \_number, _session: (), audit: \event: svc_audit(event, current_time_ms()),
+            save_throttle: \_throttle, _now_ms: true, away_second: 0, away: 0, away_untold: 0)
+
+    # What a login leaves behind: the throttle with its result, so that a restart,
+    # also a provoked one, gives nobody fresh attempts; and its entry, stored before the client hears of it. SvcAction.
+    # AuthFailed is not used: the pump writes its entry after the answer. A login
+    # that was turned away without a check costs the client nothing, so those
+    # entries are limited like the denials of the pump, or a flood would fill the
+    # disk; the next one tells how many were left out.
+    me record_login(peer: text, name: text, end: SshLoginEnd, why: text, now_ms: i64) -> bool:
+        var reason = ""
+        # ponytail: the limit is a copy of the one in ftpd; L1 moves it to net_service for both after ftpd has landed.
+        if end == SshLoginEnd.TurnedAway:
+            if now_ms / 1000 != self.away_second:
+                self.away_second = now_ms / 1000
+                self.away = 0
+            self.away = self.away + 1
+            if self.away > PUMP_DENIALS_PER_SECOND:
+                self.away_untold = self.away_untold + 1
+                return true
+            reason = "not checked: {why}"
+            if self.away_untold > 0:
+                reason = "{reason} suppressed:{self.away_untold}"
+                self.away_untold = 0
+        else:
+            val save = self.save_throttle
+            if not save(self.guard.peers, now_ms):
+                self._entry(peer, "", "auth", "error", "login throttle not saved")
+                return false
+        self._entry(peer, name, if end == SshLoginEnd.Accepted: "login" else: "auth",
+            if end == SshLoginEnd.Accepted: "ok" else: "denied", reason)
+
+    me _entry(peer: text, name: text, action: text, outcome: text, reason: text) -> bool:
+        val store = self.audit
+        store(SvcAuditEvent(service: "sshd", peer_addr: peer, principal: name, action: action, target: "",
+            outcome: outcome, reason: reason)).is_ok()
+
+class SshConnection:
+    server: SshServer
+    session: SshSession
+    number: i64
+    open: bool
+    login_told: bool
+    paused: bool
+    due_ms: i64
+
+    static fn new(server: SshServer) -> SshConnection:
+        val session = SshSession.new(-1, server.accounts, server.host_seed, server.host_public)
+        session.login_guard = server.guard
+        session.kex_random = server.kex_random
+        session.program_launcher = server.launcher
+        session.record_login = \peer, name, end, why, now_ms: server.record_login(peer, name, end, why, now_ms)
+        SshConnection(server: server, session: session, number: 0, open: false, login_told: false, paused: false, due_ms: 0)
+
+    me on_open(peer: SvcPeer, now_ms: i64) -> [SvcAction]:
+        self.number = self.server.opened
+        self.server.opened = self.number + 1
+        self.open = true
+        self.login_told = false
+        self.paused = false
+        self.due_ms = 0
+        self.session.begin(peer.peer_addr, now_ms, SSH_PREAUTH_LIMIT_US / 1000)
+        [SvcAction.ReceiveSize(_RECEIVE_BYTES)] + self.actions()
+
+    me on_bytes(data: [u8], now_ms: i64) -> [SvcAction]:
+        self.session.receive(data, now_ms)
+        self.actions()
+
+    me on_sent(queued: i64, now_ms: i64) -> [SvcAction]:
+        self.session.sent(queued, now_ms)
+        self.actions()
+
+    me on_deadline(why: SvcDeadline, now_ms: i64) -> [SvcAction]:
+        match why:
+            case SvcDeadline.Own:
+                self.due_ms = 0
+                self.session.tick(now_ms)
+            case SvcDeadline.Login: self.session.login_timed_out()
+            case SvcDeadline.Idle: self.session.disconnect(_DISCONNECT_BY_APPLICATION, "idle for too long")
+            case SvcDeadline.Drain: self.session.finish()
+            # An SSH client that closes its side is gone, not waiting.
+            case SvcDeadline.InputEnd: self.session.transition_closed()
+            case _: pass_do_nothing
+        self.actions()
+
+    me on_close():
+        if self.open:
+            self.open = false
+            val ended = self.server.ended
+            ended(self.number, self.session)
+        self.session.reset()
+
+    # What the session wants after an event, in terms of the pump.
+    me actions() -> [SvcAction]:
+        var out: [SvcAction] = []
+        val session = self.session
+        if session.out.len() > 0:
+            val bytes = session.out.take(session.out.len())
+            session.queued = session.queued + bytes.len()
+            out.push(SvcAction.Send(bytes))
+        if session.capability_authenticated and not self.login_told:
+            self.login_told = true
+            out.push(SvcAction.Authenticated(session.authenticated_user))
+        if session.state == SshSessionState.Closed:
+            out.push(SvcAction.Close(_end_text(session.end_reason)))
+            return out
+        val paused = not session.takes_input()
+        if paused != self.paused:
+            self.paused = paused
+            out.push(SvcAction.PauseRead(paused))
+        val due_ms = session.due_ms()
+        if due_ms != self.due_ms:
+            self.due_ms = due_ms
+            out.push(SvcAction.SetDeadline(due_ms))
+        out
+
+fn _end_text(reason: i64) -> text:
+    if reason == 0: "client left"
+    elif reason == SSH_END_TRANSPORT_FAILED: "transport failed"
+    elif reason == SSH_END_NOT_RECORDED: "audit failed"
+    elif reason == 2: "protocol error"
+    elif reason == 3: "key exchange failed"
+    elif reason == 14: "authentication failed"
+    else: "ended by the server"
+
+pub fn ssh_service_session(server: SshServer) -> SvcSession:
+    val connection = SshConnection.new(server)
+    SvcSession(
+        on_open: \peer, now_ms: connection.on_open(peer, now_ms),
+        on_bytes: \data, now_ms: connection.on_bytes(data, now_ms),
+        on_sent: \_bytes, queued, now_ms: connection.on_sent(queued, now_ms),
+        on_deadline: \why, now_ms: connection.on_deadline(why, now_ms),
+        on_child: \_event, _now_ms: [],
+        on_close: \_reason, _now_ms: connection.on_close(),
+        pending_frame_bytes: \: connection.session.recv_ring.len().to_i64()
+    )
+
+pub fn ssh_service_keep_throttle(server: SshServer, path: text, now_ms: i64) -> Result<bool, text>:
+    """Load the login throttle a former run left at `path` and save it there from
+    now on. Ok(false): there was one, but it is damaged, lost, or its key is;
+    the audit log has been told, before a new table could hide it.
+
+    Call it after listen() has succeeded: a second server on the same folder
+    has failed there and must not touch the files of the first.
+    """
+    # Neither of them: the first start.
+    val gone = file_exists(path + ".key") and not file_exists(path)
+    server.guard.peers = AuthThrottle.with_secret(SSH_AUTH_MAX_FAILURES, SSH_AUTH_WINDOW_MS, SSH_AUTH_LOCK_MS,
+        _throttle_secret(path + ".key")?)
+    # Rows that can be read count even when others are damaged.
+    val taken = server.guard.peers.load(path, now_ms)
+    val loss = if taken < 0: "saved login throttle is damaged" elif gone: "saved login throttle is missing" else: ""
+    if loss != "" and not server._entry("", "", "open", "error", loss):
+        return Err("cannot write the audit log")
+    if not server.guard.peers.save(path, now_ms):
+        return Err("cannot write {path}")
+    server.save_throttle = \throttle, at_ms: _save_throttle(throttle, path, at_ms)
+    Ok(loss == "")
+
+# rc.78 finds no method of a parameter without a written type.
+fn _save_throttle(throttle: AuthThrottle, path: text, now_ms: i64) -> bool:
+    throttle.save(path, now_ms)
+
+# The names and addresses in the saved throttle are hashed under this key.
+fn _throttle_secret(path: text) -> Result<[u8], text>:
+    if secret_file_is_owner_only_v1(path):
+        val kept = file_read_regular_no_follow_bounded_bytes(path, _THROTTLE_SECRET_BYTES).unwrap_or([])
+        if kept.len() == _THROTTLE_SECRET_BYTES:
+            return Ok(kept)
+    # Missing or unusable. A table saved under another key is refused by load.
+    val made = crypto_entropy_bytes(_THROTTLE_SECRET_BYTES.to_u64())?
+    file_delete(path)
+    # For the owner only from its creation on; chmod where there is no umask.
+    val before = _umask_private()
+    val written = file_create_exclusive(path, "") and package_chmod(path, 384) == 0 and file_write_bytes(path, made)
+    _umask_restore(before)
+    if not written or not secret_file_is_owner_only_v1(path):
+        return Err("cannot write {path}")
+    Ok(made)
+
+fn _umask_private() -> u32:
+    @when(os="linux"):
+    return linux_agent_bootstrap_umask_take_v1()
+    @else:
+    return 0u32
+    @end
+
+fn _umask_restore(before: u32):
+    @when(os="linux"):
+    linux_agent_bootstrap_umask_restore_v1(before)
+    @end
+
+pub fn ssh_service_limits(limits: SvcLimits) -> SvcLimits:
+    """The limits that follow from the buffers of a session."""
+    var out = limits
+    out.preauth_deadline_ms = SSH_PREAUTH_LIMIT_US / 1000
+    out.max_frame_bytes = SSH_RECV_RING_CAPACITY.to_i64()
+    out.max_send_queue_bytes = SSH_SEND_QUEUE_BYTES
+    out
+
+pub fn ssh_service_pump(server: SshServer, limits: SvcLimits, lifecycle: ServerLifecycleV1) -> ServicePump:
+    ServicePump.new("sshd", ssh_service_limits(limits), lifecycle, \_slot: ssh_service_session(server))

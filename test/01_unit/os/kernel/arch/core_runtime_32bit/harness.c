@@ -10,21 +10,27 @@ typedef struct { uint32_t type, size, len, cap, data; uint64_t items[2] __attrib
 #define ARRAY(a, b) { 2, sizeof(Array), 2, 2, 0, { a, b } }
 #define HANDLE(x) ((x).data = (uint32_t)(uintptr_t)(x).items, (uint32_t)(uintptr_t)&(x) | 1u)
 #else
+#if defined(__arm__)
+#define UART ((volatile uint32_t *)0x09000000u)
+static void put(char c) { while (UART[6] & 0x20) { } UART[0] = (uint8_t)c; }
+#else
 static void put(char c)
 {
     uint8_t ready;
     do { __asm__ volatile("inb %%dx, %%al" : "=a"(ready) : "d"((uint16_t)0x3fd)); } while (!(ready & 0x20));
     __asm__ volatile("outb %%al, %%dx" : : "a"((uint8_t)c), "d"((uint16_t)0x3f8));
 }
+#endif
 typedef struct { uint32_t type, size, len, cap; uint64_t items[2]; } Array;
 #define ARRAY(a, b) { 2, sizeof(Array), 2, 2, { a, b } }
 #define HANDLE(x) ((uint32_t)(uintptr_t)&(x) | 1u)
 #endif
 
-/* An [i64] item is a tagged integer; the typed word arrays hold plain words. */
+/* Every item is a tagged integer, in the typed word arrays too. */
+#define WORD(x) ((x) << 3)
 static Array ints __attribute__((aligned(8))) = ARRAY(11u << 3, 22u << 3);
-static Array words32 __attribute__((aligned(8))) = ARRAY(33, 44);
-static Array words64 __attribute__((aligned(8))) = ARRAY(55, 66);
+static Array words32 __attribute__((aligned(8))) = ARRAY(WORD(33u), WORD(44u));
+static Array words64 __attribute__((aligned(8))) = ARRAY(WORD(55u), WORD(66u));
 static uint32_t checks, failures;
 
 static void line(const char *s) { while (*s) put(*s++); put('\n'); }
@@ -47,9 +53,15 @@ void probe_text(const char *s)
     while (*want && *s == *want) { s++; want++; }
     if (*s != *want) { failures++; line("[core] WRONG text"); }
 }
+#if defined(__arm__)
+static void arm32_checks(void);
+#endif
 void probe_check(int64_t id, int64_t got, int64_t want)
 {
     if (id == 0) {
+#if defined(__arm__)
+        arm32_checks();
+#endif
         number("[core] checks=", checks);
         number("[core] failures=", failures);
         line("[core] end");
@@ -70,8 +82,131 @@ const char *rt_interp_cstr(int64_t v)
 }
 int64_t rt_array_len(uintptr_t a) { return ((const Array *)(a & ~7u))->len; }
 void rt_panic(const char *m, int64_t n) { (void)m; (void)n; line("[core] panic"); line("[core] end"); for (;;) { } }
+int64_t __simple_intrinsic_bounds_check(int64_t i, int64_t n) { if (i < 0 || i >= n) rt_panic("", 0); return i; }
+int64_t probe_stop(void) { return 0; }
 #else
-void rt_panic(const char *m, int64_t n);
+/* Which stop to try is an address that the linker gets on its command line. */
+extern char probe_stop_id[] __attribute__((weak));
+int64_t probe_stop(void) { return (int64_t)(uintptr_t)probe_stop_id; }
+uint64_t rt_string_new(uint64_t data, uint64_t len);
+uint64_t rt_assert(uint64_t condition);
+void rt_panic(const char *text, int64_t len);
+uint64_t rt_assert_eq(uint64_t a, uint64_t b);
+uint64_t rt_assert_ne(uint64_t a, uint64_t b);
+void rt_abort(uint64_t message);
+#endif
+static char zeros[5000];
+#if defined(__i386__)
+/* Timer ticks that write to the serial line: none may show up inside a message. */
+static volatile uint32_t ticks;
+static uint32_t idt[2 * 256];
+static void port(uint16_t p, uint8_t v) { __asm__ volatile("outb %%al, %%dx" : : "a"(v), "d"(p)); }
+__attribute__((used)) void probe_tick(void) { ticks++; put('!'); port(0x20, 0x20); }
+__attribute__((naked)) static void tick(void) { __asm__("pusha; cld; call probe_tick; popa; iret"); }
+static void start_ticks(void)
+{
+    struct { uint16_t limit; uint32_t base; } __attribute__((packed)) table = { sizeof(idt) - 1, (uint32_t)idt };
+    uint16_t cs;
+    __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+    idt[2 * 32] = ((uint32_t)cs << 16) | ((uint32_t)tick & 0xffffu);
+    idt[2 * 32 + 1] = ((uint32_t)tick & 0xffff0000u) | 0x8e00u;
+    port(0x20, 0x11); port(0x21, 32); port(0x21, 4); port(0x21, 1); port(0x21, 0xfe);
+    port(0xa1, 0xff);
+    port(0x43, 0x34); port(0x40, 1193 & 255); port(0x40, 1193 >> 8); /* 1000 a second */
+    __asm__ volatile("lidt %0; sti" : : "m"(table));
+    while (ticks < 3) { }
+    line("");
+}
+#else
+static void start_ticks(void) { }
+#endif
+/* The stops that no compiled program asks for. Calls that must return come first. */
+void probe_c_stop(int64_t id)
+{
+#if !defined(__riscv)
+    rt_assert(1); rt_assert(8); rt_assert(11);
+    rt_assert_eq(24, 24); rt_assert_ne(24, 32);
+    line("[core] passed");
+    if (id == 5) rt_abort(rt_string_new((uint32_t)(uintptr_t)"no disk", 7));
+    if (id == 6) rt_assert(0);
+    if (id == 7) rt_assert(19);
+    if (id == 8) rt_assert(3);
+    if (id == 9) rt_assert_eq(24, 32);
+    if (id == 10) rt_assert_ne(24, 24);
+    for (uint32_t i = 0; i < sizeof(zeros); i++) zeros[i] = '0';
+    if (id == 11) rt_panic(zeros, (int64_t)(((uint64_t)0xdeadbeefu << 32) | 9u));
+    if (id == 12) { start_ticks(); rt_panic(zeros, 4000); }
+#endif
+    (void)id;
+}
+void probe_went_on(void) { line("[core] went on"); line("[core] end"); for (;;) { } }
+
+#if defined(__arm__)
+/* The compiler passes a text or an array as one register. The next one is undefined;
+ * here it is not zero. */
+#define DIRTY(x) (0xdeadbeef00000000u | (uint32_t)(x))
+uint64_t rt_array_new_with_cap(uint64_t cap);
+int64_t rt_string_char_count(uint64_t s);
+int64_t rt_string_parse_int(uint64_t s);
+uint64_t rt_bytes_from_raw(uint64_t data, int64_t len);
+uint64_t rt_bytes_to_text(uint64_t a);
+int64_t rt_array_fill_span(uint64_t a, int64_t at, int64_t count, int64_t value);
+int8_t rt_typed_words_u64_push(uint64_t a, int64_t v);
+int8_t rt_typed_words_u64_set(uint64_t a, int64_t i, int64_t v);
+int64_t rt_typed_words_u64_at(uint64_t a, int64_t i);
+uint64_t rt_typed_words_u32_push(uint64_t a, int64_t v);
+int64_t rt_typed_words_u32_at(uint64_t a, int64_t i);
+uint64_t rt_raw_i64_to_string(int64_t v);
+uint32_t rt_strcat_tagged(uint32_t a, uint32_t b);
+int64_t rt_string_free(int64_t s);
+
+static uint32_t length(const char *s) { uint32_t n = 0; while (s[n]) n++; return n; }
+static uint32_t text(const char *s) { return (uint32_t)rt_string_new((uint32_t)(uintptr_t)s, length(s)); }
+static void check_text(int64_t id, uint64_t value, const char *want)
+{
+    const uint32_t *s = (const uint32_t *)(uintptr_t)((uint32_t)value & ~7u);
+    const char *data = (const char *)&s[3];
+    uint32_t n = length(want), same = ((uint32_t)value & 7) == 1 && s[0] == 1 && s[2] == n;
+    for (uint32_t i = 0; same && i <= n; i++) same = data[i] == want[i];
+    probe_check(id, same, 1);
+}
+static void arm32_checks(void)
+{
+    static const uint8_t bytes[2] = { 32, 72 };
+    uint32_t a = (uint32_t)rt_array_new_with_cap(4u << 3), b;
+    probe_check(20, rt_string_char_count(DIRTY(text("a\xe2\x82\xac" "b"))), 3);
+    probe_check(21, rt_string_parse_int(DIRTY(text(" -42"))), -42 * 8);
+    check_text(22, rt_bytes_to_text(DIRTY(rt_bytes_from_raw((uint32_t)(uintptr_t)bytes, 2))), " H");
+    probe_check(23, rt_array_fill_span(DIRTY(HANDLE(ints)), 1, 1, 7), 1);
+    probe_check(24, (int64_t)ints.items[1], 7 << 3);
+    rt_typed_words_u64_push(DIRTY(a), 8);
+    rt_typed_words_u64_push(DIRTY(a), -3);
+    probe_check(25, rt_typed_words_u64_at(DIRTY(a), 0), 8);
+    probe_check(26, rt_typed_words_u64_at(DIRTY(a), 1), -3);
+    probe_check(27, rt_typed_words_u64_set(DIRTY(a), 1, 0x1000000008), 1);
+    probe_check(28, rt_typed_words_u64_at(DIRTY(a), 1) == 0x1000000008, 1);
+    probe_check(29, rt_typed_words_u64_set(DIRTY(a), 2, 1), 0);
+    probe_check(30, rt_typed_words_u64_at(DIRTY(a), 2), 0);
+    /* A plain word is never taken for an already encoded one: 40 is 5 << 3, 320 is 40 << 3. */
+    rt_typed_words_u64_push(DIRTY(a), 40);
+    rt_typed_words_u64_push(DIRTY(a), 320);
+    probe_check(39, rt_typed_words_u64_at(DIRTY(a), 2), 40);
+    probe_check(40, rt_typed_words_u64_at(DIRTY(a), 3), 320);
+    a = (uint32_t)rt_typed_words_u32_push(DIRTY(rt_array_new_with_cap(1u << 3)), 0xfffffff8);
+    probe_check(31, rt_typed_words_u32_at(DIRTY(a), 0), 0xfffffff8);
+    check_text(32, rt_raw_i64_to_string(0), "0");
+    check_text(33, rt_raw_i64_to_string(1000), "1000");
+    check_text(34, rt_raw_i64_to_string(INT64_MIN), "-9223372036854775808");
+    check_text(35, rt_raw_i64_to_string(INT64_MAX), "9223372036854775807");
+    a = text("ab");
+    b = rt_strcat_tagged(a, text("cd"));
+    check_text(36, b, "abcd");
+    probe_check(37, rt_string_free(a), 0);
+    check_text(38, rt_strcat_tagged(b, a), "abcdab");
+    /* One byte more than an array can hold: nil, not a cut array. */
+    probe_check(41, (int64_t)rt_bytes_from_raw((uint32_t)(uintptr_t)bytes, 0x100001), 3);
+}
 #endif
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }
-int64_t __simple_intrinsic_bounds_check(int64_t i, int64_t n) { if (i < 0 || i >= n) rt_panic("", 0); return i; }
+int64_t rt_value_int_wide(int64_t v) { return v << 3; }
+int64_t rt_array_free(uint32_t a) { (void)a; return 0; }
