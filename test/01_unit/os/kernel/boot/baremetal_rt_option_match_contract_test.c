@@ -97,8 +97,33 @@ int main(void)
     CHECK(rt_unwrap_or_self(named) == named);
     CHECK(rt_enum_id(named) == 77 && rt_enum_discriminant(named) == 5 && rt_enum_payload(named) == table);
 
-
 #ifdef NUMBER_OPTIONS
+    /* A variant without payload (nil, 0, true, false) is one object, however
+     * often it is built: a loop that compares a state must not eat the heap. */
+    static const RuntimeValue plain[] = {NIL_VALUE, 0, TRUE_VALUE, FALSE_VALUE};
+    RuntimeValue one[4], other = rt_enum_new(77, 9, NIL_VALUE), foreign = rt_enum_new(78, 8, NIL_VALUE);
+    for (int i = 0; i < 4; i++) one[i] = rt_enum_new(77, 8, plain[i]);
+    RuntimeValue none_of_user = rt_enum_new_none(77, 10, NIL_VALUE);
+    size_t before = used;
+    for (int n = 0; n < 1000; n++) {
+        for (int i = 0; i < 4; i++) CHECK(rt_enum_new(77, 8, plain[i]) == one[i]);
+        CHECK(rt_enum_new_none(77, 10, NIL_VALUE) == none_of_user);
+    }
+    CHECK(used == before);
+    /* Another type, variant or payload is another value. */
+    CHECK(other != one[0] && foreign != one[0] && one[0] != one[1] && one[2] != one[3]);
+    CHECK(rt_enum_id(foreign) == 78 && rt_enum_discriminant(other) == 9 && rt_enum_payload(one[3]) == FALSE_VALUE);
+    CHECK(rt_is_none_variant(none_of_user) && !rt_is_none_variant(one[0]) && !rt_is_none_variant(other));
+    /* A real payload keeps its own object. */
+    CHECK(rt_enum_new(77, 1, table) != user);
+    /* A full table goes on with new objects and right answers. */
+    for (int n = 0; n < 5000; n++) {
+        RuntimeValue v = rt_enum_new(1000 + n, n, NIL_VALUE);
+        CHECK(rt_enum_id(v) == 1000 + n && rt_enum_discriminant(v) == n && rt_enum_payload(v) == NIL_VALUE);
+    }
+    before = used;
+    CHECK(rt_enum_new(77, 8, NIL_VALUE) == one[0] && used == before);
+
     /* `text.parse_f64()` and `text.parse_i64()`: nil 0, Some 1, flat float 2,
      * None 4; present when (tag & 3) != 0. */
     double number = 0.886;
