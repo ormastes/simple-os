@@ -29,6 +29,8 @@ use os.userlib.syscall_raw.{bytes_address}
 use os.services.vfs.vfs.{VfsManager, SeekWhence}
 use os.kernel.types.fs_types.{FileDescriptor, FileFlags, FsNode, FsNodeKind, DirEntry}
 use os.kernel.types.ipc_types.{IPC_FLAG_ASYNC}
+use os.kernel.types.capability_types.{
+    path_is_reserved, path_listing_hides, reserved_path_class, RESERVED_PATH_OUTSIDE, RESERVED_PATH_ANCESTOR}
 use os.async.os_executor.{OsExecutor}
 use os.userlib.ipc_endpoint.{
     ipc_create_named_port, ipc_recv_owned_v1_into, ipc_reply_owned_v1,
@@ -54,6 +56,9 @@ val VFS_SEEK: u32 = 11
 val VFS_CHMOD: u32 = 12
 val VFS_SYMLINK: u32 = 13
 val VFS_RMDIR: u32 = 14
+
+# As many links as Linux follows in one path.
+val VFS_LINKS_MAX: i64 = 40
 
 # VFS_OPEN carries the kernel's POSIX O_* bit layout, never a service-private
 # flag encoding.  Keep this decoding boundary aligned with os.kernel.fd_table.
@@ -90,6 +95,7 @@ fn _vfs_recv_buffer() -> [u8]:
 val STATUS_OK: i32 = 0
 val STATUS_ERR: i32 = -1
 val STATUS_NOT_FOUND: i32 = -2
+val VFS_MISSING: text = "not found"
 val STATUS_INVALID: i32 = -3
 val STATUS_READ_ONLY: i32 = -4
 
@@ -212,6 +218,9 @@ impl VfsService:
         if not _vfs_request_payload_is_valid(method, payload_addr, payload_len):
             self.send_error_reply(src_port, STATUS_INVALID, "malformed VFS request")
             return
+        if not self.request_paths_allowed(method, payload_addr, payload_len):
+            self.send_error_reply(src_port, STATUS_NOT_FOUND, VFS_MISSING)
+            return
 
         match method:
             VFS_OPEN: self.dispatch_open(src_port, payload_addr, payload_len)
@@ -229,6 +238,27 @@ impl VfsService:
             VFS_SYMLINK: self.dispatch_symlink(src_port, payload_addr, payload_len)
             VFS_RMDIR: self.dispatch_rmdir(src_port, payload_addr, payload_len)
             _: self.send_error_reply(src_port, STATUS_INVALID, "unknown VFS method")
+
+    fn request_paths_allowed(method: u32, addr: u64, payload_len: u32) -> bool:
+        """Check the path or both paths of an already validated request."""
+        if method == VFS_READ or method == VFS_WRITE or method == VFS_CLOSE or
+           method == VFS_SEEK or method == VFS_MOUNT_LIST:
+            return true
+        val first = _read_text_until_null(addr, payload_len)
+        if method != VFS_RENAME and method != VFS_SYMLINK:
+            return vfs_place_allowed(self.vfs, method, first)
+        # The payload is validated: exactly path NUL path.
+        var at: u32 = 0u32
+        while _read_u8(addr + at.to_u64()) != 0u8:
+            at = at + 1u32
+        at = at + 1u32
+        val second = _read_text(addr + at.to_u64(), payload_len - at)
+        if not vfs_place_allowed(self.vfs, method, second):
+            return false
+        if method == VFS_RENAME:
+            return vfs_place_allowed(self.vfs, method, first)
+        # A link may lead to "/" or "/SYS", but not into the tree.
+        vfs_place_allowed(self.vfs, VFS_STAT, vfs_link_target_place(first, second))
 
     # ========================================================================
     # Dispatch Handlers
@@ -318,7 +348,8 @@ impl VfsService:
         """Parse READDIR request: path(text)."""
         val path = _read_text(payload_addr, payload_len)
         match self.vfs.readdir(path):
-            Result.Ok(entries):
+            Result.Ok(listed):
+                val entries = vfs_visible_entries(self.vfs, path, listed)
                 # Encode as newline-separated "kind:name" entries
                 var reply_text = ""
                 var i = 0
@@ -488,12 +519,15 @@ impl VfsService:
         self.send_transport_reply(dst_port, buf)
 
     me send_error_reply(dst_port: u64, status: i32, msg: text):
-        """Send an error reply with status + error message."""
+        """Send an error reply with status + error message. A missing name has one
+        status and one text for every method, the same as a refusal in the secret tree."""
+        val missing = vfs_error_is_missing(msg)
+        val words = if missing: VFS_MISSING else: msg
         var buf: [u8] = []
-        _push_i32(buf, status)
-        # Bound by UTF-8 byte count: `msg.len()` counts code points.
+        _push_i32(buf, if missing: STATUS_NOT_FOUND else: status)
+        # Bound by UTF-8 byte count: `words.len()` counts code points.
         var index: u64 = 0u64
-        for b in msg.bytes():
+        for b in words.bytes():
             if index >= VFS_IPC_REPLY_PAYLOAD_MAX:
                 break
             buf.push(b)
@@ -594,6 +628,90 @@ fn _vfs_request_payload_is_valid(method: u32, addr: u64, payload_len: u32) -> bo
         VFS_READLINK: _vfs_has_nonempty_plain_path(addr, payload_len)
         VFS_STAT_NO_FOLLOW: _vfs_has_nonempty_plain_path(addr, payload_len)
         _: true
+
+pub fn vfs_error_is_missing(reason: text) -> bool:
+    """The drivers say it in their own words: "file not found: x", "no such file"."""
+    reason.contains("not found") or reason.contains("no such") or reason.contains("ENOENT")
+
+fn _vfs_has_no_links(fs_name: text) -> bool:
+    """Volumes without symbolic links; every other one is asked per component."""
+    fs_name == "fat32" or fs_name == "fat32-brokered" or fs_name == "dbfs" or
+        fs_name == "devfs" or fs_name == "procfs" or fs_name == "win"
+
+fn _vfs_resolve_place(vfs: VfsManager, path: text, follow_last: bool) -> text?:
+    """Resolve ".", ".." and links component by component; None on a link loop
+    and as soon as the way enters the reserved tree. The driver walks the path as
+    it was sent, so a way in and out again would show what exists there."""
+    var parts = path.split("/")
+    var place = ""
+    var links: i64 = 0
+    var at: i64 = 0
+    while at < parts.len():
+        val part = parts[at]
+        at = at + 1
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            place = place.slice(0, place.last_index_of("/") ?? 0)
+            continue
+        val candidate = place + "/" + part
+        if path_is_reserved(candidate):
+            return None
+        var target: text? = None
+        if follow_last or at < parts.len():
+            if val entry = vfs.resolve_mount(candidate):
+                if not _vfs_has_no_links(entry.fs.fs_name()):
+                    if val Ok(found) = vfs.readlink(candidate):
+                        target = Some(found)
+                    elif val Ok(node) = vfs.stat_no_follow(candidate):
+                        # A link that cannot be read could lead anywhere.
+                        if node.kind == FsNodeKind.Symlink:
+                            return None
+        if target.is_none():
+            place = candidate
+            continue
+        links = links + 1
+        if links > VFS_LINKS_MAX:
+            return None
+        val found = target.unwrap()
+        var rest = found.split("/")
+        while at < parts.len():
+            rest.push(parts[at])
+            at = at + 1
+        parts = rest
+        at = 0
+        if found.starts_with("/"):
+            place = ""
+    Some(if place == "": "/" else: place)
+
+pub fn vfs_link_target_place(target: text, link_path: text) -> text:
+    """Where a link would lead: relative targets start at the link's directory."""
+    if target.starts_with("/"): target else: link_path + "/../" + target
+
+pub fn vfs_visible_entries(vfs: VfsManager, path: text, entries: [DirEntry]) -> [DirEntry]:
+    """A listing without the name of the reserved tree, also through a link."""
+    val folder = _vfs_resolve_place(vfs, path, true) ?? "/SYS"
+    var shown: [DirEntry] = []
+    for entry in entries:
+        if not path_listing_hides(folder, entry.name):
+            shown.push(entry)
+    shown
+
+pub fn vfs_place_allowed(vfs: VfsManager, method: u32, path: text) -> bool:
+    """Refuse /SYS/SECRET to every client: a request carries only a port, so the
+    service cannot tell the owner. Kernel file calls serve the owner instead.
+    "/" and "/SYS" may be read, but not moved, removed or changed."""
+    val changes = method == VFS_RENAME or method == VFS_UNLINK or method == VFS_RMDIR or
+        method == VFS_CHMOD or method == VFS_SYMLINK
+    # These act on the link itself.
+    val follow_last = method != VFS_RENAME and method != VFS_UNLINK and
+        method != VFS_RMDIR and method != VFS_SYMLINK and
+        method != VFS_READLINK and method != VFS_STAT_NO_FOLLOW
+    val resolved = _vfs_resolve_place(vfs, path, follow_last)
+    if resolved.is_none():
+        return false
+    val place = reserved_path_class(resolved.unwrap())
+    place == RESERVED_PATH_OUTSIDE or (place == RESERVED_PATH_ANCESTOR and not changes)
 
 fn _read_text(addr: u64, len: u32) -> text:
     """Read a text string from memory."""
