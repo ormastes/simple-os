@@ -1,0 +1,182 @@
+# A ring-3 program sets its working directory, opens and reads the same relative
+# path three times and asks for its working directory. Built and judged by
+# test/03_system/os/working_directory/working_directory.shs. The disk is in memory.
+extern fn serial_println(msg: text)
+extern fn pmm_alloc_page_raw() -> u64
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_x86_ring3_exit_rc() -> i64
+extern fn rt_x86_64_heap_used_bytes() -> i64
+extern fn _get_kernel_start() -> u64
+
+use os.kernel.abi.syscall_shim.{shim_init}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.syscall_file.{cwd_get}
+use os.kernel.fd_table.{fd_table_init, fd_activate_task}
+use os.kernel.fs.fat32.{Fat32Filesystem, fat32_mount_publish}
+use os.services.block_device.{BlockDevice}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
+use os.kernel.boot.mmio.{mmio_read8, mmio_read64}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
+use os.kernel.memory.pmm.{pmm_init_identity_range, g_pmm}
+use os.kernel.memory.vmm.{vmm_init}
+use os.kernel.memory.vmm_address_space.{
+    create_user_address_space, vmm_map_page_in, vmm_copy_bytes_to_phys,
+    vmm_clone_kernel_low_private, vmm_zero_phys_range
+}
+use os.kernel.types.memory_types.{VmFlags, VirtAddr, PhysAddr}
+use os.kernel.types.task_types.{TaskContext, TaskPriority}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.arch.x86_64.context.{arch_x86_64_enter_user_task}
+
+val _CODE: u64 = 0x8000000000
+val _DATA: u64 = 0x8000100000
+val _DIRECTORY: u64 = 0x100      # "/A"
+val _FILE: u64 = 0x110           # "B.TXT"
+val _READ: u64 = 0x120           # one byte for each open
+val _ANSWER: u64 = 0x200         # what getcwd wrote
+
+class Disk:
+    image: [u8]
+
+impl Disk:
+    me put(at: i64, bytes: [u8]):
+        for i in 0..bytes.len():
+            self.image[at + i] = bytes[i]
+
+impl BlockDevice for Disk:
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if lba >= self.sector_count():
+            return Err("no such sector")
+        var out: [u8] = []
+        val start = lba.to_i64() * 512
+        for i in 0..512:
+            out.push(self.image[start + i])
+        Ok(out)
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>: Err("read only")
+    fn sector_size() -> u32: 512u32
+    fn sector_count() -> u64: self.image.len().to_u64() / 512
+
+fn _disk() -> Disk:
+    """FAT32 with 32 reserved sectors, two one-sector FATs and /A/B.TXT = "x"."""
+    val disk = Disk(image: [0u8; 50 * 512])
+    disk.put(11, [0u8, 2u8, 1u8, 32u8, 0u8, 2u8])             # 512 bytes, 1 sector, 32 reserved, 2 FATs
+    disk.put(32, [50u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])       # sectors in all, sectors of a FAT
+    disk.put(44, [2u8, 0u8, 0u8, 0u8])                    # the root is cluster 2
+    disk.put(82, [70u8, 65u8, 84u8, 51u8, 50u8, 32u8, 32u8, 32u8])   # "FAT32   "
+    disk.put(510, [0x55u8, 0xAAu8])
+    for fat in 32..34:
+        # Clusters 0 and 1, then the root, A and B.TXT with one cluster each.
+        for cluster in 0..5:
+            disk.put(fat * 512 + cluster * 4, [0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8])
+    # Name, attribute 0x10 for a directory, first cluster at 26, size at 28.
+    disk.put(34 * 512, [65u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 0x10u8])
+    disk.put(34 * 512 + 26, [3u8])
+    disk.put(35 * 512, [66u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 84u8, 88u8, 84u8, 0x20u8])
+    disk.put(35 * 512 + 26, [4u8, 0u8, 1u8])
+    disk.put(36 * 512, [120u8])
+    disk
+
+class Program:
+    code: [u8]
+
+impl Program:
+    me number(value: u64):
+        for i in 0..8:
+            self.code.push(((value >> (i * 8).to_u64()) & 255).to_u8())
+    me call(id: u8, a: u64, b: u64, c: u64, slot: u64):
+        """rdi, rsi, rdx, eax, syscall; the answer goes to `slot`. a = 0 is the last answer."""
+        if a == 0:
+            for byte in [0x48u8, 0x89u8, 0xC7u8]: self.code.push(byte)
+        else:
+            for byte in [0x48u8, 0xBFu8]: self.code.push(byte)
+            self.number(a)
+        for byte in [0x48u8, 0xBEu8]: self.code.push(byte)
+        self.number(b)
+        for byte in [0x48u8, 0xBAu8]: self.code.push(byte)
+        self.number(c)
+        for byte in [0xB8u8, id, 0u8, 0u8, 0u8, 0x0Fu8, 0x05u8, 0x48u8, 0xA3u8]: self.code.push(byte)
+        self.number(_DATA + slot * 8)
+
+fn _program() -> [u8]:
+    val p = Program(code: [])
+    p.call(48, _DATA + _DIRECTORY, 1, 0, 8)                    # chdir /
+    p.call(48, _DATA + _DIRECTORY, 2, 0, 0)                    # chdir /A, replaces it
+    for k in 0u64..3u64:
+        p.call(30, _DATA + _FILE, 5, 0, 1 + 2 * k)             # open, read only
+        p.call(31, 0, _DATA + _READ + k, 1, 2 + 2 * k)         # read one byte
+    p.call(47, _DATA + _ANSWER, 256, 0, 7)                     # getcwd
+    for byte in [0x0Fu8, 0x0Bu8, 0xEBu8, 0xFEu8]: p.code.push(byte)  # ud2: status 139
+    p.code
+
+fn _written(phys: u64, limit: u64) -> text:
+    var out = ""
+    for i in 0u64..limit:
+        val byte = mmio_read8(phys + i)
+        if byte == 0u8:
+            return out
+        out = out + byte.chr()
+    out
+
+fn _start():
+    arch_x86_64_early_init()
+    if not pmm_init_identity_range(0x80000000, _get_kernel_start(), boot_kernel_end()):
+        serial_println("[cwd] no memory")
+        return
+    vmm_init(g_pmm, 0)
+    rt_x86_tss_init()
+    val disk = _disk()
+    var fs = Fat32Filesystem.new(0u64)
+    if fs.mount(disk).is_err():
+        serial_println("[cwd] no disk")
+        return
+    fat32_mount_publish(fs, disk)
+    var scheduler = Scheduler.new()
+    val id = scheduler.create_task(_CODE, TaskPriority.Normal, CapabilitySet.full())
+    val space = create_user_address_space()
+    val code_phys = pmm_alloc_page_raw()
+    val data_phys = pmm_alloc_page_raw()
+    vmm_zero_phys_range(data_phys, 4096)
+    val code = _program()
+    vmm_copy_bytes_to_phys(code_phys, code, 0, code.len().to_u64())
+    vmm_copy_bytes_to_phys(data_phys + _DIRECTORY, [47u8, 65u8], 0, 2)
+    vmm_copy_bytes_to_phys(data_phys + _FILE, [66u8, 46u8, 84u8, 88u8, 84u8], 0, 5)
+    val cloned = vmm_clone_kernel_low_private(space.phys_root)
+    val code_mapped = vmm_map_page_in(space, VirtAddr(addr: _CODE), PhysAddr(addr: code_phys), VmFlags.user_rx())
+    val data_mapped = vmm_map_page_in(space, VirtAddr(addr: _DATA), PhysAddr(addr: data_phys), VmFlags.user_rw())
+    if not cloned or not code_mapped or not data_mapped:
+        serial_println("[cwd] no program")
+        return
+    var ipc = IpcManager.new()
+    var rights = ipc.cap_manager
+    rights.init_task_record(id, true)
+    ipc.cap_manager = rights
+    shim_init(scheduler, ipc, KernelLog.new(8))
+    fd_table_init()
+    fd_activate_task(id.id)
+    scheduler.schedule()
+    serial_println("[cwd] start task={scheduler.get_current().id}")
+    val before = rt_x86_64_heap_used_bytes()
+    val ctx = TaskContext(
+        rax: 0, rbx: 0, rcx: 0, rdx: 0,
+        rsi: 0, rdi: 0, rbp: 0, rsp: _DATA + 0xFF0,
+        r8: 0, r9: 0, r10: 0, r11: 0,
+        r12: 0, r13: 0, r14: 0, r15: 0,
+        rip: _CODE, rflags: 0x2, cs: 0x2b, ss: 0x23, fpu_state: 0
+    )
+    arch_x86_64_enter_user_task(ctx, space.phys_root)
+    serial_println("[cwd] status {rt_x86_ring3_exit_rc()} chdir {mmio_read64(data_phys + 64).to_i64()} {mmio_read64(data_phys).to_i64()}")
+    for k in 0u64..3u64:
+        val fd = mmio_read64(data_phys + 8 + 16 * k).to_i64()
+        val got = mmio_read64(data_phys + 16 + 16 * k).to_i64()
+        val opened = if fd >= 3: "yes" else: "{fd}"
+        serial_println("[cwd] open {k + 1}: opened={opened} read={got} byte={mmio_read8(data_phys + _READ + k)}")
+    val answer = mmio_read64(data_phys + 56).to_i64()
+    val asked = if answer > 0: _written(data_phys + _ANSWER, 256) else: "error {answer}"
+    serial_println("[cwd] getcwd {asked}")
+    serial_println("[cwd] stored {cwd_get(id.id).len()} bytes")
+    serial_println("[cwd] heap {rt_x86_64_heap_used_bytes() - before}")
+    serial_println("[cwd] end")
+    while true:
+        pass_dn
