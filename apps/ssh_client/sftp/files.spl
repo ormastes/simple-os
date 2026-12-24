@@ -1,0 +1,160 @@
+# Whole-file transfers between a RemoteFs and the local file system. Nothing
+# here knows SFTP; it can move into the library next to RemoteFs.
+#
+# `go_on` gets the bytes moved so far after each part; false cancels the
+# transfer with FsError.Interrupted.
+
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, remote_local_name}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace, file_rename, secure_temp_dir}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+
+val _CHUNK_BYTES: i64 = 65536
+val _TRANSIENT_CODE: i64 = 1000000
+val _IO_CODE: i64 = 2000000
+
+# Each chunk is handled in a scratch scope, or a transfer would need as much
+# memory as the file has bytes. An error made inside must not leave it, so it
+# crosses as a number.
+fn _code_of(error: FsError) -> i64:
+    match error:
+        case FsError.Transient(code): _TRANSIENT_CODE + code.to_i64()
+        case FsError.IoError(code): _IO_CODE + code.to_i64()
+        case _: errno_of(error).to_i64()
+
+fn _error_of(code: i64) -> FsError:
+    if code >= _IO_CODE:
+        return FsError.IoError(code: (code - _IO_CODE).to_u32())
+    if code >= _TRANSIENT_CODE:
+        return FsError.Transient(code: (code - _TRANSIENT_CODE).to_i32())
+    for error in [FsError.NotFound, FsError.Permission, FsError.AlreadyExists, FsError.Busy, FsError.NoSpace,
+        FsError.TooLarge, FsError.ReadOnly, FsError.InvalidArg, FsError.StaleHandle, FsError.Unsupported, FsError.Interrupted]:
+        if errno_of(error).to_i64() == code:
+            return error
+    FsError.Corrupt
+
+fn _parent(path: text) -> text:
+    val slash = path.last_index_of("/")
+    if slash < 0: "." elif slash == 0: "/" else: path.substring(0, slash)
+
+# Bytes moved, 0 at the end, or a negated error code.
+fn _receive_chunk(fs: RemoteFs, remote_path: text, at: i64, file: FileHandle) -> i64:
+    match fs.read_range(remote_path, at, _CHUNK_BYTES):
+        case Err(error): 0 - _code_of(error)
+        case Ok(part):
+            if part.len() == 0:
+                return 0
+            if file.write_all(part).is_err(): 0 - _code_of(FsError.NoSpace) else: part.len()
+
+fn _send_chunk(fs: RemoteFs, transfer: i64, file: FileHandle) -> i64:
+    match file.read(_CHUNK_BYTES):
+        case Err(_): 0 - _code_of(FsError.IoError(code: 5u32))
+        case Ok(part):
+            if part.len() == 0:
+                return 0
+            match fs.write_chunk(transfer, part):
+                case Err(error): 0 - _code_of(error)
+                case Ok(_): part.len()
+
+fn _receive(fs: RemoteFs, remote_path: text, file: FileHandle, go_on: fn(i64) -> bool) -> Result<i64, FsError>:
+    var total = 0
+    while true:
+        val scoped = transient_scope_begin()
+        val moved = _receive_chunk(fs, remote_path, total, file)
+        if scoped:
+            transient_scope_end()
+        if moved < 0:
+            return Err(_error_of(0 - moved))
+        if moved == 0:
+            return Ok(total)
+        total = total + moved
+        if not go_on(total):
+            return Err(FsError.Interrupted)
+    Ok(total)
+
+fn _publish(staged: text, local_path: text, replace: bool) -> Result<(), FsError>:
+    if replace:
+        return if file_rename(staged, local_path): Ok(()) else: Err(FsError.Permission)
+    match file_publish_noreplace(staged, local_path):
+        case Ok(published): if published: Ok(()) else: Err(FsError.AlreadyExists)
+        case Err(_): Err(FsError.Permission)
+
+fn remote_download_file(
+    fs: RemoteFs, remote_path: text, local_path: text, replace: bool, go_on: fn(i64) -> bool
+) -> Result<i64, FsError>:
+    """Download into a private directory next to `local_path` and rename when
+    the server confirmed the whole file. A failed download leaves nothing
+    behind and does not touch an existing file. Returns the bytes received."""
+    val folder = match secure_temp_dir(_parent(local_path), ".sftp-part-"):
+        case Ok(made): made
+        case Err(_): return Err(FsError.Permission)
+    val staged = "{folder}/data"
+    val result = _download_to(fs, remote_path, staged, local_path, replace, go_on)
+    dir_remove_all(folder)
+    result
+
+fn _download_to(
+    fs: RemoteFs, remote_path: text, staged: text, local_path: text, replace: bool, go_on: fn(i64) -> bool
+) -> Result<i64, FsError>:
+    val file = match FileHandle.create(staged):
+        case Ok(opened): opened
+        case Err(_): return Err(FsError.Permission)
+    val received = _receive(fs, remote_path, file, go_on)
+    val closed = file.close()
+    val total = received?
+    if closed.is_err():
+        return Err(FsError.NoSpace)
+    _publish(staged, local_path, replace)?
+    Ok(total)
+
+fn remote_download_into(
+    fs: RemoteFs, remote_path: text, directory: text, replace: bool, go_on: fn(i64) -> bool
+) -> Result<i64, FsError>:
+    """Download into `directory` under the remote file's own name, which is
+    server text: a name that could mean another place is refused."""
+    match remote_local_name(remote_path):
+        case Err(_): Err(FsError.PathTraversal)
+        case Ok(name): remote_download_file(fs, remote_path, "{directory}/{name}", replace, go_on)
+
+fn remote_upload_file(
+    fs: RemoteFs, local_path: text, remote_path: text, go_on: fn(i64) -> bool
+) -> Result<i64, FsError>:
+    """Upload a local file. After a failure the partial remote file is
+    removed, unless the connection is gone; whether an old remote file survives
+    is up to the RemoteFs, and SftpRemoteFs keeps it. Returns the bytes the
+    server confirmed."""
+    val file = match FileHandle.read_file(local_path):
+        case Ok(opened): opened
+        case Err(_): return Err(FsError.NotFound)
+    val size = match file.size():
+        case Ok(known): known
+        case Err(_): 0                        # a pipe has none
+    val transfer = match fs.write_begin(remote_path, 0, true):
+        case Ok(id): id
+        case Err(error):
+            file.close()
+            return Err(error)
+    var total = 0
+    var moved = 1
+    while moved > 0:
+        val scoped = transient_scope_begin()
+        moved = _send_chunk(fs, transfer, file)
+        if scoped:
+            transient_scope_end()
+        if moved > 0:
+            total = total + moved
+            if not go_on(total):
+                moved = 0 - _code_of(FsError.Interrupted)
+    file.close()
+    # A read that ends early must not pass for the end of the file.
+    if moved == 0 and total < size:
+        moved = 0 - _code_of(FsError.IoError(code: 5u32))
+    if moved < 0:
+        fs.write_end(transfer, false)
+        return Err(_error_of(0 - moved))
+    fs.write_end(transfer, true)?
+    Ok(total)
+
+export remote_download_file, remote_download_into, remote_upload_file

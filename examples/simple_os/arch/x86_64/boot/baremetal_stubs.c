@@ -11,42 +11,46 @@
 
 typedef int64_t RuntimeValue;
 
+/* Order of memory that a device shares with the CPU; defined below. */
+void rt_load_barrier(void);
+void rt_store_barrier(void);
+RuntimeValue rt_memory_barrier(void);
 
 #if defined(__x86_64__) || defined(__i386__)
 
 static inline void outb(uint16_t port, uint8_t val)
 {
-    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint8_t inb(uint16_t port)
 {
     uint8_t r;
-    __asm__ volatile("inb %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inb %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
 static inline void outw(uint16_t port, uint16_t val)
 {
-    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint16_t inw(uint16_t port)
 {
     uint16_t r;
-    __asm__ volatile("inw %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inw %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
 static inline void outl(uint16_t port, uint32_t val)
 {
-    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint32_t inl(uint16_t port)
 {
     uint32_t r;
-    __asm__ volatile("inl %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inl %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
@@ -403,7 +407,8 @@ static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint64_t len)
     a->cap = len;
     a->items = (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     uint8_t *dst = (uint8_t *)a->items;
-    for (uint64_t i = 0; i < len; i++) dst[i] = buf ? buf[i] : 0;
+    if (buf) __builtin_memcpy(dst, buf, (size_t)len);
+    else __builtin_memset(dst, 0, (size_t)len);
     return (RuntimeValue)((uint64_t)(uintptr_t)a | 1 /* TAG_HEAP */);
 }
 
@@ -494,6 +499,19 @@ int64_t rt_array_data_ptr(RuntimeValue v)
 }
 
 static inline RuntimeValue _array_get(RuntimeArray *a, uint64_t i);
+
+/* The length of an array that holds nothing but bytes, else -22. */
+int64_t rt_array_bytes_validate(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return -22;
+    if (a->hdr.gc_flags & BYTE_PACKED) return (int64_t)a->len;
+    for (uint64_t i = 0; i < a->len; i++) {
+        uint64_t raw = (uint64_t)_array_get(a, i);
+        if ((raw & TAG_MASK) != TAG_INT || (raw >> 3) > 255) return -22;
+    }
+    return (int64_t)a->len;
+}
 
 int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
 {
@@ -794,6 +812,18 @@ int64_t rt_x86_64_heap_used_bytes(void)
     return (int64_t)_heap_off;
 }
 
+/* The two counters of the library's memory meter: the live objects, and the
+ * bytes of all other live blocks (the buffers of arrays, texts and maps). */
+int64_t rt_heap_registry_count(void)
+{
+    return (int64_t)_heap_state.objects;
+}
+
+int64_t rt_heap_aux_live_bytes(void)
+{
+    return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes);
+}
+
 uint64_t rt_baremetal_heap_reserved_end(void)
 {
     return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
@@ -873,7 +903,7 @@ void free(void *p)
 void *rt_object_alloc(size_t bytes)
 {
     void *p = malloc(bytes);
-    if (p) ((SimpleosHeapBlock *)p - 1)->span_flags |= SIMPLEOS_HEAP_OBJECT;
+    if (p) simpleos_reclaim_mark_object(&_heap_state, p);
     return p;
 }
 
@@ -935,13 +965,17 @@ void *memcpy(void *dst, const void *src, size_t n)
 {
     volatile uint8_t *d = (volatile uint8_t *)dst;
     const uint8_t    *s = (const uint8_t *)src;
-    if (n >= 8 && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+    /* The destination is aligned, the source need not be. Every word is read before
+     * the next one is written, so an overlap with the source above is right too:
+     * memmove relies on it. */
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if (n >= 8U) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
             n--;
         }
         while (n >= 32U) {
-            const uint64_t *ws = (const uint64_t *)s;
+            const word *ws = (const word *)s;
             volatile uint64_t *wd = (volatile uint64_t *)d;
             wd[0] = ws[0];
             wd[1] = ws[1];
@@ -952,7 +986,7 @@ void *memcpy(void *dst, const void *src, size_t n)
             n -= 32U;
         }
         while (n >= 8U) {
-            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            *(volatile uint64_t *)d = *(const word *)s;
             d += 8;
             s += 8;
             n -= 8U;
@@ -999,12 +1033,37 @@ void *memset(void *dst, int c, size_t n)
 
 void *memmove(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if ((uintptr_t)dst <= (uintptr_t)src) return memcpy(dst, src, n);
+    /* From the end down, for the same reason. */
+    volatile uint8_t *d = (volatile uint8_t *)dst + n;
+    const uint8_t    *s = (const uint8_t *)src + n;
+    if (n >= 8U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        while (n >= 32U) {
+            d -= 32;
+            s -= 32;
+            const word *ws = (const word *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[3] = ws[3];
+            wd[2] = ws[2];
+            wd[1] = ws[1];
+            wd[0] = ws[0];
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            d -= 8;
+            s -= 8;
+            *(volatile uint64_t *)d = *(const word *)s;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *--d = *--s;
+        n--;
     }
     return dst;
 }
@@ -1350,7 +1409,7 @@ int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
     _kernel_syscall_from_kernel = 1;
     int64_t result = rt_syscall_dispatch(id, a0, a1, a2, a3, a4, 0);
     _kernel_syscall_from_kernel = before;
-    if (flags & 0x200) __asm__ volatile("sti");
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
     return result;
 }
 
@@ -1821,8 +1880,9 @@ again:
                 if (!_elements_equal(xa, xb, i)) return 0;
             return 1;
         }
-        /* Same enum, same variant, equal payload. Each use of a variant is its
-         * own allocation, so the address says nothing. Loops: no stack use. */
+        /* Same enum, same variant, equal payload. A variant with a
+         * payload is a new object at each use, so the address says nothing.
+         * Loops: no stack use. */
         if (ha && hb && ha->object_type == HEAP_ENUM && hb->object_type == HEAP_ENUM) {
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
@@ -2048,6 +2108,7 @@ static void nvme_free_aligned(void *ptr)
 static void nvme_ring_sq_doorbell(uint16_t qid, uint16_t tail)
 {
     uint64_t off = 0x1000 + (uint64_t)(2 * qid) * _nvme.db_stride;
+    rt_store_barrier();   /* the controller must see the whole entry first */
     nvme_wr32(_nvme.bar0 + off, tail);
 }
 
@@ -2085,6 +2146,7 @@ static int nvme_admin_cmd(uint8_t opcode, uint32_t nsid,
         uint16_t status_raw = cqe->status;
         uint8_t phase = status_raw & 1;
         if (phase == _nvme.admin_cq_phase) {
+            rt_load_barrier();   /* the data was written before the answer */
             /* Completion arrived */
             uint16_t sc = (status_raw >> 1) & 0x7FFF;
             _nvme.admin_cq_head = (_nvme.admin_cq_head + 1) % NVME_ADMIN_DEPTH;
@@ -2133,6 +2195,7 @@ static int nvme_io_cmd(uint8_t opcode, uint32_t nsid,
         uint16_t status_raw = cqe->status;
         uint8_t phase = status_raw & 1;
         if (phase == _nvme.io_cq_phase) {
+            rt_load_barrier();   /* the data was written before the answer */
             uint16_t sc = (status_raw >> 1) & 0x7FFF;
             _nvme.io_cq_head = (_nvme.io_cq_head + 1) % NVME_IO_DEPTH;
             if (_nvme.io_cq_head == 0)
@@ -3949,7 +4012,26 @@ static struct {
     uint32_t tx_count;      /* total frames sent */
     uint32_t arp_replies;   /* ARP replies sent */
     uint32_t icmp_replies;  /* ICMP echo replies sent */
+    int      card;          /* its PCI address while this driver has it, see _vnet_card */
 } _vnet;
+
+/* The card the Simple driver runs (kernel/net/virtio_net_pci_start.spl), or -1.
+ * Two drivers on one card overwrite each other's rings: the first keeps it. */
+static int _vnet_claimed = -1;
+
+static int _vnet_card(int64_t bus, int64_t dev, int64_t func)
+{
+    return (int)((bus << 8) | (dev << 3) | func);
+}
+
+/* 0: the card is the caller's from now on; -16 (EBUSY): this driver runs it. */
+int64_t simpleos_virtio_net_claim(int64_t bus, int64_t dev, int64_t func)
+{
+    int card = _vnet_card(bus, dev, func);
+    if (_vnet.initialized && _vnet.card == card) return -16;
+    _vnet_claimed = card;
+    return 0;
+}
 
 static inline uint32_t _vnet_rd32(uint16_t off) {
     return inl(_vnet.iobase + off);
@@ -4079,12 +4161,12 @@ static void _vnet_rx_fill(void)
         _vnet.rx_avail->ring[i] = i;
     }
     /* Memory barrier: ensure descriptors + ring entries are visible */
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     _vnet.rx_avail->idx = _vnet.rx_qsize;
     _vnet.rx_last_used = 0;
 
     /* Memory barrier: ensure idx is visible before we notify */
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
 
     /* Notify device about RX buffers (queue 0) */
     _vnet_wr16(0x10, 0);
@@ -4102,8 +4184,9 @@ static int _vnet_reclaim_tx(void)
     if (!_vnet.initialized) return -19;
 
     int reclaimed = 0;
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     uint16_t used_idx = _vnet.tx_used->idx;
+    rt_load_barrier();   /* the entries were written before the index */
 
     while (_vnet.tx_last_used != used_idx) {
         uint16_t slot = _vnet.tx_last_used % _vnet.tx_qsize;
@@ -4168,10 +4251,11 @@ static int _vnet_send_frame(const void *frame, uint16_t frame_len)
     /* Add to available ring */
     uint16_t avail_idx = _vnet.tx_avail->idx;
     _vnet.tx_avail->ring[avail_idx % _vnet.tx_qsize] = di;
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     _vnet.tx_avail->idx = avail_idx + 1;
 
     /* Notify device (queue 1 = TX) */
+    rt_store_barrier();
     _vnet_wr16(0x10, 1);
     _vnet.tx_count++;
 
@@ -4395,10 +4479,11 @@ static int _virtio_net_poll(void)
 
     while (1) {
         /* Read used ring idx (device updates this) */
-        __asm__ volatile("mfence" ::: "memory");
+        rt_memory_barrier();
         uint16_t used_idx = _vnet.rx_used->idx;
 
         if (_vnet.rx_last_used == used_idx) break; /* no new frames */
+        rt_load_barrier();   /* entry and frame were written before the index */
 
         /* Get the used element */
         uint16_t slot = _vnet.rx_last_used % _vnet.rx_qsize;
@@ -4428,7 +4513,7 @@ static int _virtio_net_poll(void)
 
         uint16_t avail_idx = _vnet.rx_avail->idx;
         _vnet.rx_avail->ring[avail_idx % _vnet.rx_qsize] = (uint16_t)desc_id;
-        __asm__ volatile("mfence" ::: "memory");
+        rt_memory_barrier();
         _vnet.rx_avail->idx = avail_idx + 1;
 
         processed++;
@@ -4436,6 +4521,7 @@ static int _virtio_net_poll(void)
 
     /* Notify device if we recycled any buffers (queue 0 = RX) */
     if (processed > 0) {
+        rt_store_barrier();
         _vnet_wr16(0x10, 0);
     }
 
@@ -4528,19 +4614,27 @@ static int _virtio_net_init(void)
      *   Legacy device IDs: 0x1000 (net), 0x1041 (modern net)
      *   Or any 0x1AF4 device with class=02 (network controller)
      */
-    int net_idx = -1;
+    int net_idx = -1, skipped = 0;
     for (int i = 0; i < _pci_cache_count; i++) {
         if (_pci_cache[i].vendor == 0x1AF4) {
             /* VirtIO vendor — check if it's a network device */
             if (_pci_cache[i].cls == 0x02 ||
                 _pci_cache[i].devid == 0x1000 ||
                 _pci_cache[i].devid == 0x1041) {
+                if (_vnet_card(_pci_cache[i].bus, _pci_cache[i].dev, _pci_cache[i].func) == _vnet_claimed) {
+                    skipped = 1;
+                    continue;
+                }
                 net_idx = i;
                 break;
             }
         }
     }
 
+    if (net_idx < 0 && skipped) {
+        serial_puts("[net] the Simple driver runs this card, the C driver stays off\r\n");
+        return -16; /* EBUSY */
+    }
     if (net_idx < 0) {
         serial_puts("[net] No VirtIO-net device found on PCI bus\r\n");
         serial_puts("[net] PCI devices:\r\n");
@@ -4565,6 +4659,8 @@ static int _virtio_net_init(void)
     serial_puts(" (vendor="); serial_put_hex(_pci_cache[net_idx].vendor);
     serial_puts(" device="); serial_put_hex(_pci_cache[net_idx].devid);
     serial_puts(")\r\n");
+
+    _vnet.card = _vnet_card(_pci_cache[net_idx].bus, _pci_cache[net_idx].dev, _pci_cache[net_idx].func);
 
     /* Step 1: Read BAR0 — must be an I/O BAR for legacy VirtIO */
     uint32_t pci_addr = 0x80000000
@@ -13666,6 +13762,26 @@ static void _array_append(RuntimeValue dst, RuntimeArray *from, uint64_t i)
     else rt_array_push_handle(dst, _array_get(from, i));
 }
 
+/* Elements start..start + count of `src` behind those of `dst`, as one block.
+ * 1 when done. 0, with nothing written, when they must go one by one: slots
+ * hold values, and storage of different kinds needs conversion. Also 0 when
+ * `dst` has no room for them or is `src` itself. */
+int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count)
+{
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!d || !s || d == s) return 0;
+    uint8_t kind = s->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED);
+    if (!kind || kind != (d->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return 0;
+    /* Against what is left, so that no sum can wrap. */
+    if (start > s->len || count > s->len - start || d->len > d->cap || count > d->cap - d->len) return 0;
+    size_t width = kind & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    __builtin_memcpy((uint8_t *)runtime_array_items(d) + d->len * width,
+                     (const uint8_t *)runtime_array_items(s) + start * width, (size_t)count * width);
+    d->len += count;
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -13674,6 +13790,7 @@ RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
     if (start < 0) start = 0;
     if (end > len) end = len;
     RuntimeValue result = _array_like(a, end > start ? (uint64_t)(end - start) : 0);
+    if (end <= start || simpleos_array_append_block(result, arr, (uint64_t)start, (uint64_t)(end - start))) return result;
     for (int64_t i = start; i < end; i++) _array_append(result, a, (uint64_t)i);
     return result;
 }
@@ -13905,9 +14022,13 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
     RuntimeArray *b = runtime_array_from_abi(arr_b);
     if (!a || !b) return NIL_VALUE;
     RuntimeArray *model = a->hdr.gc_flags & BYTE_PACKED ? b : a;
+    /* No heap holds that many; the sum or its size in bytes would wrap. */
+    if (a->len > SIZE_MAX / 32 || b->len > SIZE_MAX / 32) rt_heap_exhausted(SIZE_MAX);
     RuntimeValue result = _array_like(model, a->len + b->len);
-    for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
-    for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
+    if (!simpleos_array_append_block(result, arr_a, 0, a->len))
+        for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
+    if (!simpleos_array_append_block(result, arr_b, 0, b->len))
+        for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
     return result;
 }
 
@@ -13934,18 +14055,62 @@ S2(rt_array_zip)
 S1(rt_array_uniq)
 S1(rt_array_compact)
 
+/* Variants without a payload, one object for each type and variant, as in the
+ * hosted runtime (enum_new_unit_singleton, runtime_native.c). Compiled code
+ * builds the right side of `state == State.Closed` at every comparison and
+ * nobody releases it. nil, 0, true, false and the untagged 1 (a bool in a
+ * native Option) count as "no payload". Nothing but the None mark is written
+ * after an enum is built, and a release function that comes later must leave
+ * these alone. The desktop kernel has 1,442 places that build one from nil or
+ * 0. A value that finds no slot in 64 probes is a new object each time, as
+ * before, and the log says so once. No lock: a slot is claimed (1), then published. An interrupt
+ * or another CPU that meets a claimed slot passes it; at worst there are two
+ * equal objects, and equality compares type, variant and payload. */
+#define SHARED_ENUMS 2048u /* a power of two */
+#define SHARED_ENUM_PROBES 64u
+static struct {
+    uint32_t     enum_id;
+    uint32_t     discriminant;
+    RuntimeValue payload;
+    RuntimeValue value; /* 0 free, 1 claimed, else the object */
+} _shared_enums[SHARED_ENUMS];
+static int _shared_enums_full;
+
 /* rt_enum_new(enum_id, discriminant, payload) → heap-allocated RuntimeEnum.
  * Calling convention: (i32, i32, i64) → i64 (ENCODE_PTR).
  * Matches Rust runtime RuntimeEnum layout (24 bytes). */
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
+    uint32_t enum_id = (uint32_t)(int32_t)enum_id_rv, discriminant = (uint32_t)(int32_t)disc_rv;
+    int shared = payload == NIL_VALUE || payload == 0 || payload == 1 || payload == TRUE_VALUE || payload == FALSE_VALUE;
+    uint32_t at = ((enum_id * 31u + discriminant) * 31u + (uint32_t)payload) * 2654435769u >> 21;
+    uint32_t probe = 0;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue value = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+        if (value == 0) break;
+        if (value != 1 && slot->enum_id == enum_id && slot->discriminant == discriminant && slot->payload == payload)
+            return value;
+    }
     RuntimeEnum *e = (RuntimeEnum *)rt_object_alloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = enum_id;
+    e->discriminant = discriminant;
     e->payload = payload;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue expected = 0;
+        if (!__atomic_compare_exchange_n(&slot->value, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        slot->enum_id = enum_id;
+        slot->discriminant = discriminant;
+        slot->payload = payload;
+        __atomic_store_n(&slot->value, ENCODE_PTR(e), __ATOMIC_RELEASE);
+        break;
+    }
+    if (shared && probe == SHARED_ENUM_PROBES && !__atomic_exchange_n(&_shared_enums_full, 1, __ATOMIC_RELAXED))
+        serial_puts("[runtime] no slot for a shared enum value; such values now use heap at each use\r\n");
     return ENCODE_PTR(e);
 }
 
@@ -14544,7 +14709,6 @@ S2(rt_register_isr)
 S1(rt_send_eoi)
 S0(rt_get_interrupt_flag)
 
-S0(rt_time_now_nanos)
 S0(rt_time_monotonic)
 S1(rt_sleep_ms)
 S1(rt_timer_create)
@@ -15195,31 +15359,31 @@ RuntimeValue rt_virtio_gpu_write_ctrl_hdr(RuntimeValue addr, RuntimeValue cmd_ty
 
 RuntimeValue rt_hlt_real(void)
 {
-    __asm__ volatile("hlt");
+    __asm__ volatile("hlt" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_sti_real(void)
 {
-    __asm__ volatile("sti");
+    __asm__ volatile("sti" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_cli_real(void)
 {
-    __asm__ volatile("cli");
+    __asm__ volatile("cli" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_enable_interrupts_real(void)
 {
-    __asm__ volatile("sti");
+    __asm__ volatile("sti" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_disable_interrupts_real(void)
 {
-    __asm__ volatile("cli");
+    __asm__ volatile("cli" ::: "memory");
     return NIL_VALUE;
 }
 
@@ -16166,7 +16330,7 @@ int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
     _bare_exec_halt_on_exit = halt_on_exit;
     __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
     if (_slice_end != SLICE_PAUSED) memset(c, 0, sizeof *c);
-    if (flags & 0x200) __asm__ volatile("sti");
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
     return _slice_end | rt_x86_ring3_exit_rc();
 }
 
@@ -16571,6 +16735,8 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             *out = 0; return 1;
         case 4:   /* getpid/getppid — non-negative so libc's linux probe is false */
             *out = (a0 == 1) ? 1 : 2; return 1;
+        case 9:   /* GetParentPid: the parent of the pid call 4 answers */
+            *out = 1; return 1;
         case 10: {  /* mmap: anon bump, OR file-backed (LLVM MemoryBuffer maps
                      * the source). args: a0=addr a1=len a2=prot a3=flags
                      * a4=fd a5=off. fd in the bare table => copy file bytes. */
@@ -17908,7 +18074,6 @@ __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_memsz(RuntimeValue a, Ru
 __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_offset(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_vaddr(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 __attribute__((weak)) RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a;(void)b;(void)c; return 0; }
-__attribute__((weak)) RuntimeValue rt_arm_stage_raw_image(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 
 /* rt_arm_virtio_blk_* / rt_arm_virtq_* — ARM VirtIO block device */
 __attribute__((weak)) RuntimeValue rt_arm_virtio_blk_configure_queue(RuntimeValue a) { (void)a; return 0; }
@@ -18640,6 +18805,11 @@ RuntimeValue rt_memory_barrier(void)
 
 /* Monotonic, counted from the start of the kernel: no real-time clock is read
  * yet, so this is no calendar time. */
+RuntimeValue rt_time_now_nanos(void)
+{
+    return (RuntimeValue)(_bm_uptime_us() * 1000ULL);
+}
+
 RuntimeValue rt_time_now_unix_micros(void)
 {
     return (RuntimeValue)_bm_uptime_us();
@@ -19277,17 +19447,17 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
 void simpleos_x86_64_port_out_v1(int64_t width, int64_t port, int64_t value)
 {
     uint16_t p = (uint16_t)port;
-    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p));
-    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p));
-    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p));
+    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p) : "memory");
+    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p) : "memory");
+    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p) : "memory");
 }
 
 int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
 {
     uint16_t p = (uint16_t)port;
-    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v; }
+    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v; }
+    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v;
 }
 
 /* ------------------------------------------------------------------------
@@ -19368,7 +19538,8 @@ RuntimeValue rt_file_is_char_device(RuntimeValue path)
 RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t discriminant, RuntimeValue payload)
 {
     RuntimeValue value = rt_enum_new(enum_id, discriminant, payload);
-    if (HAS_HEADER(value)) ((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved |= ENUM_IS_NONE;
+    /* The object may be shared; the mark is the same for each of its holders. */
+    if (HAS_HEADER(value)) __atomic_fetch_or(&((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved, ENUM_IS_NONE, __ATOMIC_RELAXED);
     return value;
 }
 
@@ -19609,7 +19780,7 @@ int64_t rt_value_not_callable(RuntimeValue callee)
  * machine check (18): the hardware failed, whoever was running. */
 __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rbp)
 {
-    static int again;
+    static volatile int again;   /* a fault in here must find it set */
     if (again++) for (;;) __asm__ volatile("cli; hlt");
     uint64_t cr2;
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));

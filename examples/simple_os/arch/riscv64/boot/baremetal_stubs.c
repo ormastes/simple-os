@@ -155,6 +155,18 @@ void rv64_stack_guard_check(void);
 /* Width-independent helpers shared with riscv32 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
+#ifdef SIMPLE_LLVM_CSTR_ABI
+/* The LLVM C ABI passes a borrowed pointer for an extern text argument.
+ * rt_string_new allocates one trailing NUL and the bump heap is stable. */
+const char *rt_interp_cstr(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return NULL;
+    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
+    if (!s || s->hdr.type != HEAP_STRING) return NULL;
+    return s->data;
+}
+#endif
+
 #include "../../common/riscv_common.h"
 
 /* Raw UART printers, defined further down; declared here because the
@@ -676,11 +688,7 @@ void rt_mmio_write_u64(uint64_t addr, uint64_t value)
     *(volatile uint64_t *)(uintptr_t)addr = value;
 }
 
-/* Defined in baremetal_runtime_core.inc.c (single definition, not duplicated
- * here). Declaring them creates the reference that keeps simpleos_dict_store
- * from being --gc-sections'd out: before this change it had NO surviving
- * caller, because its only callers were in the .inc.c copies of rt_index_set /
- * rt_dict_set that LOSE the link. */
+/* Defined in rv64_dict.inc.h, included below. */
 int8_t       simpleos_dict_store(RuntimeValue dict, RuntimeValue key, RuntimeValue item);
 RuntimeValue simpleos_dict_lookup(RuntimeValue dict, RuntimeValue key);
 uint64_t     simpleos_dict_count(RuntimeValue dict);
@@ -765,10 +773,8 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
     return ENCODE_PTR(e);
 }
 
-RuntimeValue rt_enum_new_none(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
-{
-    return rt_enum_new(enum_id_rv, disc_rv, payload);
-}
+#include "rv64_value_abi.inc.h"
+#include "rv64_codegen_calls.inc.h"
 
 void rt_enum_register_name(uint32_t enum_id, uint32_t discriminant, const uint8_t *name_ptr, int64_t name_len, int64_t arity)
 {
@@ -1085,6 +1091,8 @@ RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
     return 1;
 }
 
+#include "rv64_dict.inc.h"
+
 RuntimeValue rt_string_starts_with(RuntimeValue str, RuntimeValue prefix)
 {
     if (!IS_HEAP(str) || !IS_HEAP(prefix)) return 0;
@@ -1267,10 +1275,9 @@ static int riscv_load_elf_process(const unsigned char *elf, uint32_t elf_size, u
     uint16_t phentsize = rd16(elf + 54U);
     uint16_t phnum = rd16(elf + 56U);
     if (phoff == 0 || phentsize < 56U || phnum == 0 || phnum > 8U) return 0;
-    if (phoff + ((uint64_t)phentsize * phnum) > elf_size) return 0;
+    if (phoff > elf_size || (uint64_t)phentsize * phnum > elf_size - phoff) return 0;
 
-    for (uint32_t i = 0; i < sizeof(g_riscv_process_arena[slot]); i++) g_riscv_process_arena[slot][i] = 0;
-
+    /* Every segment is checked before the slot is touched. */
     uint32_t loaded = 0;
     int entry_mapped = 0;
     for (uint16_t i = 0; i < phnum; i++) {
@@ -1280,13 +1287,24 @@ static int riscv_load_elf_process(const unsigned char *elf, uint32_t elf_size, u
         uint64_t vaddr = rd64(ph + 16U);
         uint64_t filesz = rd64(ph + 32U);
         uint64_t memsz = rd64(ph + 40U);
-        if (filesz > memsz || off + filesz > elf_size || loaded + memsz > sizeof(g_riscv_process_arena[slot])) return 0;
-        for (uint64_t j = 0; j < filesz; j++) g_riscv_process_arena[slot][loaded + j] = elf[off + j];
-        if (entry >= vaddr && entry < vaddr + memsz) entry_mapped = 1;
+        if (filesz > memsz || filesz > elf_size || off > elf_size - filesz ||
+            memsz > sizeof(g_riscv_process_arena[slot]) - loaded) return 0;
+        if (entry >= vaddr && entry - vaddr < memsz) entry_mapped = 1;
         loaded += (uint32_t)memsz;
     }
     if (loaded == 0 || !entry_mapped) return 0;
     if (!bytes_contains(elf, elf_size, marker)) return 0;
+
+    for (uint32_t i = 0; i < sizeof(g_riscv_process_arena[slot]); i++) g_riscv_process_arena[slot][i] = 0;
+    loaded = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        const unsigned char *ph = elf + phoff + ((uint64_t)i * phentsize);
+        if (rd32(ph) != 1U) continue;
+        uint64_t off = rd64(ph + 8U);
+        uint64_t filesz = rd64(ph + 32U);
+        for (uint64_t j = 0; j < filesz; j++) g_riscv_process_arena[slot][loaded + j] = elf[off + j];
+        loaded += (uint32_t)rd64(ph + 40U);
+    }
     g_riscv_process_entry[slot] = entry;
     g_riscv_process_pid[slot] = 1000U + slot + 1U;
     if (g_riscv_process_count <= slot) g_riscv_process_count = slot + 1U;
@@ -2011,6 +2029,7 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
     return rt_string_from_cstr(line);
 }
 
+#ifndef SIMPLE_RV64_EXTERNAL_CRT0
 #include "rv64_image_header.inc.h"
 __attribute__((naked, section(".text.entry"))) void _start(void)
 {
@@ -2040,6 +2059,8 @@ __attribute__((naked, section(".text.entry"))) void _start(void)
     );
 }
 
+#endif /* SIMPLE_RV64_EXTERNAL_CRT0 */
+
 /* ---- RV64 filesystem child lifecycle -----------------------------------
  * Load the nonce-patched /FSEXEC.ELF from FAT32, place every admitted PT_LOAD
  * segment in private DRAM pages, enter genuine U-mode with sret, service its
@@ -2057,8 +2078,9 @@ static volatile uint64_t g_rv64_fs_exec_trap_cause;
 static volatile uint64_t g_rv64_fs_exec_trap_sepc, g_rv64_fs_exec_trap_stval;
 static uint32_t g_rv64_fs_exec_file_size;
 static uint64_t g_rv64_fs_task_generation;
-static uint64_t g_rv64_fs_active_generation, g_rv64_fs_active_token;
-static uint64_t g_rv64_fs_completed_generation, g_rv64_fs_completed_token;
+/* The trap code below names these four; without "used" the compiler drops them. */
+static uint64_t g_rv64_fs_active_generation __attribute__((used)), g_rv64_fs_active_token __attribute__((used));
+static uint64_t g_rv64_fs_completed_generation __attribute__((used)), g_rv64_fs_completed_token __attribute__((used));
 static uint64_t g_rv64_fs_reaped_generation;
 static uint32_t g_rv64_fs_task_state;
 static uint32_t g_rv64_fs_reap_auth_ok;
