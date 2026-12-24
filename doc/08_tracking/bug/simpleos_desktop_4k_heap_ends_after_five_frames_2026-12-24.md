@@ -37,6 +37,15 @@ Related: `simpleos_heap_objects_never_released_2026-12-23.md` (nothing is
 freed), `simpleos_wm_4k_footprint_exceeds_heap_window_2026-07-14.md` (the
 first frame's size).
 
+## At 1280x800 it grows too
+
+Second run, 2026-12-24: simple-os main 9ed0831f, library 9422bef4ee5, the
+input test's own 1280x800 entry. No panic in the six content frames the test
+makes, but the heap line rises: 250.2, 250.2, 257.5, 286.5, 306.6, 319.9 MB
+(frames 1 to 6, as the test prints them; in between it opens the Calculator
+and types a key). Six frames do not tell whether it levels off. So the
+small screen moves the end away; it is not shown to remove it.
+
 ## Until it is repaired
 
 The input test builds a copy of the entry that asks for 1280x800. Anything
