@@ -2364,31 +2364,31 @@ int64_t rt_file_exists_probe_end(int64_t token)
 }
 
 /* --- time -----------------------------------------------------------------
- * The `time` CSR is the architectural wall clock on RV64 and QEMU's virt board
- * drives it at 10 MHz, which is also what OpenSBI reports in the device tree
- * as timebase-frequency. */
-#define RV64_TIMEBASE_HZ 10000000ULL
+ * The `time` CSR counts at a rate that only the board knows: 10 MHz on QEMU virt,
+ * 4 MHz on a JH7110. It is read once from /cpus timebase-frequency of the device
+ * tree. Without it there is no clock, and every time below is 0. */
+#include "rv64_timebase.inc.h"
 
-static uint64_t rv64_read_time(void)
+static uint64_t g_rv64_timebase_hz;
+
+/* Called by boot_entry before anything can overwrite the device tree. */
+void rv64_clock_start(unsigned long dtb)
+{
+    g_rv64_timebase_hz = rv64_fdt_timebase_hz((const uint8_t *)dtb);
+}
+
+/* Microseconds since the counter started. No RTC and no NTP in this guest, so
+ * this is no calendar time; the other boot runtimes answer the same. */
+int64_t rt_time_now_unix_micros(void)
 {
     uint64_t t;
     __asm__ volatile("rdtime %0" : "=r"(t));
-    return t;
+    return (int64_t)rv64_ticks_to_us(t, g_rv64_timebase_hz);
 }
 
 int64_t rt_time_now_monotonic_ms(void)
 {
-    return (int64_t)(rv64_read_time() / (RV64_TIMEBASE_HZ / 1000ULL));
-}
-
-/* No RTC and no NTP in this guest, so there is no way to know the Unix epoch.
- * Returning microseconds SINCE BOOT would be a wrong wall-clock answer dressed
- * as a right one — a caller differencing two of them still gets a correct
- * elapsed time, but a caller formatting one gets 1970. Zero is the unambiguous
- * "unknown", and it is what a caller can actually test for. */
-int64_t rt_time_now_unix_micros(void)
-{
-    return 0;
+    return rt_time_now_unix_micros() / 1000;
 }
 
 /* --- string -> float ------------------------------------------------------
