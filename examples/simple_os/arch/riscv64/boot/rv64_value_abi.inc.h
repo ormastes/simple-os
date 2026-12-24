@@ -30,6 +30,19 @@ RuntimeValue rt_enum_new_none(RuntimeValue id, RuntimeValue disc, RuntimeValue p
     return ENCODE_PTR(marked);
 }
 
+/* The hosted answer for a value that is no enum is -1: 0 is a variant. */
+RuntimeValue rt_enum_discriminant(RuntimeValue value)
+{
+    RuntimeEnum *e = rv64_option_enum(value);
+    return e ? (RuntimeValue)e->discriminant : -1;
+}
+
+RuntimeValue rt_enum_id(RuntimeValue value)
+{
+    RuntimeEnum *e = rv64_option_enum(value);
+    return e ? (RuntimeValue)e->enum_id : -1;
+}
+
 int8_t rt_is_none(RuntimeValue value)
 {
     if (value == NIL_VALUE) return 1;
