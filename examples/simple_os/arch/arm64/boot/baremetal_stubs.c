@@ -6307,8 +6307,11 @@ static int arm64_user_as_virtual_entry_preflight(uint64_t root, uint64_t entry, 
 
 RuntimeValue rt_arm64_user_as_create(void)
 {
-    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES ||
-        ARM64_USER_PAGE_POOL_BASE > (uintptr_t)__arm64_ram_end) return 0;
+    if (ARM64_USER_PAGE_POOL_BASE > (uintptr_t)__arm64_ram_end) {
+        serial_puts("[user-as] the kernel leaves no memory for programs\r\n");
+        return 0;
+    }
+    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES) return 0;
     uint64_t root = ARM64_UAS_REGION_BASE + ((uint64_t)arm64_user_as_count * ARM64_UAS_REGION_SIZE);
     Arm64UserAsArena *arena = &arm64_user_as_arenas[arm64_user_as_count++];
     arena->root = root;
