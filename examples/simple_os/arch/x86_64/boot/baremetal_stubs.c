@@ -11,42 +11,46 @@
 
 typedef int64_t RuntimeValue;
 
+/* Order of memory that a device shares with the CPU; defined below. */
+void rt_load_barrier(void);
+void rt_store_barrier(void);
+RuntimeValue rt_memory_barrier(void);
 
 #if defined(__x86_64__) || defined(__i386__)
 
 static inline void outb(uint16_t port, uint8_t val)
 {
-    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint8_t inb(uint16_t port)
 {
     uint8_t r;
-    __asm__ volatile("inb %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inb %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
 static inline void outw(uint16_t port, uint16_t val)
 {
-    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint16_t inw(uint16_t port)
 {
     uint16_t r;
-    __asm__ volatile("inw %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inw %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
 static inline void outl(uint16_t port, uint32_t val)
 {
-    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint32_t inl(uint16_t port)
 {
     uint32_t r;
-    __asm__ volatile("inl %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inl %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
@@ -89,6 +93,8 @@ uint64_t rt_x86_install_syscall_entry_raw(void)
     rt_write_msr(0xC0000080u, efer | 1u);
     rt_write_msr(0xC0000081u, ((uint64_t)0x1B << 48) | ((uint64_t)0x08 << 32));
     rt_write_msr(0xC0000082u, get_kernel_syscall_entry_addr());
+    /* SYSENTER faults while its code segment is 0, whatever the firmware set. */
+    for (uint32_t sysenter = 0x174u; sysenter <= 0x176u; sysenter++) rt_write_msr(sysenter, 0);
     /* TF, IF, DF, IOPL, NT, AC: a program must not choose the flags the kernel
      * runs with (DF alone reverses every string copy). */
     rt_write_msr(0xC0000084u, 0x47700u);
@@ -130,19 +136,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
     _serial_puts_impl("\r\n");
 }
  
- /* rt_x86_syscall — C-ABI wrapper that actually emits the `syscall`
-  * instruction. The Simple-side asm-volatile block in
-  * src/os/userlib/syscall_raw.spl currently lowers to a no-op stub that
-  * simply returns a constant, so posix_spawn → syscall(13, ...) never
-  * traps. Until the Simple compiler lowers `asm volatile` to the real
-  * instruction, route through this extern.
-  *
-  * Register convention matches the x86_64 System V SYSCALL ABI:
-  *   rax = syscall number
- *   rdi, rsi, rdx, r10, r8 = args 0..4  (r10 for arg3, NOT rcx — rcx
- *     holds the caller's saved RIP post-SYSCALL)
- *   rax = int64_t return value
- */
 /* rt_copy_user_byte — single-byte copy from a user-mode virtual address.
  * The Simple-side `_copy_user_bytes` loop in src/os/kernel/ipc/syscall.spl
  * appears to miscompile in the baremetal freestanding build (args.arg1 = 22
@@ -154,35 +147,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
      return *(const uint8_t*)(uintptr_t)ptr_addr;
  }
  
- /* The only `syscall` instruction in kernel code. syscall_entry.s takes a
-  * caller for ring 0 only when it returns to the label right behind it, so a
-  * second one would come back in ring 3 (x86_64_image.shs refuses it). */
- __attribute__((noinline))
- int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
-                        uint64_t a3, uint64_t a4) {
-     int64_t result;
-     /* Load every register explicitly from memory to avoid register-allocator
-      * reordering between the Sys V C ABI (arg3 in rcx, arg4 in r8, arg5 in
-      * r9) and the SYSCALL ABI (arg3 in r10, arg4 in r8). Memory operands are
-      * slower but unambiguous; the caller is in the kernel-stack path so the
-      * extra spill is negligible. */
-     __asm__ volatile(
-         "movq %1, %%rax\n\t"
-         "movq %2, %%rdi\n\t"
-         "movq %3, %%rsi\n\t"
-         "movq %4, %%rdx\n\t"
-         "movq %5, %%r10\n\t"
-         "movq %6, %%r8\n\t"
-         "syscall\n"
-         ".globl _kernel_syscall_return\n"
-         "_kernel_syscall_return:\n\t"
-         "movq %%rax, %0"
-         : "=m"(result)
-         : "m"(id), "m"(a0), "m"(a1), "m"(a2), "m"(a3), "m"(a4)
-         : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r10", "r11", "memory"
-    );
-    return result;
-}
 
 #else
 /* Stubs for non-x86 host analysis (never called at runtime) */
@@ -443,7 +407,8 @@ static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint64_t len)
     a->cap = len;
     a->items = (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     uint8_t *dst = (uint8_t *)a->items;
-    for (uint64_t i = 0; i < len; i++) dst[i] = buf ? buf[i] : 0;
+    if (buf) __builtin_memcpy(dst, buf, (size_t)len);
+    else __builtin_memset(dst, 0, (size_t)len);
     return (RuntimeValue)((uint64_t)(uintptr_t)a | 1 /* TAG_HEAP */);
 }
 
@@ -534,6 +499,19 @@ int64_t rt_array_data_ptr(RuntimeValue v)
 }
 
 static inline RuntimeValue _array_get(RuntimeArray *a, uint64_t i);
+
+/* The length of an array that holds nothing but bytes, else -22. */
+int64_t rt_array_bytes_validate(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return -22;
+    if (a->hdr.gc_flags & BYTE_PACKED) return (int64_t)a->len;
+    for (uint64_t i = 0; i < a->len; i++) {
+        uint64_t raw = (uint64_t)_array_get(a, i);
+        if ((raw & TAG_MASK) != TAG_INT || (raw >> 3) > 255) return -22;
+    }
+    return (int64_t)a->len;
+}
 
 int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
 {
@@ -834,6 +812,18 @@ int64_t rt_x86_64_heap_used_bytes(void)
     return (int64_t)_heap_off;
 }
 
+/* The two counters of the library's memory meter: the live objects, and the
+ * bytes of all other live blocks (the buffers of arrays, texts and maps). */
+int64_t rt_heap_registry_count(void)
+{
+    return (int64_t)_heap_state.objects;
+}
+
+int64_t rt_heap_aux_live_bytes(void)
+{
+    return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes);
+}
+
 uint64_t rt_baremetal_heap_reserved_end(void)
 {
     return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
@@ -913,7 +903,7 @@ void free(void *p)
 void *rt_object_alloc(size_t bytes)
 {
     void *p = malloc(bytes);
-    if (p) ((SimpleosHeapBlock *)p - 1)->span_flags |= SIMPLEOS_HEAP_OBJECT;
+    if (p) simpleos_reclaim_mark_object(&_heap_state, p);
     return p;
 }
 
@@ -975,13 +965,17 @@ void *memcpy(void *dst, const void *src, size_t n)
 {
     volatile uint8_t *d = (volatile uint8_t *)dst;
     const uint8_t    *s = (const uint8_t *)src;
-    if (n >= 8 && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+    /* The destination is aligned, the source need not be. Every word is read before
+     * the next one is written, so an overlap with the source above is right too:
+     * memmove relies on it. */
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if (n >= 8U) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
             n--;
         }
         while (n >= 32U) {
-            const uint64_t *ws = (const uint64_t *)s;
+            const word *ws = (const word *)s;
             volatile uint64_t *wd = (volatile uint64_t *)d;
             wd[0] = ws[0];
             wd[1] = ws[1];
@@ -992,7 +986,7 @@ void *memcpy(void *dst, const void *src, size_t n)
             n -= 32U;
         }
         while (n >= 8U) {
-            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            *(volatile uint64_t *)d = *(const word *)s;
             d += 8;
             s += 8;
             n -= 8U;
@@ -1039,12 +1033,37 @@ void *memset(void *dst, int c, size_t n)
 
 void *memmove(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if ((uintptr_t)dst <= (uintptr_t)src) return memcpy(dst, src, n);
+    /* From the end down, for the same reason. */
+    volatile uint8_t *d = (volatile uint8_t *)dst + n;
+    const uint8_t    *s = (const uint8_t *)src + n;
+    if (n >= 8U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        while (n >= 32U) {
+            d -= 32;
+            s -= 32;
+            const word *ws = (const word *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[3] = ws[3];
+            wd[2] = ws[2];
+            wd[1] = ws[1];
+            wd[0] = ws[0];
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            d -= 8;
+            s -= 8;
+            *(volatile uint64_t *)d = *(const word *)s;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *--d = *--s;
+        n--;
     }
     return dst;
 }
@@ -1170,7 +1189,7 @@ RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
     RuntimeString *s = decode_string(str);
     if (!s) return NIL_VALUE;
     int64_t i = (int64_t)idx;
-    if (i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
+    if (i < 0 || (uint64_t)i >= s->len) return NIL_VALUE;
     return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
 }
 
@@ -1372,20 +1391,31 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
-/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
- * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
- * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
- * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
- * while a syscall is being dispatched; only the return address of the one
- * `syscall` in rt_x86_syscall is ring 0, the rule the trampoline uses to pick
- * jmp vs sysretq. Never a range of addresses: a program could lie in it. */
-extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
-extern char _kernel_syscall_return[];
+/* 1 while the dispatcher works for kernel code. Set by rt_x86_syscall, cleared
+ * by the SYSCALL entry (syscall_entry.s): a program cannot influence it. It
+ * belongs to one call: the end of a program gives the waiting kernel call its own
+ * back (enter_user_first.s), and a switch keeps one per context. */
+uint64_t _kernel_syscall_from_kernel;
+int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                            uint64_t a3, uint64_t a4, uint64_t a5);
+
+/* A system call by kernel code, for example the desktop shell. It calls the
+ * dispatcher like any function; the SYSCALL instruction is for ring 3 only. */
+int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
+                       uint64_t a3, uint64_t a4)
+{
+    uint64_t flags, before = _kernel_syscall_from_kernel;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    _kernel_syscall_from_kernel = 1;
+    int64_t result = rt_syscall_dispatch(id, a0, a1, a2, a3, a4, 0);
+    _kernel_syscall_from_kernel = before;
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    return result;
+}
 
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
-    if (&_kernel_syscall_caller_rip == 0) return 0;
-    return _kernel_syscall_caller_rip == (uint64_t)(uintptr_t)_kernel_syscall_return ? 1 : 0;
+    return _kernel_syscall_from_kernel != 0;
 }
 
 /* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
@@ -1730,7 +1760,7 @@ void rt_fb_blit_array32(RuntimeValue dst_addr, RuntimeValue dst_stride_pixels,
         if (src_row >= src->len) break;
 
         uint64_t row_count = w;
-        if (src_row + row_count > src->len) {
+        if (row_count > src->len - src_row) {
             row_count = src->len - src_row;
         }
 
@@ -1850,8 +1880,9 @@ again:
                 if (!_elements_equal(xa, xb, i)) return 0;
             return 1;
         }
-        /* Same enum, same variant, equal payload. Each use of a variant is its
-         * own allocation, so the address says nothing. Loops: no stack use. */
+        /* Same enum, same variant, equal payload. A variant with a
+         * payload is a new object at each use, so the address says nothing.
+         * Loops: no stack use. */
         if (ha && hb && ha->object_type == HEAP_ENUM && hb->object_type == HEAP_ENUM) {
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
@@ -2077,6 +2108,7 @@ static void nvme_free_aligned(void *ptr)
 static void nvme_ring_sq_doorbell(uint16_t qid, uint16_t tail)
 {
     uint64_t off = 0x1000 + (uint64_t)(2 * qid) * _nvme.db_stride;
+    rt_store_barrier();   /* the controller must see the whole entry first */
     nvme_wr32(_nvme.bar0 + off, tail);
 }
 
@@ -2114,6 +2146,7 @@ static int nvme_admin_cmd(uint8_t opcode, uint32_t nsid,
         uint16_t status_raw = cqe->status;
         uint8_t phase = status_raw & 1;
         if (phase == _nvme.admin_cq_phase) {
+            rt_load_barrier();   /* the data was written before the answer */
             /* Completion arrived */
             uint16_t sc = (status_raw >> 1) & 0x7FFF;
             _nvme.admin_cq_head = (_nvme.admin_cq_head + 1) % NVME_ADMIN_DEPTH;
@@ -2162,6 +2195,7 @@ static int nvme_io_cmd(uint8_t opcode, uint32_t nsid,
         uint16_t status_raw = cqe->status;
         uint8_t phase = status_raw & 1;
         if (phase == _nvme.io_cq_phase) {
+            rt_load_barrier();   /* the data was written before the answer */
             uint16_t sc = (status_raw >> 1) & 0x7FFF;
             _nvme.io_cq_head = (_nvme.io_cq_head + 1) % NVME_IO_DEPTH;
             if (_nvme.io_cq_head == 0)
@@ -3978,7 +4012,26 @@ static struct {
     uint32_t tx_count;      /* total frames sent */
     uint32_t arp_replies;   /* ARP replies sent */
     uint32_t icmp_replies;  /* ICMP echo replies sent */
+    int      card;          /* its PCI address while this driver has it, see _vnet_card */
 } _vnet;
+
+/* The card the Simple driver runs (kernel/net/virtio_net_pci_start.spl), or -1.
+ * Two drivers on one card overwrite each other's rings: the first keeps it. */
+static int _vnet_claimed = -1;
+
+static int _vnet_card(int64_t bus, int64_t dev, int64_t func)
+{
+    return (int)((bus << 8) | (dev << 3) | func);
+}
+
+/* 0: the card is the caller's from now on; -16 (EBUSY): this driver runs it. */
+int64_t simpleos_virtio_net_claim(int64_t bus, int64_t dev, int64_t func)
+{
+    int card = _vnet_card(bus, dev, func);
+    if (_vnet.initialized && _vnet.card == card) return -16;
+    _vnet_claimed = card;
+    return 0;
+}
 
 static inline uint32_t _vnet_rd32(uint16_t off) {
     return inl(_vnet.iobase + off);
@@ -4108,12 +4161,12 @@ static void _vnet_rx_fill(void)
         _vnet.rx_avail->ring[i] = i;
     }
     /* Memory barrier: ensure descriptors + ring entries are visible */
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     _vnet.rx_avail->idx = _vnet.rx_qsize;
     _vnet.rx_last_used = 0;
 
     /* Memory barrier: ensure idx is visible before we notify */
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
 
     /* Notify device about RX buffers (queue 0) */
     _vnet_wr16(0x10, 0);
@@ -4131,8 +4184,9 @@ static int _vnet_reclaim_tx(void)
     if (!_vnet.initialized) return -19;
 
     int reclaimed = 0;
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     uint16_t used_idx = _vnet.tx_used->idx;
+    rt_load_barrier();   /* the entries were written before the index */
 
     while (_vnet.tx_last_used != used_idx) {
         uint16_t slot = _vnet.tx_last_used % _vnet.tx_qsize;
@@ -4197,10 +4251,11 @@ static int _vnet_send_frame(const void *frame, uint16_t frame_len)
     /* Add to available ring */
     uint16_t avail_idx = _vnet.tx_avail->idx;
     _vnet.tx_avail->ring[avail_idx % _vnet.tx_qsize] = di;
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     _vnet.tx_avail->idx = avail_idx + 1;
 
     /* Notify device (queue 1 = TX) */
+    rt_store_barrier();
     _vnet_wr16(0x10, 1);
     _vnet.tx_count++;
 
@@ -4424,10 +4479,11 @@ static int _virtio_net_poll(void)
 
     while (1) {
         /* Read used ring idx (device updates this) */
-        __asm__ volatile("mfence" ::: "memory");
+        rt_memory_barrier();
         uint16_t used_idx = _vnet.rx_used->idx;
 
         if (_vnet.rx_last_used == used_idx) break; /* no new frames */
+        rt_load_barrier();   /* entry and frame were written before the index */
 
         /* Get the used element */
         uint16_t slot = _vnet.rx_last_used % _vnet.rx_qsize;
@@ -4457,7 +4513,7 @@ static int _virtio_net_poll(void)
 
         uint16_t avail_idx = _vnet.rx_avail->idx;
         _vnet.rx_avail->ring[avail_idx % _vnet.rx_qsize] = (uint16_t)desc_id;
-        __asm__ volatile("mfence" ::: "memory");
+        rt_memory_barrier();
         _vnet.rx_avail->idx = avail_idx + 1;
 
         processed++;
@@ -4465,6 +4521,7 @@ static int _virtio_net_poll(void)
 
     /* Notify device if we recycled any buffers (queue 0 = RX) */
     if (processed > 0) {
+        rt_store_barrier();
         _vnet_wr16(0x10, 0);
     }
 
@@ -4557,19 +4614,27 @@ static int _virtio_net_init(void)
      *   Legacy device IDs: 0x1000 (net), 0x1041 (modern net)
      *   Or any 0x1AF4 device with class=02 (network controller)
      */
-    int net_idx = -1;
+    int net_idx = -1, skipped = 0;
     for (int i = 0; i < _pci_cache_count; i++) {
         if (_pci_cache[i].vendor == 0x1AF4) {
             /* VirtIO vendor — check if it's a network device */
             if (_pci_cache[i].cls == 0x02 ||
                 _pci_cache[i].devid == 0x1000 ||
                 _pci_cache[i].devid == 0x1041) {
+                if (_vnet_card(_pci_cache[i].bus, _pci_cache[i].dev, _pci_cache[i].func) == _vnet_claimed) {
+                    skipped = 1;
+                    continue;
+                }
                 net_idx = i;
                 break;
             }
         }
     }
 
+    if (net_idx < 0 && skipped) {
+        serial_puts("[net] the Simple driver runs this card, the C driver stays off\r\n");
+        return -16; /* EBUSY */
+    }
     if (net_idx < 0) {
         serial_puts("[net] No VirtIO-net device found on PCI bus\r\n");
         serial_puts("[net] PCI devices:\r\n");
@@ -4594,6 +4659,8 @@ static int _virtio_net_init(void)
     serial_puts(" (vendor="); serial_put_hex(_pci_cache[net_idx].vendor);
     serial_puts(" device="); serial_put_hex(_pci_cache[net_idx].devid);
     serial_puts(")\r\n");
+
+    _vnet.card = _vnet_card(_pci_cache[net_idx].bus, _pci_cache[net_idx].dev, _pci_cache[net_idx].func);
 
     /* Step 1: Read BAR0 — must be an I/O BAR for legacy VirtIO */
     uint32_t pci_addr = 0x80000000
@@ -5590,17 +5657,12 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
              * the trap that records the caller. Record a kernel caller so the
              * copy-in admits its kernel-heap path; a user pointer still needs
              * a user mapping. */
-            uint64_t saved_rip = 0;
-            if (&_kernel_syscall_caller_rip != 0) {
-                saved_rip = _kernel_syscall_caller_rip;
-                _kernel_syscall_caller_rip =
-                    (uint64_t)(uintptr_t)_kernel_syscall_return;
-            }
+            uint64_t before = _kernel_syscall_from_kernel;
+            _kernel_syscall_from_kernel = 1;
             int64_t spawned = kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
                 id, path_ptr, path_len, a2, a3, a4, 0
             );
-            if (&_kernel_syscall_caller_rip != 0)
-                _kernel_syscall_caller_rip = saved_rip;
+            _kernel_syscall_from_kernel = before;
             return spawned;
         }
         case 14: /* EnterUserBlocking — pid_hint in a0, noreturn on success */
@@ -5693,7 +5755,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     }
     if (mode == 1) {
         /* Mode 1: fill DeviceInfoBuf at buf_addr for device[index] */
-        if ((int)index >= _pci_cache_count) return -22; /* EINVAL */
+        if (index >= (uint64_t)_pci_cache_count) return -22; /* EINVAL */
         uint8_t *buf = (uint8_t *)(uintptr_t)buf_addr;
         int i = (int)index;
         buf[0] = _pci_cache[i].bus;
@@ -5724,7 +5786,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
          *   bits [23:16] = prog_if
          *   bits [31:24] = irq_line
          */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].bus) |
@@ -5737,7 +5799,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     }
     if (mode == 3) {
         /* Mode 3: return device_id + extras for device[index] */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].devid) |
@@ -5750,7 +5812,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
          * buf_addr = field selector:
          *   0=bus, 1=device, 2=func, 3=class, 4=subclass, 5=vendor, 6=devid, 7=irq
          */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         switch ((int)buf_addr) {
             case 0: return (int64_t)_pci_cache[i].bus;
@@ -5767,7 +5829,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
     if (mode == 5) {
         /* Mode 5: Read PCI BAR0 for device at index.
          * Returns physical base address of BAR0 (type bits masked off). */
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         uint32_t addr = 0x80000000 | ((uint32_t)_pci_cache[i].bus << 16)
                       | ((uint32_t)_pci_cache[i].dev << 11) | 0x10;
@@ -8099,12 +8161,10 @@ RuntimeValue rt_net_last_ssh_plain_payload_slice(int64_t start_i64, int64_t leng
     serial_puts("[tcp-ssh-plain] last-payload-slice start\r\n");
     if (start_i64 < 0) start_i64 = 0;
     if (length_i64 < 0) length_i64 = 0;
+    if (start_i64 > (int64_t)_ssh_last_plain_payload_len) start_i64 = _ssh_last_plain_payload_len;
     uint32_t start = (uint32_t)start_i64;
+    if (length_i64 > (int64_t)(_ssh_last_plain_payload_len - start)) length_i64 = _ssh_last_plain_payload_len - start;
     uint32_t length = (uint32_t)length_i64;
-    if (start > _ssh_last_plain_payload_len) start = _ssh_last_plain_payload_len;
-    if (length > _ssh_last_plain_payload_len - start) {
-        length = _ssh_last_plain_payload_len - start;
-    }
     serial_puts("[tcp-ssh-plain] last-payload-slice len=");
     serial_put_dec(length);
     serial_puts("\r\n");
@@ -9568,7 +9628,7 @@ RuntimeValue rt_string_substr(RuntimeValue str, RuntimeValue start)
     if (!s) return NIL_VALUE;
     int64_t a = rt_value_as_int(start);
     if (a < 0) a = 0;
-    if ((uint32_t)a >= s->len) {
+    if ((uint64_t)a >= s->len) {
         return rt_string_from_cstr("");
     }
     return rt_string_slice(str, a, s->len);
@@ -13702,6 +13762,26 @@ static void _array_append(RuntimeValue dst, RuntimeArray *from, uint64_t i)
     else rt_array_push_handle(dst, _array_get(from, i));
 }
 
+/* Elements start..start + count of `src` behind those of `dst`, as one block.
+ * 1 when done. 0, with nothing written, when they must go one by one: slots
+ * hold values, and storage of different kinds needs conversion. Also 0 when
+ * `dst` has no room for them or is `src` itself. */
+int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count)
+{
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!d || !s || d == s) return 0;
+    uint8_t kind = s->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED);
+    if (!kind || kind != (d->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return 0;
+    /* Against what is left, so that no sum can wrap. */
+    if (start > s->len || count > s->len - start || d->len > d->cap || count > d->cap - d->len) return 0;
+    size_t width = kind & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    __builtin_memcpy((uint8_t *)runtime_array_items(d) + d->len * width,
+                     (const uint8_t *)runtime_array_items(s) + start * width, (size_t)count * width);
+    d->len += count;
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -13710,6 +13790,7 @@ RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
     if (start < 0) start = 0;
     if (end > len) end = len;
     RuntimeValue result = _array_like(a, end > start ? (uint64_t)(end - start) : 0);
+    if (end <= start || simpleos_array_append_block(result, arr, (uint64_t)start, (uint64_t)(end - start))) return result;
     for (int64_t i = start; i < end; i++) _array_append(result, a, (uint64_t)i);
     return result;
 }
@@ -13941,9 +14022,13 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
     RuntimeArray *b = runtime_array_from_abi(arr_b);
     if (!a || !b) return NIL_VALUE;
     RuntimeArray *model = a->hdr.gc_flags & BYTE_PACKED ? b : a;
+    /* No heap holds that many; the sum or its size in bytes would wrap. */
+    if (a->len > SIZE_MAX / 32 || b->len > SIZE_MAX / 32) rt_heap_exhausted(SIZE_MAX);
     RuntimeValue result = _array_like(model, a->len + b->len);
-    for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
-    for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
+    if (!simpleos_array_append_block(result, arr_a, 0, a->len))
+        for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
+    if (!simpleos_array_append_block(result, arr_b, 0, b->len))
+        for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
     return result;
 }
 
@@ -13970,18 +14055,62 @@ S2(rt_array_zip)
 S1(rt_array_uniq)
 S1(rt_array_compact)
 
+/* Variants without a payload, one object for each type and variant, as in the
+ * hosted runtime (enum_new_unit_singleton, runtime_native.c). Compiled code
+ * builds the right side of `state == State.Closed` at every comparison and
+ * nobody releases it. nil, 0, true, false and the untagged 1 (a bool in a
+ * native Option) count as "no payload". Nothing but the None mark is written
+ * after an enum is built, and a release function that comes later must leave
+ * these alone. The desktop kernel has 1,442 places that build one from nil or
+ * 0. A value that finds no slot in 64 probes is a new object each time, as
+ * before, and the log says so once. No lock: a slot is claimed (1), then published. An interrupt
+ * or another CPU that meets a claimed slot passes it; at worst there are two
+ * equal objects, and equality compares type, variant and payload. */
+#define SHARED_ENUMS 2048u /* a power of two */
+#define SHARED_ENUM_PROBES 64u
+static struct {
+    uint32_t     enum_id;
+    uint32_t     discriminant;
+    RuntimeValue payload;
+    RuntimeValue value; /* 0 free, 1 claimed, else the object */
+} _shared_enums[SHARED_ENUMS];
+static int _shared_enums_full;
+
 /* rt_enum_new(enum_id, discriminant, payload) → heap-allocated RuntimeEnum.
  * Calling convention: (i32, i32, i64) → i64 (ENCODE_PTR).
  * Matches Rust runtime RuntimeEnum layout (24 bytes). */
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
+    uint32_t enum_id = (uint32_t)(int32_t)enum_id_rv, discriminant = (uint32_t)(int32_t)disc_rv;
+    int shared = payload == NIL_VALUE || payload == 0 || payload == 1 || payload == TRUE_VALUE || payload == FALSE_VALUE;
+    uint32_t at = ((enum_id * 31u + discriminant) * 31u + (uint32_t)payload) * 2654435769u >> 21;
+    uint32_t probe = 0;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue value = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+        if (value == 0) break;
+        if (value != 1 && slot->enum_id == enum_id && slot->discriminant == discriminant && slot->payload == payload)
+            return value;
+    }
     RuntimeEnum *e = (RuntimeEnum *)rt_object_alloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = enum_id;
+    e->discriminant = discriminant;
     e->payload = payload;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue expected = 0;
+        if (!__atomic_compare_exchange_n(&slot->value, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        slot->enum_id = enum_id;
+        slot->discriminant = discriminant;
+        slot->payload = payload;
+        __atomic_store_n(&slot->value, ENCODE_PTR(e), __ATOMIC_RELEASE);
+        break;
+    }
+    if (shared && probe == SHARED_ENUM_PROBES && !__atomic_exchange_n(&_shared_enums_full, 1, __ATOMIC_RELAXED))
+        serial_puts("[runtime] no slot for a shared enum value; such values now use heap at each use\r\n");
     return ENCODE_PTR(e);
 }
 
@@ -14580,7 +14709,6 @@ S2(rt_register_isr)
 S1(rt_send_eoi)
 S0(rt_get_interrupt_flag)
 
-S0(rt_time_now_nanos)
 S0(rt_time_monotonic)
 S1(rt_sleep_ms)
 S1(rt_timer_create)
@@ -15231,31 +15359,31 @@ RuntimeValue rt_virtio_gpu_write_ctrl_hdr(RuntimeValue addr, RuntimeValue cmd_ty
 
 RuntimeValue rt_hlt_real(void)
 {
-    __asm__ volatile("hlt");
+    __asm__ volatile("hlt" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_sti_real(void)
 {
-    __asm__ volatile("sti");
+    __asm__ volatile("sti" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_cli_real(void)
 {
-    __asm__ volatile("cli");
+    __asm__ volatile("cli" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_enable_interrupts_real(void)
 {
-    __asm__ volatile("sti");
+    __asm__ volatile("sti" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_disable_interrupts_real(void)
 {
-    __asm__ volatile("cli");
+    __asm__ volatile("cli" ::: "memory");
     return NIL_VALUE;
 }
 
@@ -15854,6 +15982,7 @@ __attribute__((weak)) int64_t spl_handle_enter_user_blocking(uint64_t, uint64_t,
 __attribute__((weak)) int64_t spl_handle_brk(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_system_reboot(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_destroy_port(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_ipc_port_owner(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_send(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_recv(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_create_port(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -15960,6 +16089,7 @@ static uint64_t _x86_exec_token_task = 0;
 static uint64_t _x86_exec_token_generation = 0;
 static uint64_t _x86_exec_token_cr3 = 0;
 static int _x86_exec_token_active = 0;
+static uint64_t _slice_pid = 0;    /* the desktop program that runs now, 0 for none */
 static int _x86_exec_result_valid = 0;
 static int64_t _x86_exec_result_rc = 0;
 static uint64_t _x86_exec_result_task = 0;
@@ -15982,7 +16112,7 @@ void simpleos_bare_exec_reset(void);
 int64_t rt_x86_exec_token_install(uint64_t task, uint64_t generation,
                                   uint64_t expected_cr3) {
     expected_cr3 &= ~0xfffULL;
-    if (_x86_exec_token_active || _x86_exec_result_valid ||
+    if (_slice_pid || _x86_exec_token_active || _x86_exec_result_valid ||
         task == 0 || generation == 0 || expected_cr3 == 0)
         return 0;
     _x86_exec_token_task = task;
@@ -16081,6 +16211,181 @@ static void rt_x86_ring3_exit(int64_t status)
     if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
     if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
+}
+
+/* What a paused program of the desktop needs to go on. Kernel memory only. */
+struct slice_context {
+    uint8_t fpu[512];       /* first, and in this order: enter_user_first.s reads them */
+    uint64_t regs[8];       /* rip, rflags, rbx, rbp, r12, r13, r14, r15 */
+    uint64_t rsp;
+    uint64_t pid;           /* 0: free */
+    uint64_t cr3;
+    uint64_t paused;
+    uint64_t waits_on;      /* the port of the wait below, 0 for none */
+    uint64_t empty_at;      /* that port was seen empty at this count of changes */
+} __attribute__((aligned(16)));
+#define SLICE_PROGRAMS 16
+#define SLICE_FAULT  0x100
+#define SLICE_PAUSED 0x200
+#define SLICE_POLLS  (~0ULL)
+static struct slice_context _slice_contexts[SLICE_PROGRAMS];
+static int64_t _slice_end;          /* how the program that runs now came back */
+static int _slice_in_call;
+/* The one port that the program found empty in this slice, 0 before its first
+ * call, SLICE_POLLS after any other call: then it may wait for something else. */
+static uint64_t _slice_waits_on;
+
+extern void rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs, uint64_t ss,
+                                    uint64_t rflags, uint64_t cr3) __attribute__((weak));
+extern int64_t rt_x86_on_syscall_stack(void) __attribute__((weak));
+extern int64_t rt_x86_ring3_exit_rc(void) __attribute__((weak));
+extern struct slice_context *_ring3_enter_regs __attribute__((weak));
+extern uint64_t _syscall_user_regs[8] __attribute__((weak));
+extern uint8_t *_syscall_user_fpu __attribute__((weak));
+extern uint64_t _kernel_syscall_scratch_rsp __attribute__((weak));
+/* desktop_launch_shim.spl. 0: the program goes on; 1: the call has blocked it,
+ * which is undone; 2: it is no longer alive or not the current task. */
+extern int64_t spl_slice_settle(uint64_t pid) __attribute__((weak));
+
+static int _slice_user_address(uint64_t a) { return a >= 0x1000 && a < 0x800000000000ULL; }
+
+static struct slice_context *_slice_find(uint64_t pid)
+{
+    for (int i = 0; i < SLICE_PROGRAMS; i++)
+        if (_slice_contexts[i].pid == pid) return &_slice_contexts[i];
+    return 0;
+}
+
+/* The program is gone by another way than its own end. */
+void rt_x86_slice_forget(uint64_t pid)
+{
+    struct slice_context *c = pid && pid != _slice_pid ? _slice_find(pid) : 0;
+    if (c) memset(c, 0, sizeof *c);
+}
+
+/* The port that a paused program waits on; 0 if it is to run anyway. */
+uint64_t rt_x86_slice_waits_on(uint64_t pid)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    return c && c->paused ? c->waits_on : 0;
+}
+
+/* The port of a waiting program was empty at this count of queue changes. */
+void rt_x86_slice_saw_empty(uint64_t pid, uint64_t changes)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    if (c) c->empty_at = changes;
+}
+
+/* 1 while nothing was queued since then: it has no use for a turn. */
+int64_t rt_x86_slice_is_idle(uint64_t pid, uint64_t changes)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    return c && c->paused && c->waits_on && c->empty_at == changes;
+}
+
+/* Runs a program of the desktop until it exits (0..255), faults or is stopped
+ * (SLICE_FAULT | 139) or yields (SLICE_PAUSED; the next call goes on behind the
+ * yield, and rip and rsp are not used). It returns to the stack it was called on,
+ * with the page table, the interrupt flag and the floating point settings of the
+ * caller. -16: another program runs or a program's call is the caller. -22: no such
+ * program. -12: too many programs. A program that never calls keeps the CPU. */
+int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
+{
+    uint64_t flags, user_flags = 0x2;
+    uint32_t mxcsr;
+    uint16_t fcw;
+    int halt_on_exit = _bare_exec_halt_on_exit;
+    struct slice_context *c;
+    if (!rt_x86_enter_user_first || !rt_x86_on_syscall_stack || !rt_x86_ring3_exit_rc ||
+        !rt_x86_ring3_resume_valid || !&_ring3_enter_regs || !_syscall_user_regs ||
+        !&_syscall_user_fpu || !&_kernel_syscall_scratch_rsp || !spl_slice_settle)
+        return -38;
+    if (_slice_pid || _bare_exec_mode || _x86_exec_token_active ||
+        rt_x86_ring3_resume_valid() || rt_x86_on_syscall_stack())
+        return -16;
+    if (!pid || cr3 < 0x1000 || (cr3 & 0xfff) || !_slice_user_address(rip) || !_slice_user_address(rsp))
+        return -22;
+    c = _slice_find(pid);
+    if (c && c->cr3 != cr3) return -22;
+    if (!c && !(c = _slice_find(0))) return -12;
+    c->pid = pid;
+    c->cr3 = cr3;
+    __asm__ volatile("pushfq; popq %0; cli; stmxcsr %1; fnstcw %2" : "=r"(flags), "=m"(mxcsr), "=m"(fcw) : : "memory");
+    if (c->paused) {
+        /* Checked by _slice_pause. Of the flags only those of arithmetic and direction. */
+        rip = c->regs[0];
+        rsp = c->rsp;
+        user_flags = (c->regs[1] & 0xCD5) | 0x2;
+        _ring3_enter_regs = c;
+    }
+    _bare_exec_halt_on_exit = 0;
+    _slice_end = SLICE_FAULT;
+    _slice_in_call = 0;
+    _slice_waits_on = 0;
+    _slice_pid = pid;
+    rt_x86_enter_user_first(rip, rsp, 0x2B, 0x23, user_flags, cr3);
+    _ring3_enter_regs = 0;      /* never for the next program, also if it was refused */
+    _slice_pid = 0;
+    _bare_exec_halt_on_exit = halt_on_exit;
+    __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
+    if (_slice_end != SLICE_PAUSED) memset(c, 0, sizeof *c);
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    return _slice_end | rt_x86_ring3_exit_rc();
+}
+
+/* Back into rt_x86_slice_run. Not into the program. */
+static void _slice_leave(int64_t end, int64_t status)
+{
+    _slice_end = end;
+    rt_x86_ring3_exit(status);
+    _serial_puts_impl("[PANIC] the desktop does not wait for its program\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* The program yields. Its registers are those of the system call it is in. */
+static void _slice_pause(void)
+{
+    struct slice_context *c = _slice_find(_slice_pid);
+    uint64_t rsp = _kernel_syscall_scratch_rsp;
+    /* iretq to an address that is not canonical would fault in the kernel. */
+    if (!c || !_slice_user_address(_syscall_user_regs[0]) || !_slice_user_address(rsp))
+        _slice_leave(SLICE_FAULT, 139);
+    memcpy(c->fpu, _syscall_user_fpu, sizeof c->fpu);
+    memcpy(c->regs, _syscall_user_regs, sizeof c->regs);
+    c->rsp = rsp;
+    c->waits_on = _slice_waits_on == SLICE_POLLS ? 0 : _slice_waits_on;
+    c->empty_at = 0;
+    c->paused = 1;
+    _slice_leave(SLICE_PAUSED, 0);
+}
+
+/* A system call of the program that runs. */
+static int64_t _slice_call(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                           uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    int64_t answer, state;
+    /* The call is judged by the current task. If that is not the program that
+     * runs, the program would act with the rights of another. */
+    if ((uint64_t)spl_handle_getpid(0, 0, 0, 0, 0, 0) != _slice_pid) {
+        _serial_puts_impl("[slice] ended: the current task is not the program that runs\r\n");
+        _slice_leave(SLICE_FAULT, 139);
+    }
+    /* desktop_run_program ends the task. spl_handle_exit would close every
+     * open file of the kernel, the desktop's too. */
+    if (num == 0) _slice_leave(0, (int64_t)(a0 & 0xff));
+    if (num == 1) _slice_pause();
+    _slice_in_call = 1;
+    answer = rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
+    _slice_in_call = 0;
+    state = spl_slice_settle(_slice_pid);
+    if (state == 2) _slice_leave(SLICE_FAULT, 139);
+    if (state == 1) answer = -11;   /* EAGAIN: nobody would wake it, it must yield */
+    if (num == 133 && answer == -11 && a0 && (_slice_waits_on == 0 || _slice_waits_on == a0))
+        _slice_waits_on = a0;
+    else
+        _slice_waits_on = SLICE_POLLS;
+    return answer;
 }
 
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
@@ -16430,6 +16735,8 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             *out = 0; return 1;
         case 4:   /* getpid/getppid — non-negative so libc's linux probe is false */
             *out = (a0 == 1) ? 1 : 2; return 1;
+        case 9:   /* GetParentPid: the parent of the pid call 4 answers */
+            *out = 1; return 1;
         case 10: {  /* mmap: anon bump, OR file-backed (LLVM MemoryBuffer maps
                      * the source). args: a0=addr a1=len a2=prot a3=flags
                      * a4=fd a5=off. fd in the bare table => copy file bytes. */
@@ -16828,6 +17135,10 @@ extern uint8_t gdt64_tss_desc[];
 
 static uint8_t _kernel_tss[112] __attribute__((aligned(16)));
 static uint8_t _tss_rsp0_stack[8192] __attribute__((aligned(16)));
+/* NMI, double fault and machine check can come when the stack pointer is not the
+ * kernel's: in the first instructions of the system call entry it is still the
+ * program's. The CPU switches to these whatever RSP is (TSS.IST1 to 3). */
+static uint8_t _tss_ist_stacks[3][8192] __attribute__((aligned(16)));
 static int _tss_installed = 0;
 
 int64_t rt_x86_tss_init(void) {
@@ -16857,7 +17168,16 @@ int64_t rt_x86_tss_init(void) {
     *(volatile uint32_t *)(void *)(d + 8) = (uint32_t)(base >> 32);
     *(volatile uint32_t *)(void *)(d + 12) = 0;
 
+    for (int i = 0; i < 3; i++)
+        *(volatile uint64_t *)(void *)(_kernel_tss + 36 + 8 * i) = (uint64_t)(uintptr_t)(_tss_ist_stacks[i] + sizeof(_tss_ist_stacks[i]));
+
     __asm__ __volatile__("ltr %0" : : "r"((uint16_t)0x30) : "memory");
+    /* Only now: a gate that names an IST needs the TSS. */
+    static const uint8_t own_stack[3] = { 2, 8, 18 };
+    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
+    __asm__ __volatile__("sidt %0" : "=m"(idt));
+    for (int i = 0; i < 3; i++)
+        *(volatile uint8_t *)(uintptr_t)(idt.base + 16u * own_stack[i] + 4) = (uint8_t)(i + 1);
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
@@ -16871,6 +17191,11 @@ int64_t rt_x86_tss_init(void) {
  * -------------------------------------------------------------------------- */
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
+    /* Spawn (2), EnterUserBlocking (14), Reboot (16) and CapGrant (42) are for
+     * kernel code only. A program starts others by path (13) and gets its rights
+     * from its launcher. */
+    if ((num == 2 || num == 14 || num == 16 || num == 42) && !rt_x86_syscall_caller_is_kernel())
+        return -1; /* EPERM */
     /* Bare-exec mode (installed by rt_x86_exec_token_install before a ring-3
      * handoff): route through the boot-layer handler FIRST. This is what
      * wires the exit(2)-resumes-the-kernel path on x86_64 — without it the
@@ -16878,6 +17203,8 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
      * about the enter_user_first savepoint, and the ring-3 program fell off
      * its stack after exit (2026-09-24 hello-lane L7). Numbers the boot
      * handler does not claim fall through to the shims below. */
+    if (_slice_pid && !_slice_in_call && !rt_x86_syscall_caller_is_kernel())
+        return _slice_call(num, a0, a1, a2, a3, a4, a5);
     if (_bare_exec_mode) {
         int64_t bare_out = 0;
         if (_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &bare_out))
@@ -16898,10 +17225,15 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 11: return spl_handle_munmap(a0, a1, a2, a3, a4, a5);
         case 12: return spl_handle_mprotect(a0, a1, a2, a3, a4, a5);
         case 13: return spl_handle_spawn_binary(a0, a1, a2, a3, a4, a5);
-        case 14: return spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5);
+        /* Only kernel code starts a program and waits for it. A program that did
+         * so would lose its own call: both would use the system call stack. */
+        case 14: return rt_x86_syscall_caller_is_kernel() ? spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5) : -1;
         case 15: return spl_handle_brk(a0, a1, a2, a3, a4, a5);
         case 16: return spl_handle_system_reboot(a0, a1, a2, a3, a4, a5);
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);
+        /* The window service asks who sent a message. For a program the generic
+         * dispatcher wants a listen right, which no program has. */
+        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -1;
         case 20: return spl_handle_ipc_send(a0, a1, a2, a3, a4, a5);
         case 21: return spl_handle_ipc_recv(a0, a1, a2, a3, a4, a5);
         case 22: return spl_handle_ipc_create_port(a0, a1, a2, a3, a4, a5);
@@ -17118,6 +17450,12 @@ __attribute__((weak)) int64_t spl_handle_system_reboot(uint64_t a0, uint64_t a1,
 }
 
 __attribute__((weak)) int64_t spl_handle_ipc_destroy_port(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                           uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_ipc_port_owner(uint64_t a0, uint64_t a1, uint64_t a2,
                                                            uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
@@ -17736,7 +18074,6 @@ __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_memsz(RuntimeValue a, Ru
 __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_offset(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 __attribute__((weak)) RuntimeValue rt_arm_elf64_pt_load_vaddr(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 __attribute__((weak)) RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a;(void)b;(void)c; return 0; }
-__attribute__((weak)) RuntimeValue rt_arm_stage_raw_image(RuntimeValue a, RuntimeValue b) { (void)a;(void)b; return 0; }
 
 /* rt_arm_virtio_blk_* / rt_arm_virtq_* — ARM VirtIO block device */
 __attribute__((weak)) RuntimeValue rt_arm_virtio_blk_configure_queue(RuntimeValue a) { (void)a; return 0; }
@@ -17954,6 +18291,9 @@ int64_t rt_x86_64_native_gui_process_render(void)
 #endif /* __x86_64__ || __i386__ */
 
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
+/* The desktop kernel evaluates more literals than the default 4096 slots hold, and
+ * one that finds no slot is copied to the heap on every evaluation, for good. */
+#define TEXT_LITERAL_CACHE_SIZE 65536u
 #include "../../common/boot/baremetal_text_literal_cache.h"
 
 /* ===================================================================
@@ -18465,6 +18805,11 @@ RuntimeValue rt_memory_barrier(void)
 
 /* Monotonic, counted from the start of the kernel: no real-time clock is read
  * yet, so this is no calendar time. */
+RuntimeValue rt_time_now_nanos(void)
+{
+    return (RuntimeValue)(_bm_uptime_us() * 1000ULL);
+}
+
 RuntimeValue rt_time_now_unix_micros(void)
 {
     return (RuntimeValue)_bm_uptime_us();
@@ -19102,17 +19447,17 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
 void simpleos_x86_64_port_out_v1(int64_t width, int64_t port, int64_t value)
 {
     uint16_t p = (uint16_t)port;
-    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p));
-    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p));
-    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p));
+    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p) : "memory");
+    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p) : "memory");
+    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p) : "memory");
 }
 
 int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
 {
     uint16_t p = (uint16_t)port;
-    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v; }
+    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v; }
+    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v;
 }
 
 /* ------------------------------------------------------------------------
@@ -19193,7 +19538,8 @@ RuntimeValue rt_file_is_char_device(RuntimeValue path)
 RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t discriminant, RuntimeValue payload)
 {
     RuntimeValue value = rt_enum_new(enum_id, discriminant, payload);
-    if (HAS_HEADER(value)) ((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved |= ENUM_IS_NONE;
+    /* The object may be shared; the mark is the same for each of its holders. */
+    if (HAS_HEADER(value)) __atomic_fetch_or(&((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved, ENUM_IS_NONE, __ATOMIC_RELAXED);
     return value;
 }
 
@@ -19430,14 +19776,15 @@ int64_t rt_value_not_callable(RuntimeValue callee)
 /* Called by _fault_handler (crt0.s) for every vector. `frame` is the vector and
  * the error code (0 where the CPU gives none), then what the CPU pushed: RIP, CS,
  * RFLAGS, RSP, SS. A user program ends with status 139, as after SIGSEGV. A fault
- * of the kernel, or one of a program nobody waits for, stops the kernel. */
+ * of the kernel, or one of a program nobody waits for, stops the kernel. So does a
+ * machine check (18): the hardware failed, whoever was running. */
 __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rbp)
 {
-    static int again;
+    static volatile int again;   /* a fault in here must find it set */
     if (again++) for (;;) __asm__ volatile("cli; hlt");
     uint64_t cr2;
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
-    int user = (frame[3] & 3) == 3;
+    int user = (frame[3] & 3) == 3 && frame[0] != 18;
     _serial_puts_impl(user ? "\r\n[fault] user program vector=" : "\r\n[PANIC] kernel fault vector=");
     serial_put_dec((int64_t)frame[0]);
     _serial_puts_impl(" rip="); serial_put_hex(frame[2]);

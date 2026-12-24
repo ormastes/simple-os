@@ -64,6 +64,15 @@ cd <dir>/run && simple test test/01_unit/os/...
 
 `scripts/check/check-test-paths.shs --simple <checkout>` checks that every repository path a test names exists.
 
+CI boots no kernel. Before a change of the x86_64 boot code, the system call entry or the way programs start
+lands, run these by hand. Each boots a kernel in QEMU on UEFI firmware:
+
+```sh
+sh test/03_system/os/program_attacks/program_attacks.shs <ormastes/simple checkout> <simple executable>
+sh test/03_system/os/syscall_authority/syscall_authority.shs <ormastes/simple checkout> <simple executable>
+sh scripts/check/check-simpleos-x86_64-nested-system-call.shs <ormastes/simple checkout>
+```
+
 ## License
 
 Apache-2.0; see [LICENSE](LICENSE).

@@ -14,6 +14,7 @@
 extern RuntimeValue simpleos_wide_int(int64_t value), rt_value_as_u64(RuntimeValue value); /* freestanding_value_registry_impl.h */
 extern int simpleos_is_wide_int(RuntimeValue value);
 extern RuntimeValue rt_array_new_with_cap_u64(int64_t cap);
+extern int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count);
 
 /* ===================================================================
  * 1. Shared types, macros, forward declarations
@@ -453,7 +454,7 @@ RuntimeValue rt_math_tanh(RuntimeValue x_raw) {
 
 /* ---- rt_object_field_* (struct field access by index) ---- */
 
-RuntimeValue rt_object_field_get(RuntimeValue object, RuntimeValue field_index) {
+RuntimeValue rt_object_field_get(RuntimeValue object, uint32_t idx) {
     if (!HAS_HEADER(object)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(object);
     if (!h || h->type != HEAP_OBJECT) return NIL_VALUE;
@@ -462,26 +463,24 @@ RuntimeValue rt_object_field_get(RuntimeValue object, RuntimeValue field_index) 
     uint32_t count = *count_ptr;
     RuntimeValue *fields = (RuntimeValue *)(count_ptr + 1);
     /* Also handle alignment padding: fields may be at 8-byte boundary */
-    uint32_t idx = (uint32_t)(int32_t)field_index;
     if (idx >= count) return NIL_VALUE;
     return fields[idx];
 }
 
-RuntimeValue rt_object_field_set(RuntimeValue object, RuntimeValue field_index, RuntimeValue value) {
+RuntimeValue rt_object_field_set(RuntimeValue object, uint32_t idx, RuntimeValue value) {
     if (!HAS_HEADER(object)) return 0;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(object);
     if (!h || h->type != HEAP_OBJECT) return 0;
     uint32_t *count_ptr = (uint32_t *)(h + 1);
     uint32_t count = *count_ptr;
     RuntimeValue *fields = (RuntimeValue *)(count_ptr + 1);
-    uint32_t idx = (uint32_t)(int32_t)field_index;
     if (idx >= count) return 0;
     fields[idx] = value;
     return 1;
 }
 
-RuntimeValue rt_field_set(RuntimeValue object, RuntimeValue field_index, RuntimeValue value) {
-    return rt_object_field_set(object, field_index, value);
+RuntimeValue rt_field_set(RuntimeValue object, uint32_t idx, RuntimeValue value) {
+    return rt_object_field_set(object, idx, value);
 }
 
 /* ---- rt_closure_* (first-class closures) ----
@@ -730,14 +729,14 @@ RuntimeValue rt_generator_mark_done(RuntimeValue gen) {
 
 RuntimeValue rt_generator_load_slot(RuntimeValue gen, RuntimeValue index) {
     RuntimeGenerator *g = _decode_gen(gen);
-    uint32_t i = (uint32_t)(int64_t)index;
+    uint64_t i = (uint64_t)index;
     if (!g || i >= g->slot_count) return NIL_VALUE;
     return g->slots[i];
 }
 
 RuntimeValue rt_generator_store_slot(RuntimeValue gen, RuntimeValue index, RuntimeValue val) {
     RuntimeGenerator *g = _decode_gen(gen);
-    uint32_t i = (uint32_t)(int64_t)index;
+    uint64_t i = (uint64_t)index;
     if (!g || i >= g->slot_count) return NIL_VALUE;
     g->slots[i] = val;
     return NIL_VALUE;
@@ -1236,6 +1235,7 @@ RuntimeValue rt_slice(RuntimeValue collection, RuntimeValue start, RuntimeValue 
         RuntimeValue result = packed ? rt_bytes_alloc_packed_cap(ENCODE_INT(count))
                             : a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? rt_array_new_with_cap_u64(count)
                                      : rt_array_new(ENCODE_INT(count));
+        if (stride == 1 && simpleos_array_append_block(result, collection, (uint64_t)s, (uint64_t)count)) return result;
         for (int64_t i = s; count > 0; count--, i += stride)
             if (i < len && a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED) rt_typed_words_u64_push(result, a->items[i]);
             else rt_array_push(result, i < len ? runtime_array_element(a, (uint64_t)i) : NIL_VALUE);

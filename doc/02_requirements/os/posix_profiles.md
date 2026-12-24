@@ -52,13 +52,14 @@ for something not actually done — a defect, tracked below).
 | Async I/O (non-blocking, IPC-backed) | A/B | implemented (legacy; migrating to SOSIX) | `src/os/posix/async_io.spl`, `src/os/posix/async_io_rw.spl` |
 | pipe() | B | implemented (ring buffer + notification pair) | `src/os/kernel/pipe_compat.spl` (facade: `src/os/posix/pipe_compat.spl`) |
 | fork/execve/spawn/waitpid | B | implemented (sync wrapper); host-Linux passthrough + SimpleOS syscall path both wired | `src/os/kernel/process_compat.spl` (facade: `src/os/posix/process_compat.spl`), `src/os/libc/simpleos_fork.c`, `src/os/libc/simpleos_process.c`, `src/os/libc/simpleos_process_wait.c` |
-| getuid/getgid/geteuid/getegid credentials | C | stub — returns the all-bits-one sentinel and `ENOSYS`; no kernel credential authority exists | `src/os/libc/simpleos_process.c` |
-| setsid/getsid/setpgid | C | stub — honestly returns `ENOSYS`; no kernel session/process-group owner exists | `src/os/libc/simpleos_process.c` |
+| getuid/getgid/geteuid/getegid credentials | C | one user — always 0, the same owner that `stat` reports; no kernel credential authority exists | `src/os/libc/simpleos_process.c` |
+| setsid/getsid/setpgid | C | stub — `setsid` returns the caller's own number although no session is made; `getsid` answers `ESRCH`; `setpgid` succeeds only for a process that names its own group, else `EPERM` | `src/os/libc/simpleos_process.c` |
 | setrlimit/getrusage/wait4 usage receipt | C | stub — honestly returns `ENOSYS`; no kernel resource-limit or usage-accounting owner exists | `src/os/libc/simpleos_process_wait.c` |
 | Async process control | A/B | implemented | `src/os/kernel/process_async.spl` (facade: `src/os/posix/process_async.spl`) |
 | getenv/setenv/unsetenv | B | implemented — validates names/nulls and uses checked owned entry allocation | `src/os/libc/simpleos_process.c` |
 | kill()/raise() kernel delivery | B | partial — kernel delivery only; user disposition/trampoline semantics are not available | `src/os/posix/signal_compat.spl`, `src/os/posix/signal_dispatch.spl`, `src/os/libc/simpleos_signal.c` |
-| signal()/sigaction registration, sigprocmask mask installation | C | stub — rejects with `ENOSYS` until kernel-owned disposition, trampoline, mask, and pending-delivery state exists | `src/os/libc/simpleos_signal.c` |
+| signal()/sigaction registration | C | stub — rejects with `ENOSYS` until kernel-owned disposition, trampoline, and pending-delivery state exists | `src/os/libc/simpleos_signal.c` |
+| sigprocmask mask installation | C | stub — succeeds, blocks nothing, and always hands back the empty mask; lld takes a refusal for a failed write (bug simpleos_sigprocmask_blocks_nothing_2026-12-24) | `src/os/libc/simpleos_signal.c` |
 | sockets (AF_INET) | B | implemented over netstack IPC (port 2) | `src/os/kernel/socket_compat.spl` (facade: `src/os/posix/socket_compat.spl`), `src/os/libc/simpleos_socket.c` |
 | socket connect state machine | B | implemented | `src/os/posix/socket_connect_semantics.spl` |
 | AF_UNIX | C | absent | — (no `sys/un.h` implementation found beyond header; not wired) |

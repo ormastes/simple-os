@@ -1,0 +1,130 @@
+"""Kernel-side entry of the desktop to start and run a program. Not system calls.
+
+It works on the owners behind the system call shims, because those judge the
+calls of the program once it runs.
+"""
+
+use os.kernel.abi.syscall_shim_state.{g_shim_scheduler, g_shim_ipc, g_shim_klog}
+use os.kernel.arch.x86_64.user_entry_validation.{validate_enter_user_blocking_handoff}
+use os.kernel.ipc.ipc_queue.{ipc_queue_changes}
+use os.kernel.ipc.syscall_process.{_process_grant_errno_for_resolved_artifact}
+use os.kernel.ipc.syscall_shared.{CURRENT_EXEC_ARCH}
+use os.kernel.fd_table.{fd_activate_task}
+use os.kernel.fs.fat32_fd_table.{fat32_fd_clear_task}
+use os.kernel.lifecycle.task_exit_teardown.{release_task_devices}
+use os.kernel.loader.desktop_program_launch_v1.{desktop_program_launch_v1}
+use os.kernel.loader.executable_source.{resolve_executable_bytes}
+use os.kernel.log.klog_api.{log_raw_println}
+use os.kernel.scheduler.scheduler.{wait_collect_result_error}
+use os.kernel.types.ipc_types.{IpcPort}
+use os.kernel.types.memory_types.{x86_user_map_refused}
+use os.kernel.types.task_types.{BlockReason, TaskId, TaskState}
+
+extern fn rt_x86_slice_forget(pid: u64)
+extern fn rt_x86_slice_is_idle(pid: u64, changes: u64) -> i64
+extern fn rt_x86_slice_saw_empty(pid: u64, changes: u64)
+extern fn rt_x86_slice_waits_on(pid: u64) -> u64
+extern fn rt_x86_slice_run(pid: u64, rip: u64, rsp: u64, cr3: u64) -> i64
+
+@allow(primitive_api) # a pid, or a negative errno, as syscall 13 answers
+pub fn desktop_launch_path(path: text) -> i64:
+    val refused = _process_grant_errno_for_resolved_artifact(path, g_shim_klog)
+    if refused < 0: return refused
+    val program = resolve_executable_bytes(path, CURRENT_EXEC_ARCH)
+    if program.is_err(): return -2
+    val made = desktop_program_launch_v1(
+        path, program.unwrap(), CURRENT_EXEC_ARCH, g_shim_scheduler, g_shim_ipc)
+    g_shim_scheduler = made.scheduler
+    g_shim_ipc = made.ipc
+    made.pid
+
+fn _may_run(child: TaskId) -> bool:
+    val found = g_shim_scheduler.get_task(child)
+    if found.is_none(): return false
+    match found.unwrap().state:
+        case TaskState.Ready: true
+        case _: false
+
+@export(C, name: "spl_slice_settle")
+fn spl_slice_settle(pid: u64) -> i64:
+    """After a system call of the program that runs. 0: it goes on. 1: the call has
+    blocked it; it is ready again. 2: it is over, or not the current task."""
+    val child = TaskId(id: pid)
+    if g_shim_scheduler.get_current().id != pid: return 2
+    val found = g_shim_scheduler.get_task(child)
+    if found.is_none(): return 2
+    match found.unwrap().state:
+        case TaskState.Ready: 0
+        case TaskState.Running: 0
+        case TaskState.Blocked(reason):
+            match reason:
+                case BlockReason.IpcRecv(port): g_shim_ipc.drop_waiter(port, child)
+                case _: ()
+            g_shim_scheduler.unblock_task(child)
+            1
+        case _: 2
+
+fn _end_program(child: TaskId, code: i64):
+    """The cleanup of system call 0, but only the files of this program are closed:
+    exit_task_by_id does it, before its devices go. For a program that something else
+    has ended this changes neither its state nor its status; the rest may be undone."""
+    rt_x86_slice_forget(child.id)
+    val desk = g_shim_scheduler.get_current()
+    g_shim_scheduler.exit_task_by_id(child, code.to_i32())
+    release_task_devices(child)
+    g_shim_ipc.cap_revoke_all_for_task(child)
+    fat32_fd_clear_task(child.id)
+    val collected = g_shim_scheduler.wait_for_collect(desk, child, false)
+    if wait_collect_result_error(collected) != 0:
+        log_raw_println("[desktop-run] ERROR: program {child.id} was not collected")
+
+fn _cannot_run(child: TaskId) -> i64:
+    """It has no turn any more, so it must not stay: a task that lives without a
+    window or a turn could never end. Never the desktop itself."""
+    if child.id == 0u64 or child.id == g_shim_scheduler.get_current().id: return -22
+    if g_shim_scheduler.get_task(child).is_some():
+        _end_program(child, 1)
+    else:
+        rt_x86_slice_forget(child.id)
+    -22
+
+@allow(primitive_api) # an exit status, or a negative errno
+pub fn desktop_run_program(pid: u64) -> i64:
+    """Give a launched program one turn. -11: it goes on in a later turn. -16 or -12:
+    not now, because the processor is in use or too many programs are paused; it stays.
+
+    Any other answer: it is over and collected. 0..255 is its status, 256 and more a
+    fault; -22: another task ended or stopped it, or it could not be entered."""
+    # It waits for a message and there is none: no turn, and nothing is allocated
+    # until a queue changes.
+    val changes = ipc_queue_changes()
+    if rt_x86_slice_is_idle(pid, changes) == 1: return -11
+    val child = TaskId(id: pid)
+    if pid == 0u64 or not _may_run(child):
+        return _cannot_run(child)
+    val port = rt_x86_slice_waits_on(pid)
+    if port != 0u64 and g_shim_ipc.next_owned_payload_len(child, IpcPort(id: port, owner: pid)) == -3:
+        rt_x86_slice_saw_empty(pid, changes)
+        return -11
+    val entry = validate_enter_user_blocking_handoff(pid, g_shim_scheduler)
+    # The same rule as for mapping a page of a program.
+    if not entry.ok or x86_user_map_refused(entry.entry, true) or
+       x86_user_map_refused(entry.initial_rsp, true): return _cannot_run(child)
+    val desk = g_shim_scheduler.get_current()
+    # Its calls are judged by the current task, so it must run as itself.
+    # Task 0 is no task: these two calls only select the current one.
+    g_shim_scheduler.finish_adopted_user_task_v1(TaskId(id: 0u64), child, 0)
+    # The same for its files. Each handler selects them too, but none has to.
+    fd_activate_task(child.id)
+    val status = rt_x86_slice_run(pid, entry.entry, entry.initial_rsp, entry.cr3)
+    g_shim_scheduler.finish_adopted_user_task_v1(TaskId(id: 0u64), desk, 0)
+    # The desktop's files are under its own number: its calls put them there. Not the
+    # table that was active before the turn, it may be that of a program that ends.
+    fd_activate_task(desk.id)
+    if status == -16 or status == -12: return status
+    if status < 0: return _cannot_run(child)
+    if status == 512: return -11
+    _end_program(child, status % 256)
+    status
+
+export desktop_launch_path, desktop_run_program

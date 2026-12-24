@@ -114,8 +114,11 @@ int unsetenv(const char *name) {
  * 2. Process identity
  * ==================================================================== */
 
+/* Kernel call 9. getppid() cannot fail, so a kernel without the call reads as
+ * "no parent", not as a negative pid. */
 pid_t getppid(void) {
-    return (pid_t)simpleos_syscall(4, 1, 0, 0, 0, 0);
+    int64_t r = simpleos_syscall(9, 0, 0, 0, 0, 0);
+    return r < 0 ? 0 : (pid_t)r;
 }
 
 uid_t getuid(void)  { return 0; }
@@ -208,6 +211,13 @@ unsigned int sleep(unsigned int seconds) {
         return seconds;
     }
     return 0;
+}
+
+/* No signal can be sent later. alarm has no error value: the time that is still
+ * left, all of it, and errno say that nothing was set. */
+unsigned int alarm(unsigned int seconds) {
+    if (seconds != 0) errno = ENOSYS;
+    return seconds;
 }
 
 int usleep(useconds_t usec) {

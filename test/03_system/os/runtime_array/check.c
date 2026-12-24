@@ -33,6 +33,8 @@ static volatile i64 *slots(i64 array)
     char *p = (char *)(u64)(array & ~7LL);
 #ifdef INLINE_SLOTS
     return (volatile i64 *)(p + 16);
+#elif defined(ITEMS_PTR32)
+    return (volatile i64 *)(u64)*(volatile unsigned *)(p + 16);
 #else
     return *(volatile i64 **)(p + 24);
 #endif
@@ -45,13 +47,17 @@ static int same(i64 array, i64 a, i64 b, i64 c, i64 d, i64 e)
 }
 
 #ifdef BUILT_ARRAY
-/* The heap of this runtime is at a physical address, so build the array here. */
+/* For a runtime whose heap is at a physical address, and for the arm32 source, whose
+ * layout the arm64 runtime does not have. */
 static __attribute__((aligned(8))) unsigned char memory[128];
 static i64 new_array(void)
 {
     memory[0] = 2;
-#ifdef INLINE_SLOTS
+#if defined(INLINE_SLOTS) || defined(ITEMS_PTR32)
     *(unsigned *)(memory + 8) = 5; *(unsigned *)(memory + 12) = 8;
+#ifdef ITEMS_PTR32
+    *(unsigned *)(memory + 16) = (unsigned)(u64)(memory + 32); /* linked below 4 GiB */
+#endif
 #else
     *(u64 *)(memory + 8) = 5; *(u64 *)(memory + 16) = 8; *(void **)(memory + 24) = memory + 32;
 #endif
@@ -130,6 +136,116 @@ static int packed(void)
     WANT(rt_array_set_len_known(p, 3) == 1 && rt_array_set_len_known(p, 1 << 20) == 0);
     return 0;
 }
+
+/* Reads and writes at an index that the array does not have: 0 or nil, and nothing changes. */
+#ifdef BYTE_READS
+extern i64 rt_bytes_u8_at(i64 array, i64 index), rt_array_get_byte_raw(i64 array, i64 index);
+extern i64 rt_arm_array_get_byte_u32(i64 array, i64 index), rt_arm_array_get_u16_le(i64 array, i64 index);
+extern i64 rt_arm_array_get_u32_le(i64 array, i64 index), rt_array_get(i64 array, i64 index);
+extern i64 rt_array_set(i64 array, i64 index, i64 value), rt_array_remove(i64 array, i64 index);
+extern i64 rt_index_get(i64 array, i64 index), rt_index_set(i64 array, i64 index, i64 value);
+extern i64 rt_tuple_get(i64 array, i64 index), rt_tuple_set(i64 array, i64 index, i64 value);
+extern double rt_typed_f64_at(i64 array, i64 index);
+extern signed char rt_typed_f64_set(i64 array, i64 index, double value);
+static int bytes(void)
+{
+    int step = 0;
+    i64 a = new_array(), after = new_array(), far = 1LL << 32;
+    WANT(rt_bytes_u8_at(a, 0) == 1 && rt_bytes_u8_at(a, 4) == 5 && rt_bytes_u8_at(a - 1, 4) == 5);
+    WANT(rt_arm_array_get_u16_le(a, 3) == 0x504 && rt_arm_array_get_u32_le(a, 1) == 0x5040302);
+    i64 seen = 0;
+    for (i64 i = 5; i < 30; i++) seen |= rt_bytes_u8_at(a, i) | rt_bytes_u8_at(a - 1, i) | rt_array_get_byte_raw(a, INT(i));
+    WANT(seen == 0);
+    WANT(rt_arm_array_get_u16_le(a, 4) == 5 && rt_arm_array_get_u32_le(a, 3) == 0x504);
+    WANT(rt_arm_array_get_u16_le(a, -1) == 0 && rt_arm_array_get_u32_le(a, -1) == 0 && rt_arm_array_get_u32_le(a, -3) == 0);
+    WANT(!rt_bytes_u8_at(a, -1) && !rt_arm_array_get_byte_u32(a, far) && !rt_arm_array_get_byte_u32(a, -1));
+    i64 text = rt_string_from_cstr("a text of some length, longer than its header");
+    for (i64 i = 0; i < 4; i++) seen |= rt_bytes_u8_at(text, i) | rt_bytes_u8_at(text - 1, i) | rt_bytes_u8_at(INT(5), i) | rt_bytes_u8_at(3, i) | rt_bytes_u8_at(0, i);
+    WANT(seen == 0);
+    WANT(rt_array_get(a, far) == 3 && rt_index_get(a, INT(far)) == 3 && rt_tuple_get(a, far) == 3);
+    WANT(rt_array_set(a, far, INT(9)) == 3 && rt_index_set(a, INT(far), INT(9)) == 3 && rt_tuple_set(a, far, INT(9)) == 0);
+    WANT(rt_array_remove(a, far) == 3 && rt_typed_f64_at(a, far) == 0.0 && rt_typed_f64_set(a, far, 9.0) == 0);
+    WANT(same(a, 1, 2, 3, 4, 5) && same(after, 1, 2, 3, 4, 5));
+    return 0;
+}
+void check_bytes(void) { leave(bytes()); }
+#endif
+
+/* Reads of a text just past its end and at an index of more than 32 bits. */
+#ifdef TEXT_READS
+#if defined(__riscv)
+/* The heap of these runtimes is at a physical address. */
+static __attribute__((aligned(8))) struct { unsigned type, size; u64 len; char data[8]; } word = { 1, 24, 5, "hello" };
+extern i64 byte_at(i64 text, i64 index) __asm__("str.byte_at");
+#else
+#if defined(__x86_64__)
+#define NO_CODE 0
+#else
+#define NO_CODE -1
+#endif
+extern i64 rt_string_substr(i64 text, i64 start), rt_string_char_code_at(i64 text, i64 index);
+extern i64 __simple_rt_string_char_code_at(i64 text, i64 index);
+#endif
+extern i64 rt_string_char_at(i64 text, i64 index);
+#if defined(__x86_64__)
+extern i64 string_byte_at(i64 text, i64 index), string_char_at(i64 text, i64 index);
+extern i64 string_char_code(i64 text, i64 index), rt_text_find(i64 text, i64 part, i64 start);
+#elif defined(__aarch64__)
+extern i64 rt_array_set_len_known_text(i64 array, i64 len);
+#endif
+static int text(void)
+{
+    int step = 0;
+    const i64 outside[] = { 5, 1LL << 32, (1LL << 32) + 1 };
+#if defined(__riscv)
+    i64 t = (i64)&word | 1;
+    WANT(byte_at(t, 4) == 'o');
+#else
+    i64 t = rt_string_from_cstr("hello");
+    WANT(rt_string_char_code_at(t, 4) == 'o');
+    /* Self-hosted code counts characters: 1, 2, 3 and 4 bytes, and one more. */
+    static const i64 codes[] = { 'h', 0xe9, 0x20ac, 0x1f600, 'P', 0 };
+    i64 words = rt_string_from_cstr("h\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80P");
+    for (int i = 0; i < 6; i++) WANT(__simple_rt_string_char_code_at(words, i) == codes[i]);
+    WANT(__simple_rt_string_char_code_at(words, -1) == 0);
+#endif
+    for (int i = 0; i < 3; i++) {
+        i64 at = outside[i];
+#if defined(__riscv)
+        WANT(byte_at(t, at) == 0);
+#ifndef BYTE_AT_ONLY
+        WANT(rt_string_char_at(t, at) == 3);
+#endif
+#else
+        WANT(rt_string_char_at(t, at) == 3 && rt_string_char_code_at(t, at) == NO_CODE);
+        WANT(*(u64 *)((rt_string_substr(t, INT(at)) & ~7LL) + 8) == 0);
+#endif
+#if defined(__x86_64__)
+        WANT(string_byte_at(t, at) == 0 && string_char_at(t, at) == 3 && string_char_code(t, at) == 0);
+        WANT(rt_text_find(t, rt_string_from_cstr("e"), at) == -1);
+#elif defined(__aarch64__)
+        WANT(rt_array_set_len_known_text(new_array(), 1LL << 32) != rt_array_set_len_known_text(new_array(), 2));
+#endif
+    }
+    return 0;
+}
+void check_text(void) { leave(text()); }
+#endif
+
+/* A width past the end of the pixels copies the rest of the row, in every row. */
+#ifdef __x86_64__
+extern void rt_fb_blit_array32(i64 to, i64 to_stride, i64 pixels, i64 stride, i64 width, i64 height);
+static int blit(void)
+{
+    int step = 0;
+    static unsigned screen[24];
+    rt_fb_blit_array32((i64)screen, 8, new_array(), 1, -1, 2);
+    WANT(screen[0] == INT(1) && screen[4] == INT(5) && screen[5] == 0);
+    WANT(screen[8] == INT(2) && screen[11] == INT(5) && screen[12] == 0);
+    return 0;
+}
+void check_blit(void) { leave(blit()); }
+#endif
 
 /* The contract of rt_any_cast_int in runtime_native.c of ormastes/simple. */
 static int cast(void)

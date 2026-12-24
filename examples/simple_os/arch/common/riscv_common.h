@@ -492,6 +492,11 @@ static int riscv_load_smf_process(const char *name11, const char *marker, uint32
  * Runtime API helpers
  * -------------------------------------------------------------------------- */
 
+#ifdef SIMPLE_LLVM_CSTR_ABI
+RuntimeValue serial_println(const char *value)
+{
+    if (value) uart_puts(value);
+#else
 RuntimeValue serial_println(RuntimeValue value)
 {
     if (IS_HEAP(value)) {
@@ -500,6 +505,7 @@ RuntimeValue serial_println(RuntimeValue value)
             for (uint32_t i = 0; i < s->len; i++) uart_putc(s->data[i]);
         }
     }
+#endif
     uart_putc('\r');
     uart_putc('\n');
     return NIL_VALUE;

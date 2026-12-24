@@ -212,13 +212,6 @@ typedef struct {
     char       data[];
 } RuntimeString;
 
-typedef struct {
-    HeapHeader   hdr;
-    uint32_t     len;
-    uint32_t     cap;
-    RuntimeValue items[];
-} RuntimeArray;
-
 #define HEAP_STRING 1
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
@@ -243,8 +236,9 @@ static size_t _heap_off = 0;
 __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
 {
     (void)bytes;
+    __asm__ volatile("cli");
     serial_puts("[PANIC] heap exhausted\r\n");
-    for (;;) __asm__ volatile("cli; hlt");
+    for (;;) __asm__ volatile("hlt");
 }
 
 void *malloc(size_t sz)
@@ -271,6 +265,10 @@ void *realloc(void *p, size_t sz)
     return n;
 }
 
+#define ARRAY_EQUAL(a, b) rt_native_eq(a, b)
+RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
+#include "../../common/boot/baremetal_arrays.h"
+
 void *calloc(size_t n, size_t sz)
 {
     if (sz != 0 && n > (size_t)-1 / sz) rt_heap_exhausted((size_t)-1);
@@ -280,28 +278,18 @@ void *calloc(size_t n, size_t sz)
     return p;
 }
 
+/* The plain address of a new object, 0 when `sz` is 0. Compiled code stores the fields
+ * through it as it is. `sz` is plain too. */
 RuntimeValue rt_alloc(RuntimeValue sz)
 {
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    if (sz == 0) return NIL_VALUE;
+    if (sz == 0) return 0;
     if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
-    size_t bytes = (size_t)sz;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    return ENCODE_PTR(p);
+    void *p = malloc((size_t)sz);
+    __builtin_memset(p, 0, (size_t)sz);
+    return (RuntimeValue)(uintptr_t)p;
 }
 
-RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
-{
-    /* sz is raw (untagged) per the Rust runtime ABI. */
-    if (sz == 0) return NIL_VALUE;
-    if (sz > sizeof(_heap)) rt_heap_exhausted((size_t)-1); /* sz has 64 bits, size_t 32 */
-    size_t bytes = (size_t)sz;
-    void *p = malloc(bytes);
-    if (!p) return NIL_VALUE;
-    __builtin_memset(p, 0, bytes);
-    return ENCODE_PTR(p);
-}
+RuntimeValue rt_alloc_zeroed(RuntimeValue sz) { return rt_alloc(sz); }
 
 /* Raw (untagged) memory probes for the pure-Simple core runtime
  * (src/os/kernel/arch/x86_32/core_runtime.spl). rt_mmio_* carry tagged
@@ -685,10 +673,10 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     if (!IS_HEAP(str)) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
     if (!s) return NIL_VALUE;
-    int32_t a = DECODE_INT(start);
-    int32_t b = DECODE_INT(end);
+    int64_t a = DECODE_INT(start);
+    int64_t b = DECODE_INT(end);
     if (a < 0) a = 0;
-    if (b > (int32_t)s->len) b = (int32_t)s->len;
+    if (b > (int64_t)s->len) b = (int64_t)s->len;
     if (a >= b) {
         RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + 1);
         if (!r) return NIL_VALUE;
@@ -731,13 +719,13 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!IS_HEAP(v)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_STRING) {
         return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+        if (i < 0 || i >= a->len) return NIL_VALUE;
         return a->items[i];
     }
     return NIL_VALUE;
@@ -748,10 +736,10 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     if (!IS_HEAP(v)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+        if (i < 0 || i >= a->len) return NIL_VALUE;
         a->items[i] = val;
         return val;
     }
@@ -2035,43 +2023,6 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue value)
     return e->payload;
 }
 
-/* The freestanding array externs take raw capacities and indices. */
-RuntimeValue rt_array_new(RuntimeValue cap_val)
-{
-    if (cap_val > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
-    uint32_t cap = cap_val < 64 ? 64 : (uint32_t)cap_val;
-    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
-    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = (uint32_t)alloc_size;
-    a->len = 0;
-    a->cap = cap;
-    for (uint32_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
-    return ENCODE_PTR(a);
-}
-
-/* Compiled code takes the answer as the array: a full one moves. It passes the
- * array handle of push, get and set as a 4-byte pointer. */
-RuntimeValue rt_array_push(uintptr_t arr, RuntimeValue val)
-{
-    if (!IS_HEAP(arr)) return NIL_VALUE;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    if (a->len >= a->cap) {
-        uint32_t old_cap = a->cap;
-        uint32_t new_cap = old_cap ? old_cap * 2 : 64;
-        size_t new_size = sizeof(RuntimeArray) + (size_t)new_cap * sizeof(RuntimeValue);
-        RuntimeArray *grown = (RuntimeArray *)realloc(a, new_size);
-        grown->hdr.size = (uint32_t)new_size;
-        grown->cap = new_cap;
-        for (uint32_t i = old_cap; i < new_cap; i++) grown->items[i] = NIL_VALUE;
-        a = grown;
-    }
-    a->items[a->len++] = val;
-    return ENCODE_PTR(a);
-}
-
 RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
 {
     RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : 0;
@@ -2089,6 +2040,7 @@ RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val)
     return ENCODE_PTR(r);
 }
 
+/* The freestanding array externs take raw capacities and indices. */
 RuntimeValue rt_array_get(uintptr_t arr, RuntimeValue idx)
 {
     if (!IS_HEAP(arr)) return NIL_VALUE;
@@ -2108,13 +2060,6 @@ int8_t rt_array_set(uintptr_t arr, RuntimeValue idx, RuntimeValue val)
         return 0;
     a->items[i] = val;
     return 1;
-}
-
-RuntimeValue rt_array_len(RuntimeValue arr)
-{
-    if (!IS_HEAP(arr)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    return (!a || a->hdr.type != HEAP_ARRAY) ? 0 : (RuntimeValue)a->len;
 }
 
 RuntimeValue rt_string_chars(RuntimeValue str)
@@ -2179,7 +2124,6 @@ S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
 /* --- Array --- */
 S1(rt_array_pop)
 S3(rt_array_slice) S2(rt_array_contains) S2(rt_array_index_of)
-S2(rt_array_last_index_of) S2(rt_array_remove) S3(rt_array_insert)
 S1(rt_array_reverse) S1(rt_array_sort) S2(rt_array_sort_by)
 S2(rt_array_map) S2(rt_array_filter) S3(rt_array_reduce)
 S2(rt_array_for_each) S2(rt_array_find) S2(rt_array_find_index)
