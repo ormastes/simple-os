@@ -1,4 +1,4 @@
-/* kill() sends the kernel what the kernel reads. */
+/* kill() and getppid() ask the kernel what the kernel reads. */
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -10,6 +10,7 @@ int os_errno;
 int os_getpid(void) { return 41; }
 int os_kill(int pid, int sig);
 int os_raise(int sig);
+int os_getppid(void);
 
 static int64_t calls, number, args[4], answer;
 int64_t simpleos_syscall(int64_t n, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e)
@@ -60,9 +61,20 @@ static void signals(void)
     check(os_raise(SIGINT) == 0 && number == 7 && args[0] == 41 && args[1] == 4, "raise", SIGINT);
 }
 
+static void parent(void)
+{
+    calls = 0; answer = 12;
+    check(os_getppid() == 12 && calls == 1 && number == 9, "getppid", (int)number);
+    answer = 0;
+    check(os_getppid() == 0, "getppid of the first task", 0);
+    answer = -38;
+    check(os_getppid() == 0, "getppid without the call", -38);
+}
+
 int main(void)
 {
     signals();
+    parent();
     if (failures) return 1;
     puts("PASS");
     return 0;
