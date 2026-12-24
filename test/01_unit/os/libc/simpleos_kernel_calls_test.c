@@ -1,4 +1,4 @@
-/* kill() and getppid() ask the kernel what the kernel reads. */
+/* kill(), getppid() and fstat() ask the kernel what the kernel reads. */
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -11,6 +11,8 @@ int os_getpid(void) { return 41; }
 int os_kill(int pid, int sig);
 int os_raise(int sig);
 int os_getppid(void);
+int os_fstat(int fd, void *st);
+int os_stat(const char *path, void *st);
 
 static int64_t calls, number, args[4], answer;
 int64_t simpleos_syscall(int64_t n, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e)
@@ -71,10 +73,22 @@ static void parent(void)
     check(os_getppid() == 0, "getppid without the call", -38);
 }
 
+static void descriptor_stat(void)
+{
+    char st[128];
+    calls = 0; answer = 0;
+    check(os_fstat(5, st) == 0 && number == 34 && args[0] == 5 && args[2] == (intptr_t)st && args[3] == 1,
+          "fstat", 5);
+    check(os_stat("/a", st) == 0 && number == 34 && args[1] == 2 && args[3] == 0, "stat", 0);
+    answer = -9; os_errno = 0;
+    check(os_fstat(99, st) == -1 && os_errno == EBADF, "fstat of no descriptor", 99);
+}
+
 int main(void)
 {
     signals();
     parent();
+    descriptor_stat();
     if (failures) return 1;
     puts("PASS");
     return 0;
