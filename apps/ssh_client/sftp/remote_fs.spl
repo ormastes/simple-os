@@ -1,0 +1,222 @@
+# RemoteFs over the SFTP client.
+
+use os.apps.ssh_client.connection.byte_fifo.{ByteFifo}
+use os.apps.ssh_client.sftp.client.{SftpClient}
+use os.apps.ssh_client.sftp.wire.{SFTP_MAX_PATH, SFTP_STATUS_OK, SftpAttrs, sftp_attrs_none, sftp_attrs_is_dir, sftp_attrs_is_file, sftp_attrs_is_link}
+use std.common.binary_inspect.{bytes_to_hex}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, RemoteListing, remote_path_normalize, remote_stat}
+use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of, ENOENT}
+use std.nogc_sync_mut.fs_driver.types.{DirEntry, FileStat, Inode}
+
+fn _fs_stat(attrs: SftpAttrs) -> FileStat:
+    val mtime_us = if attrs.mtime > 0: attrs.mtime * 1000000 else: 0
+    remote_stat(sftp_attrs_is_dir(attrs), attrs.size, mtime_us, attrs.permissions)
+
+class SftpRemoteFs:
+    """An SftpClient as a file system. Sequential read_range calls share one
+    download. After new() all calls may run inside a scratch scope.
+
+    An upload of a whole file goes to a temporary name in the same directory
+    and takes the place of the old file only when the server confirmed all of
+    it. Until then, and after any failure, the old file is untouched. A server
+    that cannot replace a file in one step gets no upload onto an existing
+    name, unless `in_place` is set: then the old content is lost at once."""
+    client: SftpClient
+    read_path: ByteFifo                       # empty when no download is open
+    write_id: i64                             # 0 when no upload is open
+    write_path: ByteFifo                      # what an abandoned upload has to remove
+    write_target: ByteFifo                    # not empty: write_path is a temporary name for this
+    write_fresh: bool                         # write_path did not exist before
+    write_replaces: bool
+    cannot_replace: bool                      # why the last write_begin was refused
+    in_place: bool
+    last_id: i64
+
+    static fn new(client: SftpClient) -> SftpRemoteFs:
+        SftpRemoteFs(
+            client: client, read_path: ByteFifo.with_capacity(SFTP_MAX_PATH), write_id: 0,
+            write_path: ByteFifo.with_capacity(SFTP_MAX_PATH), write_target: ByteFifo.with_capacity(SFTP_MAX_PATH),
+            write_fresh: false, write_replaces: false, cannot_replace: false, in_place: false, last_id: 0)
+
+    fn is_connected() -> bool:
+        self.client.is_connected()
+
+    fn last_error() -> text:
+        if self.cannot_replace:
+            return "the server cannot replace a file in one step; the old file is unchanged"
+        self.client.last_error()
+
+    # An open download holds file data that a change would make stale.
+    me _enter(path: text) -> Result<text, FsError>:
+        val full = remote_path_normalize("/", path)?
+        self._end_read()?
+        Ok(full)
+
+    me _end_read() -> Result<(), FsError>:
+        self.read_path.clear()
+        self.client.read_close()
+
+    # A link is listed as what it points to; one that leads nowhere as a file.
+    me list(path: text) -> Result<RemoteListing, FsError>:
+        val full = self._enter(path)?
+        val listing = self.client.list(full)?
+        var out: [DirEntry] = []
+        for entry in listing.entries:
+            var attrs = entry.attrs
+            if attrs.permissions < 0 or sftp_attrs_is_link(attrs):
+                match self.client.stat(if full == "/": "/{entry.name}" else: "{full}/{entry.name}"):
+                    case Ok(target): attrs = target
+                    case Err(error):
+                        if not self.client.is_connected():
+                            return Err(error)
+            val size = if attrs.size > 0: attrs.size else: 0
+            out.push(DirEntry(name: entry.name, inode: Inode(id: 0), is_dir: sftp_attrs_is_dir(attrs), size: size))
+        Ok(RemoteListing(entries: out, skipped: listing.skipped))
+
+    me stat(path: text) -> Result<FileStat, FsError>:
+        val full = self._enter(path)?
+        val attrs = self.client.stat(full)?
+        Ok(_fs_stat(attrs))
+
+    me read_range(path: text, offset: i64, max_bytes: i64) -> Result<[u8], FsError>:
+        val full = remote_path_normalize("/", path)?
+        if offset < 0 or max_bytes <= 0:
+            return Err(FsError.InvalidArg)
+        val name = text_to_bytes(full)
+        if not self.client.reading or offset != self.client.read_at or not self.read_path.holds(name):
+            self._end_read()?
+            self.client.read_open(full, offset)?
+            self.read_path.append(name)
+        match self.client.read_next_part(max_bytes):
+            case Ok(part):
+                if part.len() == 0:
+                    self._end_read()?
+                Ok(part)
+            case Err(error):
+                self._end_read()
+                Err(error)
+
+    me write_begin(path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
+        if self.write_id != 0:
+            return Err(FsError.Busy)
+        val full = self._enter(path)?
+        self.cannot_replace = false
+        self.write_target.clear()
+        if offset != 0 or not truncate:
+            val made = self.client.write_open(full, offset, truncate)?
+            self._write_to(full, made)
+        elif self.in_place:
+            val old = self._old_file(full)?
+            val existed = old.is_some()
+            self.client.write_open(full, 0, true)?
+            self._write_to(full, not existed)
+        else:
+            self._write_aside(full)?
+        self.last_id = self.last_id + 1
+        self.write_id = self.last_id
+        Ok(self.write_id)
+
+    me _write_to(path: text, fresh: bool):
+        self.write_fresh = fresh
+        self.write_path.clear()
+        self.write_path.append(text_to_bytes(path))
+
+    me _old_file(path: text) -> Result<SftpAttrs?, FsError>:
+        match self.client.stat(path):
+            case Ok(attrs):
+                if not sftp_attrs_is_file(attrs): Err(FsError.InvalidArg) else: Ok(Some(attrs))
+            case Err(error):
+                if errno_of(error) == ENOENT: Ok(None) else: Err(error)
+
+    me _write_aside(path: text) -> Result<(), FsError>:
+        val old = self._old_file(path)?
+        # The file a link points to is replaced, not the link.
+        val target = if old.is_some(): self.client.realpath(path)? else: path
+        if old.is_some() and not self.client.can_replace:
+            self.cannot_replace = true
+            return Err(FsError.Unsupported)
+        val tag = match entropy_platform_bytes(8u64):
+            case Ok(bytes): bytes_to_hex(bytes)
+            case Err(_): return Err(FsError.IoError(code: 5u32))
+        val slash = target.last_index_of("/")
+        val aside = "{target.substring(0, slash)}/.sftp-part-{tag}"
+        self.client.write_create(aside)?
+        self._write_to(aside, true)
+        self.write_target.append(text_to_bytes(target))
+        self.write_replaces = old.is_some()
+        match old:
+            case None: Ok(())
+            case Some(attrs):
+                # Before any content: the old file may be a private one.
+                var mode = sftp_attrs_none()
+                mode.permissions = attrs.permissions & 0o777
+                match self.client.setstat(aside, mode):
+                    case Ok(_): Ok(())
+                    case Err(error):
+                        self.client.write_close()
+                        self.client.remove(aside)
+                        Err(error)
+
+    me _put_in_place() -> Result<(), FsError>:
+        val aside = bytes_to_text(self.write_path.peek(SFTP_MAX_PATH))
+        val target = bytes_to_text(self.write_target.peek(SFTP_MAX_PATH))
+        if self.write_replaces: self.client.replace(aside, target) else: self.client.rename(aside, target)
+
+    me write_chunk(transfer: i64, data: [u8]) -> Result<(), FsError>:
+        if transfer <= 0 or transfer != self.write_id:
+            return Err(FsError.StaleHandle)
+        self.client.write_part(data)
+
+    # A partial file must not pass for the whole one: without a confirmed
+    # commit a file that this upload made is removed, and nothing else.
+    me write_end(transfer: i64, commit: bool) -> Result<(), FsError>:
+        if transfer <= 0 or transfer != self.write_id:
+            return Err(FsError.StaleHandle)
+        self.write_id = 0
+        var finished = self.client.write_close()
+        if commit and finished.is_ok() and self.write_target.len() > 0:
+            finished = self._put_in_place()
+        if commit and finished.is_ok():
+            return Ok(())
+        # Bytes in a file that was there before cannot be taken back.
+        var removed: Result<(), FsError> = Err(FsError.Unsupported)
+        if self.write_fresh:
+            removed = self.client.remove(bytes_to_text(self.write_path.peek(SFTP_MAX_PATH)))
+        if self.client.write_status != SFTP_STATUS_OK:
+            self.client.status = self.client.write_status     # not that of the removal
+        if commit: finished else: removed
+
+    me mkdir(path: text) -> Result<(), FsError>:
+        val full = self._enter(path)?
+        self.client.mkdir(full)
+
+    me remove(path: text, is_dir: bool) -> Result<(), FsError>:
+        val full = self._enter(path)?
+        if is_dir: self.client.rmdir(full) else: self.client.remove(full)
+
+    me rename(from: text, to: text) -> Result<(), FsError>:
+        val source = self._enter(from)?
+        val target = self._enter(to)?
+        self.client.rename(source, target)
+
+    # Ends the SFTP channel; the SSH connection belongs to who made it.
+    me close():
+        self.read_path.clear()
+        self.write_id = 0
+        self.client.close()
+
+    me remote() -> RemoteFs:
+        val fs = self
+        RemoteFs(
+            scheme: "sftp", is_connected: \: fs.is_connected(), list: \path: fs.list(path), stat: \path: fs.stat(path),
+            read_range: \path, offset, max_bytes: fs.read_range(path, offset, max_bytes),
+            write_begin: \path, offset, truncate: fs.write_begin(path, offset, truncate),
+            write_chunk: \transfer, data: fs.write_chunk(transfer, data),
+            write_end: \transfer, commit: fs.write_end(transfer, commit),
+            mkdir: \path: fs.mkdir(path), remove: \path, is_dir: fs.remove(path, is_dir),
+            rename: \from, to: fs.rename(from, to), close: \: fs.close()
+        )
+
+export SftpRemoteFs
