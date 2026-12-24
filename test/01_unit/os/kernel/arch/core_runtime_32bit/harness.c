@@ -59,6 +59,7 @@ static void byte_checks(void);
 #if !defined(__riscv)
 static void index_checks(void);
 #endif
+static void negative_checks(void);
 void probe_check(int64_t id, int64_t got, int64_t want)
 {
     if (id == 0) {
@@ -70,6 +71,7 @@ void probe_check(int64_t id, int64_t got, int64_t want)
 #if !defined(__riscv)
         index_checks();
 #endif
+        negative_checks();
         number("[core] checks=", checks);
         number("[core] failures=", failures);
         line("[core] end");
@@ -277,7 +279,40 @@ static void byte_checks(void)
 {
     /* The probe has set this item to 23 before. */
     probe_check(46, rt_bytes_u8_at(HANDLE(ints), 1), 23);
-    probe_check(47, rt_bytes_u8_at(HANDLE(ints), -1), 0);
+    probe_check(47, rt_bytes_u8_at(HANDLE(ints), -1), 23);
     probe_check(48, rt_bytes_u8_at(HANDLE(ints), 2), 0);
 }
 #endif
+/* The table of test/03_system/os/runtime_array, which every runtime answers. */
+int negative_index_table(
+#if defined(__arm__)
+    uint64_t a,
+#else
+    uint32_t a,
+#endif
+    volatile uint64_t *items, uint64_t text);
+static uint32_t wrong_indexes;
+void negative_index_wrong(const char *what, int64_t index)
+{
+    wrong_indexes++;
+    line(what);
+    number("[core]       at=", (uint32_t)index);
+}
+static void negative_checks(void)
+{
+    static struct { uint32_t type, size, len, cap, data; uint64_t items[8] __attribute__((aligned(8))); } five
+        __attribute__((aligned(8))) = { 2, sizeof(five), 5, 8, 0, { 1u << 3, 2u << 3, 3u << 3, 4u << 3, 5u << 3 } };
+#if defined(__riscv)
+    uint64_t letters = 0; /* no rt_index_get in this kernel */
+    int rows = 9;
+#else
+    uint64_t letters = rt_string_new((uint32_t)(uintptr_t)"abcde", 5);
+#if defined(__arm__)
+    int rows = 14;
+#else
+    int rows = 12;
+#endif
+#endif
+    probe_check(166, negative_index_table(HANDLE(five), five.items, letters), rows);
+    probe_check(167, wrong_indexes, 0);
+}
