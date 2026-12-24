@@ -13938,11 +13938,12 @@ S1(rt_array_compact)
 /* Variants without a payload, one object for each type and variant, as in the
  * hosted runtime (enum_new_unit_singleton, runtime_native.c). Compiled code
  * builds the right side of `state == State.Closed` at every comparison and
- * nobody releases it. nil, 0, true and false count as "no payload"; nothing
- * writes to an enum after it is built, and a release function that comes later
- * must leave these alone. The desktop kernel has 1,442 places that build one
- * from nil or 0, so the table does not fill up; if it does, new objects are
- * made as before. No lock: a slot is claimed (1), then published. An interrupt
+ * nobody releases it. nil, 0, true, false and the untagged 1 (a bool in a
+ * native Option) count as "no payload". Nothing but the None mark is written
+ * after an enum is built, and a release function that comes later must leave
+ * these alone. The desktop kernel has 1,442 places that build one from nil or
+ * 0. A value that finds no slot in 64 probes is a new object each time, as
+ * before, and the log says so once. No lock: a slot is claimed (1), then published. An interrupt
  * or another CPU that meets a claimed slot passes it; at worst there are two
  * equal objects, and equality compares type, variant and payload. */
 #define SHARED_ENUMS 2048u /* a power of two */
@@ -13953,6 +13954,7 @@ static struct {
     RuntimeValue payload;
     RuntimeValue value; /* 0 free, 1 claimed, else the object */
 } _shared_enums[SHARED_ENUMS];
+static int _shared_enums_full;
 
 /* rt_enum_new(enum_id, discriminant, payload) → heap-allocated RuntimeEnum.
  * Calling convention: (i32, i32, i64) → i64 (ENCODE_PTR).
@@ -13960,7 +13962,7 @@ static struct {
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
     uint32_t enum_id = (uint32_t)(int32_t)enum_id_rv, discriminant = (uint32_t)(int32_t)disc_rv;
-    int shared = payload == NIL_VALUE || payload == 0 || payload == TRUE_VALUE || payload == FALSE_VALUE;
+    int shared = payload == NIL_VALUE || payload == 0 || payload == 1 || payload == TRUE_VALUE || payload == FALSE_VALUE;
     uint32_t at = ((enum_id * 31u + discriminant) * 31u + (uint32_t)payload) * 2654435769u >> 21;
     uint32_t probe = 0;
     for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
@@ -13987,6 +13989,8 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
         __atomic_store_n(&slot->value, ENCODE_PTR(e), __ATOMIC_RELEASE);
         break;
     }
+    if (shared && probe == SHARED_ENUM_PROBES && !__atomic_exchange_n(&_shared_enums_full, 1, __ATOMIC_RELAXED))
+        serial_puts("[runtime] no slot for a shared enum value; such values now use heap at each use\r\n");
     return ENCODE_PTR(e);
 }
 
