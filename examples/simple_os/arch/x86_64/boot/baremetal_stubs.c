@@ -15926,6 +15926,7 @@ static uint64_t _x86_exec_token_task = 0;
 static uint64_t _x86_exec_token_generation = 0;
 static uint64_t _x86_exec_token_cr3 = 0;
 static int _x86_exec_token_active = 0;
+static uint64_t _slice_pid = 0;    /* the desktop program that runs now, 0 for none */
 static int _x86_exec_result_valid = 0;
 static int64_t _x86_exec_result_rc = 0;
 static uint64_t _x86_exec_result_task = 0;
@@ -15948,7 +15949,7 @@ void simpleos_bare_exec_reset(void);
 int64_t rt_x86_exec_token_install(uint64_t task, uint64_t generation,
                                   uint64_t expected_cr3) {
     expected_cr3 &= ~0xfffULL;
-    if (_x86_exec_token_active || _x86_exec_result_valid ||
+    if (_slice_pid || _x86_exec_token_active || _x86_exec_result_valid ||
         task == 0 || generation == 0 || expected_cr3 == 0)
         return 0;
     _x86_exec_token_task = task;
@@ -16047,6 +16048,49 @@ static void rt_x86_ring3_exit(int64_t status)
     if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
     if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
+}
+
+/* Runs a program of the desktop until it exits or faults, and answers its status
+ * 0..255. It returns to the stack it was called on, with the page table, the
+ * interrupt flag and the floating point settings of the caller. -16: another
+ * program runs or a program's call is the caller. -22: no such program. A program
+ * that does neither end nor call keeps the CPU. */
+extern void rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs, uint64_t ss,
+                                    uint64_t rflags, uint64_t cr3) __attribute__((weak));
+extern int64_t rt_x86_on_syscall_stack(void) __attribute__((weak));
+extern int64_t rt_x86_ring3_exit_rc(void) __attribute__((weak));
+
+static int _slice_user_address(uint64_t a) { return a >= 0x1000 && a < 0x800000000000ULL; }
+
+int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
+{
+    uint64_t flags;
+    uint32_t mxcsr;
+    uint16_t fcw;
+    if (!rt_x86_enter_user_first || !rt_x86_on_syscall_stack || !rt_x86_ring3_exit_rc ||
+        !rt_x86_ring3_resume_valid)
+        return -38;
+    if (_slice_pid || _bare_exec_mode || _x86_exec_token_active ||
+        rt_x86_ring3_resume_valid() || rt_x86_on_syscall_stack())
+        return -16;
+    if (!pid || cr3 < 0x1000 || (cr3 & 0xfff) || !_slice_user_address(rip) || !_slice_user_address(rsp))
+        return -22;
+    __asm__ volatile("pushfq; popq %0; cli; stmxcsr %1; fnstcw %2" : "=r"(flags), "=m"(mxcsr), "=m"(fcw) : : "memory");
+    _bare_exec_halt_on_exit = 0;
+    _slice_pid = pid;
+    rt_x86_enter_user_first(rip, rsp, 0x2B, 0x23, 0x2, cr3);
+    _slice_pid = 0;
+    __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
+    if (flags & 0x200) __asm__ volatile("sti");
+    return rt_x86_ring3_exit_rc();
+}
+
+/* Back into rt_x86_slice_run. Never into the program. */
+static void _slice_leave(int64_t status)
+{
+    rt_x86_ring3_exit(status);
+    _serial_puts_impl("[PANIC] the desktop does not wait for its program\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
@@ -16862,6 +16906,17 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
      * about the enter_user_first savepoint, and the ring-3 program fell off
      * its stack after exit (2026-09-24 hello-lane L7). Numbers the boot
      * handler does not claim fall through to the shims below. */
+    if (_slice_pid && !rt_x86_syscall_caller_is_kernel()) {
+        /* The call is judged by the current task. If that is not the program that
+         * runs, the program would act with the rights of another. */
+        if ((uint64_t)spl_handle_getpid(0, 0, 0, 0, 0, 0) != _slice_pid) {
+            _serial_puts_impl("[slice] ended: the current task is not the program that runs\r\n");
+            _slice_leave(139);
+        }
+        /* desktop_run_program ends the task. spl_handle_exit would close every
+         * open file of the kernel, the desktop's too. */
+        if (num == 0) _slice_leave((int64_t)(a0 & 0xff));
+    }
     if (_bare_exec_mode) {
         int64_t bare_out = 0;
         if (_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &bare_out))
