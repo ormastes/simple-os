@@ -15820,6 +15820,7 @@ __attribute__((weak)) int64_t spl_handle_enter_user_blocking(uint64_t, uint64_t,
 __attribute__((weak)) int64_t spl_handle_brk(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_system_reboot(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_destroy_port(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_ipc_port_owner(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_send(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_recv(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_create_port(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -15926,6 +15927,7 @@ static uint64_t _x86_exec_token_task = 0;
 static uint64_t _x86_exec_token_generation = 0;
 static uint64_t _x86_exec_token_cr3 = 0;
 static int _x86_exec_token_active = 0;
+static uint64_t _slice_pid = 0;    /* the desktop program that runs now, 0 for none */
 static int _x86_exec_result_valid = 0;
 static int64_t _x86_exec_result_rc = 0;
 static uint64_t _x86_exec_result_task = 0;
@@ -15948,7 +15950,7 @@ void simpleos_bare_exec_reset(void);
 int64_t rt_x86_exec_token_install(uint64_t task, uint64_t generation,
                                   uint64_t expected_cr3) {
     expected_cr3 &= ~0xfffULL;
-    if (_x86_exec_token_active || _x86_exec_result_valid ||
+    if (_slice_pid || _x86_exec_token_active || _x86_exec_result_valid ||
         task == 0 || generation == 0 || expected_cr3 == 0)
         return 0;
     _x86_exec_token_task = task;
@@ -16047,6 +16049,181 @@ static void rt_x86_ring3_exit(int64_t status)
     if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
     if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
+}
+
+/* What a paused program of the desktop needs to go on. Kernel memory only. */
+struct slice_context {
+    uint8_t fpu[512];       /* first, and in this order: enter_user_first.s reads them */
+    uint64_t regs[8];       /* rip, rflags, rbx, rbp, r12, r13, r14, r15 */
+    uint64_t rsp;
+    uint64_t pid;           /* 0: free */
+    uint64_t cr3;
+    uint64_t paused;
+    uint64_t waits_on;      /* the port of the wait below, 0 for none */
+    uint64_t empty_at;      /* that port was seen empty at this count of changes */
+} __attribute__((aligned(16)));
+#define SLICE_PROGRAMS 16
+#define SLICE_FAULT  0x100
+#define SLICE_PAUSED 0x200
+#define SLICE_POLLS  (~0ULL)
+static struct slice_context _slice_contexts[SLICE_PROGRAMS];
+static int64_t _slice_end;          /* how the program that runs now came back */
+static int _slice_in_call;
+/* The one port that the program found empty in this slice, 0 before its first
+ * call, SLICE_POLLS after any other call: then it may wait for something else. */
+static uint64_t _slice_waits_on;
+
+extern void rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs, uint64_t ss,
+                                    uint64_t rflags, uint64_t cr3) __attribute__((weak));
+extern int64_t rt_x86_on_syscall_stack(void) __attribute__((weak));
+extern int64_t rt_x86_ring3_exit_rc(void) __attribute__((weak));
+extern struct slice_context *_ring3_enter_regs __attribute__((weak));
+extern uint64_t _syscall_user_regs[8] __attribute__((weak));
+extern uint8_t *_syscall_user_fpu __attribute__((weak));
+extern uint64_t _kernel_syscall_scratch_rsp __attribute__((weak));
+/* desktop_launch_shim.spl. 0: the program goes on; 1: the call has blocked it,
+ * which is undone; 2: it is no longer alive or not the current task. */
+extern int64_t spl_slice_settle(uint64_t pid) __attribute__((weak));
+
+static int _slice_user_address(uint64_t a) { return a >= 0x1000 && a < 0x800000000000ULL; }
+
+static struct slice_context *_slice_find(uint64_t pid)
+{
+    for (int i = 0; i < SLICE_PROGRAMS; i++)
+        if (_slice_contexts[i].pid == pid) return &_slice_contexts[i];
+    return 0;
+}
+
+/* The program is gone by another way than its own end. */
+void rt_x86_slice_forget(uint64_t pid)
+{
+    struct slice_context *c = pid && pid != _slice_pid ? _slice_find(pid) : 0;
+    if (c) memset(c, 0, sizeof *c);
+}
+
+/* The port that a paused program waits on; 0 if it is to run anyway. */
+uint64_t rt_x86_slice_waits_on(uint64_t pid)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    return c && c->paused ? c->waits_on : 0;
+}
+
+/* The port of a waiting program was empty at this count of queue changes. */
+void rt_x86_slice_saw_empty(uint64_t pid, uint64_t changes)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    if (c) c->empty_at = changes;
+}
+
+/* 1 while nothing was queued since then: it has no use for a turn. */
+int64_t rt_x86_slice_is_idle(uint64_t pid, uint64_t changes)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    return c && c->paused && c->waits_on && c->empty_at == changes;
+}
+
+/* Runs a program of the desktop until it exits (0..255), faults or is stopped
+ * (SLICE_FAULT | 139) or yields (SLICE_PAUSED; the next call goes on behind the
+ * yield, and rip and rsp are not used). It returns to the stack it was called on,
+ * with the page table, the interrupt flag and the floating point settings of the
+ * caller. -16: another program runs or a program's call is the caller. -22: no such
+ * program. -12: too many programs. A program that never calls keeps the CPU. */
+int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
+{
+    uint64_t flags, user_flags = 0x2;
+    uint32_t mxcsr;
+    uint16_t fcw;
+    int halt_on_exit = _bare_exec_halt_on_exit;
+    struct slice_context *c;
+    if (!rt_x86_enter_user_first || !rt_x86_on_syscall_stack || !rt_x86_ring3_exit_rc ||
+        !rt_x86_ring3_resume_valid || !&_ring3_enter_regs || !_syscall_user_regs ||
+        !&_syscall_user_fpu || !&_kernel_syscall_scratch_rsp || !spl_slice_settle)
+        return -38;
+    if (_slice_pid || _bare_exec_mode || _x86_exec_token_active ||
+        rt_x86_ring3_resume_valid() || rt_x86_on_syscall_stack())
+        return -16;
+    if (!pid || cr3 < 0x1000 || (cr3 & 0xfff) || !_slice_user_address(rip) || !_slice_user_address(rsp))
+        return -22;
+    c = _slice_find(pid);
+    if (c && c->cr3 != cr3) return -22;
+    if (!c && !(c = _slice_find(0))) return -12;
+    c->pid = pid;
+    c->cr3 = cr3;
+    __asm__ volatile("pushfq; popq %0; cli; stmxcsr %1; fnstcw %2" : "=r"(flags), "=m"(mxcsr), "=m"(fcw) : : "memory");
+    if (c->paused) {
+        /* Checked by _slice_pause. Of the flags only those of arithmetic and direction. */
+        rip = c->regs[0];
+        rsp = c->rsp;
+        user_flags = (c->regs[1] & 0xCD5) | 0x2;
+        _ring3_enter_regs = c;
+    }
+    _bare_exec_halt_on_exit = 0;
+    _slice_end = SLICE_FAULT;
+    _slice_in_call = 0;
+    _slice_waits_on = 0;
+    _slice_pid = pid;
+    rt_x86_enter_user_first(rip, rsp, 0x2B, 0x23, user_flags, cr3);
+    _ring3_enter_regs = 0;      /* never for the next program, also if it was refused */
+    _slice_pid = 0;
+    _bare_exec_halt_on_exit = halt_on_exit;
+    __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
+    if (_slice_end != SLICE_PAUSED) memset(c, 0, sizeof *c);
+    if (flags & 0x200) __asm__ volatile("sti");
+    return _slice_end | rt_x86_ring3_exit_rc();
+}
+
+/* Back into rt_x86_slice_run. Not into the program. */
+static void _slice_leave(int64_t end, int64_t status)
+{
+    _slice_end = end;
+    rt_x86_ring3_exit(status);
+    _serial_puts_impl("[PANIC] the desktop does not wait for its program\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* The program yields. Its registers are those of the system call it is in. */
+static void _slice_pause(void)
+{
+    struct slice_context *c = _slice_find(_slice_pid);
+    uint64_t rsp = _kernel_syscall_scratch_rsp;
+    /* iretq to an address that is not canonical would fault in the kernel. */
+    if (!c || !_slice_user_address(_syscall_user_regs[0]) || !_slice_user_address(rsp))
+        _slice_leave(SLICE_FAULT, 139);
+    memcpy(c->fpu, _syscall_user_fpu, sizeof c->fpu);
+    memcpy(c->regs, _syscall_user_regs, sizeof c->regs);
+    c->rsp = rsp;
+    c->waits_on = _slice_waits_on == SLICE_POLLS ? 0 : _slice_waits_on;
+    c->empty_at = 0;
+    c->paused = 1;
+    _slice_leave(SLICE_PAUSED, 0);
+}
+
+/* A system call of the program that runs. */
+static int64_t _slice_call(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                           uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    int64_t answer, state;
+    /* The call is judged by the current task. If that is not the program that
+     * runs, the program would act with the rights of another. */
+    if ((uint64_t)spl_handle_getpid(0, 0, 0, 0, 0, 0) != _slice_pid) {
+        _serial_puts_impl("[slice] ended: the current task is not the program that runs\r\n");
+        _slice_leave(SLICE_FAULT, 139);
+    }
+    /* desktop_run_program ends the task. spl_handle_exit would close every
+     * open file of the kernel, the desktop's too. */
+    if (num == 0) _slice_leave(0, (int64_t)(a0 & 0xff));
+    if (num == 1) _slice_pause();
+    _slice_in_call = 1;
+    answer = rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
+    _slice_in_call = 0;
+    state = spl_slice_settle(_slice_pid);
+    if (state == 2) _slice_leave(SLICE_FAULT, 139);
+    if (state == 1) answer = -11;   /* EAGAIN: nobody would wake it, it must yield */
+    if (num == 133 && answer == -11 && a0 && (_slice_waits_on == 0 || _slice_waits_on == a0))
+        _slice_waits_on = a0;
+    else
+        _slice_waits_on = SLICE_POLLS;
+    return answer;
 }
 
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
@@ -16862,6 +17039,8 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
      * about the enter_user_first savepoint, and the ring-3 program fell off
      * its stack after exit (2026-09-24 hello-lane L7). Numbers the boot
      * handler does not claim fall through to the shims below. */
+    if (_slice_pid && !_slice_in_call && !rt_x86_syscall_caller_is_kernel())
+        return _slice_call(num, a0, a1, a2, a3, a4, a5);
     if (_bare_exec_mode) {
         int64_t bare_out = 0;
         if (_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &bare_out))
@@ -16888,6 +17067,9 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 15: return spl_handle_brk(a0, a1, a2, a3, a4, a5);
         case 16: return spl_handle_system_reboot(a0, a1, a2, a3, a4, a5);
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);
+        /* The window service asks who sent a message. For a program the generic
+         * dispatcher wants a listen right, which no program has. */
+        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -1;
         case 20: return spl_handle_ipc_send(a0, a1, a2, a3, a4, a5);
         case 21: return spl_handle_ipc_recv(a0, a1, a2, a3, a4, a5);
         case 22: return spl_handle_ipc_create_port(a0, a1, a2, a3, a4, a5);
@@ -17104,6 +17286,12 @@ __attribute__((weak)) int64_t spl_handle_system_reboot(uint64_t a0, uint64_t a1,
 }
 
 __attribute__((weak)) int64_t spl_handle_ipc_destroy_port(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                           uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_ipc_port_owner(uint64_t a0, uint64_t a1, uint64_t a2,
                                                            uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
