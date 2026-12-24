@@ -1,6 +1,6 @@
 # SimpleOS: compiled code releases memory, the runtimes ignore it
 
-Status: OPEN (P1), 2026-12-23. Analysis only, no code was changed.
+Status: OPEN (P1), 2026-12-23. Analysis; step 3 is done, the rest is open.
 Line numbers: `examples/simple_os/arch` at 994e389.
 
 A server that runs long enough ends in "[PANIC] heap exhausted" on every
@@ -10,7 +10,7 @@ OS a88ebf0, simple c6d86b810b9, built with the Rust seed) the relocations name:
 
 | Function | Call sites | What x86_64 does |
 |---|---|---|
-| `rt_free` | 5017 | nothing |
+| `rt_free` | 5017 | frees (since 2026-12-25) |
 | `rt_string_free` | 2112 | nothing |
 | `rt_array_free` | 353 | missing on main; real in L20's branch (fff9762) |
 | `rt_alloc` | 12640 | allocates |
@@ -24,7 +24,7 @@ bytes a request leaks was not measured.
 
 | Runtime | Freed | Not freed |
 |---|---|---|
-| x86_64 | C `free()` joins and reuses blocks (`x86_64/boot/baremetal_stubs.c:856`, `common/simpleos_reclaim_heap.h`) | `rt_free` (`rt_extras.c:1361`), `rt_dealloc` (`baremetal_stubs.c:909`), `rt_string_free` (`:1416`), old arrays of a growing map (`:14059`) |
+| x86_64 | C `free()` joins and reuses blocks (`x86_64/boot/baremetal_stubs.c:856`, `common/simpleos_reclaim_heap.h`); `rt_free` uses it | `rt_dealloc` (`baremetal_stubs.c:909`), `rt_string_free` (`:1416`), old arrays of a growing map (`:14059`) |
 | arm64 | `free()` reuses blocks of 4096 bytes or more, without joining them (`arm64/boot/baremetal_stubs.c:391`); `rt_array_free` uses it (`:9195`) | smaller blocks, `rt_free` (`:9365`), `rt_dealloc` (`:476`), `rt_string_free` (`:8882`) |
 | riscv64 | nothing | `free` (`baremetal_stubs.c:235`, `baremetal_runtime_core.inc.c:180`, `ghdl_boot_info_runtime.c:123`), `rt_array_free` (`baremetal_runtime_core.inc.c:2150`), `rt_string_free` (`baremetal_stubs.c:2776`) |
 | arm32 | nothing | `free` (`:164`), `rt_dealloc` (`:205`) |
@@ -49,7 +49,7 @@ The heap can already reuse memory, so no new allocator is needed. In this order:
    second release puts a free block on the list twice. L20's branch adds
    `simpleos_reclaim_block`, which tells whether an address is a live block.
    Every release function needs that check and must do nothing if it fails.
-3. **`rt_free`:** raw address from `rt_alloc`; check, then `free()`.
+3. **`rt_free`** (done, 2026-12-25): raw address from `rt_alloc`; check, then `free()`.
 4. **`rt_string_free`:** check the block and that it is a string, then clear
    the type, `free()`, answer 1. Answer 0 for all others, as the host does.
    First every function that hands out a string must follow the rule below.
