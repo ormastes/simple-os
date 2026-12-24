@@ -28,3 +28,7 @@ must write a message through call 90 and get the same message back through 91.
    for programs with and without a task, before call 91 hands out any text.
 2. The kernel's own lines have a ring of their own. No program, with or without
    the right, can push out a security message.
+3. `log` in `userlib/log.spl` sends `level as u64` and `facility as u64`. With the
+   seed of 2026-12-16 `as` gives a wrong number for an enum (0 in the interpreter,
+   an address in JIT code). The call must send the right numbers, by a `match` as
+   in `tools/log/journal.spl` or with a repaired compiler.
