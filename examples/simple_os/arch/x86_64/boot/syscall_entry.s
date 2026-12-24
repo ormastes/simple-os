@@ -64,11 +64,21 @@ kernel_syscall_entry_asm:
      *   rdi=num, rsi=a0, rdx=a1, rcx=a2, r8=a3, r9=a4, stack=a5
      */
     pushq   _kernel_syscall_scratch_rsp(%rip)
+    /* What a paused program needs back and the C code would keep to itself. */
+    movq    %rcx, _syscall_user_regs+0(%rip)
+    movq    %r11, _syscall_user_regs+8(%rip)
+    movq    %rbx, _syscall_user_regs+16(%rip)
+    movq    %rbp, _syscall_user_regs+24(%rip)
+    movq    %r12, _syscall_user_regs+32(%rip)
+    movq    %r13, _syscall_user_regs+40(%rip)
+    movq    %r14, _syscall_user_regs+48(%rip)
+    movq    %r15, _syscall_user_regs+56(%rip)
     pushq   %rcx            /* caller RIP */
     pushq   %r11            /* caller RFLAGS */
     /* The floating point registers and settings belong to the program. */
     subq    $520, %rsp      /* 512 bytes at a multiple of 16 */
     fxsave  (%rsp)
+    movq    %rsp, _syscall_user_fpu(%rip)
     fxrstor _clean_fpu_state(%rip)
     subq    $8, %rsp        /* keep 16-byte alignment with one stack arg */
     pushq   %r9             /* C arg6: a5 */
@@ -132,6 +142,13 @@ _kernel_syscall_stack_end:
     .align 8
     .globl _kernel_syscall_scratch_rsp
 _kernel_syscall_scratch_rsp:
+    .skip 8
+
+    .globl _syscall_user_regs
+_syscall_user_regs:         /* rip, rflags, rbx, rbp, r12, r13, r14, r15 */
+    .skip 64
+    .globl _syscall_user_fpu
+_syscall_user_fpu:          /* the FXSAVE area of the call, on its stack */
     .skip 8
 
     .section .data
