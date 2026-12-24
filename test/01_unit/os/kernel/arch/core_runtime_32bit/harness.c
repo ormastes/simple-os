@@ -173,6 +173,8 @@ uint64_t rt_arm_array_get_u16_le(uint64_t a, uint64_t i);
 uint64_t rt_arm_array_get_u32_le(uint64_t a, uint64_t i);
 uint64_t rt_arm_array_len_u32(uint64_t a);
 uint64_t rt_tuple_get(uint64_t t, uint64_t i);
+uint64_t rt_arm_virtio_blk_set_mmio_base(uint64_t base);
+uint64_t rt_arm_virtio_blk_read_sector_direct(uint64_t lba);
 
 static uint32_t length(const char *s) { uint32_t n = 0; while (s[n]) n++; return n; }
 static uint32_t text(const char *s) { return (uint32_t)rt_string_new((uint32_t)(uintptr_t)s, length(s)); }
@@ -224,6 +226,14 @@ static void arm32_checks(void)
     check_text(38, rt_strcat_tagged(b, a), "abcdab");
     /* One byte more than an array can hold: nil, not a cut array. */
     probe_check(41, (int64_t)rt_bytes_from_raw((uint32_t)(uintptr_t)bytes, 0x100001), 3);
+    /* A disk that never answers, played by memory, is asked once and marked as failed. */
+    static volatile uint32_t disk[64];
+    rt_arm_virtio_blk_set_mmio_base((uint32_t)(uintptr_t)disk);
+    disk[0x50 / 4] = 7;
+    uint32_t first = (uint32_t)rt_arm_virtio_blk_read_sector_direct(1), asked = disk[0x50 / 4] == 0;
+    disk[0x50 / 4] = 7;
+    probe_check(164, asked && first == 0xffffffffu && (disk[0x70 / 4] & 128), 1);
+    probe_check(165, (uint32_t)rt_arm_virtio_blk_read_sector_direct(2) == 0xffffffffu && disk[0x50 / 4] == 7, 1);
     /* Past the end of an array, and for a value that is no array, the byte is 0. The
      * plain address of the header names the array too. */
     a = (uint32_t)rt_bytes_from_raw((uint32_t)(uintptr_t)bytes, 2);
