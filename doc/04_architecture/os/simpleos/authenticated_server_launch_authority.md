@@ -95,6 +95,14 @@ that keeps a host key, account file or token store from other programs.
 - The VFS service sees only a client's port, so it serves the tree to nobody.
   It follows links itself (at most 40) and refuses a link it cannot read.
 
+Some secrets do not live in the tree yet: `/srv/data`, `/etc/accounts.sdn`,
+`/etc/hostseed`, `/SYS/SRVDB.KEY` and `/SYS/SRVDB.PK8`. `path_is_private` in
+`capability_types.spl` is the one list of them, next to the rule for the tree. A view
+of the whole disk, such as the desktop's `/`, hides them and answers "missing", and so does the check
+before a program start. That is a barrier for today: a broad file grant still opens them in the file system calls, and
+the rule stays that secrets move into `/SYS/SECRET`. Who writes each is in
+`doc/08_tracking/bug/db/secrets_outside_the_reserved_tree_2026-12-24.sdn`.
+
 Not protected, by design:
 
 - Offline access: whoever can read or write the disk outside the running
