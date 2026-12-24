@@ -2,6 +2,11 @@
 
 Status: OPEN (feature, in order). Decided 2026-12-24.
 
+smux has no program entry in simple-os: nothing outside `apps/smux` and the
+tests imports `os.apps.smux`. Its users are in ormastes/simple
+(`src/app/hosted_apps/smux_client.spl`, `src/app/llm_caret`) and use the frozen
+`src/os` copy there. So nothing a user starts here runs this emulator today.
+
 simple-os has two terminal emulators: `std.common.term.screen`
 (`TerminalScreen`, used by `apps/terminal`) and smux's own
 `apps/smux/vt_*.spl` (1,367 lines in seven files: screen 754, capture 135,
