@@ -765,6 +765,7 @@ typedef struct {
     uint32_t     discriminant;
     RuntimeValue payload;
 } RuntimeEnum;
+#define DISC_SOME 4053299545U    /* the compiler's hash of "Some" */
 #define DISC_NONE 2371748697U    /* the compiler's hash of "None" */
 #define ENUM_IS_NONE 1u           /* hdr.reserved: a None of any enum */
 
@@ -9223,6 +9224,15 @@ RuntimeValue rt_gt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == 1 ? 
 RuntimeValue rt_le(RuntimeValue a, RuntimeValue b) { return _order(a, b) <= 0 ? TRUE_VALUE : FALSE_VALUE; }
 RuntimeValue rt_ge(RuntimeValue a, RuntimeValue b) { int o = _order(a, b); return o == 0 || o == 1 ? TRUE_VALUE : FALSE_VALUE; }
 
+/* The same for operands of unknown type; the comparisons answer 0 or 1. */
+int64_t rt_any_sub(RuntimeValue a, RuntimeValue b) { return rt_sub(a, b); }
+int64_t rt_any_mul(RuntimeValue a, RuntimeValue b) { return rt_mul(a, b); }
+int64_t rt_any_div(RuntimeValue a, RuntimeValue b) { return rt_div(a, b); }
+int64_t rt_any_lt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == -1; }
+int64_t rt_any_gt(RuntimeValue a, RuntimeValue b) { return _order(a, b) == 1; }
+int64_t rt_any_le(RuntimeValue a, RuntimeValue b) { return _order(a, b) <= 0; }
+int64_t rt_any_ge(RuntimeValue a, RuntimeValue b) { int o = _order(a, b); return o == 0 || o == 1; }
+
 static int _truthy(RuntimeValue v)
 {
     return simpleos_is_wide_int(v) ? rt_value_as_int(v) != 0 : simpleos_bool_or_integer_truthy((uint64_t)v);
@@ -16861,6 +16871,11 @@ int64_t rt_x86_tss_init(void) {
  * -------------------------------------------------------------------------- */
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
+    /* Spawn (2), EnterUserBlocking (14), Reboot (16) and CapGrant (42) are for
+     * kernel code only. A program starts others by path (13) and gets its rights
+     * from its launcher. */
+    if ((num == 2 || num == 14 || num == 16 || num == 42) && !rt_x86_syscall_caller_is_kernel())
+        return -1; /* EPERM */
     /* Bare-exec mode (installed by rt_x86_exec_token_install before a ring-3
      * handoff): route through the boot-layer handler FIRST. This is what
      * wires the exit(2)-resumes-the-kernel path on x86_64 — without it the
@@ -16923,8 +16938,16 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 48: return spl_handle_chdir(a0, a1, a2, a3, a4, a5);
         case 50: return spl_handle_clock_gettime(a0, a1, a2, a3, a4, a5);
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
-        case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
-        case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
+        case 57:
+            /* Parent and child would share page tables that nothing counts: the
+             * first to end frees them for both. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_fork(a0, a1, a2, a3, a4, a5);
+        case 59:
+            /* No way yet to enter the new program: exec would free the page
+             * tables in use and return into the old one. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_exec(a0, a1, a2, a3, a4, a5);
         /* Lane B3 — SpawnWait, syscall 120 (moved down here with the other
          * high numbers; 70 is already net_socket). Deliberately NOT 57/59: on the FS-exec ring-3
          * path those two are unreachable (the process is not a scheduler Task,
@@ -19197,6 +19220,66 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue value)
     RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
     if (!e || e->hdr.object_type != HEAP_ENUM || e->enum_id != 1u) return value;
     return e->payload;
+}
+
+/* Optional numbers (hosted: runtime_native.c). Without these the link stub
+ * answered 0, which is a present value: every fraction read as 0.0, so a
+ * colour with an alpha was no colour and every window content was refused. */
+
+/* 0 nil, 4 None, 1 Some, 2 a bare float; present when (tag & 3) != 0. A boxed
+ * payload (hosted: 3) also reads as 1: here its word is the number itself. */
+int64_t rt_option_float_tag(RuntimeValue value)
+{
+    if (rt_enum_id(value) == 1) return rt_is_none(value) ? 4 : 1;
+    return IS_NIL(value) ? 0 : 2;
+}
+
+/* The bits of a present number. */
+int64_t rt_option_float_bits(RuntimeValue value)
+{
+    if (rt_enum_id(value) == 1) return rt_enum_payload(value);
+    double number = rt_value_as_float(value);
+    int64_t bits;
+    __builtin_memcpy(&bits, &number, sizeof(bits));
+    return bits;
+}
+
+/* The one-word form. `cached` is the word built before, or 0; tag | 8 asks for
+ * the bare number or nil. */
+RuntimeValue rt_option_float_pack(RuntimeValue cached, int64_t tag, double number)
+{
+    if (cached != 0) return cached;
+    if (tag & 8) return (tag & 3) ? rt_value_float(number) : NIL_VALUE;
+    int64_t bits;
+    __builtin_memcpy(&bits, &number, sizeof(bits));
+    switch (tag) {
+    case 1: return rt_enum_new(1, DISC_SOME, bits);
+    case 2: return rt_value_float(number);
+    case 3: return rt_enum_new(1, DISC_SOME, rt_value_float(number));
+    case 4: return rt_enum_new(1, DISC_NONE, NIL_VALUE);
+    default: return NIL_VALUE;
+    }
+}
+
+/* text.parse_i64(): the whole text without outer blanks, or nil. */
+RuntimeValue rt_string_parse_int(RuntimeValue value)
+{
+    RuntimeString *s = _bm_as_string(value);
+    if (!s) return NIL_VALUE;
+    uint64_t at = 0, end = s->len, number = 0;
+    while (at < end && _bm_is_space(s->data[at])) at++;
+    while (end > at && _bm_is_space(s->data[end - 1])) end--;
+    int negative = at < end && s->data[at] == '-';
+    if (at < end && (negative || s->data[at] == '+')) at++;
+    if (at == end) return NIL_VALUE;
+    uint64_t limit = (uint64_t)INT64_MAX + (uint64_t)negative;
+    for (; at < end; at++) {
+        if (s->data[at] < '0' || s->data[at] > '9') return NIL_VALUE;
+        uint64_t digit = (uint64_t)(s->data[at] - '0');
+        if (number > (limit - digit) / 10ULL) return NIL_VALUE;
+        number = number * 10ULL + digit;
+    }
+    return rt_value_int((int64_t)(negative ? 0ULL - number : number));
 }
 
 /* ---- text ---- */

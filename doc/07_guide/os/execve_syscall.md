@@ -87,6 +87,10 @@ The implementation follows a **build-before-teardown** strategy:
 
 ## Trap-Frame Resume Behavior
 
+**x86_64:** not finished. A ring-3 caller gets -95 (EOPNOTSUPP) and goes on
+unchanged, because nothing enters the new program yet. Start programs with
+SpawnBinary (13) instead. The text below describes the plan.
+
 After `exec_image()` succeeds, the TCB's `user_context` is overwritten with:
 
 - **RIP** = mapped entry point (from ELF e_entry, potentially relocated by

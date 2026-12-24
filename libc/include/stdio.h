@@ -25,7 +25,7 @@ extern "C" {
 #define SEEK_CUR  1
 #define SEEK_END  2
 
-/* Opaque FILE type */
+#include "simpleos_file.h"
 typedef struct __simpleos_FILE FILE;
 
 extern FILE *stdin;
@@ -78,6 +78,9 @@ int    feof(FILE *stream);
 int    ferror(FILE *stream);
 void   clearerr(FILE *stream);
 int    fileno(FILE *stream);
+void   flockfile(FILE *stream);
+int    ftrylockfile(FILE *stream); /* 0: the caller has the stream */
+void   funlockfile(FILE *stream);
 
 /* File management */
 int  remove(const char *path);

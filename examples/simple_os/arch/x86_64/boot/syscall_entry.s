@@ -15,9 +15,10 @@
  * This trampoline is the C-callable bridge from the SYSCALL instruction
  * to the Simple-side kernel syscall dispatcher. It:
  *
- *   1. Swaps to a global kernel stack (SMP-unsafe but SimpleOS is single-
- *      CPU today; per-CPU GS-base scratch can be wired in later without
- *      changing the C-side ABI).
+ *   1. Swaps from a program's stack to a global kernel stack (SMP-unsafe but
+ *      SimpleOS is single-CPU today; per-CPU GS-base scratch can be wired in
+ *      later without changing the C-side ABI). A ring-0 caller stays on its
+ *      own stack: it may itself be serving a program's call on the global one.
  *   2. Adapts the SYSCALL register convention to the System V C ABI.
  *   3. Calls rt_syscall_dispatch(num, a0..a5) which returns int64_t in rax.
  *   4. Returns via SYSRETQ for ring-3 callers, or plain jmp+popfq for
@@ -44,7 +45,7 @@
  *   rt_syscall_dispatch           - C-side scalar dispatcher
  *                                   (baremetal_stubs.c)
  *   _kernel_syscall_stack_top     - top of the global kernel stack
- *   _kernel_syscall_scratch_rsp   - scratch slot for caller rsp
+ *   _kernel_syscall_scratch_rsp   - holds caller rsp until it is on the stack
  *   _kernel_syscall_return        - behind the kernel's `syscall` instruction
  *                                   (baremetal_stubs.c); not weak, so a kernel
  *                                   without it does not link
@@ -55,15 +56,21 @@
     .type kernel_syscall_entry_asm, @function
     .align 16
 kernel_syscall_entry_asm:
-    /* Save caller rsp and switch to the global kernel syscall stack.
-     * Using a global stack is safe on single-CPU SimpleOS. When SMP
-     * lands, replace with per-CPU GS-base scratch (see comment at top). */
+    /* Only a ring-0 caller keeps its stack ("Ring-0-safe return" above); it is
+     * built without a red zone. All that belongs to this call goes on the
+     * stack, because the dispatcher may come back here before it returns. */
     movq    %rsp, _kernel_syscall_scratch_rsp(%rip)
+    cmpq    $_kernel_syscall_return, %rcx
+    je      .Lkse_on_stack
     movq    _kernel_syscall_stack_top(%rip), %rsp
+.Lkse_on_stack:
+    andq    $-16, %rsp
+    pushq   _kernel_syscall_scratch_rsp(%rip)
+    pushq   _kernel_syscall_caller_rip(%rip)    /* the call this one is in */
     /* Publish the caller RIP for the duration of the dispatch so the kernel
      * can tell a ring-0 caller (in-kernel desktop shell/WM) from a ring-3
      * one when it copies a name buffer (rt_x86_syscall_caller_is_kernel).
-     * Cleared again right after the dispatcher returns. */
+     * The previous one is put back after the dispatcher returns. */
     movq    %rcx, _kernel_syscall_caller_rip(%rip)
 
     /* Preserve SYSRET state and call the scalar C dispatcher:
@@ -85,17 +92,15 @@ kernel_syscall_entry_asm:
     movq    %rax, %rdi      /* C arg0: syscall number */
     call    rt_syscall_dispatch
     /* rax now holds the int64_t return value from the dispatcher. */
-    movq    $0, _kernel_syscall_caller_rip(%rip)
-
     addq    $16, %rsp       /* discard a5 and alignment pad */
     popq    %r11            /* restore caller RFLAGS */
     popq    %rcx            /* restore caller RIP */
+    popq    _kernel_syscall_caller_rip(%rip)
 
     /* sysretq (ring-3 caller) or plain jmp (ring-0 caller): see "Ring-0-safe
      * return" above. rax holds the dispatcher return value and must be
-     * preserved through both paths, so compare through rdx. */
-    leaq    _kernel_syscall_return(%rip), %rdx
-    cmpq    %rdx, %rcx
+     * preserved through both paths. */
+    cmpq    $_kernel_syscall_return, %rcx
     jne     .Lkse_ring3_return
 
     /* Ring-0 return: restore RFLAGS from r11, restore the caller's RSP,
@@ -107,7 +112,7 @@ kernel_syscall_entry_asm:
      * original IF bit. */
     pushq   %r11
     popfq
-    movq    _kernel_syscall_scratch_rsp(%rip), %rsp
+    popq    %rsp
     jmpq    *%rcx
 
 .Lkse_ring3_return:
@@ -121,7 +126,7 @@ kernel_syscall_entry_asm:
     jz      .Lkse_canonical
     xorl    %ecx, %ecx
 .Lkse_canonical:
-    movq    _kernel_syscall_scratch_rsp(%rip), %rsp
+    popq    %rsp
     sysretq
     .size kernel_syscall_entry_asm, . - kernel_syscall_entry_asm
 
@@ -135,13 +140,14 @@ get_kernel_syscall_entry_addr:
     ret
     .size get_kernel_syscall_entry_addr, . - get_kernel_syscall_entry_addr
 
-/* Global kernel syscall stack (8 KiB). SMP-unsafe but single-CPU SimpleOS.
+/* Global kernel syscall stack (64 KiB: the kernel's own calls during a
+ * program's call lie on it too). SMP-unsafe but single-CPU SimpleOS.
  * _kernel_syscall_stack_top (in .data) points at the high end. */
     .section .bss
     .align 16
     .globl _kernel_syscall_stack_base
 _kernel_syscall_stack_base:
-    .skip 8192
+    .skip 65536
     .globl _kernel_syscall_stack_end
 _kernel_syscall_stack_end:
 
