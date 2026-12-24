@@ -16162,6 +16162,7 @@ int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
     _slice_waits_on = 0;
     _slice_pid = pid;
     rt_x86_enter_user_first(rip, rsp, 0x2B, 0x23, user_flags, cr3);
+    _ring3_enter_regs = 0;      /* never for the next program, also if it was refused */
     _slice_pid = 0;
     _bare_exec_halt_on_exit = halt_on_exit;
     __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
