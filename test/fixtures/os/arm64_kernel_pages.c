@@ -6,6 +6,7 @@
  *   PROBE_WRITE  the kernel writes to its own code while translation is on
  *   PROBE_PROTECT a program asks for a page to become read-only
  *   PROBE_MOVE   a mapped page moves to another frame, then rt_invlpg
+ *   PROBE_VALUES integers are read out of tagged values, nil as 0; no program
  * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
 #include STUBS_FILE
 
@@ -65,6 +66,30 @@ static uint64_t program_new(void)
 
 void spl_start(void)
 {
+#ifdef PROBE_VALUES
+    const int64_t top = ((int64_t)1 << 60) - 1;
+    const struct { const char *name; int64_t value, want; } reads[] = {
+        { "nil", (int64_t)NIL_VALUE, 0 },
+        { "true", 11, 1 }, { "false", 19, 0 },
+        { "0", 0, 0 }, { "3", 3 << 3, 3 }, { "-42", -42 * 8, -42 },
+        { "largest", top * 8, top }, { "smallest", (-top - 1) * 8, -top - 1 },
+        { "boxed", (int64_t)rt_value_u64((RuntimeValue)(top + 1)), top + 1 },
+    };
+    int wrong = 0;
+    for (unsigned i = 0; i < sizeof reads / sizeof *reads; i++) {
+        int64_t got = rt_value_as_int_wide(reads[i].value);
+        if (got == reads[i].want) continue;
+        wrong = 1;
+        serial_puts("PAGES wrong value read for ");
+        serial_puts(reads[i].name);
+        serial_puts(": ");
+        serial_put_dec(got);
+        serial_puts("\r\n");
+    }
+    serial_puts(wrong ? "PAGES values were read wrong\r\n" : "PAGES values are read right\r\n");
+    power_off();
+    return;
+#endif
     uint64_t root = program_new();
     if (!root) {
         serial_puts("PAGES program could not be prepared\r\n");

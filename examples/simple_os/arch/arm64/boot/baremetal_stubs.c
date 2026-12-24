@@ -9110,7 +9110,11 @@ int64_t rt_any_to_int(int64_t value)
 }
 
 int64_t rt_value_int_wide(int64_t value) { return (int64_t)rt_value_int((RuntimeValue)value); }
-int64_t rt_value_as_int_wide(int64_t value) { return (int64_t)rt_value_unbox_int((RuntimeValue)value); }
+int64_t rt_value_as_int_wide(int64_t value)
+{
+    /* nil reads as 0, as on the host */
+    return IS_NIL((RuntimeValue)value) ? 0 : (int64_t)rt_value_unbox_int((RuntimeValue)value);
+}
 
 int64_t rt_raw_bool_to_string(int64_t value)
 {
