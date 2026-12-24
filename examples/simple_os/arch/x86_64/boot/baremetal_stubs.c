@@ -89,6 +89,8 @@ uint64_t rt_x86_install_syscall_entry_raw(void)
     rt_write_msr(0xC0000080u, efer | 1u);
     rt_write_msr(0xC0000081u, ((uint64_t)0x1B << 48) | ((uint64_t)0x08 << 32));
     rt_write_msr(0xC0000082u, get_kernel_syscall_entry_addr());
+    /* SYSENTER faults while its code segment is 0, whatever the firmware set. */
+    for (uint32_t sysenter = 0x174u; sysenter <= 0x176u; sysenter++) rt_write_msr(sysenter, 0);
     /* TF, IF, DF, IOPL, NT, AC: a program must not choose the flags the kernel
      * runs with (DF alone reverses every string copy). */
     rt_write_msr(0xC0000084u, 0x47700u);
@@ -130,19 +132,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
     _serial_puts_impl("\r\n");
 }
  
- /* rt_x86_syscall — C-ABI wrapper that actually emits the `syscall`
-  * instruction. The Simple-side asm-volatile block in
-  * src/os/userlib/syscall_raw.spl currently lowers to a no-op stub that
-  * simply returns a constant, so posix_spawn → syscall(13, ...) never
-  * traps. Until the Simple compiler lowers `asm volatile` to the real
-  * instruction, route through this extern.
-  *
-  * Register convention matches the x86_64 System V SYSCALL ABI:
-  *   rax = syscall number
- *   rdi, rsi, rdx, r10, r8 = args 0..4  (r10 for arg3, NOT rcx — rcx
- *     holds the caller's saved RIP post-SYSCALL)
- *   rax = int64_t return value
- */
 /* rt_copy_user_byte — single-byte copy from a user-mode virtual address.
  * The Simple-side `_copy_user_bytes` loop in src/os/kernel/ipc/syscall.spl
  * appears to miscompile in the baremetal freestanding build (args.arg1 = 22
@@ -154,35 +143,6 @@ void rt_x86_print_exit_rc_line(int64_t rc)
      return *(const uint8_t*)(uintptr_t)ptr_addr;
  }
  
- /* The only `syscall` instruction in kernel code. syscall_entry.s takes a
-  * caller for ring 0 only when it returns to the label right behind it, so a
-  * second one would come back in ring 3 (x86_64_image.shs refuses it). */
- __attribute__((noinline))
- int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
-                        uint64_t a3, uint64_t a4) {
-     int64_t result;
-     /* Load every register explicitly from memory to avoid register-allocator
-      * reordering between the Sys V C ABI (arg3 in rcx, arg4 in r8, arg5 in
-      * r9) and the SYSCALL ABI (arg3 in r10, arg4 in r8). Memory operands are
-      * slower but unambiguous; the caller is in the kernel-stack path so the
-      * extra spill is negligible. */
-     __asm__ volatile(
-         "movq %1, %%rax\n\t"
-         "movq %2, %%rdi\n\t"
-         "movq %3, %%rsi\n\t"
-         "movq %4, %%rdx\n\t"
-         "movq %5, %%r10\n\t"
-         "movq %6, %%r8\n\t"
-         "syscall\n"
-         ".globl _kernel_syscall_return\n"
-         "_kernel_syscall_return:\n\t"
-         "movq %%rax, %0"
-         : "=m"(result)
-         : "m"(id), "m"(a0), "m"(a1), "m"(a2), "m"(a3), "m"(a4)
-         : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r10", "r11", "memory"
-    );
-    return result;
-}
 
 #else
 /* Stubs for non-x86 host analysis (never called at runtime) */
@@ -1372,20 +1332,31 @@ static int _is_heap_string_val(RuntimeValue v)
 extern char _kernel_start[];
 extern char _kernel_end[];
 
-/* Ring-0 syscall caller detection (simpleos_x86_64_wm_ipc_port_error14).
- * The in-kernel desktop shell/WM issues `syscall` from ring 0 with name
- * buffers on the kernel heap; the user copy-in path rejects those as -EFAULT.
- * syscall_entry.s publishes the caller RIP in _kernel_syscall_caller_rip only
- * while a syscall is being dispatched; only the return address of the one
- * `syscall` in rt_x86_syscall is ring 0, the rule the trampoline uses to pick
- * jmp vs sysretq. Never a range of addresses: a program could lie in it. */
-extern uint64_t _kernel_syscall_caller_rip __attribute__((weak));
-extern char _kernel_syscall_return[];
+/* 1 while the dispatcher works for kernel code. Set by rt_x86_syscall, cleared
+ * by the SYSCALL entry (syscall_entry.s): a program cannot influence it. It
+ * belongs to one call: the end of a program gives the waiting kernel call its own
+ * back (enter_user_first.s), and a switch keeps one per context. */
+uint64_t _kernel_syscall_from_kernel;
+int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                            uint64_t a3, uint64_t a4, uint64_t a5);
+
+/* A system call by kernel code, for example the desktop shell. It calls the
+ * dispatcher like any function; the SYSCALL instruction is for ring 3 only. */
+int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
+                       uint64_t a3, uint64_t a4)
+{
+    uint64_t flags, before = _kernel_syscall_from_kernel;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    _kernel_syscall_from_kernel = 1;
+    int64_t result = rt_syscall_dispatch(id, a0, a1, a2, a3, a4, 0);
+    _kernel_syscall_from_kernel = before;
+    if (flags & 0x200) __asm__ volatile("sti");
+    return result;
+}
 
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
-    if (&_kernel_syscall_caller_rip == 0) return 0;
-    return _kernel_syscall_caller_rip == (uint64_t)(uintptr_t)_kernel_syscall_return ? 1 : 0;
+    return _kernel_syscall_from_kernel != 0;
 }
 
 /* Read one byte of a ring-0 caller's buffer. Returns the byte (0..255), or
@@ -5590,17 +5561,12 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
              * the trap that records the caller. Record a kernel caller so the
              * copy-in admits its kernel-heap path; a user pointer still needs
              * a user mapping. */
-            uint64_t saved_rip = 0;
-            if (&_kernel_syscall_caller_rip != 0) {
-                saved_rip = _kernel_syscall_caller_rip;
-                _kernel_syscall_caller_rip =
-                    (uint64_t)(uintptr_t)_kernel_syscall_return;
-            }
+            uint64_t before = _kernel_syscall_from_kernel;
+            _kernel_syscall_from_kernel = 1;
             int64_t spawned = kernel__arch__x86_64__interrupt__spl_x86_dispatch_installed_syscall_abi(
                 id, path_ptr, path_len, a2, a3, a4, 0
             );
-            if (&_kernel_syscall_caller_rip != 0)
-                _kernel_syscall_caller_rip = saved_rip;
+            _kernel_syscall_from_kernel = before;
             return spawned;
         }
         case 14: /* EnterUserBlocking — pid_hint in a0, noreturn on success */
@@ -15852,6 +15818,7 @@ __attribute__((weak)) int64_t spl_handle_enter_user_blocking(uint64_t, uint64_t,
 __attribute__((weak)) int64_t spl_handle_brk(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_system_reboot(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_destroy_port(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_ipc_port_owner(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_send(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_recv(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_ipc_create_port(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -15958,6 +15925,7 @@ static uint64_t _x86_exec_token_task = 0;
 static uint64_t _x86_exec_token_generation = 0;
 static uint64_t _x86_exec_token_cr3 = 0;
 static int _x86_exec_token_active = 0;
+static uint64_t _slice_pid = 0;    /* the desktop program that runs now, 0 for none */
 static int _x86_exec_result_valid = 0;
 static int64_t _x86_exec_result_rc = 0;
 static uint64_t _x86_exec_result_task = 0;
@@ -15980,7 +15948,7 @@ void simpleos_bare_exec_reset(void);
 int64_t rt_x86_exec_token_install(uint64_t task, uint64_t generation,
                                   uint64_t expected_cr3) {
     expected_cr3 &= ~0xfffULL;
-    if (_x86_exec_token_active || _x86_exec_result_valid ||
+    if (_slice_pid || _x86_exec_token_active || _x86_exec_result_valid ||
         task == 0 || generation == 0 || expected_cr3 == 0)
         return 0;
     _x86_exec_token_task = task;
@@ -16079,6 +16047,181 @@ static void rt_x86_ring3_exit(int64_t status)
     if (_x86_exec_token_active) _x86_exec_token_complete_result(status);
     if (!_bare_exec_halt_on_exit && rt_x86_ring3_resume_valid && rt_x86_ring3_resume_valid())
         rt_x86_ring3_resume(status);
+}
+
+/* What a paused program of the desktop needs to go on. Kernel memory only. */
+struct slice_context {
+    uint8_t fpu[512];       /* first, and in this order: enter_user_first.s reads them */
+    uint64_t regs[8];       /* rip, rflags, rbx, rbp, r12, r13, r14, r15 */
+    uint64_t rsp;
+    uint64_t pid;           /* 0: free */
+    uint64_t cr3;
+    uint64_t paused;
+    uint64_t waits_on;      /* the port of the wait below, 0 for none */
+    uint64_t empty_at;      /* that port was seen empty at this count of changes */
+} __attribute__((aligned(16)));
+#define SLICE_PROGRAMS 16
+#define SLICE_FAULT  0x100
+#define SLICE_PAUSED 0x200
+#define SLICE_POLLS  (~0ULL)
+static struct slice_context _slice_contexts[SLICE_PROGRAMS];
+static int64_t _slice_end;          /* how the program that runs now came back */
+static int _slice_in_call;
+/* The one port that the program found empty in this slice, 0 before its first
+ * call, SLICE_POLLS after any other call: then it may wait for something else. */
+static uint64_t _slice_waits_on;
+
+extern void rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs, uint64_t ss,
+                                    uint64_t rflags, uint64_t cr3) __attribute__((weak));
+extern int64_t rt_x86_on_syscall_stack(void) __attribute__((weak));
+extern int64_t rt_x86_ring3_exit_rc(void) __attribute__((weak));
+extern struct slice_context *_ring3_enter_regs __attribute__((weak));
+extern uint64_t _syscall_user_regs[8] __attribute__((weak));
+extern uint8_t *_syscall_user_fpu __attribute__((weak));
+extern uint64_t _kernel_syscall_scratch_rsp __attribute__((weak));
+/* desktop_launch_shim.spl. 0: the program goes on; 1: the call has blocked it,
+ * which is undone; 2: it is no longer alive or not the current task. */
+extern int64_t spl_slice_settle(uint64_t pid) __attribute__((weak));
+
+static int _slice_user_address(uint64_t a) { return a >= 0x1000 && a < 0x800000000000ULL; }
+
+static struct slice_context *_slice_find(uint64_t pid)
+{
+    for (int i = 0; i < SLICE_PROGRAMS; i++)
+        if (_slice_contexts[i].pid == pid) return &_slice_contexts[i];
+    return 0;
+}
+
+/* The program is gone by another way than its own end. */
+void rt_x86_slice_forget(uint64_t pid)
+{
+    struct slice_context *c = pid && pid != _slice_pid ? _slice_find(pid) : 0;
+    if (c) memset(c, 0, sizeof *c);
+}
+
+/* The port that a paused program waits on; 0 if it is to run anyway. */
+uint64_t rt_x86_slice_waits_on(uint64_t pid)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    return c && c->paused ? c->waits_on : 0;
+}
+
+/* The port of a waiting program was empty at this count of queue changes. */
+void rt_x86_slice_saw_empty(uint64_t pid, uint64_t changes)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    if (c) c->empty_at = changes;
+}
+
+/* 1 while nothing was queued since then: it has no use for a turn. */
+int64_t rt_x86_slice_is_idle(uint64_t pid, uint64_t changes)
+{
+    struct slice_context *c = pid ? _slice_find(pid) : 0;
+    return c && c->paused && c->waits_on && c->empty_at == changes;
+}
+
+/* Runs a program of the desktop until it exits (0..255), faults or is stopped
+ * (SLICE_FAULT | 139) or yields (SLICE_PAUSED; the next call goes on behind the
+ * yield, and rip and rsp are not used). It returns to the stack it was called on,
+ * with the page table, the interrupt flag and the floating point settings of the
+ * caller. -16: another program runs or a program's call is the caller. -22: no such
+ * program. -12: too many programs. A program that never calls keeps the CPU. */
+int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
+{
+    uint64_t flags, user_flags = 0x2;
+    uint32_t mxcsr;
+    uint16_t fcw;
+    int halt_on_exit = _bare_exec_halt_on_exit;
+    struct slice_context *c;
+    if (!rt_x86_enter_user_first || !rt_x86_on_syscall_stack || !rt_x86_ring3_exit_rc ||
+        !rt_x86_ring3_resume_valid || !&_ring3_enter_regs || !_syscall_user_regs ||
+        !&_syscall_user_fpu || !&_kernel_syscall_scratch_rsp || !spl_slice_settle)
+        return -38;
+    if (_slice_pid || _bare_exec_mode || _x86_exec_token_active ||
+        rt_x86_ring3_resume_valid() || rt_x86_on_syscall_stack())
+        return -16;
+    if (!pid || cr3 < 0x1000 || (cr3 & 0xfff) || !_slice_user_address(rip) || !_slice_user_address(rsp))
+        return -22;
+    c = _slice_find(pid);
+    if (c && c->cr3 != cr3) return -22;
+    if (!c && !(c = _slice_find(0))) return -12;
+    c->pid = pid;
+    c->cr3 = cr3;
+    __asm__ volatile("pushfq; popq %0; cli; stmxcsr %1; fnstcw %2" : "=r"(flags), "=m"(mxcsr), "=m"(fcw) : : "memory");
+    if (c->paused) {
+        /* Checked by _slice_pause. Of the flags only those of arithmetic and direction. */
+        rip = c->regs[0];
+        rsp = c->rsp;
+        user_flags = (c->regs[1] & 0xCD5) | 0x2;
+        _ring3_enter_regs = c;
+    }
+    _bare_exec_halt_on_exit = 0;
+    _slice_end = SLICE_FAULT;
+    _slice_in_call = 0;
+    _slice_waits_on = 0;
+    _slice_pid = pid;
+    rt_x86_enter_user_first(rip, rsp, 0x2B, 0x23, user_flags, cr3);
+    _ring3_enter_regs = 0;      /* never for the next program, also if it was refused */
+    _slice_pid = 0;
+    _bare_exec_halt_on_exit = halt_on_exit;
+    __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
+    if (_slice_end != SLICE_PAUSED) memset(c, 0, sizeof *c);
+    if (flags & 0x200) __asm__ volatile("sti");
+    return _slice_end | rt_x86_ring3_exit_rc();
+}
+
+/* Back into rt_x86_slice_run. Not into the program. */
+static void _slice_leave(int64_t end, int64_t status)
+{
+    _slice_end = end;
+    rt_x86_ring3_exit(status);
+    _serial_puts_impl("[PANIC] the desktop does not wait for its program\r\n");
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* The program yields. Its registers are those of the system call it is in. */
+static void _slice_pause(void)
+{
+    struct slice_context *c = _slice_find(_slice_pid);
+    uint64_t rsp = _kernel_syscall_scratch_rsp;
+    /* iretq to an address that is not canonical would fault in the kernel. */
+    if (!c || !_slice_user_address(_syscall_user_regs[0]) || !_slice_user_address(rsp))
+        _slice_leave(SLICE_FAULT, 139);
+    memcpy(c->fpu, _syscall_user_fpu, sizeof c->fpu);
+    memcpy(c->regs, _syscall_user_regs, sizeof c->regs);
+    c->rsp = rsp;
+    c->waits_on = _slice_waits_on == SLICE_POLLS ? 0 : _slice_waits_on;
+    c->empty_at = 0;
+    c->paused = 1;
+    _slice_leave(SLICE_PAUSED, 0);
+}
+
+/* A system call of the program that runs. */
+static int64_t _slice_call(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                           uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    int64_t answer, state;
+    /* The call is judged by the current task. If that is not the program that
+     * runs, the program would act with the rights of another. */
+    if ((uint64_t)spl_handle_getpid(0, 0, 0, 0, 0, 0) != _slice_pid) {
+        _serial_puts_impl("[slice] ended: the current task is not the program that runs\r\n");
+        _slice_leave(SLICE_FAULT, 139);
+    }
+    /* desktop_run_program ends the task. spl_handle_exit would close every
+     * open file of the kernel, the desktop's too. */
+    if (num == 0) _slice_leave(0, (int64_t)(a0 & 0xff));
+    if (num == 1) _slice_pause();
+    _slice_in_call = 1;
+    answer = rt_syscall_dispatch(num, a0, a1, a2, a3, a4, a5);
+    _slice_in_call = 0;
+    state = spl_slice_settle(_slice_pid);
+    if (state == 2) _slice_leave(SLICE_FAULT, 139);
+    if (state == 1) answer = -11;   /* EAGAIN: nobody would wake it, it must yield */
+    if (num == 133 && answer == -11 && a0 && (_slice_waits_on == 0 || _slice_waits_on == a0))
+        _slice_waits_on = a0;
+    else
+        _slice_waits_on = SLICE_POLLS;
+    return answer;
 }
 
 static uint64_t _user_heap_bump(uint64_t len);  /* defined below */
@@ -16826,6 +16969,10 @@ extern uint8_t gdt64_tss_desc[];
 
 static uint8_t _kernel_tss[112] __attribute__((aligned(16)));
 static uint8_t _tss_rsp0_stack[8192] __attribute__((aligned(16)));
+/* NMI, double fault and machine check can come when the stack pointer is not the
+ * kernel's: in the first instructions of the system call entry it is still the
+ * program's. The CPU switches to these whatever RSP is (TSS.IST1 to 3). */
+static uint8_t _tss_ist_stacks[3][8192] __attribute__((aligned(16)));
 static int _tss_installed = 0;
 
 int64_t rt_x86_tss_init(void) {
@@ -16855,7 +17002,16 @@ int64_t rt_x86_tss_init(void) {
     *(volatile uint32_t *)(void *)(d + 8) = (uint32_t)(base >> 32);
     *(volatile uint32_t *)(void *)(d + 12) = 0;
 
+    for (int i = 0; i < 3; i++)
+        *(volatile uint64_t *)(void *)(_kernel_tss + 36 + 8 * i) = (uint64_t)(uintptr_t)(_tss_ist_stacks[i] + sizeof(_tss_ist_stacks[i]));
+
     __asm__ __volatile__("ltr %0" : : "r"((uint16_t)0x30) : "memory");
+    /* Only now: a gate that names an IST needs the TSS. */
+    static const uint8_t own_stack[3] = { 2, 8, 18 };
+    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
+    __asm__ __volatile__("sidt %0" : "=m"(idt));
+    for (int i = 0; i < 3; i++)
+        *(volatile uint8_t *)(uintptr_t)(idt.base + 16u * own_stack[i] + 4) = (uint8_t)(i + 1);
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
@@ -16869,6 +17025,11 @@ int64_t rt_x86_tss_init(void) {
  * -------------------------------------------------------------------------- */
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
+    /* Spawn (2), EnterUserBlocking (14), Reboot (16) and CapGrant (42) are for
+     * kernel code only. A program starts others by path (13) and gets its rights
+     * from its launcher. */
+    if ((num == 2 || num == 14 || num == 16 || num == 42) && !rt_x86_syscall_caller_is_kernel())
+        return -1; /* EPERM */
     /* Bare-exec mode (installed by rt_x86_exec_token_install before a ring-3
      * handoff): route through the boot-layer handler FIRST. This is what
      * wires the exit(2)-resumes-the-kernel path on x86_64 — without it the
@@ -16876,6 +17037,8 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
      * about the enter_user_first savepoint, and the ring-3 program fell off
      * its stack after exit (2026-09-24 hello-lane L7). Numbers the boot
      * handler does not claim fall through to the shims below. */
+    if (_slice_pid && !_slice_in_call && !rt_x86_syscall_caller_is_kernel())
+        return _slice_call(num, a0, a1, a2, a3, a4, a5);
     if (_bare_exec_mode) {
         int64_t bare_out = 0;
         if (_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &bare_out))
@@ -16896,10 +17059,15 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 11: return spl_handle_munmap(a0, a1, a2, a3, a4, a5);
         case 12: return spl_handle_mprotect(a0, a1, a2, a3, a4, a5);
         case 13: return spl_handle_spawn_binary(a0, a1, a2, a3, a4, a5);
-        case 14: return spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5);
+        /* Only kernel code starts a program and waits for it. A program that did
+         * so would lose its own call: both would use the system call stack. */
+        case 14: return rt_x86_syscall_caller_is_kernel() ? spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5) : -1;
         case 15: return spl_handle_brk(a0, a1, a2, a3, a4, a5);
         case 16: return spl_handle_system_reboot(a0, a1, a2, a3, a4, a5);
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);
+        /* The window service asks who sent a message. For a program the generic
+         * dispatcher wants a listen right, which no program has. */
+        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -1;
         case 20: return spl_handle_ipc_send(a0, a1, a2, a3, a4, a5);
         case 21: return spl_handle_ipc_recv(a0, a1, a2, a3, a4, a5);
         case 22: return spl_handle_ipc_create_port(a0, a1, a2, a3, a4, a5);
@@ -16931,8 +17099,16 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 48: return spl_handle_chdir(a0, a1, a2, a3, a4, a5);
         case 50: return spl_handle_clock_gettime(a0, a1, a2, a3, a4, a5);
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
-        case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
-        case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
+        case 57:
+            /* Parent and child would share page tables that nothing counts: the
+             * first to end frees them for both. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_fork(a0, a1, a2, a3, a4, a5);
+        case 59:
+            /* No way yet to enter the new program: exec would free the page
+             * tables in use and return into the old one. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_exec(a0, a1, a2, a3, a4, a5);
         /* Lane B3 — SpawnWait, syscall 120 (moved down here with the other
          * high numbers; 70 is already net_socket). Deliberately NOT 57/59: on the FS-exec ring-3
          * path those two are unreachable (the process is not a scheduler Task,
@@ -17108,6 +17284,12 @@ __attribute__((weak)) int64_t spl_handle_system_reboot(uint64_t a0, uint64_t a1,
 }
 
 __attribute__((weak)) int64_t spl_handle_ipc_destroy_port(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                           uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_ipc_port_owner(uint64_t a0, uint64_t a1, uint64_t a2,
                                                            uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
@@ -17944,6 +18126,9 @@ int64_t rt_x86_64_native_gui_process_render(void)
 #endif /* __x86_64__ || __i386__ */
 
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
+/* The desktop kernel evaluates more literals than the default 4096 slots hold, and
+ * one that finds no slot is copied to the heap on every evaluation, for good. */
+#define TEXT_LITERAL_CACHE_SIZE 65536u
 #include "../../common/boot/baremetal_text_literal_cache.h"
 
 /* ===================================================================
@@ -19420,14 +19605,15 @@ int64_t rt_value_not_callable(RuntimeValue callee)
 /* Called by _fault_handler (crt0.s) for every vector. `frame` is the vector and
  * the error code (0 where the CPU gives none), then what the CPU pushed: RIP, CS,
  * RFLAGS, RSP, SS. A user program ends with status 139, as after SIGSEGV. A fault
- * of the kernel, or one of a program nobody waits for, stops the kernel. */
+ * of the kernel, or one of a program nobody waits for, stops the kernel. So does a
+ * machine check (18): the hardware failed, whoever was running. */
 __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rbp)
 {
     static int again;
     if (again++) for (;;) __asm__ volatile("cli; hlt");
     uint64_t cr2;
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));
-    int user = (frame[3] & 3) == 3;
+    int user = (frame[3] & 3) == 3 && frame[0] != 18;
     _serial_puts_impl(user ? "\r\n[fault] user program vector=" : "\r\n[PANIC] kernel fault vector=");
     serial_put_dec((int64_t)frame[0]);
     _serial_puts_impl(" rip="); serial_put_hex(frame[2]);

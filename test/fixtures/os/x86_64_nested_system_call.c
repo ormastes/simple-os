@@ -32,10 +32,15 @@ __attribute__((section(".text.start"), noreturn)) void start(void)
     for (;;) ;
 }
 #else
-#define rt_syscall_dispatch kernel_dispatch
-#include "../../../examples/simple_os/arch/x86_64/boot/baremetal_stubs.c"
-#undef rt_syscall_dispatch
-
+#include <stdint.h>
+/* baremetal_stubs.c, linked beside this file: the kernel's own dispatcher. */
+int64_t rt_x86_syscall(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t rt_x86_syscall_caller_is_kernel(void);
+uint64_t rt_x86_install_syscall_entry_raw(void);
+void rt_x86_ring3_resume(int64_t);
+int64_t rt_x86_ring3_exit_rc(void);
+void serial_puts(const char *);
+void *memcpy(void *, const void *, unsigned long);
 extern int64_t rt_x86_enter_user_first(uint64_t rip, uint64_t rsp, uint64_t cs,
     uint64_t ss, uint64_t rflags, uint64_t cr3);
 extern const unsigned char user_begin[], user_end[];
@@ -58,23 +63,35 @@ static int64_t run(void)
     pd[0] = PA(pt) | 7;
     pt[0] = PA(code) | 5;
     pt[0x10] = PA(stack) | 7;
-    if (rt_x86_exec_token_install(1, 1, PA(pml4)) != 1) return 9001;
     rt_x86_enter_user_first(USER_BASE, USER_STACK + 0xff0, 0x2B, 0x23, 0x2, PA(pml4));
-    int64_t rc = -1;
-    if (rt_x86_exec_token_take_result_v2(1, 1, PA(pml4), &rc) != 1) return 9002;
-    return rc;
+    return rt_x86_ring3_exit_rc();
 }
 
-/* Call 1 makes a system call itself, which makes one more. */
-int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
-                            uint64_t a3, uint64_t a4, uint64_t a5)
+/* Without an exec token the dispatcher leaves both calls to these handlers. */
+int64_t spl_handle_exit(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    if (num != 1) return kernel_dispatch(num, a0, a1, a2, a3, a4, a5);
+    rt_x86_ring3_resume((int64_t)a0);
+    return -1;
+}
+
+/* Call 1 makes a system call itself, which makes one more. A program cannot be
+ * started from the innermost one while a program waits for its call. */
+static int in_program;
+int64_t spl_handle_yield(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
     int64_t from_kernel = a0 != 7;
     if (rt_x86_syscall_caller_is_kernel() != from_kernel) return -1;
-    if (a0 == 9) return a1 == 1 && a2 == 2 && a3 == 3 && a4 == 4 ? 1000 : -2;
+    if (a0 == 7) in_program = 1;
+    if (a0 == 9) {
+        if (in_program) {
+            rt_x86_enter_user_first(USER_BASE, USER_STACK + 0xff0, 0x2B, 0x23, 0x2, PA(pml4));
+            if (rt_x86_ring3_exit_rc() != -16) return -4;
+        }
+        return a1 == 1 && a2 == 2 && a3 == 3 && a4 == 4 ? 1000 : -2;
+    }
     int64_t inner = rt_x86_syscall(1, a0 + 1, 1, 2, 3, 4);
     if (rt_x86_syscall_caller_is_kernel() != from_kernel) return -3;
+    if (a0 == 7) in_program = 0;
     return inner < 0 ? inner : inner + (a0 == 7 ? 7 : 0);
 }
 
@@ -86,10 +103,11 @@ void spl_start(void)
     if (!rc && rt_x86_syscall(1, 8, 0, 0, 0, 0) != 1000) rc = 9005;
     if (!rc && rt_x86_syscall_caller_is_kernel()) rc = 9006;
     if (!rc) rc = run();
+    char status[] = "0000\r\n";
+    for (int i = 3, n = (int)rc; i >= 0; i--, n /= 10) status[i] = (char)('0' + n % 10);
     serial_puts(rc ? "NESTED_SYSTEM_CALL_FAIL status=" : "NESTED_SYSTEM_CALL_OK rc=");
-    serial_put_dec(rc);
-    serial_puts("\r\n");
-    __asm__ __volatile__("outw %0,%1" : : "a"((uint16_t)0x2000), "Nd"((uint16_t)0x604)); /* ACPI off */
+    serial_puts(status);
+    serial_puts("NESTED_SYSTEM_CALL_END\r\n");
     for (;;) __asm__ __volatile__("cli; hlt");
 }
 #endif

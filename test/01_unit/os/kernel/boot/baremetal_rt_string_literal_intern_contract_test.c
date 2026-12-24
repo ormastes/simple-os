@@ -69,14 +69,19 @@ int main(void)
     /* rt_string_new copies: runtime-built text keeps its own object. */
     check(rt_string_new((RuntimeValue)(uintptr_t)hello, 11) != h, "rt_string_new is not interned");
 
-    /* More sites than the cache holds stay correct. */
+    /* More sites than the default cache holds stay correct. */
     int all = 1;
-    for (int round = 0; round < 2; round++)
+    for (int round = 0; round < 2; round++) {
+        used = test_heap_used;
         for (int i = 0; i < 6000; i++) {
             if (round == 0) snprintf(many[i], sizeof(many[i]), "k%d", i);
             all &= text_is(lit(many[i], strlen(many[i])), many[i], strlen(many[i]));
         }
+    }
     check(all, "content stays right beyond the cache size");
+    /* The desktop kernel evaluated 3693 literals after its start (2026-12-24). */
+    if (DESKTOP_KERNEL)
+        check(test_heap_used == used, "6000 literals evaluated again do not grow the heap");
 
     expect_stop = 1;
     if (!setjmp(stopped)) rt_string_new(0, -1);

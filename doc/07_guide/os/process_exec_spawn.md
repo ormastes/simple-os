@@ -197,6 +197,9 @@ if entry != nil:
 
 ### Programmatic fork+exec Pattern
 
+**x86_64:** a program gets -95 (EOPNOTSUPP) from fork and exec for now. Use
+SpawnBinary (13).
+
 ```
 # fork() is syscall 57 -- returns child PID in parent, 0 in child
 # exec() is syscall 59 -- replaces the current image
