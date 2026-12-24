@@ -951,40 +951,6 @@ RuntimeValue rt_string_ends_with(RuntimeValue str, RuntimeValue suffix)
     return 1;
 }
 
-/* UTF-8 codepoint at a CODEPOINT index (not a byte index) — matching the
- * hosted rt_string_char_code_at, and matching rt_string_chars above, which
- * already walks the same UTF-8 widths. Indexing bytes here would disagree with
- * `for ch in s` and silently return half a character on non-ASCII input. */
-RuntimeValue rt_string_char_code_at(RuntimeValue str, RuntimeValue index)
-{
-    if (!IS_HEAP(str)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s || s->hdr.type != HEAP_STRING) return 0;
-    int64_t want = (int64_t)index;
-    if (want < 0) return 0;
-
-    int64_t seen = 0;
-    for (uint32_t i = 0; i < s->len;) {
-        uint8_t lead = (uint8_t)s->data[i];
-        uint32_t width = 1;
-        uint32_t cp = lead;
-        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) {
-            width = 2; cp = (uint32_t)(lead & 0x1F);
-        } else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) {
-            width = 3; cp = (uint32_t)(lead & 0x0F);
-        } else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) {
-            width = 4; cp = (uint32_t)(lead & 0x07);
-        }
-        for (uint32_t k = 1; k < width; k++) {
-            cp = (cp << 6) | (uint32_t)((uint8_t)s->data[i + k] & 0x3F);
-        }
-        if (seen == want) return (RuntimeValue)(int64_t)cp;
-        seen++;
-        i += width;
-    }
-    return 0;
-}
-
 /* strcmp semantics, sign-normalised to -1/0/1. There is no libc here, so the
  * comparison walks the bytes directly. */
 RuntimeValue rt_text_cmp_any(RuntimeValue left, RuntimeValue right)
@@ -1312,27 +1278,7 @@ RuntimeValue rt_string_split(RuntimeValue value, RuntimeValue delimiter)
 /* Third tranche of hosted-ABI ports, added for the dev-tool component row
  * (compiler.tools.lint._LintMain.os_freestanding_lints). Same status as the
  * two tranches above: ports, not new rt_* symbols.
- *
- * The enum accessors sit alongside the pre-existing rt_enum_check_discriminant
- * (line 526) and read the same RuntimeEnum layout; the lint rule needs the raw
- * discriminant and enum id because it returns Option<OsFreestandingWarning>
- * and the caller matches on it. */
-
-RuntimeValue rt_enum_discriminant(RuntimeValue value)
-{
-    if (!IS_HEAP(value)) return 0;
-    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
-    if (!e || e->hdr.type != HEAP_ENUM) return 0;
-    return (RuntimeValue)(int64_t)e->discriminant;
-}
-
-RuntimeValue rt_enum_id(RuntimeValue value)
-{
-    if (!IS_HEAP(value)) return 0;
-    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
-    if (!e || e->hdr.type != HEAP_ENUM) return 0;
-    return (RuntimeValue)(int64_t)e->enum_id;
-}
+ */
 
 /* Index of the first occurrence, or -1. Polymorphic over text (substring
  * search, byte offsets) and array (element search), mirroring rt_contains
@@ -1391,22 +1337,6 @@ typedef struct {
     uint32_t cap;
     char *data;
 } RuntimeStringBuilder;
-
-RuntimeValue rt_string_len(RuntimeValue value)
-{
-    if (!IS_HEAP(value)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
-    if (!s || s->hdr.type != HEAP_STRING) return 0;
-    return (RuntimeValue)(int64_t)s->len;
-}
-
-RuntimeValue rt_string_data(RuntimeValue value)
-{
-    if (!IS_HEAP(value)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
-    if (!s || s->hdr.type != HEAP_STRING) return 0;
-    return (RuntimeValue)(uintptr_t)s->data;
-}
 
 RuntimeValue rt_string_builder_new(void)
 {
@@ -1592,7 +1522,6 @@ int64_t rt_closure_set_boundary_facts(RuntimeValue closure, int64_t facts)
 
 /* ---------------------------------------------------------------------------
  * Four more PORTS of hosted names, needed by the MCP dispatch closure:
- *   rt_string_bytes  (runtime.h:402, runtime_native.c:2754)
  *   rt_array_concat  (runtime.h:505, runtime_native.c:7218)
  *   rt_native_cmp    (runtime.h:677, runtime_native.c:3798)
  *   rt_bytes_to_text (runtime.c:3633 / runtime_native.c:6946 — defined hosted
@@ -1605,39 +1534,6 @@ int64_t rt_closure_set_boundary_facts(RuntimeValue closure, int64_t facts)
  * representation this file has, rather than a transcription of code whose
  * branches cannot exist here.
  * ------------------------------------------------------------------------- */
-
-RuntimeValue rt_string_bytes(RuntimeValue str)
-{
-    RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : (RuntimeString *)0;
-    if (s && s->hdr.type != HEAP_STRING) s = 0;
-    RuntimeValue arr = rt_array_new(ENCODE_INT(s ? (int64_t)s->len : 0));
-    if (!s) return arr;
-    /* ENCODE_INT, not a raw byte. The hosted BUGFIX note at
-     * runtime_native.c:2757 says a `[u8]` element read masks with & 0xFF
-     * WITHOUT untagging, so a tagged slot would hand back the tag's low byte —
-     * true hosted, FALSE on this lane, and copying it here was the defect.
-     *
-     * Measured in-guest 2026-09-01 with RAW storage: `"MCP_RTT_PAYLOAD".bytes()`
-     * read back element 0 = 77 and element 14 = 68 correctly, but element 2
-     * (byte 80 = 'P') came back as 10 — i.e. this lane's `[u8]` read DOES
-     * untag, via the `IS_INT(v) ? DECODE_INT(v) : v` rule that
-     * simpleos_raw_or_encoded_int spells out. TAG_INT is 0, so every raw byte
-     * that happens to be a multiple of 8 is indistinguishable from an encoded
-     * int and is silently divided by 8. In `MCP_RTT_PAYLOAD` exactly the two
-     * 'P' bytes (80) are multiples of 8, and both became '\n' (80>>3 = 10):
-     * `_bytes_text` rebuilt "MC\n_RTT_\nAYLOAD" — right length, wrong bytes —
-     * which is the whole of the mcp row's "lost the payload" failure.
-     *
-     * Storing tagged also matches what the rest of this arch tree already
-     * does: freestanding_runtime.c's rt_text_to_bytes pushes rt_int(byte), and
-     * rt_bytes_from_raw documents its slots as "tagged int (byte << 3)".
-     * rt_bytes_to_text below already accepts either form, so nothing that
-     * consumes these arrays needs to change. */
-    for (uint64_t i = 0; i < s->len; i++) {
-        arr = rt_array_push_handle(arr, ENCODE_INT((int64_t)(uint8_t)s->data[i]));
-    }
-    return arr;
-}
 
 RuntimeValue rt_bytes_to_text(RuntimeValue bytes_value)
 {
@@ -1654,8 +1550,8 @@ RuntimeValue rt_bytes_to_text(RuntimeValue bytes_value)
     out->hdr.size = (uint32_t)(sizeof(RuntimeString) + (size_t)a->len + 1U);
     out->len = a->len;
     RuntimeValue *items = runtime_array_items(a);
-    /* Tolerate both slot forms: rt_string_bytes stores raw bytes, but an array
-     * built in Simple as plain ints arrives tag-encoded. */
+    /* Tolerate both slot forms: raw bytes, and the tagged ints that rt_string_bytes
+     * and arrays built in Simple hold. */
     for (uint64_t i = 0; i < a->len; i++) {
         out->data[i] = (char)(uint8_t)(simpleos_raw_or_encoded_int(items[i]) & 0xFFU);
     }
@@ -2370,31 +2266,31 @@ int64_t rt_file_exists_probe_end(int64_t token)
 }
 
 /* --- time -----------------------------------------------------------------
- * The `time` CSR is the architectural wall clock on RV64 and QEMU's virt board
- * drives it at 10 MHz, which is also what OpenSBI reports in the device tree
- * as timebase-frequency. */
-#define RV64_TIMEBASE_HZ 10000000ULL
+ * The `time` CSR counts at a rate that only the board knows: 10 MHz on QEMU virt,
+ * 4 MHz on a JH7110. It is read once from /cpus timebase-frequency of the device
+ * tree. Without it there is no clock, and every time below is 0. */
+#include "rv64_timebase.inc.h"
 
-static uint64_t rv64_read_time(void)
+static uint64_t g_rv64_timebase_hz;
+
+/* Called by boot_entry before anything can overwrite the device tree. */
+void rv64_clock_start(unsigned long dtb)
+{
+    g_rv64_timebase_hz = rv64_fdt_timebase_hz((const uint8_t *)dtb);
+}
+
+/* Microseconds since the counter started. No RTC and no NTP in this guest, so
+ * this is no calendar time; the other boot runtimes answer the same. */
+int64_t rt_time_now_unix_micros(void)
 {
     uint64_t t;
     __asm__ volatile("rdtime %0" : "=r"(t));
-    return t;
+    return (int64_t)rv64_ticks_to_us(t, g_rv64_timebase_hz);
 }
 
 int64_t rt_time_now_monotonic_ms(void)
 {
-    return (int64_t)(rv64_read_time() / (RV64_TIMEBASE_HZ / 1000ULL));
-}
-
-/* No RTC and no NTP in this guest, so there is no way to know the Unix epoch.
- * Returning microseconds SINCE BOOT would be a wrong wall-clock answer dressed
- * as a right one — a caller differencing two of them still gets a correct
- * elapsed time, but a caller formatting one gets 1970. Zero is the unambiguous
- * "unknown", and it is what a caller can actually test for. */
-int64_t rt_time_now_unix_micros(void)
-{
-    return 0;
+    return rt_time_now_unix_micros() / 1000;
 }
 
 /* --- string -> float ------------------------------------------------------
@@ -3225,52 +3121,6 @@ int8_t rt_array_set_text(int64_t a, int64_t idx, int64_t val) { return rt_array_
 int64_t rt_array_new_with_cap_u64(int64_t cap) { return (int64_t)rt_array_new_with_cap(cap); }
 
 int64_t rt_array_is_byte_packed(int64_t a) { (void)a; return 0; }
-
-int64_t rt_array_repeat(int64_t value, int64_t count)
-{
-    RuntimeValue arr = rt_array_new_with_cap(count > 0 ? count : 0);
-    for (int64_t i = 0; i < count; i++) rt_array_push(arr, value);
-    return (int64_t)arr;
-}
-
-/* The hosted runtime prints this and exits; a kernel stops. */
-__attribute__((noreturn)) void rt_array_range_fail(void)
-{
-    serial_puts("[PANIC] fill_span out of range\r\n");
-    for (;;) __asm__ volatile("wfi");
-}
-
-/* Copies count elements. Returns count; a range that does not fit copies nothing
- * and gives -1 and a message. The two ranges may overlap. */
-int64_t rt_array_write_span(int64_t dst, int64_t src, int64_t dst_off, int64_t src_off, int64_t count)
-{
-    if (count <= 0) return 0;
-    RuntimeArray *d = simpleos_as_array(dst);
-    RuntimeArray *s = simpleos_as_array(src);
-    /* Compared with len - count, so that no offset or count can wrap. */
-    if (!d || !s || dst_off < 0 || src_off < 0 || (uint64_t)count > d->len || (uint64_t)count > s->len ||
-        (uint64_t)dst_off > d->len - (uint64_t)count || (uint64_t)src_off > s->len - (uint64_t)count) {
-        serial_puts("[rt-array] write_span refused\r\n");
-        return -1;
-    }
-    RuntimeValue *to = runtime_array_items(d) + dst_off;
-    const volatile RuntimeValue *from = runtime_array_items(s) + src_off; /* volatile: this kernel has no memmove */
-    if (to <= from) for (int64_t i = 0; i < count; i++) to[i] = from[i];
-    else for (int64_t i = count; i-- > 0;) to[i] = from[i];
-    return count;
-}
-
-int64_t rt_array_fill_span(int64_t dst, int64_t off, int64_t count, int64_t value)
-{
-    if (count <= 0) return 0;
-    RuntimeArray *a = simpleos_as_array(dst);
-    if (!a) return -1;
-    if (off < 0 || (uint64_t)count > a->len || (uint64_t)off > a->len - (uint64_t)count) rt_array_range_fail();
-    volatile RuntimeValue *slots = (volatile RuntimeValue *)runtime_array_items(a) + off;
-    for (int64_t i = 0; i < count; i++) slots[i] = ENCODE_INT(value);
-    __sync_synchronize();
-    return count;
-}
 
 int8_t rt_array_set_len_known(int64_t array, int64_t len)
 {

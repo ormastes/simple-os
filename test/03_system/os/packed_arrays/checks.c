@@ -171,6 +171,20 @@ static int utf8(const char *bytes, int len, int64_t bad_at)
     return rt_utf8_validate(v) == (bad_at < 0) && rt_utf8_find_invalid(v) == bad_at;
 }
 
+/* `state == State.Closed` builds the right side each time. */
+extern RuntimeValue rt_x86_64_heap_used_bytes(void);
+static int comparisons_keep_the_heap(void)
+{
+    RuntimeValue state = rt_enum_new(77, 3, NIL_VALUE), other = rt_enum_new(77, 4, NIL_VALUE);
+    int equal = 0, unequal = 0;
+    RuntimeValue before = rt_x86_64_heap_used_bytes();
+    for (int i = 0; i < 1000; i++) {
+        equal += rt_native_eq(state, rt_enum_new(77, 3, NIL_VALUE)) == 1;
+        unequal += rt_native_eq(state, rt_enum_new(77, 4, NIL_VALUE)) == 0;
+    }
+    return other != state && equal == 1000 && unequal == 1000 && rt_x86_64_heap_used_bytes() == before;
+}
+
 static void functions(void)
 {
     RuntimeValue none = rt_enum_new_none(1, 1, NIL_VALUE), other = rt_enum_new_none(77, 5, NIL_VALUE);
@@ -179,6 +193,7 @@ static void functions(void)
     once("none-of-other-enum", IS_HEAP(other) && rt_is_none_variant(other) == 1 && rt_unwrap_or_self(other) == other);
     once("some-zero", rt_is_none(some0) == 0 && rt_is_none_variant(some0) == 0 && rt_unwrap_or_self(some0) == 0);
     once("variant-without-payload", rt_is_none(idle) == 0 && rt_is_none_variant(idle) == 0);
+    once("enum-comparisons-keep-the-heap", comparisons_keep_the_heap());
     once("none-is-not-zero", rt_native_eq(none, some0) == 0 && rt_native_eq(none, 0) == 0);
     once("find", rt_string_find(TEXT("a--b--c"), TEXT("--")) == 1 && rt_string_find(TEXT("abc"), TEXT("x")) == -1);
     once("rfind", rt_string_rfind(TEXT("a--b--c"), TEXT("--")) == 4 && rt_string_rfind(TEXT("abc"), TEXT("x")) == -1);
