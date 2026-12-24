@@ -70,11 +70,16 @@ __asm__(
 "  movl $21, %eax; syscall; movq %rax, %rbx; movl $1, %eax; syscall\n"
 "  cmpq $-11, %rbx; jne 9f; movl $7, %edi; xorl %eax, %eax; syscall; ud2\n"
 "9: movl $8, %edi; xorl %eax, %eax; syscall; ud2\n"
-"slice_p7: .previous\n");
-extern const unsigned char slice_p0[], slice_p1[], slice_p2[], slice_p3[], slice_p4[], slice_p5[], slice_p6[], slice_p7[];
+/* 7: connects to the port "compositor": 7, or the errno it is refused with. */
+"slice_p7: leaq 2f(%rip), %rdi; movl $10, %esi; movl $23, %eax; syscall; movl $7, %edi\n"
+"  testq %rax, %rax; jg 1f; negl %eax; movl %eax, %edi\n"
+"1: xorl %eax, %eax; syscall; ud2\n"
+"2: .ascii \"compositor\"\n"
+"slice_p8: .previous\n");
+extern const unsigned char slice_p0[], slice_p1[], slice_p2[], slice_p3[], slice_p4[], slice_p5[], slice_p6[], slice_p7[], slice_p8[];
 
 /* One byte of a program, -1 behind its end. */
 long slice_probe_code(long program, long at) {
-    const unsigned char *p[] = {slice_p0, slice_p1, slice_p2, slice_p3, slice_p4, slice_p5, slice_p6, slice_p7};
+    const unsigned char *p[] = {slice_p0, slice_p1, slice_p2, slice_p3, slice_p4, slice_p5, slice_p6, slice_p7, slice_p8};
     return p[program] + at < p[program + 1] ? p[program][at] : -1;
 }
