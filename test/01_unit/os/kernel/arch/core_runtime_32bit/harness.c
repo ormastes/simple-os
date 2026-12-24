@@ -56,6 +56,9 @@ static void arm32_checks(void);
 int64_t rt_bytes_u8_at(uint32_t a, int64_t i);
 static void byte_checks(void);
 #endif
+#if !defined(__riscv)
+static void index_checks(void);
+#endif
 void probe_check(int64_t id, int64_t got, int64_t want)
 {
     if (id == 0) {
@@ -63,6 +66,9 @@ void probe_check(int64_t id, int64_t got, int64_t want)
         arm32_checks();
 #else
         byte_checks();
+#endif
+#if !defined(__riscv)
+        index_checks();
 #endif
         number("[core] checks=", checks);
         number("[core] failures=", failures);
@@ -160,6 +166,13 @@ int64_t rt_string_free(int64_t s);
 int8_t rt_numeric_contains_u64(int64_t a, int64_t v);
 int64_t rt_array_data_ptr(int64_t a);
 int64_t rt_typed_bytes_u8_data_at(int64_t data, int64_t index);
+int64_t rt_bytes_u8_at(uint64_t a, int64_t i);
+uint64_t rt_array_get_byte_raw(uint64_t a, uint64_t i);
+uint64_t rt_arm_array_get_byte_u32(uint64_t a, uint64_t i);
+uint64_t rt_arm_array_get_u16_le(uint64_t a, uint64_t i);
+uint64_t rt_arm_array_get_u32_le(uint64_t a, uint64_t i);
+uint64_t rt_arm_array_len_u32(uint64_t a);
+uint64_t rt_tuple_get(uint64_t t, uint64_t i);
 
 static uint32_t length(const char *s) { uint32_t n = 0; while (s[n]) n++; return n; }
 static uint32_t text(const char *s) { return (uint32_t)rt_string_new((uint32_t)(uintptr_t)s, length(s)); }
@@ -211,6 +224,44 @@ static void arm32_checks(void)
     check_text(38, rt_strcat_tagged(b, a), "abcdab");
     /* One byte more than an array can hold: nil, not a cut array. */
     probe_check(41, (int64_t)rt_bytes_from_raw((uint32_t)(uintptr_t)bytes, 0x100001), 3);
+    /* Past the end of an array, and for a value that is no array, the byte is 0. The
+     * plain address of the header names the array too. */
+    a = (uint32_t)rt_bytes_from_raw((uint32_t)(uintptr_t)bytes, 2);
+    b = text("a text of some length, longer than its header");
+    probe_check(146, rt_bytes_u8_at(DIRTY(a), 1), 72);
+    probe_check(147, rt_bytes_u8_at(a - 1, 1), 72);
+    probe_check(148, (int64_t)rt_arm_array_get_u16_le(DIRTY(a), 0), 0x4820);
+    uint32_t seen = 0, others = 0;
+    for (uint32_t i = 2; i < 30; i++)
+        seen |= (uint32_t)(rt_bytes_u8_at(DIRTY(a), i) | rt_bytes_u8_at(a - 1, i) | (int64_t)rt_array_get_byte_raw(DIRTY(a), i << 3));
+    probe_check(149, seen, 0);
+    probe_check(150, (int64_t)rt_arm_array_get_u16_le(DIRTY(a), 1), 72);
+    probe_check(151, (int64_t)rt_arm_array_get_u32_le(DIRTY(a), 0), 0x4820);
+    probe_check(152, (int64_t)rt_arm_array_get_byte_u32(DIRTY(a), (uint64_t)1 << 32), 0);
+    for (uint32_t i = 0; i < 4; i++)
+        others |= (uint32_t)(rt_bytes_u8_at(DIRTY(b), i) | rt_bytes_u8_at(b - 1, i) | rt_bytes_u8_at(5 << 3, i) | rt_bytes_u8_at(3, i));
+    probe_check(153, others, 0);
+    probe_check(161, (int64_t)rt_arm_array_get_u16_le(DIRTY(a), ~(uint64_t)0), 0);
+    probe_check(162, (int64_t)rt_arm_array_get_u32_le(DIRTY(a), ~(uint64_t)0), 0);
+    probe_check(163, (int64_t)rt_tuple_get(DIRTY(a), ((uint64_t)1 << 32) + 1), 3);
+    probe_check(154, (int64_t)(rt_arm_array_len_u32(DIRTY(a)) << 8 | rt_arm_array_len_u32(DIRTY(b))), 2 << 8);
+}
+#endif
+#if !defined(__riscv)
+/* An index of more than 32 bits names no item. */
+uint64_t rt_index_get(uint64_t a, uint64_t i);
+uint64_t rt_index_set(uint64_t a, uint64_t i, uint64_t v);
+uint64_t rt_string_slice(uint64_t s, uint64_t start, uint64_t end);
+static void index_checks(void)
+{
+    uint64_t far = (uint64_t)1 << 35; /* 2^32, tagged */
+    uint32_t a = HANDLE(ints), hello = (uint32_t)rt_string_new((uint32_t)(uintptr_t)"hello", 5);
+    probe_check(155, (int64_t)rt_index_get(a, 2 << 3), 3);
+    probe_check(156, (int64_t)rt_index_get(a, far), 3);
+    probe_check(157, (int64_t)rt_index_set(a, far, 72), 3);
+    probe_check(158, (int64_t)ints.items[0], 11 << 3);
+    probe_check(159, ((uint32_t *)((uint32_t)rt_string_slice(hello, 0, far) & ~7u))[2], 5);
+    probe_check(160, ((uint32_t *)((uint32_t)rt_string_slice(hello, far, far + 8) & ~7u))[2], 0);
 }
 #endif
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }

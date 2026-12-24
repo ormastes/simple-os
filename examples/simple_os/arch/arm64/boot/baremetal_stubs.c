@@ -818,7 +818,7 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (h->type == HEAP_ARRAY) {
         int64_t i = DECODE_INT(idx);
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+        if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
         return a->items[i];
     }
     if (h->type == HEAP_MAP) return rt_map_get(v, idx);
@@ -833,7 +833,7 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     if (h->type == HEAP_ARRAY) {
         int64_t i = DECODE_INT(idx);
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+        if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
         a->items[i] = val;
         return val;
     }
@@ -1190,7 +1190,7 @@ RuntimeValue rt_string_char_code_at(RuntimeValue value, RuntimeValue index_value
     /* Raw-i64 arg per the freestanding extern ABI (see rt_string_char_at). */
     int64_t index = (int64_t)index_value;
     if (index < 0) index = (int64_t)s->len + index;
-    if (index < 0 || (uint32_t)index >= s->len) return (RuntimeValue)(-1);
+    if (index < 0 || (uint64_t)index >= s->len) return (RuntimeValue)(-1);
     /* RAW return per the same ABI — the x86_64 sibling returns
      * (RuntimeValue)(uint8_t)s->data[i]. ENCODE_INT here tagged the code
      * (byte<<3), so every compiled caller's range check on the result (e.g.
@@ -1268,7 +1268,7 @@ RuntimeValue rt_array_set_len_known_text(RuntimeValue arr, RuntimeValue len)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return FALSE_VALUE;
     int64_t n = (int64_t)len;
-    if (n < 0 || (uint32_t)n > a->cap) return FALSE_VALUE;
+    if (n < 0 || (uint64_t)n > a->cap) return FALSE_VALUE;
     a->len = (uint32_t)n;
     return TRUE_VALUE;
 }
@@ -1336,7 +1336,7 @@ double rt_typed_f64_at(RuntimeValue arr, int64_t idx)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0.0;
     if (idx < 0) idx += (int64_t)a->len;
-    if (idx < 0 || (uint32_t)idx >= a->len) return 0.0;
+    if (idx < 0 || (uint64_t)idx >= a->len) return 0.0;
     return rt_value_as_float(a->items[idx]);
 }
 int8_t rt_typed_f64_set(RuntimeValue arr, int64_t idx, double value)
@@ -1345,7 +1345,7 @@ int8_t rt_typed_f64_set(RuntimeValue arr, int64_t idx, double value)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return 0;
     if (idx < 0) idx += (int64_t)a->len;
-    if (idx < 0 || (uint32_t)idx >= a->len) return 0;
+    if (idx < 0 || (uint64_t)idx >= a->len) return 0;
     a->items[idx] = rt_value_float(value);
     return 1;
 }
@@ -1613,7 +1613,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
 
     if (mode == 0) return (int64_t)_pci_cache_count;
     if (mode == 1) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         uint8_t *buf = (uint8_t *)(uintptr_t)buf_addr;
         int i = (int)index;
         buf[0] = _pci_cache[i].bus;
@@ -1630,7 +1630,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         return 0;
     }
     if (mode == 2) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].bus) |
@@ -1642,7 +1642,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         );
     }
     if (mode == 3) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         return (int64_t)(
             ((uint64_t)_pci_cache[i].devid) |
@@ -1651,7 +1651,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         );
     }
     if (mode == 4) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         int i = (int)index;
         switch ((int)buf_addr) {
             case 0: return (int64_t)_pci_cache[i].bus;
@@ -1666,7 +1666,7 @@ int64_t _pci_enumerate(uint64_t mode, uint64_t index, uint64_t buf_addr)
         }
     }
     if (mode == 5) {
-        if ((int)index >= _pci_cache_count) return -22;
+        if (index >= (uint64_t)_pci_cache_count) return -22;
         return (int64_t)_pci_cache[(int)index].bar0;
     }
     return -38;
@@ -2159,7 +2159,7 @@ RuntimeValue rt_string_last_index_of(RuntimeValue str, RuntimeValue needle) {
 RuntimeValue rt_string_substr(RuntimeValue str, RuntimeValue start) {
     RuntimeString *s = decode_string(str); if (!s) return NIL_VALUE;
     int64_t a = DECODE_INT(start); if (a < 0) a = 0;
-    if ((uint32_t)a >= s->len) return rt_string_from_cstr("");
+    if ((uint64_t)a >= s->len) return rt_string_from_cstr("");
     return rt_string_slice(str, start, ENCODE_INT(s->len));
 }
 
@@ -2488,14 +2488,14 @@ RuntimeValue rt_array_pop(RuntimeValue arr) {
 RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
-    int64_t i = (int64_t)idx; if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     return a->items[i];
 }
 
 RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
-    int64_t i = (int64_t)idx; if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     a->items[i] = val; return val;
 }
 
@@ -2536,7 +2536,7 @@ RuntimeValue rt_array_last_index_of(RuntimeValue arr, RuntimeValue val) {
 RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
-    int64_t i = (int64_t)idx; if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     RuntimeValue removed = a->items[i];
     for (uint32_t j = (uint32_t)i; j + 1 < a->len; j++) a->items[j] = a->items[j+1];
     a->len--; a->items[a->len] = NIL_VALUE; return removed;
@@ -5762,6 +5762,7 @@ RuntimeValue rt_array_get_byte_raw(RuntimeValue arr, RuntimeValue idx_val)
     return (RuntimeValue)arm64_array_byte_at_raw_index(arr, idx);
 }
 
+/* 0 for an index past the end and for a value that is no array. */
 static uint64_t arm64_array_byte_at_raw_index(RuntimeValue arr, uint64_t idx)
 {
     RuntimeArray *tagged = IS_HEAP(arr) ? (RuntimeArray *)DECODE_PTR(arr) : (RuntimeArray *)0;
@@ -5776,11 +5777,7 @@ static uint64_t arm64_array_byte_at_raw_index(RuntimeValue arr, uint64_t idx)
         if (IS_INT(v)) return (uint64_t)DECODE_INT(v);
         return (uint64_t)(uint8_t)(uint64_t)v;
     }
-    if (!arm64_heap_contains((void *)(uintptr_t)(uint64_t)arr, sizeof(RuntimeValue) * (idx + 1ULL))) return 0;
-    RuntimeValue *items = (RuntimeValue *)(uintptr_t)(uint64_t)arr;
-    RuntimeValue v = items[idx];
-    if (IS_INT(v)) return (uint64_t)DECODE_INT(v);
-    return (uint64_t)(uint8_t)(uint64_t)v;
+    return 0;
 }
 
 RuntimeValue rt_arm_array_get_byte_u32(RuntimeValue arr, RuntimeValue idx_val)
@@ -5805,6 +5802,7 @@ RuntimeValue rt_arm_array_len_u32(RuntimeValue arr)
 RuntimeValue rt_arm_array_get_u16_le(RuntimeValue arr, RuntimeValue idx_val)
 {
     uint64_t idx = (uint64_t)idx_val;
+    if ((int64_t)idx < 0) return 0;
     uint64_t lo = arm64_array_byte_at_raw_index(arr, idx);
     uint64_t hi = arm64_array_byte_at_raw_index(arr, idx + 1ULL);
     return (RuntimeValue)(lo | (hi << 8));
@@ -5813,6 +5811,7 @@ RuntimeValue rt_arm_array_get_u16_le(RuntimeValue arr, RuntimeValue idx_val)
 RuntimeValue rt_arm_array_get_u32_le(RuntimeValue arr, RuntimeValue idx_val)
 {
     uint64_t idx = (uint64_t)idx_val;
+    if ((int64_t)idx < 0) return 0;
     uint64_t b0 = arm64_array_byte_at_raw_index(arr, idx);
     uint64_t b1 = arm64_array_byte_at_raw_index(arr, idx + 1ULL);
     uint64_t b2 = arm64_array_byte_at_raw_index(arr, idx + 2ULL);
@@ -8014,7 +8013,7 @@ RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index)
     if (!IS_HEAP(tuple)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(tuple);
     int64_t i = (int64_t)index;
-    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     return a->items[i];
 }
 
@@ -8023,7 +8022,7 @@ RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue v
     if (!IS_HEAP(tuple)) return 0;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(tuple);
     int64_t i = (int64_t)index;
-    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint32_t)i >= a->len) return 0;
+    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= a->len) return 0;
     a->items[i] = value;
     return 1;
 }

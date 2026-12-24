@@ -453,7 +453,7 @@ RuntimeValue rt_math_tanh(RuntimeValue x_raw) {
 
 /* ---- rt_object_field_* (struct field access by index) ---- */
 
-RuntimeValue rt_object_field_get(RuntimeValue object, RuntimeValue field_index) {
+RuntimeValue rt_object_field_get(RuntimeValue object, uint32_t idx) {
     if (!HAS_HEADER(object)) return NIL_VALUE;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(object);
     if (!h || h->type != HEAP_OBJECT) return NIL_VALUE;
@@ -462,26 +462,24 @@ RuntimeValue rt_object_field_get(RuntimeValue object, RuntimeValue field_index) 
     uint32_t count = *count_ptr;
     RuntimeValue *fields = (RuntimeValue *)(count_ptr + 1);
     /* Also handle alignment padding: fields may be at 8-byte boundary */
-    uint32_t idx = (uint32_t)(int32_t)field_index;
     if (idx >= count) return NIL_VALUE;
     return fields[idx];
 }
 
-RuntimeValue rt_object_field_set(RuntimeValue object, RuntimeValue field_index, RuntimeValue value) {
+RuntimeValue rt_object_field_set(RuntimeValue object, uint32_t idx, RuntimeValue value) {
     if (!HAS_HEADER(object)) return 0;
     HeapHeader *h = (HeapHeader *)DECODE_PTR(object);
     if (!h || h->type != HEAP_OBJECT) return 0;
     uint32_t *count_ptr = (uint32_t *)(h + 1);
     uint32_t count = *count_ptr;
     RuntimeValue *fields = (RuntimeValue *)(count_ptr + 1);
-    uint32_t idx = (uint32_t)(int32_t)field_index;
     if (idx >= count) return 0;
     fields[idx] = value;
     return 1;
 }
 
-RuntimeValue rt_field_set(RuntimeValue object, RuntimeValue field_index, RuntimeValue value) {
-    return rt_object_field_set(object, field_index, value);
+RuntimeValue rt_field_set(RuntimeValue object, uint32_t idx, RuntimeValue value) {
+    return rt_object_field_set(object, idx, value);
 }
 
 /* ---- rt_closure_* (first-class closures) ----
@@ -730,14 +728,14 @@ RuntimeValue rt_generator_mark_done(RuntimeValue gen) {
 
 RuntimeValue rt_generator_load_slot(RuntimeValue gen, RuntimeValue index) {
     RuntimeGenerator *g = _decode_gen(gen);
-    uint32_t i = (uint32_t)(int64_t)index;
+    uint64_t i = (uint64_t)index;
     if (!g || i >= g->slot_count) return NIL_VALUE;
     return g->slots[i];
 }
 
 RuntimeValue rt_generator_store_slot(RuntimeValue gen, RuntimeValue index, RuntimeValue val) {
     RuntimeGenerator *g = _decode_gen(gen);
-    uint32_t i = (uint32_t)(int64_t)index;
+    uint64_t i = (uint64_t)index;
     if (!g || i >= g->slot_count) return NIL_VALUE;
     g->slots[i] = val;
     return NIL_VALUE;
