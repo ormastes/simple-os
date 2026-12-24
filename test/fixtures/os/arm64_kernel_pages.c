@@ -146,9 +146,15 @@ static void file_run(void)
     g_svc_ram_files[ri].size = g_svc_fds[first].size = 5;
     int64_t second = arm64_svc_file_open(path, 4, make);
     int kept = first >= 3 && second > first && g_svc_fds[second].ram_index == ri && g_svc_fds[second].size == 5;
-    int64_t third = arm64_svc_file_open(path, 4, make | SVC_O_TRUNC);
-    int empty = third > second && g_svc_fds[third].ram_index == ri && !g_svc_ram_files[ri].size &&
-        !g_svc_fds[first].size && !g_svc_fds[second].size && !g_svc_fds[third].size && !g_svc_ram_files[ri].ram[4];
+    int empty = 1;
+    const uint64_t modes[2] = {make | SVC_O_TRUNC, SVC_O_RDWR | SVC_O_TRUNC};
+    for (int i = 0; i < 2; i++) {
+        __builtin_memcpy(g_svc_ram_files[ri].ram, "older", 5);
+        g_svc_ram_files[ri].size = g_svc_fds[first].size = g_svc_fds[second].size = 5;
+        int64_t third = arm64_svc_file_open(path, 4, modes[i]);
+        empty = empty && third > second && g_svc_fds[third].ram_index == ri && !g_svc_ram_files[ri].size &&
+            !g_svc_fds[first].size && !g_svc_fds[second].size && !g_svc_fds[third].size && !g_svc_ram_files[ri].ram[4];
+    }
     serial_puts(kept ? "PAGES open keeps the contents\r\n" : "PAGES open lost the contents\r\n");
     serial_puts(empty ? "PAGES truncate empties the file\r\n" : "PAGES truncate left the old contents\r\n");
 }
