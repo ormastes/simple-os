@@ -58,7 +58,8 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   link (`std.nogc_sync_mut.fs.confined_home`). A folder that is exchanged for a link during
   a transfer leads nowhere. Links in a home are listed, their text can be read, and they can
   be renamed and removed; nothing goes through them, also not when they stay inside the home.
-- SFTP creates no links: `ln` gets the status "operation unsupported".
+- SFTP creates no links: `ln` gets the status "operation unsupported", whatever it names.
+  Such a request is not logged as denied, also when it names a path outside the home.
 - SFTP does not list a folder with more than 1024 entries, does not append, and shows
   neither owner nor times (owner and group read 0). `chmod` takes the permission bits only,
   of a file or folder that the server can read. It refuses names with a backslash, a control
