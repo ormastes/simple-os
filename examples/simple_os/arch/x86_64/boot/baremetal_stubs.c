@@ -18128,6 +18128,9 @@ int64_t rt_x86_64_native_gui_process_render(void)
 #endif /* __x86_64__ || __i386__ */
 
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
+/* The desktop kernel evaluates more literals than the default 4096 slots hold, and
+ * one that finds no slot is copied to the heap on every evaluation, for good. */
+#define TEXT_LITERAL_CACHE_SIZE 65536u
 #include "../../common/boot/baremetal_text_literal_cache.h"
 
 /* ===================================================================
