@@ -16923,7 +16923,11 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 48: return spl_handle_chdir(a0, a1, a2, a3, a4, a5);
         case 50: return spl_handle_clock_gettime(a0, a1, a2, a3, a4, a5);
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
-        case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
+        case 57:
+            /* Parent and child would share page tables that nothing counts: the
+             * first to end frees them for both. EOPNOTSUPP instead. */
+            if (!rt_x86_syscall_caller_is_kernel()) return -95;
+            return spl_handle_fork(a0, a1, a2, a3, a4, a5);
         case 59:
             /* No way yet to enter the new program: exec would free the page
              * tables in use and return into the old one. EOPNOTSUPP instead. */
