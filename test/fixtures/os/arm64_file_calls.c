@@ -188,6 +188,27 @@ static void files(void)
 /* The registers of a disk that never answers. */
 static volatile uint32_t disk[128];
 
+static int start_disk(uint32_t entries)
+{
+    for (unsigned i = 0; i < 128; i++) disk[i] = 0;
+    disk[0] = 0x74726976;
+    disk[1] = 2;
+    disk[2] = 2;
+    disk[0x34 / 4] = entries;
+    g_arm_virtio_blk_mmio_base = (uintptr_t)disk;
+    g_simpleos_blk_ready = 0;
+    return _simpleos_blk_bringup();
+}
+static void small_queue(void)
+{
+    uint64_t base = g_arm_virtio_blk_mmio_base;
+    int fine = !start_disk(64) && disk[0x70 / 4] == (11 | 128) && !disk[0x44 / 4] && !disk[0x38 / 4] && !g_simpleos_blk_ready;
+    fine &= start_disk(128) && disk[0x70 / 4] == 15 && disk[0x44 / 4] == 1 && disk[0x38 / 4] == 128;
+    fine &= g_arm_virtio_blk_mmio_base == (uintptr_t)disk;
+    g_arm_virtio_blk_mmio_base = base;
+    say(fine, "a disk with too short a queue is refused, the selected one is used");
+}
+
 static void slow_disk(void)
 {
     volatile uint16_t *asked = (volatile uint16_t *)(uintptr_t)(g_arm_virtq_storage + 2050);
@@ -218,6 +239,7 @@ void spl_start(void)
         mapped = (int)rt_arm64_user_as_map_page(program, CALLS_VA + 4096 * (i - 1), pages + 4096 * i,
                                                 ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE);
     if (mapped) files();
+    small_queue();
     slow_disk();
     serial_puts("FILES end\r\n");
     register uint64_t off __asm__("x0") = 0x84000008U; /* PSCI SYSTEM_OFF */
