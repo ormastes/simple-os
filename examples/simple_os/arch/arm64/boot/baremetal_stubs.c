@@ -6527,15 +6527,19 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
  * this lane reads: /CXX.PCH (~11 MiB, rung R6a) — give it 3x headroom. */
 #define SVC_FAT_BOUNCE_MAX (32u * 1024u * 1024u)
 #define SVC_O_CREAT 64
+#define SVC_O_EXCL 128
+#define SVC_O_TRUNC 512
+#define SVC_O_APPEND 1024
 #define SVC_O_ACCMODE 3
 #define SVC_O_WRONLY 1
 #define SVC_O_RDWR 2
 
 static struct {
     int used;
-    int writable;
+    int mode;           /* 0 read-only, SVC_O_WRONLY or SVC_O_RDWR */
+    int append;
     uint32_t cluster;   /* FAT32 start cluster (0 = RAM-backed) */
-    uint32_t size;
+    uint32_t size;      /* image files; svc_fd_size answers for both kinds */
     uint32_t offset;
     int ram_index;      /* index into g_svc_ram_files, -1 for FAT32 files */
     uint8_t *bounce;    /* FAT32 files: whole-file bounce buffer (malloc'd) */
@@ -6544,7 +6548,7 @@ static struct {
 
 static struct {
     int used;
-    char path[64];
+    char path[64];      /* empty: deleted, but still open */
     uint32_t size;
     uint8_t *ram;
 } g_svc_ram_files[SVC_MAX_RAM_FILES];
@@ -6628,10 +6632,36 @@ static int svc_fd_visible(int fd)
     return g_svc_fds[fd].used && g_svc_fds[fd].owner_root == svc_caller_root();
 }
 
+/* A deleted file has no name. It goes, and its memory with it, when no
+ * descriptor has it open any more. */
+static void svc_ram_collect(int ri)
+{
+    if (ri < 0 || g_svc_ram_files[ri].path[0]) return;
+    for (int i = 3; i < SVC_MAX_FDS; i++)
+        if (g_svc_fds[i].used && g_svc_fds[i].ram_index == ri) return;
+    free(g_svc_ram_files[ri].ram);
+    __builtin_memset(&g_svc_ram_files[ri], 0, sizeof(g_svc_ram_files[ri]));
+}
+
+static void svc_ram_unlink_index(int ri)
+{
+    g_svc_ram_files[ri].path[0] = '\0';
+    svc_ram_collect(ri);
+}
+
+/* Every descriptor of a RAM file sees the size the file has now. */
+static uint32_t svc_fd_size(int fd)
+{
+    int ri = g_svc_fds[fd].ram_index;
+    return ri >= 0 ? g_svc_ram_files[ri].size : g_svc_fds[fd].size;
+}
+
 static void svc_fd_close(int fd)
 {
+    int ri = g_svc_fds[fd].ram_index;
     if (g_svc_fds[fd].bounce) free(g_svc_fds[fd].bounce);
     __builtin_memset(&g_svc_fds[fd], 0, sizeof(g_svc_fds[fd]));
+    svc_ram_collect(ri);
 }
 
 /* Close every file a program holds when it exits. */
@@ -6643,6 +6673,7 @@ static void arm64_close_user_files(uint64_t root)
 
 static int svc_ram_find(const char *path)
 {
+    if (!path[0]) return -1; /* a deleted file has no name */
     for (int i = 0; i < SVC_MAX_RAM_FILES; i++)
         if (g_svc_ram_files[i].used && __builtin_strcmp(g_svc_ram_files[i].path, path) == 0)
             return i;
@@ -6718,12 +6749,13 @@ static int64_t arm64_svc_file_stat(uint64_t path_va, uint64_t path_len, uint64_t
      * way). stdio fds (0/1/2) keep the fully-zeroed stat the guest-libc
      * stub used to return (R3-proven); unknown fds get -EBADF. */
     if (a3 == 1) {
+        if (path_va >= SVC_MAX_FDS) return -9; /* EBADF */
         int fd = (int)path_va;
         uint8_t st[96];
         __builtin_memset(st, 0, sizeof(st));
         if (fd >= 3) {
-            if (fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9; /* EBADF */
-            uint32_t size = g_svc_fds[fd].size;
+            if (!svc_fd_visible(fd)) return -9; /* EBADF */
+            uint32_t size = svc_fd_size(fd);
             st[48] = (uint8_t)(size & 0xFF);
             st[49] = (uint8_t)((size >> 8) & 0xFF);
             st[50] = (uint8_t)((size >> 16) & 0xFF);
@@ -6855,40 +6887,31 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     serial_puts("\r\n");
     int fd = svc_fd_alloc();
     if (fd < 0) return -24; /* EMFILE */
-    if ((flags & SVC_O_CREAT) != 0) {
-        int ri = svc_ram_find(path);
-        if (ri < 0) {
-            ri = -1;
-            for (int i = 0; i < SVC_MAX_RAM_FILES; i++)
-                if (!g_svc_ram_files[i].used) { ri = i; break; }
-            if (ri < 0) return -28; /* ENOSPC */
-            if (path_len >= sizeof(g_svc_ram_files[ri].path)) return -36; /* never a cut-off name */
-            __builtin_memset(&g_svc_ram_files[ri], 0, sizeof(g_svc_ram_files[ri]));
-            g_svc_ram_files[ri].used = 1;
-            __builtin_strncpy(g_svc_ram_files[ri].path, path, sizeof(g_svc_ram_files[ri].path) - 1);
-            g_svc_ram_files[ri].ram = (uint8_t *)malloc(SVC_RAM_FILE_MAX);
-            if (!g_svc_ram_files[ri].ram) { g_svc_ram_files[ri].used = 0; return -12; }
-            g_svc_ram_files[ri].size = 0;
-        }
-        g_svc_fds[fd].used = 1;
-        g_svc_fds[fd].owner_root = svc_caller_root();
-        g_svc_fds[fd].writable = 1;
-        g_svc_fds[fd].cluster = 0;
-        g_svc_fds[fd].size = g_svc_ram_files[ri].size;
-        g_svc_fds[fd].offset = 0;
-        g_svc_fds[fd].ram_index = ri;
-        g_svc_fds[fd].bounce = 0;
-        return fd;
-    }
-    /* Read path: RAM file first (a guest-created output read back), then the
-     * image's FAT32. */
+    int mode = (int)(flags & SVC_O_ACCMODE);
+    if (mode == SVC_O_ACCMODE || ((flags & SVC_O_TRUNC) && !mode)) return -22;
+    /* RAM file first (a guest-created output read back), then the image's
+     * FAT32. A new file is always a RAM file. */
     int ri = svc_ram_find(path);
+    if (ri >= 0 && (flags & SVC_O_CREAT) && (flags & SVC_O_EXCL)) return -17;
+    if (ri < 0 && (flags & SVC_O_CREAT)) {
+        if (path_len >= sizeof(g_svc_ram_files[0].path)) return -36; /* never a cut-off name */
+        for (int i = 0; i < SVC_MAX_RAM_FILES; i++)
+            if (!g_svc_ram_files[i].used) { ri = i; break; }
+        if (ri < 0) return -28; /* ENOSPC */
+        uint8_t *ram = (uint8_t *)malloc(SVC_RAM_FILE_MAX);
+        if (!ram) return -12;
+        g_svc_ram_files[ri].ram = ram;
+        g_svc_ram_files[ri].size = 0;
+        __builtin_memcpy(g_svc_ram_files[ri].path, path, path_len + 1);
+        g_svc_ram_files[ri].used = 1;
+    }
     if (ri >= 0) {
+        if (flags & SVC_O_TRUNC) g_svc_ram_files[ri].size = 0;
         g_svc_fds[fd].used = 1;
         g_svc_fds[fd].owner_root = svc_caller_root();
-        g_svc_fds[fd].writable = 0;
+        g_svc_fds[fd].mode = mode;
+        g_svc_fds[fd].append = (flags & SVC_O_APPEND) != 0;
         g_svc_fds[fd].cluster = 0;
-        g_svc_fds[fd].size = g_svc_ram_files[ri].size;
         g_svc_fds[fd].offset = 0;
         g_svc_fds[fd].ram_index = ri;
         g_svc_fds[fd].bounce = 0;
@@ -6905,9 +6928,11 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     if (cluster < 2U) return -2; /* ENOENT — see the stat handler: the
         truthful errno for an absent path; clang's __has_include probe
         requires it (-ENOSYS reads as "exists", R7 boot-4/5). */
+    if (mode != 0) return -30; /* EROFS — image files are read-only here */
     g_svc_fds[fd].used = 1;
     g_svc_fds[fd].owner_root = svc_caller_root();
-    g_svc_fds[fd].writable = 0;
+    g_svc_fds[fd].mode = 0;
+    g_svc_fds[fd].append = 0;
     g_svc_fds[fd].cluster = cluster;
     g_svc_fds[fd].size = size;
     g_svc_fds[fd].offset = 0;
@@ -6919,12 +6944,15 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
 /* syscall 31: read(fd, buf, count). Returns bytes read (0 at EOF), -errno. */
 static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t count)
 {
+    if (fd_v >= SVC_MAX_FDS) return -9; /* before it is cut to an int */
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    if (fd < 3 || !svc_fd_visible(fd)) return -9;
+    if (g_svc_fds[fd].mode == SVC_O_WRONLY) return -9;
     if (count == 0) return 0;
     if (!arm64_user_range_accessible(buf_va, count, 1)) return -14;
-    if (g_svc_fds[fd].offset >= g_svc_fds[fd].size) return 0;
-    uint32_t n = g_svc_fds[fd].size - g_svc_fds[fd].offset;
+    uint32_t size = svc_fd_size(fd);
+    if (g_svc_fds[fd].offset >= size) return 0;
+    uint32_t n = size - g_svc_fds[fd].offset;
     if (n > count) n = (uint32_t)count;
     if (g_svc_fds[fd].ram_index >= 0) {
         uint8_t *ram = g_svc_ram_files[g_svc_fds[fd].ram_index].ram;
@@ -6953,27 +6981,31 @@ static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t coun
 /* syscall 32: write(fd, buf, count). RAM-backed files only. Returns n, -errno. */
 static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t count)
 {
+    if (fd_v >= SVC_MAX_FDS) return -9; /* before it is cut to an int */
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    if (fd < 3 || !svc_fd_visible(fd)) return -9;
+    int ri = g_svc_fds[fd].ram_index;
+    if (ri >= 0 && !g_svc_fds[fd].mode) return -9; /* opened read-only */
     if (count == 0) return 0;
     if (!arm64_user_range_accessible(buf_va, count, 0)) return -14;
-    int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
-    if (g_svc_fds[fd].offset + count > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
-    uint64_t r = svc_user_memcpy_from(g_svc_ram_files[ri].ram + g_svc_fds[fd].offset,
-                                      buf_va, count);
-    g_svc_fds[fd].offset += (uint32_t)r;
-    if (g_svc_fds[fd].offset > g_svc_ram_files[ri].size)
-        g_svc_ram_files[ri].size = g_svc_fds[fd].offset;
-    g_svc_fds[fd].size = g_svc_ram_files[ri].size;
+    uint32_t old = g_svc_ram_files[ri].size;
+    uint32_t offset = g_svc_fds[fd].append ? old : g_svc_fds[fd].offset;
+    if (offset > SVC_RAM_FILE_MAX || count > SVC_RAM_FILE_MAX - offset) return -27; /* EFBIG */
+    uint64_t r = svc_user_memcpy_from(g_svc_ram_files[ri].ram + offset, buf_va, count);
+    if (r == 0) return -14;
+    if (offset > old) __builtin_memset(g_svc_ram_files[ri].ram + old, 0, offset - old);
+    g_svc_fds[fd].offset = offset + (uint32_t)r;
+    if (g_svc_fds[fd].offset > old) g_svc_ram_files[ri].size = g_svc_fds[fd].offset;
     return (int64_t)r;
 }
 
 /* syscall 33: close(fd). Returns 0, -errno. */
 static int64_t arm64_svc_file_close(uint64_t fd_v)
 {
+    if (fd_v >= SVC_MAX_FDS) return -9; /* before it is cut to an int */
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    if (fd < 3 || !svc_fd_visible(fd)) return -9;
     svc_fd_close(fd);
     return 0;
 }
@@ -6987,21 +7019,23 @@ static int64_t arm64_svc_file_unlink(uint64_t path_va, uint64_t path_len)
     if (allowed < 0) return allowed;
     int ri = svc_ram_find(path);
     if (ri < 0) return -2; /* ENOENT — not a guest-created RAM file */
-    g_svc_ram_files[ri].used = 0;
+    svc_ram_unlink_index(ri);
     return 0;
 }
 
 /* syscall 43: ftruncate(fd, size). RAM-backed files only. Returns 0, -errno. */
 static int64_t arm64_svc_file_ftruncate(uint64_t fd_v, uint64_t size_v)
 {
+    if (fd_v >= SVC_MAX_FDS) return -9; /* before it is cut to an int */
     int fd = (int)fd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    if (fd < 3 || !svc_fd_visible(fd)) return -9;
     int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
+    if (!g_svc_fds[fd].mode) return -9; /* opened read-only */
     if (size_v > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
+    uint32_t old = g_svc_ram_files[ri].size;
+    if (size_v > old) __builtin_memset(g_svc_ram_files[ri].ram + old, 0, (size_t)(size_v - old));
     g_svc_ram_files[ri].size = (uint32_t)size_v;
-    g_svc_fds[fd].size = (uint32_t)size_v;
-    if (g_svc_fds[fd].offset > (uint32_t)size_v) g_svc_fds[fd].offset = (uint32_t)size_v;
     return 0;
 }
 
@@ -7020,7 +7054,7 @@ static int64_t arm64_svc_file_rename(uint64_t old_va, uint64_t old_len,
     int ri = svc_ram_find(oldp);
     if (ri < 0) return -2; /* ENOENT — not a guest-created RAM file */
     int ex = svc_ram_find(newp);
-    if (ex >= 0 && ex != ri) g_svc_ram_files[ex].used = 0; /* overwrite dest */
+    if (ex >= 0 && ex != ri) svc_ram_unlink_index(ex); /* overwrite dest */
     __builtin_strncpy(g_svc_ram_files[ri].path, newp, sizeof(g_svc_ram_files[ri].path) - 1);
     g_svc_ram_files[ri].path[sizeof(g_svc_ram_files[ri].path) - 1] = '\0';
     return 0;
@@ -7058,25 +7092,17 @@ static int64_t arm64_svc_clock_gettime(uint64_t clk_id, uint64_t tp_va)
  * probe spins on a successful stderr lseek — run-20260926_032421). */
 static int64_t arm64_svc_file_lseek(uint64_t fd_v, uint64_t offset_v, uint64_t whence)
 {
+    if (fd_v >= SVC_MAX_FDS) return -9; /* before it is cut to an int */
     int fd = (int)fd_v;
     if (fd < 3) return -38; /* ENOSYS — stdio: tolerated (see above) */
-    if (fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    if (!svc_fd_visible(fd)) return -9;
+    if (whence > 2) return -22;
     int64_t offset = (int64_t)offset_v;
-    if (whence == 0) {              /* SEEK_SET */
-        if (offset < 0) return -22;
-        g_svc_fds[fd].offset = (uint32_t)offset;
-    } else if (whence == 1) {       /* SEEK_CUR */
-        int64_t cur = (int64_t)g_svc_fds[fd].offset + offset;
-        if (cur < 0) return -22;
-        g_svc_fds[fd].offset = (uint32_t)cur;
-    } else if (whence == 2) {       /* SEEK_END */
-        int64_t end = (int64_t)g_svc_fds[fd].size + offset;
-        if (end < 0) return -22;
-        g_svc_fds[fd].offset = (uint32_t)end;
-    } else {
-        return -22;
-    }
-    return (int64_t)g_svc_fds[fd].offset;
+    int64_t base = whence == 0 ? 0 : whence == 1 ? g_svc_fds[fd].offset : svc_fd_size(fd);
+    if (offset < -base) return -22;
+    if (offset > (int64_t)UINT32_MAX - base) return -75; /* EOVERFLOW */
+    g_svc_fds[fd].offset = (uint32_t)(base + offset);
+    return base + offset;
 }
 
 /* syscall 69: fcntl(fd, cmd, arg). Minimal descriptor-ops subset for the
@@ -7085,13 +7111,18 @@ static int64_t arm64_svc_file_lseek(uint64_t fd_v, uint64_t offset_v, uint64_t w
  * surface as "error reading '<file>': Function not implemented". */
 static int64_t arm64_svc_file_fcntl(uint64_t fd_v, uint64_t cmd_v, uint64_t arg)
 {
+    if (fd_v >= SVC_MAX_FDS) return -9; /* before it is cut to an int */
     int fd = (int)fd_v;
+    if (fd < 3 || !svc_fd_visible(fd)) return -9;
+    if (cmd_v > INT32_MAX) return -22;
     int cmd = (int)cmd_v;
-    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
-    if (cmd == 3) return g_svc_fds[fd].writable ? SVC_O_WRONLY : 0; /* F_GETFL */
+    if (cmd == 3) return g_svc_fds[fd].mode | (g_svc_fds[fd].append ? SVC_O_APPEND : 0); /* F_GETFL */
     if (cmd == 1) return 0;   /* F_GETFD */
     if (cmd == 2) return 0;   /* F_SETFD */
-    if (cmd == 4) return 0;   /* F_SETFL */
+    if (cmd == 4) {           /* F_SETFL */
+        if (g_svc_fds[fd].ram_index >= 0) g_svc_fds[fd].append = (arg & SVC_O_APPEND) != 0;
+        return 0;
+    }
     if (cmd == 1397686273) return (int64_t)fd; /* F_SIMPLEOS_GET_OFD: token = fd */
     return -22;               /* EINVAL — unsupported cmd */
 }
