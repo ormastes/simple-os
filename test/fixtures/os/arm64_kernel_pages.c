@@ -8,6 +8,8 @@
  *   PROBE_MOVE   a mapped page moves to another frame, then rt_invlpg
  *   PROBE_BIG    a program with 6 MiB of data runs on a stack page from
  *                rt_arm64_user_frame_alloc, beside a second program
+ *   PROBE_FILE   an opened file keeps its contents, with truncate it loses them
+ *                for every descriptor; no program
  *   PROBE_VALUES integers are read out of tagged values, nil as 0; no program
  * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
 #include STUBS_FILE
@@ -127,8 +129,38 @@ static void big_run(void)
 }
 #endif
 
+#ifdef PROBE_FILE
+int64_t spl_shim_file_path_authorize(uint64_t operation, uint64_t path, uint64_t length,
+                                     uint64_t flags, uint64_t out, uint64_t room)
+{
+    (void)operation; (void)flags; (void)room;
+    __builtin_memcpy((void *)(uintptr_t)out, (void *)(uintptr_t)path, length);
+    return (int64_t)length;
+}
+
+static void file_run(void)
+{
+    const uint64_t path = (uintptr_t)"/F.O", make = SVC_O_RDWR | SVC_O_CREAT;
+    int64_t first = arm64_svc_file_open(path, 4, make), ri = g_svc_fds[first].ram_index;
+    __builtin_memcpy(g_svc_ram_files[ri].ram, "older", 5);
+    g_svc_ram_files[ri].size = g_svc_fds[first].size = 5;
+    int64_t second = arm64_svc_file_open(path, 4, make);
+    int kept = first >= 3 && second > first && g_svc_fds[second].ram_index == ri && g_svc_fds[second].size == 5;
+    int64_t third = arm64_svc_file_open(path, 4, make | SVC_O_TRUNC);
+    int empty = third > second && g_svc_fds[third].ram_index == ri && !g_svc_ram_files[ri].size &&
+        !g_svc_fds[first].size && !g_svc_fds[second].size && !g_svc_fds[third].size && !g_svc_ram_files[ri].ram[4];
+    serial_puts(kept ? "PAGES open keeps the contents\r\n" : "PAGES open lost the contents\r\n");
+    serial_puts(empty ? "PAGES truncate empties the file\r\n" : "PAGES truncate left the old contents\r\n");
+}
+#endif
+
 void spl_start(void)
 {
+#ifdef PROBE_FILE
+    file_run();
+    power_off();
+    return;
+#endif
 #ifdef PROBE_BIG
     big_run();
     power_off();
