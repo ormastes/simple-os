@@ -2,7 +2,7 @@
  * the end (syntax_quick_reference.md of ormastes/simple, "Negative Indexing"), for reads and
  * writes of every element type and for s[i] of a text. Below -len an index is outside, like
  * len itself. check.c and core_runtime_32bit/harness.c call negative_index_table() on an
- * array of 1, 2, 3, 4, 5 with room for 8.
+ * array of 1, 2, 3, 4, 5 with room for 8. The table runs once more with that array empty.
  *
  * A function is compared with its own answers at 0 to 4 and at 5, because the runtimes
  * pack items and answer "outside" differently. One that a runtime lacks is skipped; the
@@ -37,11 +37,16 @@ extern i64 rt_tuple_get(i64 a, i64 i) WEAK, rt_string_char_at(i64 s, i64 i) WEAK
 extern void rt_tuple_set(i64 a, i64 i, i64 v) WEAK;
 
 /* Below -len, and values that only look like a small negative index in 32 bits. */
-static const i64 outside[] = { -6, -8, -10, -11, -1000, -(1LL << 32), -(1LL << 32) - 1, (1LL << 32) - 1, (1LL << 32) - 5 };
+#define SMALLEST (-0x7fffffffffffffffLL - 1)
+static const i64 outside[] = { SMALLEST, -6, -8, -10, -11, -1000, -(1LL << 32), -(1LL << 32) - 1, (1LL << 32) - 1, (1LL << 32) - 5 };
 #define OUTSIDE (int)(sizeof outside / sizeof *outside)
 
-static i64 get_index(Array a, i64 i) { return rt_index_get(a, INT(i)); }
-static void set_index(Array a, i64 i, i64 v) { rt_index_set(a, INT(i), v); }
+static int len; /* of the array: 5 or 0 */
+
+/* The smallest number has no tagged form; its bits are the smallest tagged number. */
+static i64 tagged(i64 i) { return i == SMALLEST ? i : INT(i); }
+static i64 get_index(Array a, i64 i) { return rt_index_get(a, tagged(i)); }
+static void set_index(Array a, i64 i, i64 v) { rt_index_set(a, tagged(i), v); }
 static i64 get_f64(Array a, i64 i)
 {
     union { double number; i64 bits; } f = { rt_typed_f64_at(a, i) };
@@ -51,8 +56,8 @@ static void set_f64(Array a, i64 i, i64 v) { rt_typed_f64_set(a, i, (double)(v >
 
 static void reads(const char *name, i64 (*get)(Array, i64), Array a)
 {
-    for (int i = 0; i < 4; i++) if (get(a, i) == get(a, i + 1)) negative_index_wrong(name, i);
-    for (int i = 1; i <= 5; i++) if (get(a, -i) != get(a, 5 - i)) negative_index_wrong(name, -i);
+    for (int i = 0; i < len - 1; i++) if (get(a, i) == get(a, i + 1)) negative_index_wrong(name, i);
+    for (int i = 1; i <= 5; i++) if (get(a, -i) != get(a, i <= len ? len - i : 5)) negative_index_wrong(name, -i);
     for (int i = 0; i < OUTSIDE; i++) if (get(a, outside[i]) != get(a, 5)) negative_index_wrong(name, outside[i]);
 }
 
@@ -66,8 +71,8 @@ static void writes(const char *name, void (*set)(Array, i64, i64), Array a, vola
     for (int k = 0; k < ALL; k++) before[k] = words[k];
     for (int i = 1; i <= 5 + OUTSIDE; i++) {
         i64 index = i <= 5 ? -i : outside[i - 6];
-        int place = i <= 5 ? 5 - i - FIRST : -1; /* the word that must change */
-        if (i <= 5) { set(a, 5 - i, INT(9)); after = words[place]; words[place] = before[place]; }
+        int place = i <= len ? len - i - FIRST : -1; /* the word that must change */
+        if (place >= 0) { set(a, len - i, INT(9)); after = words[place]; words[place] = before[place]; }
         set(a, index, INT(9));
         for (int k = 0; k < ALL; k++) {
             if (words[k] != (k == place ? after : before[k]) || (k == place && after == before[k])) { negative_index_wrong(name, index); break; }
@@ -82,8 +87,7 @@ static int letter(i64 text)
     return (at & 7) == 1 ? ((const char *)(at & ~7ul))[TEXT_DATA] : 0;
 }
 
-/* `text` is "abcde", or 0 for a runtime without s[i]. Answers the number of rows. */
-int negative_index_table(Array a, volatile i64 *items, i64 text)
+static int table(Array a, volatile i64 *items, i64 text)
 {
     int rows = 0;
 #define READS(name, get) do { if (name) { rows++; reads(#name, get, a); } } while (0)
@@ -104,7 +108,7 @@ int negative_index_table(Array a, volatile i64 *items, i64 text)
         rows++;
         for (int i = 0; i < 5; i++) if (letter(rt_index_get(text, INT(i))) != 'a' + i) negative_index_wrong("s[i]", i);
         for (int i = 1; i <= 5; i++) if (letter(rt_index_get(text, INT(-i))) != 'f' - i) negative_index_wrong("s[i]", -i);
-        for (int i = 0; i < OUTSIDE; i++) if (letter(rt_index_get(text, INT(outside[i])))) negative_index_wrong("s[i]", outside[i]);
+        for (int i = 0; i < OUTSIDE; i++) if (letter(rt_index_get(text, tagged(outside[i])))) negative_index_wrong("s[i]", outside[i]);
     }
     /* Not an index of the language: these refuse a negative one, as in the C runtime of ormastes/simple. */
     if (rt_string_char_at && text) {
@@ -123,4 +127,15 @@ int negative_index_table(Array a, volatile i64 *items, i64 text)
     WRITES(rt_array_set_text, rt_array_set_text);
     WRITES(rt_typed_words_u64_set, rt_typed_words_u64_set);
     return rows;
+}
+
+/* `text` is "abcde", or 0 for a runtime without s[i]. Answers the number of rows. */
+int negative_index_table(Array a, volatile i64 *items, i64 text)
+{
+    volatile unsigned *length = (volatile unsigned *)(((unsigned long)a & ~7ul) + 8);
+    if (*length != 5) negative_index_wrong("length word", 0);
+    *length = len = 0;
+    table(a, items, 0);
+    *length = len = 5;
+    return table(a, items, text);
 }
