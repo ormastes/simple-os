@@ -46,6 +46,7 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap);
 int scanf(const char *fmt, ...);
 int fscanf(FILE *stream, const char *fmt, ...);
 int sscanf(const char *str, const char *fmt, ...);
+int vsscanf(const char *str, const char *fmt, va_list ap);
 
 /* Character / string I/O */
 int   puts(const char *s);
