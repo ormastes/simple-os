@@ -1,0 +1,477 @@
+# The one check program of the SSH and SFTP client: a native program that
+# sftp_client_exit.shs runs against the system's OpenSSH and scripted peers.
+#   client_check_main -- login <host> <port> <known_hosts> <user> <key file> [rekey bytes]
+#   client_check_main -- sftp <host> <port> <known_hosts> <user> <key file> <command> <args...>
+#   client_check_main -- hostile <port> <host key seed hex> <mode>
+# One program, so that one native build serves every check.
+#
+# login: login, exec, several channels, a terminal.
+# SSH_ACCEPT_ONCE=1: accept an unknown host key for this run.
+# SSH_ROUNDS=<n>: only connect, log in, exchange keys again and close, n times;
+#   prints the resident size after round 5 and the last one.
+# SSH_REKEYS=<n>: only one connection with that many key exchanges after the
+#   first (needs a small [rekey bytes]); prints the growth in the second half,
+#   which includes some 670 bytes per turn for results that this program drops.
+# SSH_TIMEOUT=<ms>: limit of every wait.
+# SSH_PASSWORD_FILE=<file>: log in with its first line instead of the key.
+#
+# sftp commands:
+#   conformance <remote dir>            the RemoteFs suite; the directory must not exist
+#   ops <remote dir>                    every operation RemoteFs does not reach
+#   get <remote file> <local file>      whole file, prints bytes and time
+#   put <local file> <remote file>
+#   rename <remote file> <remote file>
+#   remove <remote file>
+#   into <remote dir> <local dir>       download every listed file
+#   list <remote dir>
+# Environment: SFTP_REKEY=<bytes>, SFTP_TIMEOUT=<ms>, SFTP_CANCEL_AT=<bytes>,
+#   SFTP_IN_PLACE=1 (put may overwrite an old file directly)
+#
+# hostile: a scripted SSH server that breaks the protocol before login. It
+# serves one connection and prints what the client sent after the offence. It
+# shares packet and key code with the client, so it proves refusals, not
+# interoperability; that is what the OpenSSH runs are for.
+use std.sffi.cli_args.{cli_get_args}
+use std.common.crypto.ed25519.{pure_ed25519_sign}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.remote_fs.conformance.{remote_fs_conformance}
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs}
+use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of, EEXIST, ENOENT, EBUSY}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.io_runtime.{env_get_i64_process, env_get_or, file_read}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use os.apps.sshd.ssh_cipher_live.{ssh_encrypt_packet_aes_gcm}
+use os.apps.sshd.ssh_kex_core.{ssh_kex_public_from_private, ssh_kex_compute_shared, ssh_kex_compute_exchange_hash, ssh_derive_keys}
+use os.apps.sshd.ssh_packet.{ssh_put_text, ssh_put_string, ssh_put_u32}
+use os.apps.sshd.ssh_transport.{ssh_build_kexinit}
+use os.apps.ssh_client.ssh_client_version.{ssh_client_version_bytes}
+use os.apps.ssh_client.ssh_known_hosts.{SshHostTrust, ssh_host_key_fingerprint, ssh_known_hosts_parse}
+use os.apps.ssh_client.ssh_user_key.{SshUserKey, ssh_user_key_parse, ssh_user_key_from_seed}
+use os.apps.ssh_client.connection.packet_stream.{SshPacketStream}
+use os.apps.ssh_client.connection.ssh_connection.{SshConnection, SshConnectOptions, ssh_connect_options}
+use os.apps.ssh_client.sftp.client.{SftpClient}
+use os.apps.ssh_client.sftp.files.{remote_download_file, remote_download_into, remote_upload_file}
+use os.apps.ssh_client.sftp.remote_fs.{SftpRemoteFs}
+use os.apps.ssh_client.sftp.wire.{sftp_attrs_none, sftp_attrs_is_link}
+
+# The kernel owns this symbol.
+@export(C, name: "serial_println")
+fn discard_serial(_msg: text):
+    pass_dn
+
+# ---- login ----
+
+fn check(name: text, good: bool) -> i64:
+    print (if good: "ok   {name}" else: "FAIL {name}")
+    if good: 0 else: 1
+
+fn drain(mut c: SshConnection, handle: i64) -> text:
+    var out = ""
+    while not c.channel_at_end(handle):
+        match c.channel_read(handle, 4096, 10000):
+            case Ok(part): out = out + bytes_to_text(part)
+            case Err(e): return "error {e}"
+    out
+
+fn run(mut c: SshConnection, command: text) -> (text, i64):
+    val h = match c.open_channel(65536, false):
+        case Ok(v): v
+        case Err(e): return (e, -9)
+    match c.channel_exec(h, command):
+        case Ok(_): pass_dn
+        case Err(e): return (e, -9)
+    val out = drain(c, h)
+    c.channel_wait_closed(h, 5000)
+    val status = c.channel_exit_status(h)
+    c.channel_close(h)
+    c.channel_close(h)
+    (out, status)
+
+fn resident_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.slice(6, line.len()).replace("kB", "").trim().to_int() ?? 0
+    0
+
+fn rounds(options: SshConnectOptions, user: text, key: SshUserKey, count: i64) -> i64:
+    var warm = 0
+    var i = 1
+    while i <= count:
+        var c = SshConnection.connect(options)
+        if c.login_key(user, key).is_err():
+            print "round {i}: {c.last_error()}"
+            return 1
+        # With a small limit the login already makes a new exchange due.
+        val until = time_now_monotonic_ms() + 10000
+        while options.rekey_bytes < 10000 and c.rekey_count() < 1 and time_now_monotonic_ms() < until:
+            c.pump(until)
+        if c.fault != 0 or (options.rekey_bytes < 10000 and c.rekey_count() < 1):
+            print "round {i}: no rekey, {c.last_error()}"
+            return 1
+        c.close()
+        if i == 5:
+            warm = resident_kb()
+        i = i + 1
+    val last = resident_kb()
+    val each = (last - warm) / (count - 5)
+    print "rounds={count} rss_after_5={warm}KB rss_at_end={last}KB kb_per_connection={each}"
+    if each < 200: 0 else: 1
+
+# One long connection: traffic through `cat` until `count` rekeys are done.
+fn long_connection(options: SshConnectOptions, user: text, key: SshUserKey, count: i64) -> i64:
+    var c = SshConnection.connect(options)
+    if c.login_key(user, key).is_err():
+        print "login: {c.last_error()}"
+        return 1
+    val h = c.open_channel(65536, false).unwrap()
+    c.channel_exec(h, "cat").unwrap()
+    val line = text_to_bytes("0123456789abcdef0123456789abcdef0123456789abcdef")
+    # The heap needs some hundred exchanges to settle.
+    val half = count / 2
+    var warm = 0
+    var turns = 0
+    while c.rekey_count() < count:
+        if c.channel_write_all(h, line).is_err():
+            print "turn {turns}: {c.last_error()}"
+            return 1
+        var got = 0
+        while got < line.len():
+            match c.channel_read(h, 4096, 10000):
+                case Ok(part): got = got + part.len()
+                case Err(e):
+                    print "turn {turns}: {e}"
+                    return 1
+        turns = turns + 1
+        if warm == 0 and c.rekey_count() >= half:
+            warm = resident_kb()
+    val grown = resident_kb() - warm
+    val each = grown * 1024 / (count - half)
+    print "rekeys={c.rekey_count()} turns={turns} grown_in_second_half={grown}KB bytes_per_rekey={each}"
+    c.close()
+    if each < 4096: 0 else: 1
+
+fn login_mode(args: [text]) -> i64:
+    val db = ssh_known_hosts_parse(file_read(args[2])).unwrap()
+    val key_file = FileHandle.read_file(args[4]).unwrap().read(16384).unwrap()
+    val key = ssh_user_key_parse(key_file, key_file.len()).unwrap()
+    val none: [u8] = []
+    var options = ssh_connect_options(args[0], args[1].to_int() ?? 0, SshHostTrust(known_hosts: db, accept_once: none))
+    options.timeout_ms = env_get_i64_process("SSH_TIMEOUT", 10000)
+    if args.len() > 5:
+        options.rekey_bytes = args[5].to_int() ?? 0
+    val exchanges = env_get_i64_process("SSH_REKEYS", 0)
+    if exchanges > 5:
+        return long_connection(options, args[3], key, exchanges)
+    val count = env_get_i64_process("SSH_ROUNDS", 0)
+    if count > 5:
+        return rounds(options, args[3], key, count)
+    var c = SshConnection.connect(options)
+    if c.fault == -9 and env_get_or("SSH_ACCEPT_ONCE", "") == "1":
+        val offered = c.presented_host_key()
+        print "offered {ssh_host_key_fingerprint(offered)}"
+        options.trust = SshHostTrust(known_hosts: db, accept_once: offered)
+        c = SshConnection.connect(options)
+    if c.fault != 0:
+        print "connect: {c.last_error()}"
+        return 1
+    val password_file = env_get_or("SSH_PASSWORD_FILE", "")
+    if password_file != "":
+        # A refused attempt must leave the connection usable.
+        check("wrong password refused", c.login_password(args[3], text_to_bytes("wrong"), 5).is_err())
+    val typed = text_to_bytes(if password_file != "": file_read(password_file).split("\n")[0] else: "")
+    val login = if password_file != "": c.login_password(args[3], typed, typed.len()) else:
+        c.login_key(args[3], key)
+    match login:
+        case Ok(_): pass_dn
+        case Err(e):
+            print "login: {e}"
+            return 1
+    var bad = check("login", c.is_open())
+    val (hello, code) = run(c, "echo hello; exit 7")
+    bad = bad + check("exec output", hello == "hello\n") + check("exit status {code}", code == 7)
+    val (sum, _) = run(c, "head -c 3000000 /dev/zero | tr '\\0' 'a' | head -c 3000000 | wc -c")
+    bad = bad + check("pipeline", sum.trim() == "3000000")
+
+    # Two channels at once; the terminal gets a size and a resize.
+    val t = c.open_channel(65536, true).unwrap()
+    val other = c.open_channel(65536, false).unwrap()
+    bad = bad + check("pty", c.channel_pty(t, "xterm", 91, 33).is_ok()) + check("shell", c.channel_shell(t).is_ok())
+    bad = bad + check("exec beside it", c.channel_exec(other, "cat").is_ok())
+    c.channel_write_all(other, text_to_bytes("through cat")).unwrap()
+    c.channel_send_eof(other)
+    c.channel_write_all(t, text_to_bytes("stty size\n")).unwrap()
+    var seen = ""
+    var turns = 0
+    while not seen.contains("33 91") and turns < 100:
+        seen = seen + bytes_to_text(c.channel_read(t, 4096, 100).unwrap())
+        turns = turns + 1
+    bad = bad + check("terminal size", seen.contains("33 91"))
+    c.channel_resize(t, 120, 40).unwrap()
+    c.channel_write_all(t, text_to_bytes("stty size; exit 3\n")).unwrap()
+    val rest = drain(c, t)
+    bad = bad + check("resize", rest.contains("40 120")) + check("cat", drain(c, other) == "through cat")
+    c.channel_wait_closed(t, 5000)
+    bad = bad + check("shell exit status", c.channel_exit_status(t) == 3)
+    print "rekeys={c.rekey_count()}"
+    if c.login_banner() != "":
+        print "banner={c.login_banner()}"
+    c.close()
+    c.close()
+    bad = bad + check("closed", not c.is_open())
+    if bad == 0: 0 else: 1
+
+# ---- sftp ----
+
+fn errno_in(result: Result<(), FsError>) -> i64:
+    match result:
+        case Ok(_): 0
+        case Err(error): errno_of(error).to_i64()
+
+fn ops(c: SftpClient, dir: text) -> i64:
+    var bad = check("mkdir", c.mkdir(dir).is_ok())
+    bad = bad + check("mkdir again is AlreadyExists", errno_in(c.mkdir(dir)) == EEXIST.to_i64())
+    bad = bad + check("write_open", c.write_open("{dir}/file", 0, true).is_ok())
+    c.write_part(text_to_bytes("0123456789")).unwrap()
+    bad = bad + check("write_close", c.write_close().is_ok())
+    # From an offset: keep the head, replace the tail.
+    bad = bad + check("write at 4 with truncate", c.write_open("{dir}/file", 4, true).is_ok())
+    c.write_part(text_to_bytes("ab")).unwrap()
+    c.write_close().unwrap()
+    bad = bad + check("size after truncate", c.stat("{dir}/file").unwrap().size == 6)
+    bad = bad + check("write at 1 without truncate", c.write_open("{dir}/file", 1, false).is_ok())
+    c.write_part(text_to_bytes("Z")).unwrap()
+    c.write_close().unwrap()
+    c.read_open("{dir}/file", 0).unwrap()
+    bad = bad + check("content", bytes_to_text(c.read_next_part(100).unwrap()) == "0Z23ab")
+    bad = bad + check("end", c.read_next_part(100).unwrap().len() == 0)
+    c.read_close().unwrap()
+    bad = bad + check("write behind the end refused", c.write_open("{dir}/file", 7, false).is_err())
+    var attrs = sftp_attrs_none()
+    attrs.permissions = 0o600
+    attrs.mtime = 1000000000
+    bad = bad + check("setstat", c.setstat("{dir}/file", attrs).is_ok())
+    val now = c.stat("{dir}/file").unwrap()
+    bad = bad + check("permissions and time", (now.permissions & 0o777) == 0o600 and now.mtime == 1000000000)
+    bad = bad + check("symlink", c.symlink("file", "{dir}/link").is_ok())
+    bad = bad + check("readlink", c.readlink("{dir}/link").unwrap() == "file")
+    bad = bad + check("lstat sees the link", sftp_attrs_is_link(c.lstat("{dir}/link").unwrap()))
+    bad = bad + check("stat follows it", c.stat("{dir}/link").unwrap().size == 6)
+    bad = bad + check("realpath resolves", c.realpath("{dir}/.").unwrap().ends_with(dir))
+    bad = bad + check("rename onto an existing file is AlreadyExists",
+        errno_in(c.rename("{dir}/file", "{dir}/link")) == EEXIST.to_i64())
+    bad = bad + check("rename", c.rename("{dir}/file", "{dir}/ümlaut").is_ok())
+    bad = bad + check("list", c.list(dir).unwrap().entries.len() == 2)
+    bad = bad + check("rmdir of a full directory is Busy", errno_in(c.rmdir(dir)) == EBUSY.to_i64())
+    val far = 9223372036854775807
+    bad = bad + check("offsets near 2^63 are refused", c.read_open("{dir}/ümlaut", far).is_err() and
+        c.write_open("{dir}/ümlaut", far, false).is_err())
+    bad = bad + check("remove", c.remove("{dir}/ümlaut").is_ok() and c.remove("{dir}/link").is_ok())
+    bad = bad + check("remove again is NotFound", errno_in(c.remove("{dir}/link")) == ENOENT.to_i64())
+    bad = bad + check("rmdir", c.rmdir(dir).is_ok())
+    bad
+
+fn told(what: text, result: Result<i64, FsError>, started: i64) -> i64:
+    match result:
+        case Ok(total):
+            print "{what} bytes={total} ms={time_now_monotonic_ms() - started}"
+            0
+        case Err(error):
+            print "{what} failed: errno {errno_of(error)}"
+            1
+
+# How many remote names that mean another place are taken as local names.
+fn escapes(fs: RemoteFs) -> i64:
+    var taken = 0
+    for name in ["..", "a/..", "a\\b", "c:", "a\nb"]:
+        match remote_download_into(fs, "/{name}", "/", false, \_moved: true):
+            case Ok(_): taken = taken + 1
+            case Err(error):
+                match error:
+                    case FsError.PathTraversal: pass_dn
+                    case _: taken = taken + 1
+    taken
+
+fn sftp_mode(args: [text]) -> i64:
+    val db = ssh_known_hosts_parse(file_read(args[2])).unwrap()
+    val key_file = FileHandle.read_file(args[4]).unwrap().read(16384).unwrap()
+    val key = ssh_user_key_parse(key_file, key_file.len()).unwrap()
+    val none: [u8] = []
+    var options = ssh_connect_options(args[0], args[1].to_int() ?? 0, SshHostTrust(known_hosts: db, accept_once: none))
+    options.timeout_ms = env_get_i64_process("SFTP_TIMEOUT", 10000)
+    options.rekey_bytes = env_get_i64_process("SFTP_REKEY", options.rekey_bytes)
+    val conn = SshConnection.connect(options)
+    if conn.fault != 0:
+        print "connect: {conn.last_error()}"
+        return 1
+    match conn.login_key(args[3], key):
+        case Ok(_): pass_dn
+        case Err(e):
+            print "login: {e}"
+            return 1
+    val client = match SftpClient.connect(conn):
+        case Ok(c): c
+        case Err(e):
+            print "sftp: {e}"
+            return 1
+    var remote = SftpRemoteFs.new(client)
+    remote.in_place = env_get_i64_process("SFTP_IN_PLACE", 0) == 1
+    val fs = remote.remote()
+    val cancel_at = env_get_i64_process("SFTP_CANCEL_AT", 0)
+    val go_on = \moved: cancel_at == 0 or moved < cancel_at
+    val command = args[5]
+    val started = time_now_monotonic_ms()
+    var bad = 0
+    if command == "conformance":
+        for reason in remote_fs_conformance(fs, args[6]):
+            print "FAIL {reason}"
+            bad = bad + 1
+        print "conformance failures={bad}"
+    elif command == "ops":
+        bad = ops(client, args[6]) + check("names that mean another place are refused", escapes(fs) == 0)
+    elif command == "get":
+        bad = told("get", remote_download_file(fs, args[6], args[7], true, go_on), started)
+    elif command == "put":
+        bad = told("put", remote_upload_file(fs, args[6], args[7], go_on), started)
+    elif command == "rename":
+        bad = check("rename", client.rename(args[6], args[7]).is_ok())
+    elif command == "remove":
+        bad = check("remove", client.remove(args[6]).is_ok())
+    elif command == "list" or command == "into":
+        match client.list(args[6]):
+            case Err(error):
+                print "list failed: errno {errno_of(error)}"
+                bad = 1
+            case Ok(listing):
+                print "entries={listing.entries.len()} skipped={listing.skipped}"
+                for entry in listing.entries:
+                    print "entry {entry.name}"
+                    if command == "into":
+                        bad = bad + told("get", remote_download_into(fs, "{args[6]}/{entry.name}", args[7], false, go_on), started)
+    else:
+        print "unknown command"
+        bad = 1
+    if bad > 0:
+        print "last error: {remote.last_error()}"
+    print "rekeys={conn.rekey_count()}"
+    fs.close()
+    conn.close()
+    if bad == 0: 0 else: 1
+
+# ---- hostile ----
+
+fn nibble(c: i64) -> i64:
+    if c >= 97: c - 87 else: c - 48
+
+fn unhex(s: text) -> [u8]:
+    val raw = text_to_bytes(s)
+    var out: [u8] = []
+    var i = 0
+    while i + 1 < raw.len():
+        out.push((nibble(raw[i].to_i64()) * 16 + nibble(raw[i + 1].to_i64())).to_u8())
+        i = i + 2
+    out
+
+fn next_packet(mut link: SshPacketStream, wait_ms: i64) -> [u8]:
+    val deadline = time_now_monotonic_ms() + wait_ms
+    while not link.has_packet():
+        if link.fill(deadline) != 0:
+            return []
+    link.next_payload().payload
+
+# Message numbers the client sends until it leaves; 1 is DISCONNECT.
+fn aftermath(mut link: SshPacketStream):
+    var seen = ""
+    while true:
+        val packet = next_packet(link, 3000)
+        if packet.len() == 0:
+            print "after={seen}"
+            return
+        seen = "{seen}{packet[0]},"
+
+fn hostile_mode(args: [text]) -> i64:
+    val mode = args[2]
+    val listener = TcpListener.bind("127.0.0.1:{args[0]}").unwrap()
+    print "listening"
+    var link = SshPacketStream.over(listener.accept().unwrap())
+    if mode == "silent":
+        # Until the client gives up.
+        while link.fill(time_now_monotonic_ms() + 20000) == 0:
+            link.rx.discard(link.rx.len())
+        print "after="
+        return 0
+    if mode == "garbage":
+        var noise: [u8] = []
+        while noise.len() < 20000:
+            noise.push(65u8)
+        link.send_raw(noise, 3000)
+        aftermath(link)
+        return 0
+    link.send_raw(text_to_bytes("SSH-2.0-hostile\r\n"), 3000)
+    if mode == "length":
+        link.send_raw([255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8], 3000)
+        aftermath(link)
+        return 0
+    # The client's banner, then its KEXINIT.
+    while link.rx.len() < 1 or link.rx.at(0) != 10u8:
+        if link.rx.len() > 0:
+            link.rx.discard(1)
+        elif link.fill(time_now_monotonic_ms() + 3000) != 0:
+            return 1
+    link.rx.discard(1)
+    val client_kexinit = next_packet(link, 3000)
+    if mode == "cut":
+        # Gone in the middle of the key exchange, without a word.
+        link.close()
+        print "after="
+        return 0
+    if mode == "ignore":
+        link.send([2u8, 0u8, 0u8, 0u8, 0u8], 3000)
+    val mine = ssh_build_kexinit()
+    link.send(mine, 3000)
+    val init = next_packet(link, 3000)
+    val client_public = init[5:37]
+    val host = ssh_user_key_from_seed(unhex(args[1])).unwrap()
+    val secret = entropy_platform_bytes(32u64).unwrap()
+    val public_key = ssh_kex_public_from_private(secret)
+    val shared = ssh_kex_compute_shared(secret, client_public)
+    val hash = ssh_kex_compute_exchange_hash(ssh_client_version_bytes(), text_to_bytes("SSH-2.0-hostile"),
+        client_kexinit, mine, host.blob, client_public, public_key, shared)
+    var signature = pure_ed25519_sign(host.seed, host.public_key, hash)
+    if mode == "signature":
+        signature[10] = signature[10] ^ 1u8
+    var reply = ssh_put_string([31u8], host.blob)
+    reply = ssh_put_string(reply, public_key)
+    reply = ssh_put_string(reply, ssh_put_string(ssh_put_text([], "ssh-ed25519"), signature))
+    link.send(reply, 3000)
+    if mode == "early":
+        # Data in the clear between the key reply and NEWKEYS.
+        link.send([7u8, 0u8, 0u8, 0u8, 0u8], 3000)
+    link.send([21u8], 3000)
+    val keys = ssh_derive_keys(shared, hash, hash)
+    if mode == "tag":
+        var sealed = ssh_encrypt_packet_aes_gcm([2u8, 0u8, 0u8, 0u8, 0u8], 0u32, keys.enc_key_s2c, keys.iv_s2c)
+        sealed[8] = sealed[8] ^ 1u8
+        link.send_raw(sealed, 3000)
+    aftermath(link)
+    0
+
+fn main() -> i64:
+    val all = cli_get_args()
+    var at = 0
+    while at < all.len() and all[at] != "--":
+        at = at + 1
+    if at + 1 >= all.len():
+        print "usage: client_check_main -- login|sftp|hostile <arguments>"
+        return 2
+    val mode = all[at + 1]
+    val args = all[at + 2:all.len()]
+    if mode == "login" and args.len() >= 5:
+        return login_mode(args)
+    if mode == "sftp" and args.len() >= 7:
+        return sftp_mode(args)
+    if mode == "hostile" and args.len() == 3:
+        return hostile_mode(args)
+    print "usage: client_check_main -- login|sftp|hostile <arguments>"
+    2
