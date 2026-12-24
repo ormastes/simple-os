@@ -24,9 +24,9 @@ Features: capability-based microkernel, desktop GUI (compositor, window manager,
 
 ```sh
 # Build for x86_64
-simple native-build --entry arch/x86_64/entry.spl \
+simple native-build --entry examples/simple_os/arch/x86_64/entry.spl \
   --target x86_64-unknown-none -o build/simpleos.elf \
-  --linker-script arch/x86_64/linker.ld --entry-closure
+  --linker-script examples/simple_os/arch/x86_64/linker.ld --entry-closure
 
 # Run in QEMU
 qemu-system-x86_64 -machine q35 -m 128M -serial stdio \
@@ -40,7 +40,7 @@ qemu-system-x86_64 -machine q35 -m 128M -serial stdio \
 | Path | Contents |
 |---|---|
 | `kernel/` | Microkernel: boot, memory, scheduler, IPC, interrupts |
-| `arch/` | Per-architecture boot entries and linker scripts |
+| `examples/simple_os/arch/` | Per-architecture boot entries and linker scripts |
 | `drivers/` | Framebuffer, input, PCI, virtio and other drivers |
 | `compositor/`, `desktop/`, `gui/` | Compositor, desktop shell, UI |
 | `apps/` | GUI and command-line applications |
