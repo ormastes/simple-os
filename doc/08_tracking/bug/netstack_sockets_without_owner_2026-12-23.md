@@ -1,0 +1,12 @@
+# Network service: sockets have no owner
+
+Status: PARTLY FIXED (P1, security): points 2 and 3 for the service in ring 3; points 1 at the door of call 70 to 76, and 4, are open. Lane L28 (`services/netstack`), lane L29 for the system-call side. All of this was read on 2026-12-23, nothing of it was run, except point 2: `test/01_unit/os/services/netstack/socket_owner_spec.spl` is red.
+
+1. Through system calls 70 to 76 a task is safe from others: `kernel/ipc/syscall.spl` activates the caller's own descriptor table (`fd_activate_task`), so another task's number is EBADF there.
+2. The network service behind it keeps its own numbers (3, 4, 5, ...) and does not remember who made a socket. A task that may send to its IPC port directly (capability `IpcConnect`) can name any number and read, write or close a server's connections. `socket_owner_spec.spl` describes the missing check (`create_for_owner`, `owned_by`, ...).
+3. What happens to the sockets of a task that ends depends on the stack that has them. The scheduler closes the task's descriptors with `posix_close` (`kernel/fd_io.spl`). On x86_64 that reaches the C TCP stack inside the kernel, which answers calls 70 to 76 there. It does not reach the service in ring 3, and on arm64 without a network card nothing answers.
+   **Fixed for the service in ring 3:** a socket belongs to the port its request came from. The kernel checks that port in call 132, and gives no port number out twice, so a later program is never taken for an earlier one. About once a second the service asks call 19 for each port that has a socket, and closes the sockets of ports that are gone; a bind to a taken port asks at once. It needs the kernel to destroy the ports of every task that ends, also after a crash: `ipc_specs_lost_counters_and_port_limit_2026-12-23.md`. A program that destroys its port while it lives loses its sockets too.
+4. `posix_close_socket` closes the socket in the service even when another descriptor for it is left. After `dup` that breaks the other number; after `fork` the end of the child closes the socket of the parent.
+5. The sender's port in a message is not always a proof: the old form of system call 20 puts the task number there (found by lane L29). The service may trust it only for messages that came with a payload through `recv_owned` or call 133.
+
+Wanted: a socket of another task is EBADF at both doors, and the last descriptor closes, not the first. First a red test with two tasks.

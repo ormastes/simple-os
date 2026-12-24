@@ -9712,15 +9712,46 @@ int64_t rt_entropy_hardware_ready(void)
     return (features >> 60) != 0;
 }
 
-/* RNDR sets Z when it has no random number. After ten refusals, or on a CPU
- * without RNDR, the kernel stops: there is no weaker source to fall back to. */
-uint64_t rt_rndr(void)
+/* RNDR sets Z when it has no random number. 0 after ten refusals, or on a CPU
+ * without RNDR: there is no weaker source to fall back to. */
+static int _rndr_word(uint64_t *value)
 {
     for (int attempt = 0; rt_entropy_hardware_ready() && attempt < 10; attempt++) {
-        uint64_t value, ok;
-        __asm__ volatile("mrs %0, s3_3_c2_c4_0; cset %1, ne" : "=r"(value), "=r"(ok) :: "cc");
-        if (ok) return value;
+        uint64_t ok;
+        __asm__ volatile("mrs %0, s3_3_c2_c4_0; cset %1, ne" : "=r"(*value), "=r"(ok) :: "cc");
+        if (ok) return 1;
     }
+    return 0;
+}
+
+/* The kernel stops without a random number. */
+uint64_t rt_rndr(void)
+{
+    uint64_t value;
+    if (_rndr_word(&value)) return value;
     serial_puts("FATAL: no hardware random numbers\r\n");
     for (;;) __asm__ volatile("wfe");
+}
+
+/* `count` fresh bytes as [u8], or NIL when there is no source or it is stuck on
+ * one value. At most 1 MiB, as in the hosted runtime. */
+RuntimeValue rt_entropy_fill(uint64_t count)
+{
+    if (count > (1u << 20)) return NIL_VALUE;
+    uint64_t word = 0, previous = 0;
+    if (!_rndr_word(&previous)) return NIL_VALUE;
+    RuntimeValue result = rt_byte_array_new_len((RuntimeValue)count);
+    if (result == NIL_VALUE) return NIL_VALUE;
+    RuntimeArray *array = (RuntimeArray *)DECODE_PTR(result);
+    for (uint64_t i = 0; i < count; i++) {
+        if (i % 8 == 0) {
+            if (!_rndr_word(&word) || word == previous) {
+                for (uint64_t k = 0; k < i; k++) array->items[k] = ENCODE_INT(0);
+                return NIL_VALUE;
+            }
+            previous = word;
+        }
+        array->items[i] = ENCODE_INT((word >> (8 * (i % 8))) & 0xFF);
+    }
+    return result;
 }
