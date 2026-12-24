@@ -246,8 +246,26 @@ static void slow_disk(void)
     uint16_t before = *asked;
     disk[0x50 / 4] = 7;
     fine &= rt_arm_virtio_blk_read_sector_direct(2) == 0xffffffffULL && disk[0x50 / 4] == 7 && *asked == before;
-    g_arm_virtio_blk_mmio_base = base;
     say(fine, "a disk that did not answer in time is asked no more");
+
+    /* A small file of the image on that disk. */
+    g_arm_fat32_spc = 1;
+    g_simpleos_blk_ready = 1;
+    size_t kept = 0;
+    fine = 1;
+    for (int round = 0; round < 3; round++) {
+        begin();
+        g_svc_fds[9].used = 1;
+        g_svc_fds[9].ram_index = -1;
+        g_svc_fds[9].owner_root = program;
+        g_svc_fds[9].cluster = 5;
+        g_svc_fds[9].size = 100;
+        call(31, 9, ROOM_VA, 8, -5); call(31, 9, ROOM_VA, 8, -5);
+        fine &= run(0);
+        if (!round) kept = _heap_off;
+    }
+    say(fine && _heap_off == kept, "a file that could not be loaded has no contents and keeps no memory");
+    g_arm_virtio_blk_mmio_base = base;
 }
 
 void spl_start(void)

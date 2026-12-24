@@ -6976,13 +6976,18 @@ static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t coun
     if (!g_svc_fds[fd].bounce) {
         if (g_svc_fds[fd].size == 0 || g_svc_fds[fd].size > SVC_FAT_BOUNCE_MAX)
             return -27; /* EFBIG — not a file this lane reads */
-        g_svc_fds[fd].bounce = (uint8_t *)malloc(g_svc_fds[fd].size);
+        /* free takes back only blocks of at least this size. */
+        g_svc_fds[fd].bounce = (uint8_t *)malloc(size < LARGE_ALLOC_MIN ? LARGE_ALLOC_MIN : size);
         if (!g_svc_fds[fd].bounce) return -12;
         uint32_t got = _simpleos_read_chain(g_svc_fds[fd].cluster,
                                             g_svc_fds[fd].size,
                                             g_svc_fds[fd].bounce,
                                             g_svc_fds[fd].size);
-        if (got != g_svc_fds[fd].size) return -5;
+        if (got != g_svc_fds[fd].size) {
+            free(g_svc_fds[fd].bounce);   /* the next read tries again */
+            g_svc_fds[fd].bounce = 0;
+            return -5;
+        }
     }
     uint64_t w = svc_user_memcpy_to(buf_va, g_svc_fds[fd].bounce + g_svc_fds[fd].offset, n);
     g_svc_fds[fd].offset += (uint32_t)w;
