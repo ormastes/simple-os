@@ -17183,6 +17183,25 @@ int64_t rt_x86_tss_init(void) {
     return 0;
 }
 
+/* The gates of the keyboard and the mouse (stubs in crt0.s). The highest task
+ * priority holds back whatever else a device or the firmware left for the local
+ * APIC; it does not stop the old interrupt controller. */
+extern const uint8_t _ps2_stubs[] __attribute__((weak));
+void rt_x86_ps2_gates(void)
+{
+    static const uint8_t vectors[5] = { 0x21, 0x27, 0x2C, 0x2F, 0xFF };
+    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
+    __asm__ __volatile__("sidt %0" : "=m"(idt));
+    for (int i = 0; i < 5; i++) {
+        uint64_t stub = (uint64_t)(uintptr_t)_ps2_stubs + 16u * (unsigned)i;
+        uint8_t *gate = (uint8_t *)(uintptr_t)(idt.base + 16u * vectors[i]);
+        *(volatile uint16_t *)(void *)gate = (uint16_t)stub;
+        *(volatile uint16_t *)(void *)(gate + 6) = (uint16_t)(stub >> 16);
+        *(volatile uint32_t *)(void *)(gate + 8) = (uint32_t)(stub >> 32);
+    }
+    __asm__ __volatile__("movq %0, %%cr8" : : "r"(15ULL) : "memory");
+}
+
 /* ----------------------------------------------------------------------------
  * rt_syscall_dispatch — called from syscall_entry.s trampoline
  *
