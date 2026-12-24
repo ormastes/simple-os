@@ -116,7 +116,8 @@ static int set_errno(int64_t r) {
 
 /* Kernel call 10 gives private, zeroed memory at an address of its own choice.
  * Refuse everything else: a file map of zeros or a shared map that nobody shares
- * looks like success and loses data. Callers then read or write the file. */
+ * looks like success and loses data. Callers get an error; LLVM then
+ * reads or writes the file. */
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
     int refused = 0;
     if (!(flags & MAP_ANONYMOUS)) refused = fd < 0 ? EBADF : EOPNOTSUPP;

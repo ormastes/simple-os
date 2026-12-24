@@ -26,6 +26,7 @@ pid_t wait(int *wstatus) {
  * these figures before a child is collected, or its status would be lost. */
 pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *usage) {
     if (usage) {
+        *usage = (struct rusage){0};
         errno = ENOSYS;
         return (pid_t)-1;
     }
@@ -50,8 +51,11 @@ int system(const char *command) {
     return -1;
 }
 
+/* Every refusal here clears the record: LLVM reads that of getrusage without
+ * asking for the result, and would show what was on the stack. */
 int getrusage(int who, struct rusage *usage) {
-    (void)who; (void)usage;
+    (void)who;
+    if (usage) *usage = (struct rusage){0};
     errno = ENOSYS;
     return -1;
 }
@@ -64,7 +68,7 @@ static int no_resource_limits(int resource) {
 }
 
 int getrlimit(int resource, struct rlimit *rlim) {
-    (void)rlim;
+    if (rlim) *rlim = (struct rlimit){0};
     return no_resource_limits(resource);
 }
 
