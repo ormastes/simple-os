@@ -6026,7 +6026,7 @@ static uint64_t arm64_elf64_load_phoff(RuntimeValue bytes, uint32_t wanted)
  * of the RAM installed. */
 extern char _kernel_end[];
 extern char __arm64_ram_end[];
-#define ARM64_UAS_REGION_SIZE 0x00200000ULL
+#define ARM64_UAS_REGION_SIZE 0x00800000ULL
 #define ARM64_UAS_TABLE_BYTES 0x00100000ULL
 /* What a program can fill: the rest of its region, without the last page, which
  * the start check can use as a stack. The next region starts with page tables. */
@@ -6094,13 +6094,18 @@ static uint32_t arm64_user_stdout_len = 0;
 #define ARM64_USER_PAGE_POOL_BASE \
     (ARM64_UAS_REGION_BASE + ARM64_UAS_REGION_SIZE * ARM64_UAS_MAX_SPACES)
 
+/* Pages handed to Simple code, from the end of the pool downwards: a launch
+ * starts the pool over at its beginning and must not hand these out again. */
+static uint64_t arm64_user_frame_bytes = 0;
+
 static uint64_t arm64_user_pool_capacity(void)
 {
     uint64_t base = ARM64_USER_PAGE_POOL_BASE;
     uint64_t limit = (uintptr_t)__arm64_ram_end;
     if (base >= limit) return 0;
     uint64_t available = (limit - base) & ~4095ULL;
-    return available < ARM64_USER_PAGE_POOL_BYTES ? available : ARM64_USER_PAGE_POOL_BYTES;
+    if (available > ARM64_USER_PAGE_POOL_BYTES) available = ARM64_USER_PAGE_POOL_BYTES;
+    return available - arm64_user_frame_bytes;
 }
 
 static uint64_t arm64_user_page_pool_off = 0;
@@ -6117,6 +6122,15 @@ static uint64_t arm64_user_page_alloc(void)
     uint64_t page = ARM64_USER_PAGE_POOL_BASE + arm64_user_page_pool_off;
     arm64_user_page_pool_off += 4096ULL;
     return page;
+}
+
+/* A page for a program's stack, or 0. The caller clears it. Never given back. */
+uint64_t rt_arm64_user_frame_alloc(void)
+{
+    uint64_t capacity = arm64_user_pool_capacity();
+    if (capacity < 4096ULL || arm64_user_page_pool_off > capacity - 4096ULL) return 0;
+    arm64_user_frame_bytes += 4096ULL;
+    return ARM64_USER_PAGE_POOL_BASE + capacity - 4096ULL;
 }
 
 
@@ -6293,8 +6307,11 @@ static int arm64_user_as_virtual_entry_preflight(uint64_t root, uint64_t entry, 
 
 RuntimeValue rt_arm64_user_as_create(void)
 {
-    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES ||
-        ARM64_USER_PAGE_POOL_BASE > (uintptr_t)__arm64_ram_end) return 0;
+    if (ARM64_USER_PAGE_POOL_BASE > (uintptr_t)__arm64_ram_end) {
+        serial_puts("[user-as] the kernel leaves no memory for programs\r\n");
+        return 0;
+    }
+    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES) return 0;
     uint64_t root = ARM64_UAS_REGION_BASE + ((uint64_t)arm64_user_as_count * ARM64_UAS_REGION_SIZE);
     Arm64UserAsArena *arena = &arm64_user_as_arenas[arm64_user_as_count++];
     arena->root = root;
@@ -6527,6 +6544,7 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
  * this lane reads: /CXX.PCH (~11 MiB, rung R6a) — give it 3x headroom. */
 #define SVC_FAT_BOUNCE_MAX (32u * 1024u * 1024u)
 #define SVC_O_CREAT 64
+#define SVC_O_TRUNC 512
 #define SVC_O_ACCMODE 3
 #define SVC_O_WRONLY 1
 #define SVC_O_RDWR 2
@@ -6869,6 +6887,13 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
             g_svc_ram_files[ri].ram = (uint8_t *)malloc(SVC_RAM_FILE_MAX);
             if (!g_svc_ram_files[ri].ram) { g_svc_ram_files[ri].used = 0; return -12; }
             g_svc_ram_files[ri].size = 0;
+        }
+        if ((flags & SVC_O_TRUNC) != 0) {
+            /* Zeros, so that a descriptor further on leaves no old bytes in a gap. */
+            __builtin_memset(g_svc_ram_files[ri].ram, 0, g_svc_ram_files[ri].size);
+            g_svc_ram_files[ri].size = 0;
+            for (int i = 0; i < SVC_MAX_FDS; i++)
+                if (g_svc_fds[i].used && g_svc_fds[i].ram_index == ri) g_svc_fds[i].size = 0;
         }
         g_svc_fds[fd].used = 1;
         g_svc_fds[fd].owner_root = svc_caller_root();
@@ -7812,8 +7837,10 @@ RuntimeValue rt_arm64_user_as_map_elf64(RuntimeValue root_val, RuntimeValue dst_
             uint64_t phys = dst_phys + (va - min_vaddr);
             int64_t map_result = (int64_t)rt_arm64_user_as_map_page(root, va, phys,
                 (RuntimeValue)vm_flags);
-            arm64_image_map_receipt(8U, root, va, phys, vm_flags, map_result);
-            if (!map_result) return 0;
+            if (!map_result) {
+                arm64_image_map_receipt(8U, root, va, phys, vm_flags, map_result);
+                return 0;
+            }
             mapped++;
             va += 4096ULL;
         }

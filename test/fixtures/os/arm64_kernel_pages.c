@@ -6,6 +6,10 @@
  *   PROBE_WRITE  the kernel writes to its own code while translation is on
  *   PROBE_PROTECT a program asks for a page to become read-only
  *   PROBE_MOVE   a mapped page moves to another frame, then rt_invlpg
+ *   PROBE_BIG    a program with 6 MiB of data runs on a stack page from
+ *                rt_arm64_user_frame_alloc, beside a second program
+ *   PROBE_FILE   an opened file keeps its contents, with truncate it loses them
+ *                for every descriptor; no program
  *   PROBE_VALUES integers are read out of tagged values, nil as 0; no program
  * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
 #include STUBS_FILE
@@ -29,6 +33,10 @@ __asm__(
     "mov x0, #0x10000\nmov x1, #4096\nmov x2, #1\nmov x8, #12\nsvc #0\n"
     "mov x1, #9\nmov x2, #8\ncmp x0, #0\ncsel x1, x2, x1, eq\n"
     "mov x2, #7\ncmn x0, #95\ncsel x0, x2, x1, eq\nmov x8, #0\nsvc #0\nb .\n"
+#elif defined(PROBE_BIG)
+    /* Leaves with 7 when the last word of its data is 0 and can be written. */
+    "ldr x9, 1f\nldr x0, [x9]\nadd x0, x0, #7\nstr x0, [x9]\nldr x0, [x9]\n"
+    "mov x8, #0\nsvc #0\nb .\n.balign 8\n1: .quad 0x10601ff8\n"
 #else
     "mov x0, #7\nmov x8, #0\nsvc #0\nb .\n"
 #endif
@@ -64,8 +72,100 @@ static uint64_t program_new(void)
     return rt_arm64_probe_recorded_user_handoff() == 1 ? root : 0;
 }
 
+#ifdef PROBE_BIG
+/* One segment of code at 0x10001000 and 6 MiB of zero-filled data after it. */
+static RuntimeValue big_program(void)
+{
+    static uint8_t file[512];
+    uint64_t *head = (uint64_t *)file;
+    __builtin_memcpy(file, "\177ELF\2\1\1", 7);
+    head[2] = 2 | 183 << 16 | 1ULL << 32;
+    head[3] = 0x10001000;
+    head[4] = 64;
+    head[6] = 64ULL << 32 | 56ULL << 48;
+    head[7] = 2;
+    const uint64_t load[2][7] = {
+        { 1 | 5ULL << 32, 256, 0x10001000, 0x10001000, 256, 256, 4096 },
+        { 1 | 6ULL << 32, 0, 0x10002000, 0x10002000, 0, 0x600000, 4096 } };
+    __builtin_memcpy(file + 64, load, sizeof load);
+    __builtin_memcpy(file + 256, user_begin, (size_t)((uintptr_t)user_end - (uintptr_t)user_begin));
+    RuntimeValue bytes = rt_byte_array_new_len(sizeof file);
+    RuntimeArray *array = (RuntimeArray *)DECODE_PTR(bytes);
+    for (unsigned i = 0; i < sizeof file; i++) array->items[i] = ENCODE_INT(file[i]);
+    return bytes;
+}
+
+static void big_run(void)
+{
+    const uint64_t entry = 0x10001000, sp = 0x10ff0;
+    uint64_t root = rt_arm64_user_as_create(), other = rt_arm64_user_as_create();
+    uint64_t stack = rt_arm64_user_frame_alloc(), above = rt_arm64_user_frame_alloc();
+    /* A launch starts the pool over; the stack pages stay out of it. */
+    arm64_user_page_pool_off = arm64_user_pool_capacity() - 4096;
+    uint64_t last = arm64_user_page_alloc();
+    uint64_t top = EXPECTED_RAM_END - ARM64_USER_PAGE_POOL_BASE < ARM64_USER_PAGE_POOL_BYTES ?
+        EXPECTED_RAM_END : ARM64_USER_PAGE_POOL_BASE + ARM64_USER_PAGE_POOL_BYTES;
+    serial_puts(stack == top - 4096 && above == stack - 4096 && last == above - 4096 &&
+        !arm64_user_page_alloc() && !rt_arm64_user_frame_alloc() ?
+        "PAGES stack pages stay out of the pool\r\n" : "PAGES stack pages are in the pool\r\n");
+    RuntimeValue bytes = big_program();
+    /* What an earlier program left where the last word will be. */
+    if (root) *(uint64_t *)(uintptr_t)(root + ARM64_UAS_TABLE_BYTES + 0x600ff8) = 1;
+    rt_arm64_record_user_handoff(entry, sp, root);
+    if (!root || !other || !rt_arm64_user_as_map_page(other, 0x1000, last, ARM64_VM_USER) ||
+        rt_arm_stage_elf64_load_image(root + ARM64_UAS_TABLE_BYTES, bytes) <= 0 ||
+        !rt_arm64_user_as_map_elf64(root, root + ARM64_UAS_TABLE_BYTES, bytes) ||
+        !rt_arm64_user_as_map_page(root, 0x10000, stack,
+            ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE) ||
+        rt_arm64_probe_recorded_user_handoff() != 1) {
+        serial_puts("PAGES big program could not be prepared\r\n");
+        return;
+    }
+    uint64_t status = arm64_enter_user_virtual(root, entry, sp, ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
+    serial_puts("PAGES big program left with ");
+    serial_put_dec((int64_t)status);
+    serial_puts(rt_arm64_user_as_translate(other, 0x1000) == last ?
+        "\r\nPAGES the other program's table is whole\r\n" : "\r\nPAGES the other program's table is damaged\r\n");
+}
+#endif
+
+#ifdef PROBE_FILE
+int64_t spl_shim_file_path_authorize(uint64_t operation, uint64_t path, uint64_t length,
+                                     uint64_t flags, uint64_t out, uint64_t room)
+{
+    (void)operation; (void)flags; (void)room;
+    __builtin_memcpy((void *)(uintptr_t)out, (void *)(uintptr_t)path, length);
+    return (int64_t)length;
+}
+
+static void file_run(void)
+{
+    const uint64_t path = (uintptr_t)"/F.O", make = SVC_O_RDWR | SVC_O_CREAT;
+    int64_t first = arm64_svc_file_open(path, 4, make), ri = g_svc_fds[first].ram_index;
+    __builtin_memcpy(g_svc_ram_files[ri].ram, "older", 5);
+    g_svc_ram_files[ri].size = g_svc_fds[first].size = 5;
+    int64_t second = arm64_svc_file_open(path, 4, make);
+    int kept = first >= 3 && second > first && g_svc_fds[second].ram_index == ri && g_svc_fds[second].size == 5;
+    int64_t third = arm64_svc_file_open(path, 4, make | SVC_O_TRUNC);
+    int empty = third > second && g_svc_fds[third].ram_index == ri && !g_svc_ram_files[ri].size &&
+        !g_svc_fds[first].size && !g_svc_fds[second].size && !g_svc_fds[third].size && !g_svc_ram_files[ri].ram[4];
+    serial_puts(kept ? "PAGES open keeps the contents\r\n" : "PAGES open lost the contents\r\n");
+    serial_puts(empty ? "PAGES truncate empties the file\r\n" : "PAGES truncate left the old contents\r\n");
+}
+#endif
+
 void spl_start(void)
 {
+#ifdef PROBE_FILE
+    file_run();
+    power_off();
+    return;
+#endif
+#ifdef PROBE_BIG
+    big_run();
+    power_off();
+    return;
+#endif
 #ifdef PROBE_VALUES
     const int64_t top = ((int64_t)1 << 60) - 1;
     const struct { const char *name; int64_t value, want; } reads[] = {
