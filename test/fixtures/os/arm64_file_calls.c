@@ -76,6 +76,13 @@ static void read_(uint64_t fd, const char *bytes, uint32_t n)
 /* From the start of the file. */
 static void reads(uint64_t fd, const char *bytes, uint32_t n) { seek(fd, 0, 0, 0); read_(fd, bytes, n); }
 
+static void say(int fine, const char *name)
+{
+    serial_puts(fine ? "\r\nFILES right " : "\r\nFILES WRONG ");
+    serial_puts(name);
+    serial_puts("\r\n");
+}
+
 static void begin(void) { count = 0; room_used = 16; }
 /* Runs the list and says how it went. */
 static int run(const char *name)
@@ -98,9 +105,7 @@ static int run(const char *name)
         left = 1;
     }
     if (!name) return !left;
-    serial_puts(left ? "\r\nFILES WRONG " : "\r\nFILES right ");
-    serial_puts(name);
-    serial_puts("\r\n");
+    say(!left, name);
     return !left;
 }
 static int no_file_left(void)
@@ -177,8 +182,26 @@ static void files(void)
         fine &= run(0);
     }
     fine &= no_file_left() && _heap_off == before;
-    serial_puts(fine ? "\r\nFILES right deleted files give their memory back\r\n" :
-                       "\r\nFILES WRONG deleted files give their memory back\r\n");
+    say(fine, "deleted files give their memory back");
+}
+
+/* The registers of a disk that never answers. */
+static volatile uint32_t disk[128];
+
+static void slow_disk(void)
+{
+    volatile uint16_t *asked = (volatile uint16_t *)(uintptr_t)(g_arm_virtq_storage + 2050);
+    uint64_t base = g_arm_virtio_blk_mmio_base;
+    g_arm_virtio_blk_mmio_base = (uintptr_t)disk;
+    disk[0x70 / 4] = 15;
+    disk[0x50 / 4] = 7;
+    int fine = rt_arm_virtio_blk_read_sector_direct(1) == 0xffffffffULL && disk[0x50 / 4] == 0;
+    fine &= disk[0x70 / 4] == (15 | 128);
+    uint16_t before = *asked;
+    disk[0x50 / 4] = 7;
+    fine &= rt_arm_virtio_blk_read_sector_direct(2) == 0xffffffffULL && disk[0x50 / 4] == 7 && *asked == before;
+    g_arm_virtio_blk_mmio_base = base;
+    say(fine, "a disk that did not answer in time is asked no more");
 }
 
 void spl_start(void)
@@ -195,6 +218,7 @@ void spl_start(void)
         mapped = (int)rt_arm64_user_as_map_page(program, CALLS_VA + 4096 * (i - 1), pages + 4096 * i,
                                                 ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE);
     if (mapped) files();
+    slow_disk();
     serial_puts("FILES end\r\n");
     register uint64_t off __asm__("x0") = 0x84000008U; /* PSCI SYSTEM_OFF */
     __asm__ volatile("hvc #0" : "+r"(off) : : "memory");

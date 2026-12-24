@@ -4942,8 +4942,13 @@ RuntimeValue rt_arm_virtio_blk_prepare_read(RuntimeValue lba_val)
     return NIL_VALUE;
 }
 
+/* The disk can still write to the buffer of a request it did not finish in
+ * time, so the buffer is not used again. */
+static int g_arm_virtio_blk_stuck;
+
 RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
 {
+    if (g_arm_virtio_blk_stuck) return (RuntimeValue)0xffffffffULL;
     uint64_t lba = (uint64_t)lba_val;
     uint64_t dma_addr = (uint64_t)(uintptr_t)g_arm_virtio_blk_dma_storage;
     uint64_t queue_addr = (uint64_t)(uintptr_t)g_arm_virtq_storage;
@@ -5025,6 +5030,9 @@ RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
             return (RuntimeValue)(uint64_t)status;
         }
     }
+    g_arm_virtio_blk_stuck = 1;
+    mmio[0x070U / 4U] |= 128U; /* FAILED */
+    __asm__ volatile("dsb sy" ::: "memory");
     return (RuntimeValue)0xffffffffULL;
 }
 
