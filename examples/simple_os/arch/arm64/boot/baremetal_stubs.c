@@ -6527,6 +6527,7 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
  * this lane reads: /CXX.PCH (~11 MiB, rung R6a) — give it 3x headroom. */
 #define SVC_FAT_BOUNCE_MAX (32u * 1024u * 1024u)
 #define SVC_O_CREAT 64
+#define SVC_O_TRUNC 512
 #define SVC_O_ACCMODE 3
 #define SVC_O_WRONLY 1
 #define SVC_O_RDWR 2
@@ -6869,6 +6870,13 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
             g_svc_ram_files[ri].ram = (uint8_t *)malloc(SVC_RAM_FILE_MAX);
             if (!g_svc_ram_files[ri].ram) { g_svc_ram_files[ri].used = 0; return -12; }
             g_svc_ram_files[ri].size = 0;
+        }
+        if ((flags & SVC_O_TRUNC) != 0) {
+            /* Zeros, so that a descriptor further on leaves no old bytes in a gap. */
+            __builtin_memset(g_svc_ram_files[ri].ram, 0, g_svc_ram_files[ri].size);
+            g_svc_ram_files[ri].size = 0;
+            for (int i = 0; i < SVC_MAX_FDS; i++)
+                if (g_svc_fds[i].used && g_svc_fds[i].ram_index == ri) g_svc_fds[i].size = 0;
         }
         g_svc_fds[fd].used = 1;
         g_svc_fds[fd].owner_root = svc_caller_root();
