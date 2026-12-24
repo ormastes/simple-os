@@ -36,8 +36,4 @@ themselves, because `native-build` leaves out the files in `boot/`.
 ignores `--linker-script` for bare i686 and arm32 without a message, and links its own
 start files. The link then stops on functions that only `boot/` has, such as
 `rt_port_outb` (row `native_build_i686_ignores_linker_script_2026-12-24` in
-ormastes/simple). It stops there before the check of the linker script matters, also when
-`SIMPLE_BAREMETAL_LINKER_SCRIPT` forces that script. `os build` already passes the symbol,
-for the day when the boot files are linked: `native-build` has no option for it, so
-`os build` writes `<output>.self_hosted.ld`, which sets the symbol and includes the real
-script.
+ormastes/simple). `native-build` also has no option for the symbol above.
