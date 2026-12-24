@@ -441,9 +441,20 @@ numeric-conversion runtime calls. These changes have focused host tests, but
 are **not live-QEMU evidence**; the status remains failed until a newly admitted
 kernel emits a 64-hex material receipt and `content-presented`.
 
-**QMP input delivery on the x86_64 WM lane has never been proven.** Input
-injection is the branch immediately after readiness, and the run has never reached
-it. Any claim that x86_64 WM input works is unsupported today.
+**QMP input on the x86_64 WM lane is proven in QEMU, not on hardware
+(2026-12-24).** Under UEFI and Limine, with PS/2 events sent through QMP
+(`input-send-event` for the pointer, `send-key` for a key): a press on a dock
+item starts that item (`command=launcher_launch`), and a key reaches the
+focused built-in window and changes its drawn content (`[wm-key-irq]`, then
+`[wm-key-frame] rendered=true`, and the screen differs only inside that
+window). `[wm-key-irq]` alone does not show delivery: it is printed before the
+owner is checked. The test is
+`test/03_system/os/desktop/x86_64_desktop_input_qemu.shs`. Not proven: any key
+that is not a letter, a digit, Space, Escape, Backspace, Tab or Enter (the
+decoder knows no others), Super, and input on a real board.
+At the 3840x2160 the desktop entry asks for by itself, the desktop ran out of
+heap after five frames in that run (library fb4390dface):
+`doc/08_tracking/bug/simpleos_desktop_4k_heap_ends_after_five_frames_2026-12-24.md`.
 
 Timing on an arm64 Mac under TCG: kernel native-build warm ≈ 45–75s (5 compiled /
 726 cached); disk staging and GRUB EFI packaging are fast; QEMU boot to desktop is
