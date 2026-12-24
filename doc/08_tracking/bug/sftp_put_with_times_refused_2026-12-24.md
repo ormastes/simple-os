@@ -1,6 +1,6 @@
 # SFTP: put -p and scp -p do not work
 
-Status: OPEN, P2. Seen with OpenSSH 9.6 and the server of `fa10e5a0`.
+Status: OPEN, P1. Seen with OpenSSH 9.6 and the server of `fa10e5a0`.
 
 - `put -p <file>` ends with `dest open "...": Operation unsupported` and transfers nothing: the client names mode and times already in OPEN, and the server takes the mode alone. `put -rp` fails at MKDIR in the same way.
 - After an upload the client sends mode and times together in FSETSTAT. FSETSTAT takes the size alone.

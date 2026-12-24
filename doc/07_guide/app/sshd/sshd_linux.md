@@ -65,7 +65,7 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
 - Two things a local user can still do: a hard link made inside a home shows the file it
   belongs to, and the text of a link, given out on request, may name a place outside.
 - What a client creates is never writable for group or others: the mode it names is
-  reduced by 022. A later `chmod` is applied as asked. Times cannot be set, so `put -p`
+  reduced by 022, whatever the umask of the server is. A later `chmod` is applied as asked. Times cannot be set, so `put -p`
   and `scp -p` are refused.
 - SFTP does not list a folder with more than 1024 entries, does not append, and shows
   neither owner nor times (owner and group read 0). `chmod` takes the permission bits only,
