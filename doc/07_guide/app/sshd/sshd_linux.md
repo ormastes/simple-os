@@ -61,7 +61,7 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   a transfer leads nowhere. Links in a home are listed, their text can be read, and they can
   be renamed and removed; nothing goes through them, also not when they stay inside the home.
 - SFTP creates no links: `ln` gets the status "operation unsupported", whatever it names.
-  Such a request is logged as denied.
+  Such a request is logged as denied, also a malformed one, which gets the same answer.
 - Two things a local user can still do: a hard link made inside a home shows the file it
   belongs to, and the text of a link, given out on request, may name a place outside.
 - SFTP does not list a folder with more than 1024 entries, does not append, and shows
