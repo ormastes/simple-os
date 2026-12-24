@@ -685,6 +685,8 @@ RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeV
     return ENCODE_PTR(e);
 }
 
+#include "rv64_value_abi.inc.h"
+
 RuntimeValue rt_enum_payload(RuntimeValue value)
 {
     if (!IS_HEAP(value)) return value;
@@ -905,7 +907,6 @@ RuntimeValue rt_riscv_harden_canary_value(void)
     mixed &= 0x7fffffffffffffffULL;
     return (RuntimeValue)(mixed == 0 ? 1 : mixed);
 }
-
 
 /* ---------------------------------------------------------------------------
  * Runtime surface needed by REAL product modules, not just hello world.
@@ -1300,33 +1301,6 @@ RuntimeValue rt_string_split(RuntimeValue value, RuntimeValue delimiter)
     out = rt_array_push_handle(
         out, rt_string_new((RuntimeValue)(uintptr_t)(s->data + start), (RuntimeValue)(s->len - start)));
     return out;
-}
-
-/* Decimal parse with an optional sign, skipping leading/trailing ASCII space.
- * Non-numeric input yields 0, matching the hosted rt_string_to_int. */
-RuntimeValue rt_string_to_int(RuntimeValue value)
-{
-    if (!IS_HEAP(value)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
-    if (!s || s->hdr.type != HEAP_STRING) return 0;
-
-    uint32_t i = 0;
-    while (i < s->len && (s->data[i] == ' ' || s->data[i] == '\t' ||
-                          s->data[i] == '\n' || s->data[i] == '\r')) i++;
-    int64_t sign = 1;
-    if (i < s->len && (s->data[i] == '-' || s->data[i] == '+')) {
-        if (s->data[i] == '-') sign = -1;
-        i++;
-    }
-    int64_t acc = 0;
-    int saw_digit = 0;
-    while (i < s->len && s->data[i] >= '0' && s->data[i] <= '9') {
-        acc = acc * 10 + (int64_t)(s->data[i] - '0');
-        saw_digit = 1;
-        i++;
-    }
-    if (!saw_digit) return 0;
-    return (RuntimeValue)(sign * acc);
 }
 
 /* Third tranche of hosted-ABI ports, added for the dev-tool component row
@@ -1871,35 +1845,6 @@ void rt_eprint_value(RuntimeValue value)
     serial_putchar('\n');
 }
 
-RuntimeValue rt_raw_i64_to_string(RuntimeValue raw)
-{
-    /* RAW (untagged) int in, string out — the "raw" in the name is the whole
-     * contract, so it must NOT go through simpleos_raw_or_encoded_int. */
-    char buf[24];
-    int64_t v = (int64_t)raw;
-    int neg = v < 0;
-    uint64_t mag = neg ? (uint64_t)(-(v + 1)) + 1U : (uint64_t)v;
-    int i = (int)sizeof(buf);
-    buf[--i] = 0;
-    if (mag == 0) buf[--i] = '0';
-    while (mag > 0 && i > 0) { buf[--i] = (char)('0' + (mag % 10U)); mag /= 10U; }
-    if (neg && i > 0) buf[--i] = '-';
-    return rt_string_from_cstr(&buf[i]);
-}
-
-void rt_panic(RuntimeValue msg_ptr, uint64_t msg_len)
-{
-    /* RAW ptr + len per the codegen table, matching runtime_native.c. */
-    serial_puts("\r\n[PANIC] ");
-    const char *p = (const char *)(uintptr_t)msg_ptr;
-    if (p) {
-        for (uint64_t i = 0; i < msg_len && i < 512U; i++) serial_putchar(p[i]);
-    }
-    serial_puts("\r\n");
-    rt_qemu_exit_failure();
-    for (;;) { __asm__ volatile("wfi"); }
-}
-
 RuntimeValue rt_function_not_found(RuntimeValue name_ptr, uint64_t name_len)
 {
     serial_puts("[WARN] unresolved fn: ");
@@ -2199,194 +2144,7 @@ int8_t rt_transient_heap_promote(int64_t value) { (void)value; return 1; }
 int8_t rt_transient_heap_promote_share_begin(void) { return 0; }
 int8_t rt_transient_heap_promote_share_end(void) { return 0; }
 
-/* --- dictionaries ---------------------------------------------------------
- * No dict existed in this arch tree at all.
- *
- * HISTORY, because the previous note here was actively misleading and cost a
- * lane: it said rt_dict_set / rt_dict_get were "deliberately NOT defined here
- * because nothing in this link calls them". The premise was wrong. The
- * interpreter lane's dict traffic does not arrive as `.set()` / `.get()` — it
- * arrives as SUBSCRIPT (`d[k] = v`, `d[k]`), which lowers to
- * rt_index_set / rt_index_get, and those two DID exist and silently dropped
- * every dict write (see the comment on rt_index_set above). So "nothing calls
- * them" was true of the names and false of the operation, and the resulting
- * hole was invisible precisely because a dropped write raises nothing.
- *
- * Both entry points are therefore defined below, over this same layout, and
- * the subscript path routes into the shared helpers rather than duplicating
- * the lookup rule.
- *
- * KEY EQUALITY is raw-handle identity first, then rt_string_eq — the rule
- * rt_dict_contains already used, kept deliberately rather than widened. Struct
- * keys (SymbolId) compare by handle identity, which is correct for every use on
- * this lane: the keys handed to `d[k]` come back out of `.keys()`/`.values()`
- * as the SAME handles, and the interpreter's `main` lookup iterates `.values()`
- * and never re-derives a key. A structural comparator for arbitrary struct keys
- * is a real gap, but it is a DIFFERENT one, and inventing it here unpinned
- * would be exactly the ABI drift the old note rightly warned about.
- *
- * CAPACITY: rt_dict_new caps at 1024 with no growth. A store past capacity
- * FAILS LOUD on serial and returns 0 rather than dropping the pair — a silent
- * drop here is the very defect this block exists to end.
- *
- * HEAP_DICT itself is #defined up with the other heap kinds, because rt_len /
- * rt_index_get / rt_index_set all sit above this point and must recognise a
- * dict receiver. */
-
-typedef struct {
-    HeapHeader hdr;
-    uint64_t len;
-    uint64_t cap;
-    RuntimeValue *keys;
-    RuntimeValue *vals;
-} RuntimeDict;
-
-RuntimeValue rt_dict_new(int64_t cap_hint)
-{
-    uint64_t cap = (uint64_t)(cap_hint > 0 ? cap_hint : 16);
-    if (cap < 16U) cap = 16U;
-    if (cap > 1024U) cap = 1024U;
-    RuntimeDict *d = (RuntimeDict *)rv_alloc(sizeof(RuntimeDict) + cap * 2U * sizeof(RuntimeValue));
-    if (!d) return NIL_VALUE;
-    d->hdr.type = HEAP_DICT;
-    d->hdr.size = (uint32_t)(sizeof(RuntimeDict) + cap * 2U * sizeof(RuntimeValue));
-    d->len = 0;
-    d->cap = cap;
-    d->keys = (RuntimeValue *)((unsigned char *)d + sizeof(RuntimeDict));
-    d->vals = d->keys + cap;
-    for (uint64_t i = 0; i < cap; i++) { d->keys[i] = NIL_VALUE; d->vals[i] = NIL_VALUE; }
-    return ENCODE_PTR(d);
-}
-
-static RuntimeDict *simpleos_dict_from_handle(RuntimeValue v)
-{
-    if (!IS_HEAP(v)) return 0;
-    RuntimeDict *d = (RuntimeDict *)DECODE_PTR(v);
-    if (!d || d->hdr.type != HEAP_DICT) return 0;
-    return d;
-}
-
-int8_t rt_dict_contains(int64_t dict, int64_t key)
-{
-    RuntimeDict *d = simpleos_dict_from_handle((RuntimeValue)dict);
-    if (!d) return 0;
-    for (uint64_t i = 0; i < d->len; i++) {
-        if (d->keys[i] == (RuntimeValue)key) return 1;
-        if (rt_string_eq(d->keys[i], (RuntimeValue)key)) return 1;
-    }
-    return 0;
-}
-
-/* Shared key rule for the store/lookup entry points below: raw handle identity
- * first, then rt_string_eq for text keys — the identical rule rt_dict_contains
- * above spells out inline, kept in one place here so the new paths cannot drift
- * from each other. */
-static int simpleos_dict_key_eq(RuntimeValue a, RuntimeValue b)
-{
-    if (a == b) return 1;
-    return rt_string_eq(a, b) ? 1 : 0;
-}
-
-/* Slot index of `key`, or -1. */
-static int64_t simpleos_dict_find_slot(RuntimeDict *d, RuntimeValue key)
-{
-    for (uint64_t i = 0; i < d->len; i++) {
-        if (simpleos_dict_key_eq(d->keys[i], key)) return (int64_t)i;
-    }
-    return -1;
-}
-
-uint64_t simpleos_dict_count(RuntimeValue dict)
-{
-    RuntimeDict *d = simpleos_dict_from_handle(dict);
-    return d ? d->len : 0;
-}
-
-RuntimeValue simpleos_dict_lookup(RuntimeValue dict, RuntimeValue key)
-{
-    RuntimeDict *d = simpleos_dict_from_handle(dict);
-    if (!d) return NIL_VALUE;
-    int64_t slot = simpleos_dict_find_slot(d, key);
-    return slot < 0 ? NIL_VALUE : d->vals[slot];
-}
-
-int8_t simpleos_dict_store(RuntimeValue dict, RuntimeValue key, RuntimeValue item)
-{
-    RuntimeDict *d = simpleos_dict_from_handle(dict);
-    if (!d) return 0;
-    int64_t slot = simpleos_dict_find_slot(d, key);
-    if (slot >= 0) { d->vals[slot] = item; return 1; }
-    if (d->len >= d->cap) {
-        /* LOUD, never silent. rt_dict_new does not grow, and a dropped pair
-         * here would reproduce exactly the invisible-write defect this block
-         * was written to end. */
-        serial_puts("\r\n[FATAL] rt_dict_set: dictionary capacity exhausted, "
-                    "refusing to drop a key\r\n");
-        return 0;
-    }
-    d->keys[d->len] = key;
-    d->vals[d->len] = item;
-    d->len++;
-    return 1;
-}
-
-/* rt_dict_set -- the riscv64 freestanding definition of an EXISTING runtime
- * symbol (src/runtime/runtime.h:746, `int8_t rt_dict_set(int64_t, int64_t,
- * int64_t)`), not a new one.
- *
- * THIS IS THE riscv64 IN-GUEST INTERPRETER ROW'S BLOCKER. Measured from the
- * kept link objects of the pre-fix build: `nm -u mod_*.o` lists rt_dict_set as
- * REFERENCED by generated guest code, and no boot TU defined it. It did not
- * surface as a link error because this lane's "Freestanding unresolved
- * precheck deferred to linker" bridge supplies a silent stub for it — a call
- * that succeeds and does nothing, which is the worst possible failure mode and
- * the one this tree has now been bitten by three times.
- *
- * Consequence: every insertion into `HirModule.functions` was discarded, the
- * dict stayed empty, `module.functions.values()` yielded an empty array, the
- * `f.name == "main"` loop in InterpreterBackendImpl.interpret_hir_module never
- * executed its body once, and the row failed with "module has no main
- * function" — with the HIR itself perfectly well-formed. That is why the
- * symptom pointed at iteration or text compare: both were innocent.
- *
- * Returns int8_t 1/0 (success/failure), matching the hosted declaration. */
-int8_t rt_dict_set(int64_t dict, int64_t key, int64_t value)
-{
-    return simpleos_dict_store((RuntimeValue)dict, (RuntimeValue)key, (RuntimeValue)value);
-}
-
-/* rt_dict_get / rt_dict_len mirror the hosted signatures
- * (runtime.h:745, and `int64_t rt_dict_len(int64_t)` returning a RAW count,
- * the same basis as this runtime's rt_len). Defined because a dict that can be
- * written must be readable and measurable by name, not only by subscript. */
-int64_t rt_dict_get(int64_t dict, int64_t key)
-{
-    return (int64_t)simpleos_dict_lookup((RuntimeValue)dict, (RuntimeValue)key);
-}
-
-int64_t rt_dict_len(int64_t dict)
-{
-    RuntimeDict *d = simpleos_dict_from_handle((RuntimeValue)dict);
-    return d ? (int64_t)d->len : 0;
-}
-
-int64_t rt_dict_keys(int64_t dict)
-{
-    RuntimeDict *d = simpleos_dict_from_handle((RuntimeValue)dict);
-    RuntimeValue out = rt_array_new(ENCODE_INT(16));
-    if (!d || out == NIL_VALUE) return (int64_t)out;
-    for (uint64_t i = 0; i < d->len; i++) out = rt_array_push_handle(out, d->keys[i]);
-    return (int64_t)out;
-}
-
-int64_t rt_dict_values(int64_t dict)
-{
-    RuntimeDict *d = simpleos_dict_from_handle((RuntimeValue)dict);
-    RuntimeValue out = rt_array_new(ENCODE_INT(16));
-    if (!d || out == NIL_VALUE) return (int64_t)out;
-    for (uint64_t i = 0; i < d->len; i++) out = rt_array_push_handle(out, d->vals[i]);
-    return (int64_t)out;
-}
+#include "rv64_dict.inc.h"
 
 /* --- process environment --------------------------------------------------
  * A baremetal guest still has no process environment: no exec, no envp, and
@@ -2789,16 +2547,36 @@ RuntimeValue rt_mutex_new(RuntimeValue initial)
 /* Hosted returns a RAW pointer as the handle (`(int64_t)(intptr_t)value`), not
  * a tagged value, and rt_atomic_int_load casts it straight back — so this port
  * must do the same rather than ENCODE_PTR. */
-typedef struct {
+typedef struct RuntimeAtomicInt {
     int64_t value;
+    struct RuntimeAtomicInt *next;
 } RuntimeAtomicInt;
+
+/* Boot allocation is single-hart. Recycle released cells because the arena
+ * cannot return individual allocations. A live cell points to itself. */
+static RuntimeAtomicInt *rv_atomic_free_list;
 
 int64_t rt_atomic_int_new(int64_t initial)
 {
-    RuntimeAtomicInt *a = (RuntimeAtomicInt *)rv_alloc(sizeof(RuntimeAtomicInt));
+    RuntimeAtomicInt *a = rv_atomic_free_list;
+    if (a) rv_atomic_free_list = a->next;
+    else a = (RuntimeAtomicInt *)rv_alloc(sizeof(*a));
     if (!a) return 0;
-    a->value = (int64_t)simpleos_raw_or_encoded_int((RuntimeValue)initial);
+    a->value = initial;
+    a->next = a;
     return (int64_t)(intptr_t)a;
+}
+
+void rt_atomic_int_free(int64_t handle)
+{
+    uintptr_t addr = (uintptr_t)handle;
+    if (addr < (uintptr_t)RV_HEAP_BASE || addr % _Alignof(RuntimeAtomicInt) ||
+        addr > (uintptr_t)RV_HEAP_BASE + RV_HEAP_SIZE - sizeof(RuntimeAtomicInt)) return;
+    RuntimeAtomicInt *a = (RuntimeAtomicInt *)addr;
+    if (a->next != a) return;
+    a->value = 0;
+    a->next = rv_atomic_free_list;
+    rv_atomic_free_list = a;
 }
 
 /* Hosted hands out a monotonically increasing opaque id from a counter that
@@ -2967,16 +2745,7 @@ int64_t rt_ptr_read_i64(int64_t addr, int64_t offset)
     return (int64_t)ENCODE_INT(*p);
 }
 
-/* (I64)->(I64) and (I64,I64,I64)->(I8), runtime_sffi.rs:345,348. These are
- * the load/CAS siblings of rt_atomic_int_new above (this file's fourth
- * tranche): the handle is the RAW cell pointer that rt_atomic_int_new
- * returns, and the stored word is whatever simpleos_raw_or_encoded_int made
- * of the constructor argument -- both ported verbatim, never re-decoded here,
- * matching the hosted twin (runtime_native.c:988-1000). The hosted contract
- * returns the cell word verbatim from load; a NULL handle reads as 0 and the
- * CAS reports failure, again as hosted. This image is single-hart, but the
- * seq_cst builtins are kept anyway -- they cost nothing and cannot silently
- * weaken if the lane ever grows a second hart. */
+/* The handle and constructor value are both raw i64 words, per runtime_native.c. */
 int64_t rt_atomic_int_load(int64_t handle)
 {
     RuntimeAtomicInt *a = (RuntimeAtomicInt *)(intptr_t)handle;
@@ -3186,7 +2955,6 @@ int8_t rt_transient_heap_adopt(int64_t value)
     rv_runtime_trap_unimplemented("rt_transient_heap_adopt");
     return 0;
 }
-
 
 /* ---------------------------------------------------------------------------
  * Fifth tranche, part 2: the build-and-run row's own closure gap, measured on
@@ -3427,12 +3195,7 @@ RuntimeValue rt_stdout_write(RuntimeValue data)
 /* Codegen-emitted helpers on ANY receivers (codegen/runtime_sffi.rs): handles
  * are tagged RuntimeValues, indices/counts/payloads raw int64, int8 returns
  * raw 0/1. Array elements stay tagged slots (no byte-packed arrays here). */
-static RuntimeArray *simpleos_as_array(RuntimeValue v)
-{
-    if (!IS_HEAP(v)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(v);
-    return (a && a->hdr.type == HEAP_ARRAY) ? a : 0;
-}
+#include "rv64_codegen_calls.inc.h"
 
 static RuntimeString *simpleos_as_string(RuntimeValue v)
 {
@@ -3511,19 +3274,6 @@ int8_t rt_array_set_len_known(int64_t array, int64_t len)
     return 1;
 }
 
-static int64_t simpleos_typed_word_at(int64_t arr, int64_t idx)
-{
-    RuntimeArray *a = simpleos_as_array(arr);
-    if (!a) return 0;
-    if (idx < 0) idx += (int64_t)a->len;
-    if (idx < 0 || (uint64_t)idx >= a->len) return 0;
-    return (int64_t)simpleos_raw_or_encoded_int(runtime_array_items(a)[idx]);
-}
-
-int64_t rt_typed_words_u32_at(int64_t a, int64_t idx) { return simpleos_typed_word_at(a, idx) & 0xffffffffLL; }
-
-int64_t rt_typed_words_u64_at(int64_t a, int64_t idx) { return simpleos_typed_word_at(a, idx); }
-
 int8_t rt_typed_words_u32_set(int64_t a, int64_t idx, int64_t value)
 {
     RuntimeArray *arr = simpleos_as_array(a);
@@ -3546,15 +3296,6 @@ int64_t rt_string_from_byte_array(int64_t array_value) { return (int64_t)rt_byte
 int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t step)
 {
     return (int64_t)rt_slice(value, start, end, step);
-}
-
-int64_t rt_string_char_count(int64_t value)
-{
-    RuntimeString *s = simpleos_as_string(value);
-    if (!s) return 0;
-    int64_t n = 0;
-    for (uint64_t i = 0; i < s->len; i++) n += ((s->data[i] & 0xC0) != 0x80);
-    return n;
 }
 
 int64_t rt_text_find(int64_t value, int64_t needle, int64_t start)

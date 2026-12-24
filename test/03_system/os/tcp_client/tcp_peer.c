@@ -1,0 +1,52 @@
+/* The host's side of tcp_client.shs. The first byte of a connection says what it
+ * gets: E its next <total> bytes back and the end, R a reset, S nothing at all.
+ *   tcp_peer <port> <total> */
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <signal.h>
+
+static void echo(int fd, long left)
+{
+    static char part[65536];
+    while (left > 0) {
+        ssize_t n = read(fd, part, left < (long)sizeof part ? (size_t)left : sizeof part);
+        if (n <= 0) return;
+        for (ssize_t at = 0; at < n;) {
+            ssize_t w = write(fd, part + at, (size_t)(n - at));
+            if (w <= 0) return;
+            at += w;
+        }
+        left -= n;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 3) return 2;
+    struct sockaddr_in here = {.sin_family = AF_INET, .sin_port = htons((unsigned short)atoi(argv[1])),
+                               .sin_addr = {htonl(INADDR_LOOPBACK)}};
+    int one = 1, listener = socket(AF_INET, SOCK_STREAM, 0);
+    signal(SIGCHLD, SIG_IGN);
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(listener, (struct sockaddr *)&here, sizeof here) || listen(listener, 8)) { perror("tcp_peer"); return 2; }
+    puts("ready"); fflush(stdout);
+    for (;;) {
+        int fd = accept(listener, NULL, NULL);
+        if (fd < 0) continue;
+        if (fork() == 0) {
+            char what = 0;
+            alarm(600);
+            if (read(fd, &what, 1) == 1 && what == 'E') echo(fd, atol(argv[2]));
+            if (what == 'S') while (read(fd, &what, 1) > 0) {}
+            if (what == 'R') {
+                struct linger now = {1, 0};
+                setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
+            }
+            _exit(0);
+        }
+        close(fd);
+    }
+}
