@@ -21,8 +21,9 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
 
 - **Not released yet.** Before that: the build script moves out of `test/`.
 - **Not for an open network yet:** memory grows with every login, see
-  `doc/08_tracking/bug/sshd_memory_grows_with_connections_2026-12-23.md`. An address
-  other than loopback gives a warning at every start.
+  `doc/08_tracking/bug/sshd_memory_grows_with_connections_2026-12-23.md`. The start
+  is refused with an address other than loopback, unless the configuration says
+  `allow_open_network: true`; then there is a warning at every start.
 - The host key is a file of 32 random bytes (an Ed25519 seed), mode 0600. Make it once:
   `(umask 077; head -c 32 /dev/urandom > /etc/simple/sshd.key)`. The server never makes
   or repairs it: a missing, damaged or readable key refuses the start. The raw
@@ -32,8 +33,8 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   `authorized_keys` holds key blobs in base64url without padding. `ftpd account` prints
   one with a password and the role `ftp`, which permits nothing here: SFTP inside the
   home needs the role `ssh-sftp`. An account may have both.
-- The server refuses to run as root and changes no user: files belong to the user of
-  the server. For port 22 give it the capability `cap_net_bind_service`, or redirect the port.
+- `serve` refuses to run as root and changes no user: files belong to the user of the
+  server. `check` may run as root, it only reads. For port 22 give it the capability `cap_net_bind_service`, or redirect the port.
 - No shell and no command is started: `shell` and `exec` end with 126, or are refused
   without the roles `ssh-shell` and `ssh-exec`.
 - A login has 60 s in all. That is a hard limit, also when the server itself was busy
@@ -59,7 +60,9 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   a transfer leads nowhere. Links in a home are listed, their text can be read, and they can
   be renamed and removed; nothing goes through them, also not when they stay inside the home.
 - SFTP creates no links: `ln` gets the status "operation unsupported", whatever it names.
-  Such a request is not logged as denied, also when it names a path outside the home.
+  Such a request is logged as denied.
+- Two things a local user can still do: a hard link made inside a home shows the file it
+  belongs to, and the text of a link, given out on request, may name a place outside.
 - SFTP does not list a folder with more than 1024 entries, does not append, and shows
   neither owner nor times (owner and group read 0). `chmod` takes the permission bits only,
   of a file or folder that the server can read. It refuses names with a backslash, a control
