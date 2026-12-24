@@ -7,3 +7,4 @@ Status: OPEN, P1. Seen with OpenSSH 9.6 and the server of `fa10e5a0`.
 - Such requests are answered with "operation unsupported" and nothing is changed. Until 2026-12-24 the answer was "bad message".
 - Missing: `std.nogc_sync_mut.fs.confined_home` can set a mode on an open file (`confined_chmod_file`), but no times.
 - Wanted: a call for the times in the library, and mode and times together in SETSTAT and FSETSTAT.
+- The other way round, `get -p` and `scp -p` from the server keep the mode but not the time: the Linux server sends no times in STAT and FSTAT (`hosted/sshd/linux_sftp_files.spl`, `times_available: false`). Wanted: send them.
