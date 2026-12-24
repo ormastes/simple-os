@@ -69,7 +69,8 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   `put -p` and `scp -p` the file arrives and the client reports the refusal.
 - A name without a slash in front counts from the home, as in `scp file alice@host:name`.
   `..` is resolved by text, without a look at links; a name that leads above the home is
-  refused.
+  refused. Only the resulting name is judged: a part that a later `..` takes away again, as in
+  `a\b/../note`, is not looked at.
 - SFTP does not list a folder with more than 1024 entries, does not append, and shows
   neither owner nor times (owner and group read 0). `chmod` takes the permission bits only,
   of a file or folder that the server can read. It refuses names with a backslash, a control
