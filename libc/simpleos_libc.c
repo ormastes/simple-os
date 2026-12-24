@@ -67,7 +67,7 @@ typedef long off_t;
 
 /* Forward declarations for functions defined in other libc .c files
    or later in this file. Needed because we don't include full headers. */
-#include "simpleos_file_internal.h"   /* the ONE definition of struct __simpleos_FILE */
+#include "include/simpleos_file.h"   /* the ONE definition of struct __simpleos_FILE */
 typedef struct __simpleos_FILE FILE;
 extern void *malloc(size_t);
 extern void free(void *);
@@ -271,7 +271,7 @@ int memcmp(const void *s1, const void *s2, size_t n) {
  * 7. I/O — FILE wrappers + POSIX file syscalls
  * ==================================================================== */
 
-/* struct __simpleos_FILE is defined once, in simpleos_file_internal.h (included
+/* struct __simpleos_FILE is defined once, in include/simpleos_file.h (included
  * at the top of this file). Do NOT redeclare it here — the three statics below
  * must be sized by the same layout that fopen/fread/fwrite in simpleos_fs.c
  * use, or those writes run past the end of these objects. */

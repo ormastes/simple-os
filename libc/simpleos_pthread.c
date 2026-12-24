@@ -30,8 +30,10 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 }
 
 /* A FILE has no lock and no buffer. With pthread_create above refusing, the only
- * thread has every stream. ponytail: give FILE an owner and a count (a thread may
- * lock twice) in the change that lets pthread_create start a thread. */
+ * thread has every stream. ponytail: before pthread_create may start a thread,
+ * pthread_self must tell threads apart (it always answers 1) and FILE needs an
+ * owner and a count, because a thread may lock twice.
+ * simpleos_stream_locks_test.c fails as soon as pthread_create answers anything else. */
 void flockfile(FILE *stream)    { (void)stream; }
 int  ftrylockfile(FILE *stream) { (void)stream; return 0; }
 void funlockfile(FILE *stream)  { (void)stream; }

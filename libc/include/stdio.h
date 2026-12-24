@@ -25,7 +25,7 @@ extern "C" {
 #define SEEK_CUR  1
 #define SEEK_END  2
 
-/* Opaque FILE type */
+#include "simpleos_file.h"
 typedef struct __simpleos_FILE FILE;
 
 extern FILE *stdin;
