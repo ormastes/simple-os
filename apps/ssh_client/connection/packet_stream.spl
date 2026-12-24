@@ -1,0 +1,211 @@
+# SSH binary packets over one TCP stream: framing, AES-256-GCM, bounded waits.
+#
+# The packet layouts are those of os.apps.sshd.ssh_packet (plaintext) and
+# os.apps.sshd.ssh_cipher_live (encrypted). This class owns the receive buffer,
+# the keys of both directions and the two GCM counters: RFC 5647 counts packets
+# since the last key change, independent of the SSH sequence number.
+
+use os.apps.sshd.ssh_packet.{ssh_packet_build, ssh_packet_read, SSH_MAX_PACKET}
+use os.apps.sshd.ssh_cipher_live.{ssh_encrypt_packet_aes_gcm, ssh_decrypt_packet_aes_gcm}
+use os.apps.ssh_client.connection.byte_fifo.{ByteFifo}
+use os.apps.ssh_client.connection.ssh_fault.{
+    SSH_OK, SSH_IDLE, SSH_FAULT_IO, SSH_FAULT_TIMEOUT, SSH_FAULT_EOF, SSH_FAULT_PACKET_LENGTH,
+    SSH_FAULT_MAC, SSH_FAULT_PROTOCOL, SSH_FAULT_CLOSED
+}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+val _RX_CAPACITY: i64 = 43000                 # a packet and most of the next
+val _READ_BYTES: i64 = 65536
+val _GCM_TAG: i64 = 16
+val _KEY_BYTES: i64 = 32
+val _IV_BYTES: i64 = 12
+
+fn _zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+struct SshIncoming:
+    code: i64                                 # SSH_OK, SSH_IDLE or a fault
+    payload: [u8]                             # empty unless SSH_OK
+
+fn _nothing(code: i64) -> SshIncoming:
+    SshIncoming(code: code, payload: [])
+
+class SshPacketStream:
+    stream: TcpStream
+    open: bool
+    rx: ByteFifo
+    rx_key: [u8]
+    rx_iv: [u8]
+    tx_key: [u8]
+    tx_iv: [u8]
+    rx_encrypted: bool
+    tx_encrypted: bool
+    # Since the last key change of that direction; rx/tx_count are the GCM counters.
+    rx_count: i64
+    tx_count: i64
+    rx_bytes: i64
+    tx_bytes: i64
+
+    static fn over(stream: TcpStream) -> SshPacketStream:
+        SshPacketStream(
+            stream: stream, open: true, rx: ByteFifo.with_capacity(_RX_CAPACITY),
+            rx_key: _zeros(_KEY_BYTES), rx_iv: _zeros(_IV_BYTES), tx_key: _zeros(_KEY_BYTES), tx_iv: _zeros(_IV_BYTES),
+            rx_encrypted: false, tx_encrypted: false, rx_count: 0, tx_count: 0, rx_bytes: 0, tx_bytes: 0)
+
+    me close():
+        if self.open:
+            self.open = false
+            self.stream.close_status()
+        self._wipe()
+
+    me _wipe():
+        var i = 0
+        while i < _KEY_BYTES:
+            self.rx_key[i] = 0u8
+            self.tx_key[i] = 0u8
+            i = i + 1
+        i = 0
+        while i < _IV_BYTES:
+            self.rx_iv[i] = 0u8
+            self.tx_iv[i] = 0u8
+            i = i + 1
+        self.rx.clear()
+
+    me set_rx_keys(key: [u8], iv: [u8]) -> bool:
+        if key.len() != _KEY_BYTES or iv.len() != _IV_BYTES:
+            return false
+        var i = 0
+        while i < _KEY_BYTES:
+            self.rx_key[i] = key[i]
+            i = i + 1
+        i = 0
+        while i < _IV_BYTES:
+            self.rx_iv[i] = iv[i]
+            i = i + 1
+        self.rx_encrypted = true
+        self.rx_count = 0
+        self.rx_bytes = 0
+        true
+
+    me set_tx_keys(key: [u8], iv: [u8]) -> bool:
+        if key.len() != _KEY_BYTES or iv.len() != _IV_BYTES:
+            return false
+        var i = 0
+        while i < _KEY_BYTES:
+            self.tx_key[i] = key[i]
+            i = i + 1
+        i = 0
+        while i < _IV_BYTES:
+            self.tx_iv[i] = iv[i]
+            i = i + 1
+        self.tx_encrypted = true
+        self.tx_count = 0
+        self.tx_bytes = 0
+        true
+
+    # Wait for more bytes until the deadline, at least one millisecond.
+    # A failed read does not say why; a real timeout never ends early.
+    me fill(deadline_ms: i64) -> i64:
+        if not self.open:
+            return SSH_FAULT_CLOSED
+        val space = self.rx.free_space()
+        if space <= 0:
+            return SSH_FAULT_PACKET_LENGTH
+        val started = time_now_monotonic_ms()
+        val left = if deadline_ms - started > 1: deadline_ms - started else: 1
+        if not self.stream.set_read_timeout_status(left):
+            return SSH_FAULT_IO
+        match self.stream.read(if space < _READ_BYTES: space else: _READ_BYTES):
+            case Err(_):
+                if time_now_monotonic_ms() - started >= left - 1: SSH_IDLE else: SSH_FAULT_IO
+            case Ok(part):
+                if part.len() == 0:
+                    return SSH_FAULT_EOF
+                if self.rx.append(part): SSH_OK else: SSH_FAULT_IO
+
+    # Bytes of the next packet on the wire; 0 = length not here yet, < 0 fault.
+    # The length is checked before anything is buffered for it.
+    fn _frame_length() -> i64:
+        if self.rx.len() < 4:
+            return 0
+        val body = self.rx.at(0).to_i64() * 16777216 + self.rx.at(1).to_i64() * 65536 +
+            self.rx.at(2).to_i64() * 256 + self.rx.at(3).to_i64()
+        if body < 12 and (self.rx_encrypted or body < 6):
+            return SSH_FAULT_PACKET_LENGTH
+        if body > SSH_MAX_PACKET.to_i64():
+            return SSH_FAULT_PACKET_LENGTH
+        if self.rx_encrypted: 4 + body + _GCM_TAG else: 4 + body
+
+    fn has_packet() -> bool:
+        val n = self._frame_length()
+        n < 0 or (n > 0 and self.rx.len() >= n)
+
+    # The next payload, when a whole packet is buffered.
+    me next_payload() -> SshIncoming:
+        val n = self._frame_length()
+        if n < 0:
+            return _nothing(n)
+        if n == 0 or self.rx.len() < n:
+            return _nothing(SSH_IDLE)
+        val opened = self._open_frame(self.rx.take(n))
+        self.rx_count = self.rx_count + 1
+        self.rx_bytes = self.rx_bytes + n
+        match opened:
+            case Err(_): _nothing(if self.rx_encrypted: SSH_FAULT_MAC else: SSH_FAULT_PROTOCOL)
+            case Ok(payload):
+                if payload.len() == 0:
+                    return _nothing(SSH_FAULT_PROTOCOL)
+                SshIncoming(code: SSH_OK, payload: payload)
+
+    fn _open_frame(frame: [u8]) -> Result<[u8], text>:
+        if self.rx_encrypted:
+            return ssh_decrypt_packet_aes_gcm(frame, self.rx_count.to_u32(), self.rx_key, self.rx_iv)
+        match ssh_packet_read(frame, 0u64):
+            case Err(e): Err(e)
+            case Ok(read): Ok(read.packet.payload)
+
+    # Send one packet; the peer has to take all of it within the timeout.
+    me send(payload: [u8], timeout_ms: i64) -> i64:
+        if not self.open:
+            return SSH_FAULT_CLOSED
+        if self.tx_encrypted:
+            val sealed = ssh_encrypt_packet_aes_gcm(payload, self.tx_count.to_u32(), self.tx_key, self.tx_iv)
+            if sealed.len() == 0:
+                return SSH_FAULT_MAC
+            return self._send_wire(sealed, timeout_ms)
+        self._send_wire(ssh_packet_build(payload, 0u32), timeout_ms)
+
+    me _send_wire(wire: [u8], timeout_ms: i64) -> i64:
+        # Counted before the write: a counter is never used twice.
+        self.tx_count = self.tx_count + 1
+        self.tx_bytes = self.tx_bytes + wire.len()
+        self.send_raw(wire, timeout_ms)
+
+    me send_raw(wire: [u8], timeout_ms: i64) -> i64:
+        if not self.open:
+            return SSH_FAULT_CLOSED
+        val deadline = time_now_monotonic_ms() + timeout_ms
+        var at = 0
+        while at < wire.len():
+            val left = deadline - time_now_monotonic_ms()
+            if left <= 0:
+                return SSH_FAULT_TIMEOUT
+            if not self.stream.set_write_timeout_status(left):
+                return SSH_FAULT_IO
+            val wrote = if at == 0: self.stream.write(wire) else: self.stream.write(wire[at:wire.len()])
+            match wrote:
+                case Err(_):
+                    return if time_now_monotonic_ms() + 1 >= deadline: SSH_FAULT_TIMEOUT else: SSH_FAULT_IO
+                case Ok(count):
+                    if count <= 0:
+                        return SSH_FAULT_IO
+                    at = at + count
+        SSH_OK
+
+export SshPacketStream, SshIncoming

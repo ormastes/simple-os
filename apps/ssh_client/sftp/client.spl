@@ -1,0 +1,721 @@
+#![allow(unnamed_duplicate_typed_args)]
+# SFTP version 3 client over one channel of an SshConnection.
+#
+# One download and one upload can be open at a time, each with a bounded number
+# of requests under way. Any other call may be made in between.
+#
+# After connect() every call may run inside the caller's scratch scope: this
+# object keeps only numbers and fixed buffers.
+#
+# A timeout or a reply that fits no request closes the channel, because later
+# replies could not be told apart.
+
+use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_string}
+use os.apps.ssh_client.connection.byte_fifo.{ByteFifo}
+use os.apps.ssh_client.connection.ssh_connection.{SshConnection}
+use os.apps.ssh_client.connection.ssh_fault.{SSH_OK, SSH_FAULT_TIMEOUT}
+use os.apps.ssh_client.sftp.wire.{
+    SFTP_INIT, SFTP_EXTENDED, SFTP_VERSION, SFTP_OPEN, SFTP_CLOSE, SFTP_READ, SFTP_WRITE, SFTP_LSTAT, SFTP_FSTAT, SFTP_SETSTAT,
+    SFTP_FSETSTAT, SFTP_OPENDIR, SFTP_READDIR, SFTP_REMOVE, SFTP_MKDIR, SFTP_RMDIR, SFTP_REALPATH, SFTP_STAT,
+    SFTP_RENAME, SFTP_READLINK, SFTP_SYMLINK, SFTP_STATUS, SFTP_HANDLE, SFTP_DATA, SFTP_NAME, SFTP_ATTRS,
+    SFTP_STATUS_OK, SFTP_STATUS_EOF, SFTP_STATUS_FAILURE, SFTP_FLAG_READ, SFTP_FLAG_WRITE, SFTP_FLAG_CREATE,
+    SFTP_FLAG_TRUNCATE, SFTP_FLAG_EXCLUSIVE, SFTP_MAX_REPLY, SFTP_MAX_HANDLE, SFTP_MAX_PATH,
+    SftpAttrs, sftp_attrs_none, sftp_attrs_is_dir, SftpCursor, sftp_text, sftp_request, sftp_request_text,
+    sftp_request_handle, sftp_request_seal, sftp_put_u64, sftp_put_attrs, sftp_status_error
+}
+use std.common.ftp.path.{ftp_entry_name_admitted}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.ftp.client_errors.{ftp_timeout_error, ftp_reset_error}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of, ENOENT}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+# A request and its headers then fit one SSH packet of 32 KiB.
+val SFTP_BLOCK: i64 = 32000
+val _SLOTS: i64 = 16
+val _WINDOW: i64 = 1048576                    # holds the largest reply and all slots
+val _REPLACE: text = "posix-rename@openssh.com"
+val _MAX_OFFSET = 4611686018427387904       # 2^62: sums with a transfer's length cannot wrap
+val _MAX_ENTRIES: i64 = 200000
+
+struct SftpEntry:
+    name: text
+    attrs: SftpAttrs
+
+struct SftpListing:
+    entries: [SftpEntry]
+    skipped: i64                              # names that cannot be an entry of this directory
+
+struct _Reply:
+    kind: i64
+    data: [u8]                                # from the type byte on
+
+# One READ or WRITE under way.
+class _Slot:
+    id: i64                                   # -1: answered
+    offset: i64                               # of the next byte asked for
+    wanted: i64                               # bytes still missing
+    data: ByteFifo
+
+class SftpClient:
+    conn: SshConnection
+    channel: i64
+    timeout_ms: i64
+    last_id: i64
+    dead: bool
+    status: i64                               # of the last STATUS reply
+    swapped_link: bool
+    # Download.
+    reading: bool
+    read_handle: ByteFifo
+    read_slots: [_Slot]
+    read_first: i64                           # oldest slot
+    read_used: i64
+    read_depth: i64                           # requests allowed under way; grows
+    read_next: i64                            # offset of the next request
+    read_at: i64                              # offset of the next byte for the caller
+    read_size: i64                            # of the file when it was opened, -1 unknown
+    read_eof: bool
+    read_status: i64
+    # Upload.
+    writing: bool
+    write_handle: ByteFifo
+    write_ids: [i64]
+    write_used: i64
+    write_at: i64
+    write_status: i64                         # the first failure
+    write_whole: bool                         # the file holds nothing but this upload
+    can_replace: bool                         # the server has posix-rename@openssh.com
+
+    # Start the sftp subsystem on a logged-in connection, which stays shared.
+    static fn connect(conn: SshConnection) -> Result<SftpClient, text>:
+        val channel = conn.open_channel(_WINDOW, false)?
+        match conn.channel_subsystem(channel, "sftp"):
+            case Ok(_): pass_dn
+            case Err(e):
+                conn.channel_close(channel)
+                return Err(e)
+        var slots: [_Slot] = []
+        var ids: [i64] = []
+        var i = 0
+        while i < _SLOTS:
+            slots.push(_Slot(id: -1, offset: 0, wanted: 0, data: ByteFifo.with_capacity(SFTP_BLOCK)))
+            ids.push(-1)
+            i = i + 1
+        var made = SftpClient(
+            conn: conn, channel: channel, timeout_ms: conn.timeout_ms, last_id: 0, dead: false, status: SFTP_STATUS_OK,
+            swapped_link: bytes_to_text(conn.server_version.peek(255)).contains("OpenSSH"),
+            reading: false, read_handle: ByteFifo.with_capacity(SFTP_MAX_HANDLE), read_slots: slots, read_first: 0,
+            read_used: 0, read_depth: 1, read_next: 0, read_at: 0, read_size: -1, read_eof: false,
+            read_status: SFTP_STATUS_OK, writing: false, write_handle: ByteFifo.with_capacity(SFTP_MAX_HANDLE),
+            write_ids: ids, write_used: 0, write_at: 0, write_status: SFTP_STATUS_OK, write_whole: true, can_replace: false)
+        match made._greet():
+            case Ok(_): Ok(made)
+            case Err(e):
+                var why = "server does not speak SFTP version 3"
+                if conn.fault != SSH_OK:
+                    why = conn.last_error()
+                else:
+                    match e:
+                        case FsError.Transient(_): why = "SFTP server timed out"
+                        case _: pass_dn
+                made.close()
+                Err(why)
+
+    me _greet() -> Result<(), FsError>:
+        val hello: [u8] = [0u8, 0u8, 0u8, 5u8, SFTP_INIT.to_u8(), 0u8, 0u8, 0u8, 3u8]
+        self._send(hello)?
+        val reply = self._next_reply()?
+        val cursor = SftpCursor.over(reply.data, 1)
+        val version = cursor.u32_value()
+        if reply.kind != SFTP_VERSION or version != 3:
+            return Err(self._broken())
+        while not cursor.bad and cursor.at < reply.data.len():
+            val name = cursor.string_value(SFTP_MAX_PATH)
+            cursor.string_value(SFTP_MAX_PATH)
+            if not cursor.bad and bytes_to_text(name) == _REPLACE:
+                self.can_replace = true
+        if cursor.bad:
+            return Err(self._broken())
+        Ok(())
+
+    fn is_connected() -> bool:
+        not self.dead and self.conn.channel_is_open(self.channel)
+
+    fn last_error() -> text:
+        if self.conn.fault != SSH_OK:
+            return self.conn.last_error()
+        if self.dead:
+            return "SFTP channel closed"
+        if self.status == SFTP_STATUS_OK: "no error status from the server" else: "SFTP status {self.status}"
+
+    # Closes the channel, not the connection. Safe to call more than once.
+    me close():
+        self.dead = true
+        self.reading = false
+        self.writing = false
+        self.conn.channel_close(self.channel)
+
+    # The replies no longer match the requests.
+    me _broken() -> FsError:
+        self.close()
+        FsError.Corrupt
+
+    fn _lost() -> FsError:
+        if self.conn.fault == SSH_FAULT_TIMEOUT: ftp_timeout_error() else: ftp_reset_error()
+
+    # --------------------------------------------------------------- packets
+
+    me _new_id() -> i64:
+        self.last_id = (self.last_id + 1) % 4294967296
+        self.last_id
+
+    me _send(packet: [u8]) -> Result<(), FsError>:
+        if self.dead:
+            return Err(ftp_reset_error())
+        match self.conn.channel_write_all(self.channel, packet):
+            case Ok(_): Ok(())
+            case Err(_):
+                self.dead = true
+                Err(self._lost())
+
+    # Wait for buffered input. The time limit starts again with every byte.
+    me _need(wanted: i64) -> Result<(), FsError>:
+        if self.dead:
+            return Err(ftp_reset_error())
+        var have = self.conn.channel_input(self.channel).len()
+        while have < wanted:
+            val now = self.conn.channel_wait(self.channel, wanted, time_now_monotonic_ms() + self.timeout_ms)
+            if now < 0:
+                self.dead = true
+                return Err(self._lost())
+            if now == have:
+                val ended = self.conn.channel_at_end(self.channel) or
+                    not self.conn.channel_is_open(self.channel)
+                self.close()
+                return Err(if ended: ftp_reset_error() else: ftp_timeout_error())
+            have = now
+        Ok(())
+
+    fn _peek_u32(at: i64) -> i64:
+        val input = self.conn.channel_input(self.channel)
+        input.at(at).to_i64() * 16777216 + input.at(at + 1).to_i64() * 65536 +
+            input.at(at + 2).to_i64() * 256 + input.at(at + 3).to_i64()
+
+    # Size of the next reply without its length field; the reply is not here yet.
+    me _reply_size() -> Result<i64, FsError>:
+        self._need(4)?
+        val size = self._peek_u32(0)
+        if size < 5 or size > SFTP_MAX_REPLY:
+            return Err(self._broken())
+        Ok(size)
+
+    me _take(size: i64) -> Result<[u8], FsError>:
+        self.conn.channel_consume(self.channel, 4)
+        val data = self.conn.channel_input(self.channel).peek(size)
+        self.conn.channel_consume(self.channel, size)
+        Ok(data)
+
+    me _next_reply() -> Result<_Reply, FsError>:
+        val size = self._reply_size()?
+        self._need(4 + size)?
+        val data = self._take(size)?
+        Ok(_Reply(kind: data[0].to_i64(), data: data))
+
+    # Handle the next reply; Some when it answers `id`, else it belonged to a
+    # transfer.
+    me _step(id: i64) -> Result<_Reply?, FsError>:
+        val size = self._reply_size()?
+        self._need(9)?
+        val got = self._peek_u32(5)
+        val slot = self._read_slot(got)
+        if slot >= 0:
+            self._on_read(slot, size)?
+            return Ok(None)
+        val reply = self._next_reply()?
+        val at = self._write_slot(got)
+        if at >= 0:
+            self._on_written(at, reply)?
+            return Ok(None)
+        if got != id:
+            return Err(self._broken())
+        Ok(Some(reply))
+
+    me _ask(id: i64, packet: [u8]) -> Result<_Reply, FsError>:
+        sftp_request_seal(packet)
+        self._send(packet)?
+        while true:
+            val step = self._step(id)?
+            match step:
+                case Some(reply): return Ok(reply)
+                case None: pass_dn
+        Err(FsError.Corrupt)
+
+    # The status code of a reply that has to be STATUS.
+    me _status_of(reply: _Reply) -> Result<i64, FsError>:
+        val cursor = SftpCursor.over(reply.data, 5)
+        val status = cursor.u32_value()
+        if reply.kind != SFTP_STATUS or cursor.bad:
+            return Err(self._broken())
+        self.status = status
+        Ok(status)
+
+    me _done(id: i64, packet: [u8]) -> Result<(), FsError>:
+        val reply = self._ask(id, packet)?
+        val status = self._status_of(reply)?
+        if status == SFTP_STATUS_OK: Ok(()) else: Err(sftp_status_error(status))
+
+    # Cursor behind the id of a reply of this kind, or the error it reports.
+    me _expect(id: i64, packet: [u8], kind: i64) -> Result<SftpCursor, FsError>:
+        val reply = self._ask(id, packet)?
+        if reply.kind == kind:
+            return Ok(SftpCursor.over(reply.data, 5))
+        val status = self._status_of(reply)?
+        if status == SFTP_STATUS_OK:
+            return Err(self._broken())
+        Err(sftp_status_error(status))
+
+    fn _path_ok(path: text) -> bool:
+        val size = text_to_bytes(path).len()
+        size > 0 and size <= SFTP_MAX_PATH and not path.contains("\0")
+
+    me _path_call(kind: i64, path: text) -> Result<(), FsError>:
+        if not self._path_ok(path):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        self._done(id, sftp_request_text(kind, id, path))
+
+    # ------------------------------------------------------------ operations
+
+    me _attrs(kind: i64, path: text) -> Result<SftpAttrs, FsError>:
+        if not self._path_ok(path):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        val cursor = self._expect(id, sftp_request_text(kind, id, path), SFTP_ATTRS)?
+        val attrs = cursor.attrs_value()
+        if cursor.bad: Err(self._broken()) else: Ok(attrs)
+
+    # Follows symbolic links.
+    me stat(path: text) -> Result<SftpAttrs, FsError>:
+        self._attrs(SFTP_STAT, path)
+
+    me lstat(path: text) -> Result<SftpAttrs, FsError>:
+        self._attrs(SFTP_LSTAT, path)
+
+    # Only the fields that are not -1 are changed.
+    me setstat(path: text, attrs: SftpAttrs) -> Result<(), FsError>:
+        if not self._path_ok(path):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        self._done(id, sftp_put_attrs(sftp_request_text(SFTP_SETSTAT, id, path), attrs))
+
+    me _exists(path: text) -> bool:
+        self.lstat(path).is_ok()
+
+    # Version 3 has one code for most failures, so these look for the reason.
+    me mkdir(path: text) -> Result<(), FsError>:
+        if not self._path_ok(path):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        match self._done(id, sftp_put_attrs(sftp_request_text(SFTP_MKDIR, id, path), sftp_attrs_none())):
+            case Ok(_): Ok(())
+            case Err(error):
+                if self.status == SFTP_STATUS_FAILURE and self._exists(path): Err(FsError.AlreadyExists) else: Err(error)
+
+    me rmdir(path: text) -> Result<(), FsError>:
+        match self._path_call(SFTP_RMDIR, path):
+            case Ok(_): Ok(())
+            case Err(error):
+                if self.status == SFTP_STATUS_FAILURE and self._exists(path): Err(FsError.Busy) else: Err(error)
+
+    me remove(path: text) -> Result<(), FsError>:
+        self._path_call(SFTP_REMOVE, path)
+
+    # Does not replace an existing target.
+    me rename(from: text, to: text) -> Result<(), FsError>:
+        if not self._path_ok(from) or not self._path_ok(to):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        match self._done(id, ssh_put_string(sftp_request_text(SFTP_RENAME, id, from), text_to_bytes(to))):
+            case Ok(_): Ok(())
+            case Err(error):
+                if self.status == SFTP_STATUS_FAILURE and self._exists(to): Err(FsError.AlreadyExists) else: Err(error)
+
+    # Puts `from` in the place of `to` in one step; needs can_replace.
+    me replace(from: text, to: text) -> Result<(), FsError>:
+        if not self.can_replace:
+            return Err(FsError.Unsupported)
+        if not self._path_ok(from) or not self._path_ok(to):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        val request = ssh_put_string(sftp_request_text(SFTP_EXTENDED, id, _REPLACE), text_to_bytes(from))
+        self._done(id, ssh_put_string(request, text_to_bytes(to)))
+
+    me _one_name(kind: i64, path: text) -> Result<text, FsError>:
+        if not self._path_ok(path):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        val cursor = self._expect(id, sftp_request_text(kind, id, path), SFTP_NAME)?
+        val count = cursor.u32_value()
+        val raw = cursor.string_value(SFTP_MAX_PATH)
+        if cursor.bad or count != 1 or raw.len() == 0:
+            return Err(self._broken())
+        val name = sftp_text(raw)?
+        if self._path_ok(name): Ok(name) else: Err(FsError.InvalidArg)
+
+    me realpath(path: text) -> Result<text, FsError>:
+        self._one_name(SFTP_REALPATH, path)
+
+    # The target as stored, not resolved; it may point anywhere.
+    me readlink(path: text) -> Result<text, FsError>:
+        self._one_name(SFTP_READLINK, path)
+
+    # OpenSSH reads the two names in the opposite order of the draft.
+    me symlink(target: text, link: text) -> Result<(), FsError>:
+        if not self._path_ok(target) or not self._path_ok(link):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        val first = if self.swapped_link: target else: link
+        val second = if self.swapped_link: link else: target
+        self._done(id, ssh_put_string(sftp_request_text(SFTP_SYMLINK, id, first), text_to_bytes(second)))
+
+    me _handle_from(id: i64, packet: [u8]) -> Result<[u8], FsError>:
+        val cursor = self._expect(id, packet, SFTP_HANDLE)?
+        val handle = cursor.string_value(SFTP_MAX_HANDLE)
+        if cursor.bad or handle.len() == 0: Err(self._broken()) else: Ok(handle)
+
+    me _close_handle(handle: [u8]) -> Result<(), FsError>:
+        val id = self._new_id()
+        self._done(id, sftp_request_handle(SFTP_CLOSE, id, handle))
+
+    # The entries without "." and "..". A name that could lead out of the
+    # directory, or is no text, is left out and counted.
+    me list(path: text) -> Result<SftpListing, FsError>:
+        if not self._path_ok(path):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        val handle = self._handle_from(id, sftp_request_text(SFTP_OPENDIR, id, path))?
+        val listed = self._read_entries(handle)
+        if self.dead:
+            return listed
+        val closed = self._close_handle(handle)
+        match closed:
+            case Ok(_): listed
+            case Err(error): if listed.is_ok(): Err(error) else: listed
+
+    me _read_entries(handle: [u8]) -> Result<SftpListing, FsError>:
+        var entries: [SftpEntry] = []
+        var skipped = 0
+        while entries.len() + skipped <= _MAX_ENTRIES:
+            val id = self._new_id()
+            val reply = self._ask(id, sftp_request_handle(SFTP_READDIR, id, handle))?
+            if reply.kind != SFTP_NAME:
+                val status = self._status_of(reply)?
+                if status == SFTP_STATUS_EOF:
+                    return Ok(SftpListing(entries: entries, skipped: skipped))
+                return Err(if status == SFTP_STATUS_OK: self._broken() else: sftp_status_error(status))
+            val cursor = SftpCursor.over(reply.data, 5)
+            var left = cursor.u32_value()
+            if left == 0:
+                return Err(self._broken())
+            while left > 0:
+                val raw = cursor.string_value(SFTP_MAX_PATH)
+                cursor.string_value(SFTP_MAX_REPLY)       # `ls -l` line, for people
+                val attrs = cursor.attrs_value()
+                if cursor.bad:
+                    return Err(self._broken())
+                match sftp_text(raw):
+                    case Err(_): skipped = skipped + 1
+                    case Ok(name):
+                        if ftp_entry_name_admitted(name):
+                            entries.push(SftpEntry(name: name, attrs: attrs))
+                        elif name != "." and name != "..":
+                            skipped = skipped + 1
+                left = left - 1
+        Err(FsError.TooLarge)
+
+    me _open(path: text, flags: i64) -> Result<[u8], FsError>:
+        if not self._path_ok(path):
+            return Err(FsError.InvalidArg)
+        val id = self._new_id()
+        val request = ssh_put_u32(sftp_request_text(SFTP_OPEN, id, path), flags.to_u32())
+        self._handle_from(id, sftp_put_attrs(request, sftp_attrs_none()))
+
+    me _fstat(handle: [u8]) -> Result<SftpAttrs, FsError>:
+        val id = self._new_id()
+        val cursor = self._expect(id, sftp_request_handle(SFTP_FSTAT, id, handle), SFTP_ATTRS)?
+        val attrs = cursor.attrs_value()
+        if cursor.bad: Err(self._broken()) else: Ok(attrs)
+
+    # -------------------------------------------------------------- download
+
+    me read_open(path: text, offset: i64) -> Result<(), FsError>:
+        if offset < 0 or offset > _MAX_OFFSET:
+            return Err(FsError.InvalidArg)
+        if self.reading:
+            self.read_close()?
+        val handle = self._open(path, SFTP_FLAG_READ)?
+        # Without a size a shortened file could not be noticed.
+        val attrs = match self._fstat(handle):
+            case Ok(found): found
+            case Err(error):
+                self._close_quietly(handle)
+                return Err(error)
+        if sftp_attrs_is_dir(attrs):
+            self._close_quietly(handle)
+            return Err(FsError.InvalidArg)
+        self.read_handle.clear()
+        self.read_handle.append(handle)
+        self.read_first = 0
+        self.read_used = 0
+        self.read_depth = 1
+        self.read_next = offset
+        self.read_at = offset
+        self.read_size = attrs.size
+        self.read_eof = false
+        self.read_status = SFTP_STATUS_OK
+        self.reading = true
+        Ok(())
+
+    me _close_quietly(handle: [u8]):
+        if not self.dead:
+            self._close_handle(handle)
+
+    fn _read_slot(id: i64) -> i64:
+        var i = 0
+        while i < self.read_used:
+            val at = (self.read_first + i) % _SLOTS
+            if self.read_slots[at].id == id:
+                return at
+            i = i + 1
+        -1
+
+    me _ask_block(at: i64) -> Result<(), FsError>:
+        val slot = self.read_slots[at]
+        slot.id = self._new_id()
+        var packet = sftp_request_handle(SFTP_READ, slot.id, self.read_handle.peek(SFTP_MAX_HANDLE))
+        packet = sftp_put_u64(packet, slot.offset)
+        packet = ssh_put_u32(packet, slot.wanted.to_u32())
+        sftp_request_seal(packet)
+        self._send(packet)
+
+    me _on_read(at: i64, size: i64) -> Result<(), FsError>:
+        val slot = self.read_slots[at]
+        val kind = self.conn.channel_input(self.channel).at(4).to_i64()
+        if kind != SFTP_DATA:
+            val reply = self._next_reply()?
+            val status = self._status_of(reply)?
+            slot.id = -1
+            if status == SFTP_STATUS_OK:
+                return Err(self._broken())
+            if status != SFTP_STATUS_EOF:
+                self.read_status = status
+            return Ok(())
+        self._need(13)?
+        val count = self._peek_u32(9)
+        if size != 9 + count or count == 0 or count > slot.wanted:
+            return Err(self._broken())
+        self._need(4 + size)?
+        val input = self.conn.channel_input(self.channel)
+        if not slot.data.append_from(input, 13, count):
+            return Err(self._broken())
+        self.conn.channel_consume(self.channel, 4 + size)
+        slot.offset = slot.offset + count
+        slot.wanted = slot.wanted - count
+        slot.id = -1
+        # The server may send less than asked; the rest is asked for again, and
+        # only an EOF ends the file.
+        if slot.wanted > 0 and not self.read_eof: self._ask_block(at) else: Ok(())
+
+    # Keep the pipeline full. The depth starts at one request, so that a small
+    # read costs little, and doubles with every block.
+    me _fill_pipeline() -> Result<(), FsError>:
+        while self.read_used < self.read_depth and not self.read_eof and self.read_status == SFTP_STATUS_OK:
+            # Beyond the known size one request is enough to see the end.
+            if self.read_used > 0 and self.read_size >= 0 and self.read_next >= self.read_size:
+                return Ok(())
+            val at = (self.read_first + self.read_used) % _SLOTS
+            val slot = self.read_slots[at]
+            slot.data.clear()
+            slot.offset = self.read_next
+            slot.wanted = SFTP_BLOCK
+            self.read_next = self.read_next + SFTP_BLOCK
+            self.read_used = self.read_used + 1
+            self._ask_block(at)?
+        Ok(())
+
+    # Up to max_bytes of the open download; empty at its confirmed end.
+    me read_next_part(max_bytes: i64) -> Result<[u8], FsError>:
+        if not self.reading or max_bytes < 1:
+            return Err(FsError.InvalidArg)
+        val none: [u8] = []
+        while true:
+            self._fill_pipeline()?
+            if self.read_used == 0:
+                if self.read_status != SFTP_STATUS_OK:
+                    return Err(sftp_status_error(self.read_status))
+                return if self.read_size >= 0 and self.read_at < self.read_size: Err(FsError.Corrupt) else: Ok(none)
+            val slot = self.read_slots[self.read_first]
+            while slot.id >= 0:
+                self._step(-1)?
+            if slot.data.len() > 0:
+                val part = slot.data.take(max_bytes)
+                self.read_at = self.read_at + part.len()
+                if slot.data.len() == 0 and slot.wanted == 0:
+                    self._drop_first()
+                return Ok(part)
+            # An answered block with bytes missing: the end, or a failure.
+            self.read_eof = true
+            self._drop_first()
+            while self.read_used > 0:
+                val later = self.read_slots[self.read_first]
+                while later.id >= 0:
+                    self._step(-1)?
+                if later.data.len() > 0:
+                    # Data behind an end of file: the file changed meanwhile.
+                    return Err(FsError.Corrupt)
+                self._drop_first()
+        Ok(none)
+
+    me _drop_first():
+        self.read_first = (self.read_first + 1) % _SLOTS
+        self.read_used = self.read_used - 1
+        if self.read_depth < _SLOTS:
+            self.read_depth = self.read_depth * 2
+
+    # Ends the download at any point.
+    me read_close() -> Result<(), FsError>:
+        if not self.reading:
+            return Ok(())
+        self.read_eof = true
+        while self.read_used > 0:
+            val slot = self.read_slots[self.read_first]
+            while slot.id >= 0:
+                self._step(-1)?
+            self._drop_first()
+        self.reading = false
+        self._close_handle(self.read_handle.peek(SFTP_MAX_HANDLE))
+
+    # ---------------------------------------------------------------- upload
+
+    # Create or replace (`offset` 0 and `truncate`), or write into an existing
+    # file from `offset` on. True when the file is new or was emptied.
+    me write_open(path: text, offset: i64, truncate: bool) -> Result<bool, FsError>:
+        if offset < 0 or offset > _MAX_OFFSET or self.writing:
+            return Err(FsError.InvalidArg)
+        self._write_open(path, offset, truncate)
+
+    # A new file; an existing one is refused.
+    me write_create(path: text) -> Result<(), FsError>:
+        if self.writing:
+            return Err(FsError.InvalidArg)
+        val handle = self._open(path, SFTP_FLAG_WRITE | SFTP_FLAG_CREATE | SFTP_FLAG_EXCLUSIVE)?
+        self._write_begin(handle, 0, true)
+        Ok(())
+
+    me _write_open(path: text, offset: i64, truncate: bool) -> Result<bool, FsError>:
+        val replaces = offset == 0 and truncate
+        var flags = SFTP_FLAG_WRITE
+        if replaces:
+            flags = flags | SFTP_FLAG_CREATE | SFTP_FLAG_TRUNCATE
+        var fresh = replaces
+        var handle: [u8] = []
+        match self._open(path, flags):
+            case Ok(got): handle = got
+            case Err(error):
+                if offset > 0 or replaces or errno_of(error) != ENOENT:
+                    return Err(error)
+                handle = self._open(path, flags | SFTP_FLAG_CREATE | SFTP_FLAG_EXCLUSIVE)?
+                fresh = true
+        if not fresh:
+            match self._position(handle, offset, truncate):
+                case Ok(_): pass_dn
+                case Err(error):
+                    self._close_quietly(handle)
+                    return Err(error)
+        self._write_begin(handle, offset, fresh)
+        Ok(fresh)
+
+    me _write_begin(handle: [u8], offset: i64, whole: bool):
+        self.write_handle.clear()
+        self.write_handle.append(handle)
+        self.write_used = 0
+        self.write_at = offset
+        self.write_whole = whole
+        self.write_status = SFTP_STATUS_OK
+        self.writing = true
+
+    me _position(handle: [u8], offset: i64, truncate: bool) -> Result<(), FsError>:
+        val attrs = self._fstat(handle)?
+        if attrs.size < 0:
+            return Err(FsError.Unsupported)
+        if offset > attrs.size:
+            return Err(FsError.InvalidArg)        # would leave a hole
+        if not truncate or offset == attrs.size:
+            return Ok(())
+        var cut = sftp_attrs_none()
+        cut.size = offset
+        val id = self._new_id()
+        self._done(id, sftp_put_attrs(sftp_request_handle(SFTP_FSETSTAT, id, handle), cut))
+
+    fn _write_slot(id: i64) -> i64:
+        var i = 0
+        while i < self.write_used:
+            if self.write_ids[i] == id:
+                return i
+            i = i + 1
+        -1
+
+    me _on_written(at: i64, reply: _Reply) -> Result<(), FsError>:
+        val status = self._status_of(reply)?
+        self.write_used = self.write_used - 1
+        self.write_ids[at] = self.write_ids[self.write_used]
+        if status != SFTP_STATUS_OK and self.write_status == SFTP_STATUS_OK:
+            self.write_status = status
+        Ok(())
+
+    fn _write_error() -> FsError:
+        sftp_status_error(self.write_status)
+
+    # Queue `data`. A failure of an earlier part may show up only later.
+    me write_part(data: [u8]) -> Result<(), FsError>:
+        if not self.writing:
+            return Err(FsError.InvalidArg)
+        var from = 0
+        while from < data.len():
+            while self.write_used >= _SLOTS:
+                self._step(-1)?
+            if self.write_status != SFTP_STATUS_OK:
+                return Err(self._write_error())
+            val count = if data.len() - from < SFTP_BLOCK: data.len() - from else: SFTP_BLOCK
+            val id = self._new_id()
+            var packet = sftp_request_handle(SFTP_WRITE, id, self.write_handle.peek(SFTP_MAX_HANDLE))
+            packet = sftp_put_u64(packet, self.write_at)
+            packet = ssh_put_u32(packet, count.to_u32())
+            packet = packet + data[from:from + count]
+            sftp_request_seal(packet)
+            self.write_ids[self.write_used] = id
+            self.write_used = self.write_used + 1
+            self._send(packet)?
+            self.write_at = self.write_at + count
+            from = from + count
+        Ok(())
+
+    # Ok only when the server confirmed every byte, the size and the close.
+    me write_close() -> Result<(), FsError>:
+        if not self.writing:
+            return Err(FsError.InvalidArg)
+        while self.write_used > 0:
+            self._step(-1)?
+        self.writing = false
+        val handle = self.write_handle.peek(SFTP_MAX_HANDLE)
+        var complete = true
+        if self.write_status == SFTP_STATUS_OK:
+            match self._fstat(handle):
+                case Ok(attrs): complete = attrs.size == self.write_at or (attrs.size > self.write_at and not self.write_whole)
+                case Err(_): complete = false
+        val closed = self._close_handle(handle)
+        if self.write_status != SFTP_STATUS_OK:
+            return Err(self._write_error())
+        if closed.is_ok() and not complete: Err(FsError.Corrupt) else: closed
+
+export SftpClient, SftpEntry, SftpListing, SFTP_BLOCK

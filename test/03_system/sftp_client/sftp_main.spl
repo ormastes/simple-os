@@ -1,0 +1,171 @@
+# SFTP client against a real server.
+#   sftp_main <host> <port> <known_hosts> <user> <key file> <command> <args...>
+# Commands:
+#   conformance <remote dir>            the RemoteFs suite; the directory must not exist
+#   ops <remote dir>                    every operation RemoteFs does not reach
+#   get <remote file> <local file>      whole file, prints bytes and time
+#   put <local file> <remote file>
+#   into <remote dir> <local dir>       download every listed file
+#   list <remote dir>
+# Environment: SFTP_REKEY=<bytes>, SFTP_TIMEOUT=<ms>, SFTP_CANCEL_AT=<bytes>,
+#   SFTP_IN_PLACE=1 (put may overwrite an old file directly)
+use std.sffi.cli_args.{cli_get_args}
+use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.remote_fs.conformance.{remote_fs_conformance}
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs}
+use std.nogc_sync_mut.io_runtime.{env_get_i64_process, file_read}
+use std.nogc_sync_mut.io.file.{FileHandle}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of, EEXIST, ENOENT, EBUSY}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+use os.apps.ssh_client.ssh_known_hosts.{SshHostTrust, ssh_known_hosts_parse}
+use os.apps.ssh_client.ssh_user_key.{ssh_user_key_parse}
+use os.apps.ssh_client.connection.ssh_connection.{SshConnection, ssh_connect_options}
+use os.apps.ssh_client.sftp.client.{SftpClient}
+use os.apps.ssh_client.sftp.files.{remote_download_file, remote_download_into, remote_upload_file}
+use os.apps.ssh_client.sftp.remote_fs.{SftpRemoteFs}
+use os.apps.ssh_client.sftp.wire.{sftp_attrs_none, sftp_attrs_is_link}
+
+# The kernel owns this symbol.
+@export(C, name: "serial_println")
+fn discard_serial(_msg: text):
+    pass_dn
+
+fn check(name: text, good: bool) -> i64:
+    print (if good: "ok   {name}" else: "FAIL {name}")
+    if good: 0 else: 1
+
+fn errno_in(result: Result<(), FsError>) -> i64:
+    match result:
+        case Ok(_): 0
+        case Err(error): errno_of(error).to_i64()
+
+fn ops(c: SftpClient, dir: text) -> i64:
+    var bad = check("mkdir", c.mkdir(dir).is_ok())
+    bad = bad + check("mkdir again is AlreadyExists", errno_in(c.mkdir(dir)) == EEXIST.to_i64())
+    bad = bad + check("write_open", c.write_open("{dir}/file", 0, true).is_ok())
+    c.write_part(text_to_bytes("0123456789")).unwrap()
+    bad = bad + check("write_close", c.write_close().is_ok())
+    # From an offset: keep the head, replace the tail.
+    bad = bad + check("write at 4 with truncate", c.write_open("{dir}/file", 4, true).is_ok())
+    c.write_part(text_to_bytes("ab")).unwrap()
+    c.write_close().unwrap()
+    bad = bad + check("size after truncate", c.stat("{dir}/file").unwrap().size == 6)
+    bad = bad + check("write at 1 without truncate", c.write_open("{dir}/file", 1, false).is_ok())
+    c.write_part(text_to_bytes("Z")).unwrap()
+    c.write_close().unwrap()
+    c.read_open("{dir}/file", 0).unwrap()
+    bad = bad + check("content", bytes_to_text(c.read_next_part(100).unwrap()) == "0Z23ab")
+    bad = bad + check("end", c.read_next_part(100).unwrap().len() == 0)
+    c.read_close().unwrap()
+    bad = bad + check("write behind the end refused", c.write_open("{dir}/file", 7, false).is_err())
+    var attrs = sftp_attrs_none()
+    attrs.permissions = 0o600
+    attrs.mtime = 1000000000
+    bad = bad + check("setstat", c.setstat("{dir}/file", attrs).is_ok())
+    val now = c.stat("{dir}/file").unwrap()
+    bad = bad + check("permissions and time", (now.permissions & 0o777) == 0o600 and now.mtime == 1000000000)
+    bad = bad + check("symlink", c.symlink("file", "{dir}/link").is_ok())
+    bad = bad + check("readlink", c.readlink("{dir}/link").unwrap() == "file")
+    bad = bad + check("lstat sees the link", sftp_attrs_is_link(c.lstat("{dir}/link").unwrap()))
+    bad = bad + check("stat follows it", c.stat("{dir}/link").unwrap().size == 6)
+    bad = bad + check("realpath resolves", c.realpath("{dir}/.").unwrap().ends_with(dir))
+    bad = bad + check("rename onto an existing file is AlreadyExists",
+        errno_in(c.rename("{dir}/file", "{dir}/link")) == EEXIST.to_i64())
+    bad = bad + check("rename", c.rename("{dir}/file", "{dir}/ümlaut").is_ok())
+    bad = bad + check("list", c.list(dir).unwrap().entries.len() == 2)
+    bad = bad + check("rmdir of a full directory is Busy", errno_in(c.rmdir(dir)) == EBUSY.to_i64())
+    val far = 9223372036854775807
+    bad = bad + check("offsets near 2^63 are refused", c.read_open("{dir}/ümlaut", far).is_err() and
+        c.write_open("{dir}/ümlaut", far, false).is_err())
+    bad = bad + check("remove", c.remove("{dir}/ümlaut").is_ok() and c.remove("{dir}/link").is_ok())
+    bad = bad + check("remove again is NotFound", errno_in(c.remove("{dir}/link")) == ENOENT.to_i64())
+    bad = bad + check("rmdir", c.rmdir(dir).is_ok())
+    bad
+
+fn told(what: text, result: Result<i64, FsError>, started: i64) -> i64:
+    match result:
+        case Ok(total):
+            print "{what} bytes={total} ms={time_now_monotonic_ms() - started}"
+            0
+        case Err(error):
+            print "{what} failed: errno {errno_of(error)}"
+            1
+
+# How many remote names that mean another place are taken as local names.
+fn escapes(fs: RemoteFs) -> i64:
+    var taken = 0
+    for name in ["..", "a/..", "a\\b", "c:", "a\nb"]:
+        match remote_download_into(fs, "/{name}", "/", false, \_moved: true):
+            case Ok(_): taken = taken + 1
+            case Err(error):
+                match error:
+                    case FsError.PathTraversal: pass_dn
+                    case _: taken = taken + 1
+    taken
+
+fn main() -> i64:
+    val all = cli_get_args()
+    var at = 0
+    while at < all.len() and all[at] != "--":
+        at = at + 1
+    val args = all[at + 1:all.len()]
+    val db = ssh_known_hosts_parse(file_read(args[2])).unwrap()
+    val key_file = FileHandle.read_file(args[4]).unwrap().read(16384).unwrap()
+    val key = ssh_user_key_parse(key_file, key_file.len()).unwrap()
+    val none: [u8] = []
+    var options = ssh_connect_options(args[0], args[1].to_int() ?? 0, SshHostTrust(known_hosts: db, accept_once: none))
+    options.timeout_ms = env_get_i64_process("SFTP_TIMEOUT", 10000)
+    options.rekey_bytes = env_get_i64_process("SFTP_REKEY", options.rekey_bytes)
+    val conn = SshConnection.connect(options)
+    if conn.fault != 0:
+        print "connect: {conn.last_error()}"
+        return 1
+    match conn.login_key(args[3], key):
+        case Ok(_): pass_dn
+        case Err(e):
+            print "login: {e}"
+            return 1
+    val client = match SftpClient.connect(conn):
+        case Ok(c): c
+        case Err(e):
+            print "sftp: {e}"
+            return 1
+    var remote = SftpRemoteFs.new(client)
+    remote.in_place = env_get_i64_process("SFTP_IN_PLACE", 0) == 1
+    val fs = remote.remote()
+    val cancel_at = env_get_i64_process("SFTP_CANCEL_AT", 0)
+    val go_on = \moved: cancel_at == 0 or moved < cancel_at
+    val command = args[5]
+    val started = time_now_monotonic_ms()
+    var bad = 0
+    if command == "conformance":
+        for reason in remote_fs_conformance(fs, args[6]):
+            print "FAIL {reason}"
+            bad = bad + 1
+        print "conformance failures={bad}"
+    elif command == "ops":
+        bad = ops(client, args[6]) + check("names that mean another place are refused", escapes(fs) == 0)
+    elif command == "get":
+        bad = told("get", remote_download_file(fs, args[6], args[7], true, go_on), started)
+    elif command == "put":
+        bad = told("put", remote_upload_file(fs, args[6], args[7], go_on), started)
+    elif command == "list" or command == "into":
+        match client.list(args[6]):
+            case Err(error):
+                print "list failed: errno {errno_of(error)}"
+                bad = 1
+            case Ok(listing):
+                print "entries={listing.entries.len()} skipped={listing.skipped}"
+                for entry in listing.entries:
+                    print "entry {entry.name}"
+                    if command == "into":
+                        bad = bad + told("get", remote_download_into(fs, "{args[6]}/{entry.name}", args[7], false, go_on), started)
+    else:
+        print "unknown command"
+        bad = 1
+    if bad > 0:
+        print "last error: {remote.last_error()}"
+    print "rekeys={conn.rekey_count()}"
+    fs.close()
+    conn.close()
+    if bad == 0: 0 else: 1
