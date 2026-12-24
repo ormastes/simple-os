@@ -3,7 +3,9 @@
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL %s\n", #cond); failures++; } } while (0)
 
+#ifndef DISC_SOME
 #define DISC_SOME 4053299545LL
+#endif
 #ifndef DISC_NONE
 #define DISC_NONE 2371748697LL
 #endif
@@ -25,6 +27,30 @@ static void *test_malloc(size_t n)
     used = (used + n + 15) & ~(size_t)15;
     return p;
 }
+
+#ifdef NUMBER_OPTIONS
+static int64_t boxed_int;
+RuntimeValue rt_value_int(RuntimeValue i) { boxed_int = i; return ENCODE_INT(i); }
+int simpleos_int_compare(RuntimeValue a, RuntimeValue b)
+{
+    int64_t x = DECODE_INT(a), y = DECODE_INT(b);
+    return (x > y) - (x < y);
+}
+static RuntimeString *decode_string(RuntimeValue v)
+{
+    if (!HAS_HEADER(v)) return NULL;
+    RuntimeString *s = (RuntimeString *)DECODE_PTR(v);
+    return s->hdr.object_type == HEAP_STRING ? s : NULL;
+}
+static RuntimeValue test_text(const char *text)
+{
+    RuntimeString *s = test_malloc(sizeof(*s) + strlen(text));
+    s->hdr.type = HEAP_STRING;
+    s->len = strlen(text);
+    memcpy(s->data, text, s->len);
+    return ENCODE_PTR(s);
+}
+#endif
 
 int main(void)
 {
@@ -71,5 +97,65 @@ int main(void)
     CHECK(rt_unwrap_or_self(named) == named);
     CHECK(rt_enum_id(named) == 77 && rt_enum_discriminant(named) == 5 && rt_enum_payload(named) == table);
 
+
+#ifdef NUMBER_OPTIONS
+    /* `text.parse_f64()` and `text.parse_i64()`: nil 0, Some 1, flat float 2,
+     * None 4; present when (tag & 3) != 0. */
+    double number = 0.886;
+    int64_t bits;
+    memcpy(&bits, &number, sizeof(bits));
+    RuntimeValue flat = rt_value_float(number);
+    CHECK(rt_option_float_tag(NIL_VALUE) == 0);
+    CHECK(rt_option_float_tag(rt_enum_new(1, DISC_NONE, NIL_VALUE)) == 4);
+    CHECK(rt_option_float_tag(rt_enum_new(1, DISC_SOME, bits)) == 1);
+    CHECK(rt_option_float_tag(flat) == 2 && rt_option_float_tag(rt_value_float(0.0)) == 2);
+    CHECK(rt_option_float_bits(rt_enum_new(1, DISC_SOME, bits)) == bits);
+    int64_t flat_bits = rt_option_float_bits(flat);
+    double back;
+    memcpy(&back, &flat_bits, sizeof(back));
+    CHECK(back == rt_value_as_float(flat) && back > 0.8859 && back < 0.8861);
+    CHECK(rt_option_float_pack(table, 0, number) == table);
+    CHECK(rt_is_none(rt_option_float_pack(0, 0, number)) && rt_is_none(rt_option_float_pack(0, 4, number)));
+    CHECK(rt_option_float_pack(0, 2, number) == flat);
+    CHECK(rt_unwrap_or_self(rt_option_float_pack(0, 1, number)) == bits);
+    CHECK(rt_unwrap_or_self(rt_option_float_pack(0, 3, number)) == flat);
+    CHECK(rt_option_float_pack(0, 9, number) == flat && rt_option_float_pack(0, 12, number) == NIL_VALUE);
+
+    RuntimeValue seven = ENCODE_INT(7), minus_two = ENCODE_INT(-2), half = rt_value_float(0.5);
+    CHECK(rt_any_sub(seven, minus_two) == ENCODE_INT(9) && rt_any_sub(seven, half) == rt_value_float(6.5));
+    CHECK(rt_any_mul(seven, minus_two) == ENCODE_INT(-14) && rt_any_mul(seven, half) == rt_value_float(3.5));
+    CHECK(rt_any_div(seven, minus_two) == ENCODE_INT(-3) && rt_any_div(seven, half) == rt_value_float(14.0));
+    CHECK(rt_any_div(seven, ENCODE_INT(0)) == ENCODE_INT(0));
+    CHECK(rt_any_lt(minus_two, seven) == 1 && rt_any_lt(seven, seven) == 0 && rt_any_lt(seven, half) == 0);
+    CHECK(rt_any_gt(seven, half) == 1 && rt_any_gt(seven, seven) == 0);
+    CHECK(rt_any_le(seven, seven) == 1 && rt_any_le(seven, half) == 0);
+    CHECK(rt_any_ge(seven, seven) == 1 && rt_any_ge(half, seven) == 0);
+
+    static const double floors[][2] = {
+        {2.7, 2}, {2.0, 2}, {-2.2, -3}, {-2.0, -2}, {0.3, 0}, {-0.3, -1}, {0, 0},
+        {9007199254740993.0, 9007199254740993.0}, {-1e300, -1e300}, {4503599627370495.5, 4503599627370495.0},
+    };
+    for (size_t i = 0; i < sizeof(floors) / sizeof(floors[0]); i++) {
+        if (kernel_floor(floors[i][0]) != floors[i][1]) {
+            printf("FAIL floor(%g)\n", floors[i][0]);
+            failures++;
+        }
+    }
+    CHECK(__builtin_signbit(kernel_floor(-0.0)));
+
+    static const struct { const char *text; int ok; int64_t value; } ints[] = {
+        {"16", 1, 16}, {" -7\n", 1, -7}, {"+3", 1, 3}, {"0", 1, 0},
+        {"9223372036854775807", 1, INT64_MAX}, {"-9223372036854775808", 1, INT64_MIN},
+        {"9223372036854775808", 0, 0}, {"12x", 0, 0}, {"1 2", 0, 0}, {"-", 0, 0}, {"", 0, 0}, {" ", 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(ints) / sizeof(ints[0]); i++) {
+        RuntimeValue got = rt_string_parse_int(test_text(ints[i].text));
+        if (ints[i].ok ? got != ENCODE_INT(ints[i].value) || boxed_int != ints[i].value : got != NIL_VALUE) {
+            printf("FAIL rt_string_parse_int(\"%s\")\n", ints[i].text);
+            failures++;
+        }
+    }
+    CHECK(rt_string_parse_int(NIL_VALUE) == NIL_VALUE && rt_string_parse_int(ENCODE_INT(5)) == NIL_VALUE);
+#endif
     return failures ? 1 : 0;
 }
