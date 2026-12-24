@@ -37,8 +37,7 @@ __attribute__((section(".text.start"), noreturn)) void start(void)
 int64_t rt_x86_syscall(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t rt_x86_syscall_caller_is_kernel(void);
 uint64_t rt_x86_install_syscall_entry_raw(void);
-int64_t rt_x86_exec_token_install(uint64_t, uint64_t, uint64_t);
-int64_t rt_x86_exec_token_take_result_v2(uint64_t, uint64_t, uint64_t, int64_t *);
+void rt_x86_ring3_resume(int64_t);
 int64_t rt_x86_ring3_exit_rc(void);
 void serial_puts(const char *);
 void *memcpy(void *, const void *, unsigned long);
@@ -64,11 +63,15 @@ static int64_t run(void)
     pd[0] = PA(pt) | 7;
     pt[0] = PA(code) | 5;
     pt[0x10] = PA(stack) | 7;
-    if (rt_x86_exec_token_install(1, 1, PA(pml4)) != 1) return 9001;
     rt_x86_enter_user_first(USER_BASE, USER_STACK + 0xff0, 0x2B, 0x23, 0x2, PA(pml4));
-    int64_t rc = -1;
-    if (rt_x86_exec_token_take_result_v2(1, 1, PA(pml4), &rc) != 1) return 9002;
-    return rc;
+    return rt_x86_ring3_exit_rc();
+}
+
+/* Without an exec token the dispatcher leaves both calls to these handlers. */
+int64_t spl_handle_exit(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    rt_x86_ring3_resume((int64_t)a0);
+    return -1;
 }
 
 /* Call 1 makes a system call itself, which makes one more. A program cannot be
