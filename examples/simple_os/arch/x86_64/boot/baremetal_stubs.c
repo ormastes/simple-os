@@ -403,7 +403,8 @@ static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint64_t len)
     a->cap = len;
     a->items = (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     uint8_t *dst = (uint8_t *)a->items;
-    for (uint64_t i = 0; i < len; i++) dst[i] = buf ? buf[i] : 0;
+    if (buf) __builtin_memcpy(dst, buf, (size_t)len);
+    else __builtin_memset(dst, 0, (size_t)len);
     return (RuntimeValue)((uint64_t)(uintptr_t)a | 1 /* TAG_HEAP */);
 }
 
@@ -960,13 +961,17 @@ void *memcpy(void *dst, const void *src, size_t n)
 {
     volatile uint8_t *d = (volatile uint8_t *)dst;
     const uint8_t    *s = (const uint8_t *)src;
-    if (n >= 8 && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+    /* The destination is aligned, the source need not be. Every word is read before
+     * the next one is written, so an overlap with the source above is right too:
+     * memmove relies on it. */
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if (n >= 8U) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
             n--;
         }
         while (n >= 32U) {
-            const uint64_t *ws = (const uint64_t *)s;
+            const word *ws = (const word *)s;
             volatile uint64_t *wd = (volatile uint64_t *)d;
             wd[0] = ws[0];
             wd[1] = ws[1];
@@ -977,7 +982,7 @@ void *memcpy(void *dst, const void *src, size_t n)
             n -= 32U;
         }
         while (n >= 8U) {
-            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            *(volatile uint64_t *)d = *(const word *)s;
             d += 8;
             s += 8;
             n -= 8U;
@@ -1024,12 +1029,37 @@ void *memset(void *dst, int c, size_t n)
 
 void *memmove(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if ((uintptr_t)dst <= (uintptr_t)src) return memcpy(dst, src, n);
+    /* From the end down, for the same reason. */
+    volatile uint8_t *d = (volatile uint8_t *)dst + n;
+    const uint8_t    *s = (const uint8_t *)src + n;
+    if (n >= 8U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        while (n >= 32U) {
+            d -= 32;
+            s -= 32;
+            const word *ws = (const word *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[3] = ws[3];
+            wd[2] = ws[2];
+            wd[1] = ws[1];
+            wd[0] = ws[0];
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            d -= 8;
+            s -= 8;
+            *(volatile uint64_t *)d = *(const word *)s;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *--d = *--s;
+        n--;
     }
     return dst;
 }
@@ -13721,6 +13751,26 @@ static void _array_append(RuntimeValue dst, RuntimeArray *from, uint64_t i)
     else rt_array_push_handle(dst, _array_get(from, i));
 }
 
+/* Elements start..start + count of `src` behind those of `dst`, as one block.
+ * 1 when done. 0, with nothing written, when they must go one by one: slots
+ * hold values, and storage of different kinds needs conversion. Also 0 when
+ * `dst` has no room for them or is `src` itself. */
+int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count)
+{
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!d || !s || d == s) return 0;
+    uint8_t kind = s->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED);
+    if (!kind || kind != (d->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return 0;
+    /* Against what is left, so that no sum can wrap. */
+    if (start > s->len || count > s->len - start || d->len > d->cap || count > d->cap - d->len) return 0;
+    size_t width = kind & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    __builtin_memcpy((uint8_t *)runtime_array_items(d) + d->len * width,
+                     (const uint8_t *)runtime_array_items(s) + start * width, (size_t)count * width);
+    d->len += count;
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -13729,6 +13779,7 @@ RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
     if (start < 0) start = 0;
     if (end > len) end = len;
     RuntimeValue result = _array_like(a, end > start ? (uint64_t)(end - start) : 0);
+    if (end <= start || simpleos_array_append_block(result, arr, (uint64_t)start, (uint64_t)(end - start))) return result;
     for (int64_t i = start; i < end; i++) _array_append(result, a, (uint64_t)i);
     return result;
 }
@@ -13960,9 +14011,13 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
     RuntimeArray *b = runtime_array_from_abi(arr_b);
     if (!a || !b) return NIL_VALUE;
     RuntimeArray *model = a->hdr.gc_flags & BYTE_PACKED ? b : a;
+    /* No heap holds that many; the sum or its size in bytes would wrap. */
+    if (a->len > SIZE_MAX / 32 || b->len > SIZE_MAX / 32) rt_heap_exhausted(SIZE_MAX);
     RuntimeValue result = _array_like(model, a->len + b->len);
-    for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
-    for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
+    if (!simpleos_array_append_block(result, arr_a, 0, a->len))
+        for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
+    if (!simpleos_array_append_block(result, arr_b, 0, b->len))
+        for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
     return result;
 }
 
