@@ -15202,7 +15202,7 @@ __attribute__((weak)) int64_t spl_handle_clock_gettime(uint64_t, uint64_t, uint6
 __attribute__((weak)) int64_t spl_handle_sleep(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_fork(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_exec(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-__attribute__((weak)) int64_t spl_handle_spawn_wait(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_syscall_admit(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_waitpid(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_pipe(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_dup2(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -16419,6 +16419,11 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         if (_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &bare_out))
             return bare_out;
     }
+    /* A program asks for its rights first; the kernel's own calls do not. */
+    if (!rt_x86_syscall_caller_is_kernel()) {
+        int64_t refused = spl_syscall_admit(num, a0, a1, a2, a3, a4);
+        if (refused != 0) return refused;
+    }
     switch (num) {
         case 0:  return spl_handle_exit(a0, a1, a2, a3, a4, a5);
         case 1:  return spl_handle_yield(a0, a1, a2, a3, a4, a5);
@@ -16476,28 +16481,8 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 48: return spl_handle_chdir(a0, a1, a2, a3, a4, a5);
         case 50: return spl_handle_clock_gettime(a0, a1, a2, a3, a4, a5);
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
-        case 57:
-            /* Parent and child would share page tables that nothing counts: the
-             * first to end frees them for both. EOPNOTSUPP instead. */
-            if (!rt_x86_syscall_caller_is_kernel()) return -95;
-            return spl_handle_fork(a0, a1, a2, a3, a4, a5);
-        case 59:
-            /* No way yet to enter the new program: exec would free the page
-             * tables in use and return into the old one. EOPNOTSUPP instead. */
-            if (!rt_x86_syscall_caller_is_kernel()) return -95;
-            return spl_handle_exec(a0, a1, a2, a3, a4, a5);
-        /* Lane B3 — SpawnWait, syscall 120 (moved down here with the other
-         * high numbers; 70 is already net_socket). Deliberately NOT 57/59: on the FS-exec ring-3
-         * path those two are unreachable (the process is not a scheduler Task,
-         * so _handle_fork's clone_task/_handle_exec's exec_image have nothing
-         * to act on), and giving 57 posix_spawn semantics here would collide
-         * with the real scheduler fork that the full kernel still serves.
-         * NOT handled in _bare_exec_handle either — it falls through to here so
-         * the whole implementation stays in Simple.
-         * ABI: a0=path ptr, a1=path len, a2=argv blob ptr (NUL-separated),
-         *      a3=argv blob len, a4=argv count. Returns the child's exit
-         *      status (>=0) or a negative errno. */
-        case 120: return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
+        case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
+        case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
         case 60:
             /* DebugWrite — implemented natively in the boot layer (matching
              * the riscv boot dispatchers). The Simple-side handler chain
@@ -16882,12 +16867,11 @@ __attribute__((weak)) int64_t spl_handle_exec(uint64_t a0, uint64_t a1, uint64_t
     return -38;
 }
 
-/* Lane B3 SpawnWait (syscall 70). Strong override lives in
- * src/os/kernel/loader/x86_64_fs_exec_spawn.spl; ENOSYS when not linked. */
-__attribute__((weak)) int64_t spl_handle_spawn_wait(uint64_t a0, uint64_t a1, uint64_t a2,
-                                               uint64_t a3, uint64_t a4, uint64_t a5) {
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return -38;
+/* An image without the kernel's scheduler has nobody to ask: no program gets a call. */
+__attribute__((weak)) int64_t spl_syscall_admit(uint64_t num, uint64_t a0, uint64_t a1,
+                                                uint64_t a2, uint64_t a3, uint64_t a4) {
+    (void)num; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    return -1;
 }
 
 __attribute__((weak)) int64_t spl_handle_waitpid(uint64_t a0, uint64_t a1, uint64_t a2,
