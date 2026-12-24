@@ -17,7 +17,7 @@ audit:
 
 Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_build.shs
 <library checkout> <simple compiler> <work folder> <output>`. Test of the program:
-`linux_program.shs <output>` in the same folder.
+`linux_program.shs <output> <ftpd binary>` in the same folder.
 
 - **Not released yet.** Before that: the build script moves out of `test/`.
 - **Not for an open network yet:** memory grows with every login, see
@@ -35,8 +35,9 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   home needs the role `ssh-sftp`. An account may have both.
 - `serve` refuses to run as root and changes no user: files belong to the user of the
   server. `check` may run as root, it only reads. For port 22 give it the capability `cap_net_bind_service`, or redirect the port.
-- No shell and no command is started: `shell` and `exec` end with 126, or are refused
-  without the roles `ssh-shell` and `ssh-exec`.
+- No shell and no command is started. For an account with the role `ssh-shell` or
+  `ssh-exec` such a request ends with 126; without the role it is refused.
+- One password is checked at a time, and all other clients wait for it.
 - A login has 60 s in all. That is a hard limit, also when the server itself was busy
   meanwhile; it can end a login at most one round of the event loop late.
 - SIGTERM, SIGINT or the stop file end it in order: running transfers have 30 s, so the
