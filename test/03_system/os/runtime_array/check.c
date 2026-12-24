@@ -137,6 +137,39 @@ static int packed(void)
     return 0;
 }
 
+/* Reads and writes at an index that the array does not have: 0 or nil, and nothing changes. */
+#ifdef BYTE_READS
+extern i64 rt_bytes_u8_at(i64 array, i64 index), rt_array_get_byte_raw(i64 array, i64 index);
+extern i64 rt_arm_array_get_byte_u32(i64 array, i64 index), rt_arm_array_get_u16_le(i64 array, i64 index);
+extern i64 rt_arm_array_get_u32_le(i64 array, i64 index), rt_array_get(i64 array, i64 index);
+extern i64 rt_array_set(i64 array, i64 index, i64 value), rt_array_remove(i64 array, i64 index);
+extern i64 rt_index_get(i64 array, i64 index), rt_index_set(i64 array, i64 index, i64 value);
+extern i64 rt_tuple_get(i64 array, i64 index), rt_tuple_set(i64 array, i64 index, i64 value);
+extern double rt_typed_f64_at(i64 array, i64 index);
+extern signed char rt_typed_f64_set(i64 array, i64 index, double value);
+static int bytes(void)
+{
+    int step = 0;
+    i64 a = new_array(), after = new_array(), far = 1LL << 32;
+    WANT(rt_bytes_u8_at(a, 0) == 1 && rt_bytes_u8_at(a, 4) == 5 && rt_bytes_u8_at(a - 1, 4) == 5);
+    WANT(rt_arm_array_get_u16_le(a, 3) == 0x504 && rt_arm_array_get_u32_le(a, 1) == 0x5040302);
+    i64 seen = 0;
+    for (i64 i = 5; i < 30; i++) seen |= rt_bytes_u8_at(a, i) | rt_bytes_u8_at(a - 1, i) | rt_array_get_byte_raw(a, INT(i));
+    WANT(seen == 0);
+    WANT(rt_arm_array_get_u16_le(a, 4) == 5 && rt_arm_array_get_u32_le(a, 3) == 0x504);
+    WANT(!rt_bytes_u8_at(a, -1) && !rt_arm_array_get_byte_u32(a, far) && !rt_arm_array_get_byte_u32(a, -1));
+    i64 text = rt_string_from_cstr("a text of some length, longer than its header");
+    for (i64 i = 0; i < 4; i++) seen |= rt_bytes_u8_at(text, i) | rt_bytes_u8_at(text - 1, i) | rt_bytes_u8_at(INT(5), i) | rt_bytes_u8_at(3, i) | rt_bytes_u8_at(0, i);
+    WANT(seen == 0);
+    WANT(rt_array_get(a, far) == 3 && rt_index_get(a, INT(far)) == 3 && rt_tuple_get(a, far) == 3);
+    WANT(rt_array_set(a, far, INT(9)) == 3 && rt_index_set(a, INT(far), INT(9)) == 3 && rt_tuple_set(a, far, INT(9)) == 0);
+    WANT(rt_array_remove(a, far) == 3 && rt_typed_f64_at(a, far) == 0.0 && rt_typed_f64_set(a, far, 9.0) == 0);
+    WANT(same(a, 1, 2, 3, 4, 5) && same(after, 1, 2, 3, 4, 5));
+    return 0;
+}
+void check_bytes(void) { leave(bytes()); }
+#endif
+
 /* The contract of rt_any_cast_int in runtime_native.c of ormastes/simple. */
 static int cast(void)
 {

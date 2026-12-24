@@ -1528,59 +1528,51 @@ RuntimeValue rt_arm_virtio_blk_read_hello_smf(void)
 int64_t rt_bytes_u8_at(RuntimeValue arr, int64_t idx)
 {
     if (idx < 0) return 0;
-    return (int64_t)(uint32_t)rt_arm_array_get_byte_u32(arr, (RuntimeValue)(uint32_t)idx);
+    return (int64_t)(uint32_t)rt_arm_array_get_byte_u32(arr, (RuntimeValue)idx);
 }
 
-static uint32_t arm32_array_byte_at_raw_index(RuntimeValue arr, uint32_t idx);
+static uint32_t arm32_array_byte_at_raw_index(RuntimeValue arr, uint64_t idx);
 
 RuntimeValue rt_array_get_byte_raw(RuntimeValue arr, RuntimeValue idx_val)
 {
-    uint32_t idx = IS_INT(idx_val) ? (uint32_t)DECODE_INT(idx_val) : (uint32_t)idx_val;
+    uint64_t idx = IS_INT(idx_val) ? (uint64_t)DECODE_INT(idx_val) : idx_val;
     return (RuntimeValue)arm32_array_byte_at_raw_index(arr, idx);
 }
 
-static uint32_t arm32_array_byte_at_raw_index(RuntimeValue arr, uint32_t idx)
+/* The array that a value names, also by its plain address; NULL for anything else. */
+static RuntimeArray *arm32_array_of(RuntimeValue arr)
 {
-    RuntimeArray *tagged = IS_HEAP(arr) ? (RuntimeArray *)DECODE_PTR(arr) : (RuntimeArray *)0;
-    if (tagged && tagged->hdr.type == HEAP_ARRAY && tagged->len <= tagged->cap && idx < tagged->len) {
-        RuntimeValue v = tagged->items[idx];
-        if (IS_INT(v)) return (uint32_t)DECODE_INT(v);
-        return (uint32_t)(uint8_t)(uint32_t)v;
-    }
-    RuntimeArray *raw = (RuntimeArray *)(uintptr_t)(uint32_t)arr;
-    if (raw && raw->hdr.type == HEAP_ARRAY && raw->len <= raw->cap && idx < raw->len) {
-        RuntimeValue v = raw->items[idx];
-        if (IS_INT(v)) return (uint32_t)DECODE_INT(v);
-        return (uint32_t)(uint8_t)(uint32_t)v;
-    }
-    RuntimeValue *items = (RuntimeValue *)(uintptr_t)(uint32_t)arr;
-    RuntimeValue v = items[idx];
-    if (IS_INT(v)) return (uint32_t)DECODE_INT(v);
-    return (uint32_t)(uint8_t)(uint32_t)v;
+    uintptr_t at = (uintptr_t)arr, heap = (uintptr_t)_heap;
+    RuntimeArray *a = array_ptr(at);
+    if (!a && (at & 7) == 0 && at >= heap && at - heap + sizeof(RuntimeArray) <= _heap_off &&
+        ((RuntimeArray *)at)->hdr.type == HEAP_ARRAY) a = (RuntimeArray *)at;
+    return a && a->len <= a->cap ? a : (RuntimeArray *)0;
+}
+
+/* 0 for an index past the end and for a value that is no array. */
+static uint32_t arm32_array_byte_at_raw_index(RuntimeValue arr, uint64_t idx)
+{
+    RuntimeArray *a = arm32_array_of(arr);
+    if (!a || idx >= a->len) return 0;
+    RuntimeValue v = a->items[idx];
+    return IS_INT(v) ? (uint32_t)DECODE_INT(v) : (uint32_t)(uint8_t)v;
 }
 
 RuntimeValue rt_arm_array_get_byte_u32(RuntimeValue arr, RuntimeValue idx_val)
 {
-    uint32_t idx = (uint32_t)idx_val;
+    uint64_t idx = idx_val;
     return (RuntimeValue)arm32_array_byte_at_raw_index(arr, idx);
 }
 
 RuntimeValue rt_arm_array_len_u32(RuntimeValue arr)
 {
-    RuntimeArray *tagged = IS_HEAP(arr) ? (RuntimeArray *)DECODE_PTR(arr) : (RuntimeArray *)0;
-    if (tagged && tagged->hdr.type == HEAP_ARRAY && tagged->len <= tagged->cap) {
-        return (RuntimeValue)tagged->len;
-    }
-    RuntimeArray *raw = (RuntimeArray *)(uintptr_t)(uint32_t)arr;
-    if (raw && raw->hdr.type == HEAP_ARRAY && raw->len <= raw->cap) {
-        return (RuntimeValue)raw->len;
-    }
-    return 0;
+    RuntimeArray *a = arm32_array_of(arr);
+    return a ? a->len : 0;
 }
 
 RuntimeValue rt_arm_array_get_u16_le(RuntimeValue arr, RuntimeValue idx_val)
 {
-    uint32_t idx = (uint32_t)idx_val;
+    uint64_t idx = idx_val;
     uint32_t lo = arm32_array_byte_at_raw_index(arr, idx);
     uint32_t hi = arm32_array_byte_at_raw_index(arr, idx + 1U);
     return (RuntimeValue)(lo | (hi << 8));
@@ -1588,7 +1580,7 @@ RuntimeValue rt_arm_array_get_u16_le(RuntimeValue arr, RuntimeValue idx_val)
 
 RuntimeValue rt_arm_array_get_u32_le(RuntimeValue arr, RuntimeValue idx_val)
 {
-    uint32_t idx = (uint32_t)idx_val;
+    uint64_t idx = idx_val;
     uint32_t b0 = arm32_array_byte_at_raw_index(arr, idx);
     uint32_t b1 = arm32_array_byte_at_raw_index(arr, idx + 1U);
     uint32_t b2 = arm32_array_byte_at_raw_index(arr, idx + 2U);
