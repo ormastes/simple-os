@@ -16481,7 +16481,11 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
         /* No kernel function serves 120 here; program_attacks uses it to talk to
          * its programs. */
-        case 120: return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
+        case 120:
+            /* Only the test image of program_attacks has this function. */
+            if (spl_handle_spawn_wait) return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
+            serial_puts("[syscall] 120 refused: spawn_wait does not exist in this kernel\n");
+            return -38;
         case 60:
             /* DebugWrite — implemented natively in the boot layer (matching
              * the riscv boot dispatchers). The Simple-side handler chain
@@ -16861,13 +16865,6 @@ __attribute__((weak)) int64_t spl_handle_fork(uint64_t a0, uint64_t a1, uint64_t
 }
 
 __attribute__((weak)) int64_t spl_handle_exec(uint64_t a0, uint64_t a1, uint64_t a2,
-                                               uint64_t a3, uint64_t a4, uint64_t a5) {
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return -38;
-}
-
-/* ENOSYS: no kernel function has this name. */
-__attribute__((weak)) int64_t spl_handle_spawn_wait(uint64_t a0, uint64_t a1, uint64_t a2,
                                                uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
