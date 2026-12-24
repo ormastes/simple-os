@@ -52,12 +52,17 @@ void probe_text(const char *s)
 }
 #if defined(__arm__)
 static void arm32_checks(void);
+#else
+int64_t rt_bytes_u8_at(uint32_t a, int64_t i);
+static void byte_checks(void);
 #endif
 void probe_check(int64_t id, int64_t got, int64_t want)
 {
     if (id == 0) {
 #if defined(__arm__)
         arm32_checks();
+#else
+        byte_checks();
 #endif
         number("[core] checks=", checks);
         number("[core] failures=", failures);
@@ -217,6 +222,11 @@ int64_t probe_insert(uint32_t a, int64_t i, int64_t v) { return rt_array_insert(
 int64_t rt_array_last_index_of(uint64_t a, uint64_t v);
 int64_t probe_last_index_of(uint32_t a, int64_t v) { return rt_array_last_index_of(a, (uint64_t)v << 3); }
 #if !defined(__arm__)
-int64_t rt_array_get(uint32_t a, int64_t i);
-int64_t rt_bytes_u8_at(uint32_t a, int64_t i) { return rt_array_get(a, i) >> 3; }
+static void byte_checks(void)
+{
+    /* The probe has set this item to 23 before. */
+    probe_check(46, rt_bytes_u8_at(HANDLE(ints), 1), 23);
+    probe_check(47, rt_bytes_u8_at(HANDLE(ints), -1), 0);
+    probe_check(48, rt_bytes_u8_at(HANDLE(ints), 2), 0);
+}
 #endif
