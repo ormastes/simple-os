@@ -544,7 +544,7 @@ RuntimeValue str_byte_at_impl(RuntimeValue string_value, RuntimeValue index)
     if (!IS_HEAP(string_value)) return 0;
     RuntimeString *string = (RuntimeString *)DECODE_PTR(string_value);
     int64_t i = (int64_t)index;
-    if (!string || string->hdr.type != HEAP_STRING || i < 0 || (uint32_t)i >= string->len) return 0;
+    if (!string || string->hdr.type != HEAP_STRING || i < 0 || (uint64_t)i >= string->len) return 0;
     return (RuntimeValue)(uint8_t)string->data[i];
 }
 

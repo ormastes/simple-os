@@ -402,7 +402,7 @@ RuntimeValue string_byte_at(RuntimeValue s, RuntimeValue i)
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return ENCODE_INT(0);
     int64_t idx = (int64_t)i;
-    if (idx < 0 || (uint32_t)idx >= str->len) return ENCODE_INT(0);
+    if (idx < 0 || (uint64_t)idx >= str->len) return ENCODE_INT(0);
     return ENCODE_INT((unsigned char)str->data[idx]);
 }
 
@@ -413,7 +413,7 @@ RuntimeValue string_char_at(RuntimeValue s, RuntimeValue i)
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return NIL_VALUE;
     int64_t idx = (int64_t)i;
-    if (idx < 0 || (uint32_t)idx >= str->len) return NIL_VALUE;
+    if (idx < 0 || (uint64_t)idx >= str->len) return NIL_VALUE;
 
     char buf[2];
     buf[0] = str->data[idx];
@@ -427,7 +427,7 @@ RuntimeValue string_char_code(RuntimeValue s, RuntimeValue i)
     RuntimeString *str = (RuntimeString *)DECODE_PTR(s);
     if (!str || str->hdr.type != HEAP_STRING) return ENCODE_INT(0);
     int64_t idx = (int64_t)i;
-    if (idx < 0 || (uint32_t)idx >= str->len) return ENCODE_INT(0);
+    if (idx < 0 || (uint64_t)idx >= str->len) return ENCODE_INT(0);
     return ENCODE_INT((unsigned char)str->data[idx]);
 }
 
@@ -440,7 +440,7 @@ int64_t rt_text_find(RuntimeValue haystack, RuntimeValue needle, int64_t start)
     int64_t start_idx = start;
     if (start_idx < 0) return -1;
     if (nd->len == 0) return start_idx;
-    if ((uint32_t)start_idx >= hs->len || nd->len > hs->len) return -1;
+    if ((uint64_t)start_idx >= hs->len || nd->len > hs->len) return -1;
     uint32_t start_u = (uint32_t)start_idx;
     uint32_t limit = hs->len - nd->len;
     for (uint32_t i = start_u; i <= limit; i++) {
