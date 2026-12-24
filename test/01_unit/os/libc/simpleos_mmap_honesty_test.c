@@ -27,12 +27,12 @@ static void refused(int flags, int fd, long offset, int error)
 
 int main(void)
 {
-    refused(MAP_PRIVATE, 3, 0, ENODEV);                  /* a file: its bytes would be zeros */
-    refused(MAP_SHARED, 3, 0, ENODEV);
-    refused(MAP_PRIVATE, 3, 4096, ENODEV);
+    refused(MAP_PRIVATE, 3, 0, EOPNOTSUPP);                  /* a file: its bytes would be zeros */
+    refused(MAP_SHARED, 3, 0, EOPNOTSUPP);
+    refused(MAP_PRIVATE, 3, 4096, EOPNOTSUPP);
     refused(MAP_PRIVATE, -1, 0, EBADF);                  /* neither a file nor anonymous */
-    refused(MAP_SHARED | MAP_ANONYMOUS, -1, 0, ENOTSUP); /* a forked child would not see it */
-    refused(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0, ENOTSUP);
+    refused(MAP_SHARED | MAP_ANONYMOUS, -1, 0, EOPNOTSUPP); /* a forked child would not see it */
+    refused(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0, EOPNOTSUPP);
     refused(MAP_ANONYMOUS, -1, 0, EINVAL);               /* POSIX wants private or shared */
     refused(MAP_PRIVATE | MAP_ANONYMOUS, -1, 4096, EINVAL);
 

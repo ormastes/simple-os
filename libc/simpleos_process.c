@@ -210,6 +210,13 @@ unsigned int sleep(unsigned int seconds) {
     return 0;
 }
 
+/* No signal can be sent later. alarm has no error value: the time that is still
+ * left, all of it, and errno say that nothing was set. */
+unsigned int alarm(unsigned int seconds) {
+    if (seconds != 0) errno = ENOSYS;
+    return seconds;
+}
+
 int usleep(useconds_t usec) {
     int64_t result = simpleos_syscall(51, (int64_t)usec * 1000LL, 0, 0, 0, 0);
     if (result < 0) {

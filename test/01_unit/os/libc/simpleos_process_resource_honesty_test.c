@@ -2,6 +2,7 @@
 #include <sys/resource.h>
 #include <sys/types.h>
 
+int errno = 0; /* the guest has one errno, not one per thread */
 static int waitpid_calls = 0;
 
 pid_t simpleos_waitpid(pid_t pid, int *wstatus, int options) {

@@ -9,13 +9,7 @@
 
 #include "include/errno.h"   /* ENOSYS/EINVAL/... were used undeclared: this file never compiled */
 
-#ifndef ETIMEDOUT
-#define ETIMEDOUT 110
-#endif
-
-typedef struct { int _opaque; } pthread_cond_t;
-typedef struct { int _opaque; } pthread_mutex_t;
-typedef int pthread_condattr_t;
+#include "include/pthread.h"
 struct timespec;
 
 int pthread_cond_init(pthread_cond_t *cond, const pthread_condattr_t *attr) {

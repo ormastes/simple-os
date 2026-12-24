@@ -24,6 +24,10 @@ int fseeko(FILE *f, off_t off, int whence) { return fseek(f, (long)off, whence);
 int scanf(const char *fmt, ...) { (void)fmt; errno = ENOSYS; return EOF; }
 int fscanf(FILE *f, const char *fmt, ...) { (void)f; (void)fmt; errno = ENOSYS; return EOF; }
 int sscanf(const char *s, const char *fmt, ...) { (void)s; (void)fmt; errno = ENOSYS; return EOF; }
+int vsscanf(const char *s, const char *fmt, va_list ap) { (void)s; (void)fmt; (void)ap; errno = ENOSYS; return EOF; }
+
+/* The kernel takes no advice about memory. */
+int madvise(void *addr, size_t length, int advice) { (void)addr; (void)length; (void)advice; errno = ENOSYS; return -1; }
 
 /* ========== unistd: note — ftruncate lives in simpleos_fs.c as of Wave 4.
  *            DO NOT re-define here. */

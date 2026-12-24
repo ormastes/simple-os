@@ -119,9 +119,9 @@ static int set_errno(int64_t r) {
  * looks like success and loses data. Callers then read or write the file. */
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
     int refused = 0;
-    if (!(flags & MAP_ANONYMOUS)) refused = fd < 0 ? EBADF : ENODEV;
+    if (!(flags & MAP_ANONYMOUS)) refused = fd < 0 ? EBADF : EOPNOTSUPP;
     else if (!(flags & (MAP_PRIVATE | MAP_SHARED)) || offset != 0) refused = EINVAL;
-    else if (flags & (MAP_SHARED | MAP_FIXED)) refused = ENOTSUP;
+    else if (flags & (MAP_SHARED | MAP_FIXED)) refused = EOPNOTSUPP;
     if (refused) {
         errno = refused;
         return MAP_FAILED;

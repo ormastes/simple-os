@@ -22,13 +22,12 @@ pid_t wait(int *wstatus) {
     return waitpid((pid_t)-1, wstatus, 0);
 }
 
+/* The kernel does not count time or memory of a process. Refuse a request for
+ * these figures before a child is collected, or its status would be lost. */
 pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *usage) {
     if (usage) {
-        usage->ru_utime.tv_sec = 0;
-        usage->ru_utime.tv_usec = 0;
-        usage->ru_stime.tv_sec = 0;
-        usage->ru_stime.tv_usec = 0;
-        usage->ru_maxrss = 0;
+        errno = ENOSYS;
+        return (pid_t)-1;
     }
     return waitpid(pid, wstatus, options);
 }
@@ -52,34 +51,24 @@ int system(const char *command) {
 }
 
 int getrusage(int who, struct rusage *usage) {
-    (void)who;
-    if (usage) {
-        usage->ru_utime.tv_sec = 0;
-        usage->ru_utime.tv_usec = 0;
-        usage->ru_stime.tv_sec = 0;
-        usage->ru_stime.tv_usec = 0;
-        usage->ru_maxrss = 0;
-    }
-    return 0;
+    (void)who; (void)usage;
+    errno = ENOSYS;
+    return -1;
+}
+
+/* No limit is kept or enforced: a caller that sets one must learn that. */
+static int no_resource_limits(int resource) {
+    int known = resource == RLIMIT_DATA || resource == RLIMIT_STACK || resource == RLIMIT_CORE;
+    errno = known ? ENOSYS : EINVAL;
+    return -1;
 }
 
 int getrlimit(int resource, struct rlimit *rlim) {
-    if (resource != RLIMIT_DATA && resource != RLIMIT_STACK && resource != RLIMIT_CORE) {
-        errno = EINVAL;
-        return -1;
-    }
-    if (rlim) {
-        rlim->rlim_cur = RLIM_INFINITY;
-        rlim->rlim_max = RLIM_INFINITY;
-    }
-    return 0;
+    (void)rlim;
+    return no_resource_limits(resource);
 }
 
 int setrlimit(int resource, const struct rlimit *rlim) {
     (void)rlim;
-    if (resource != RLIMIT_DATA && resource != RLIMIT_STACK && resource != RLIMIT_CORE) {
-        errno = EINVAL;
-        return -1;
-    }
-    return 0;
+    return no_resource_limits(resource);
 }
