@@ -1,0 +1,157 @@
+# Ring-3 programs, tasks of the scheduler, that end by themselves, by a fault or
+# before their first run. Each is collected as its parent does it, and the number
+# of free frames is compared with the one before the program was made. Built and
+# judged by test/03_system/os/task_end/task_end.shs.
+# One line for each program: lost above 0 is a leak, below 0 is a frame that was
+# given back twice.
+extern fn serial_println(msg: text)
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_read_cr3_raw() -> u64
+extern fn rt_write_cr3_raw(value: u64)
+extern fn _get_kernel_start() -> u64
+
+use os.kernel.abi.syscall_shim.{shim_init}
+use os.kernel.abi.syscall_shim_state.{g_shim_scheduler}
+use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
+use os.kernel.arch.x86_64.context.{arch_x86_64_enter_user_scalars}
+use os.kernel.boot.mmio.{mmio_read64}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
+use os.kernel.fd_table.{fd_table_init, fd_activate_task}
+use os.kernel.hal.arch_context.{Architecture}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_free_pages, g_pmm, _bitmap_test}
+use os.kernel.memory.vmm.{vmm_init}
+use os.kernel.memory.vmm_core.{vmm_kernel_pml4_phys}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.scheduler_types.{wait_collect_result_error, wait_collect_result_status}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.types.task_types.{TaskId, TaskPriority, UserLoadSegment, UserProcessImage}
+
+val HIGH: u64 = 0x8000000000
+val LOW: u64 = 0x40000000         # inside the kernel's own 512 GiB: its 2 MiB page is split
+val STACK_TOP: u64 = 0x00007FFFFFFFF000
+val STACK: u64 = 0x00007FFFFFFFEFF0
+val FRAME: u64 = 0x000FFFFFFFFFF000
+
+fn _exits() -> [u8]:
+    # mov edi, 7; xor eax, eax; syscall. This probe has no next task, so call 0
+    # comes back into the program: ud2 leaves it.
+    [0xBF, 7, 0, 0, 0, 0x31, 0xC0, 0x0F, 0x05, 0x0F, 0x0B, 0xEB, 0xFE]
+
+fn _faults() -> [u8]:
+    [0x0F, 0x0B, 0xEB, 0xFE]
+
+fn _little(bytes: [u8], value: u64, count: i64) -> [u8]:
+    var out = bytes
+    var rest = value
+    var i = 0
+    while i < count:
+        out.push((rest & 255).to_u8())
+        rest = rest >> 8
+        i = i + 1
+    out
+
+fn _elf(at: u64, code: [u8]) -> [u8]:
+    var elf: [u8] = [0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    elf = _little(elf, 2, 2)             # ET_EXEC
+    elf = _little(elf, 62, 2)            # x86_64
+    elf = _little(elf, 1, 4)
+    elf = _little(elf, at, 8)            # entry
+    elf = _little(elf, 64, 8)            # program headers
+    elf = _little(elf, 0, 8)
+    elf = _little(elf, 0, 4)
+    elf = _little(elf, 64, 2)
+    elf = _little(elf, 56, 2)
+    elf = _little(elf, 1, 2)
+    elf = _little(elf, 0, 6)
+    elf = _little(elf, 1, 4)             # PT_LOAD
+    elf = _little(elf, 5, 4)             # readable, executable
+    elf = _little(elf, 0x1000, 8)
+    elf = _little(elf, at, 8)
+    elf = _little(elf, at, 8)
+    elf = _little(elf, code.len().to_u64(), 8)
+    elf = _little(elf, code.len().to_u64(), 8)
+    elf = _little(elf, 0x1000, 8)
+    while elf.len() < 0x1000:
+        elf.push(0u8)
+    elf + code
+
+fn _image(at: u64, code: [u8]) -> UserProcessImage:
+    UserProcessImage(
+        binary_path: "/bin/one", entry: at,
+        stack_top: STACK_TOP, stack_size: 65536,
+        argv: ["/bin/one"], envp: [],
+        segments: [UserLoadSegment(
+            virt_addr: at, file_offset: 0u64, mem_size: 4096u64,
+            file_size: code.len().to_u64(), flags: 5, align: 0x1000, data: code
+        )],
+        segment_count: 1, file_bytes: code,
+        initial_sp: STACK, initial_stack_bytes: [1u8, 2u8, 3u8, 4u8]
+    )
+
+fn _taken(address: u64) -> i64:
+    if _bitmap_test(g_pmm, (address & FRAME) / 4096): 1 else: 0
+
+fn _kernel_tables() -> i64:
+    """How many of the kernel's own low tables are still taken: root, the table
+    below it, and the ones for the first and the second GiB."""
+    val root = vmm_kernel_pml4_phys()
+    val below = mmio_read64(root) & FRAME
+    _taken(root) + _taken(below) + _taken(mmio_read64(below)) + _taken(mmio_read64(below + 8))
+
+# how: "run" enters the program, "file" makes it from the bytes of a file and ends
+# it before its first run, "loaded" ends it while its page table is in use.
+fn _case(name: text, how: text, at: u64, code: [u8]):
+    var scheduler = Scheduler.new()
+    val free = pmm_free_pages().to_i64()
+    val pid = if how == "file":
+        scheduler.create_user_task_from_bytes_pid(
+            "/bin/one", _elf(at, code), Architecture.X86_64, TaskPriority.Normal, CapabilitySet.full())
+    else:
+        scheduler.create_user_task_pid(_image(at, code), TaskPriority.Normal, CapabilitySet.full())
+    val id = TaskId(id: pid)
+    if pid == 0:
+        serial_println("[task-end] {name}: no program")
+        return
+    # The number, not the record: in compiled code that is the scheduler's own.
+    val root: u64 = scheduler.get_task(id).unwrap().address_space
+    val used = free - pmm_free_pages().to_i64()
+    if how == "run":
+        scheduler.schedule()
+    shim_init(scheduler, IpcManager.new(), KernelLog.new(8))
+    if how == "run":
+        fd_activate_task(pid)
+        arch_x86_64_enter_user_scalars(at, STACK, root)
+    # Does nothing for a program that has ended itself with call 0.
+    g_shim_scheduler.exit_task_by_id(id, 139)
+    val kernel_root = rt_read_cr3_raw()
+    if how == "loaded":
+        rt_write_cr3_raw(root)
+    val collected = g_shim_scheduler.wait_for_collect(TaskId(id: 0u64), id, false)
+    val table = if _taken(root) == 1: "kept" else: "freed"
+    if how == "loaded":
+        rt_write_cr3_raw(kernel_root)
+    val lost = free - pmm_free_pages().to_i64()
+    serial_println("[task-end] {name}: collected={wait_collect_result_error(collected)} status={wait_collect_result_status(collected)} used={used} lost={lost} table={table} kernel_tables={_kernel_tables()}")
+
+fn _start():
+    arch_x86_64_early_init()
+    if not pmm_init_identity_range(0x80000000, _get_kernel_start(), boot_kernel_end()):
+        serial_println("[task-end] no memory")
+        return
+    vmm_init(g_pmm, 0)
+    rt_x86_tss_init()
+    fd_table_init()
+    _case("exit-1", "run", HIGH, _exits())
+    _case("exit-2", "run", HIGH, _exits())
+    _case("exit-3", "run", HIGH, _exits())
+    _case("fault", "run", HIGH, _faults())
+    _case("low-exit", "run", LOW, _exits())
+    _case("low-fault", "run", LOW, _faults())
+    _case("never-ran", "file", LOW, _exits())
+    _case("table-in-use", "loaded", HIGH, _exits())
+    _case("after-all", "run", LOW, _exits())
+    serial_println("[task-end] end")
+    while true:
+        pass_dn
