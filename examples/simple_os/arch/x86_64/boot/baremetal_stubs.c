@@ -495,6 +495,19 @@ int64_t rt_array_data_ptr(RuntimeValue v)
 
 static inline RuntimeValue _array_get(RuntimeArray *a, uint64_t i);
 
+/* The length of an array that holds nothing but bytes, else -22. */
+int64_t rt_array_bytes_validate(RuntimeValue v)
+{
+    RuntimeArray *a = runtime_array_from_abi(v);
+    if (!a) return -22;
+    if (a->hdr.gc_flags & BYTE_PACKED) return (int64_t)a->len;
+    for (uint64_t i = 0; i < a->len; i++) {
+        uint64_t raw = (uint64_t)_array_get(a, i);
+        if ((raw & TAG_MASK) != TAG_INT || (raw >> 3) > 255) return -22;
+    }
+    return (int64_t)a->len;
+}
+
 int64_t rt_array_bytes_copy_checked(RuntimeValue v, uint8_t *out, int64_t capacity)
 {
     RuntimeArray *a = runtime_array_from_abi(v);
@@ -794,6 +807,18 @@ int64_t rt_x86_64_heap_used_bytes(void)
     return (int64_t)_heap_off;
 }
 
+/* The two counters of the library's memory meter: the live objects, and the
+ * bytes of all other live blocks (the buffers of arrays, texts and maps). */
+int64_t rt_heap_registry_count(void)
+{
+    return (int64_t)_heap_state.objects;
+}
+
+int64_t rt_heap_aux_live_bytes(void)
+{
+    return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes);
+}
+
 uint64_t rt_baremetal_heap_reserved_end(void)
 {
     return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
@@ -873,7 +898,7 @@ void free(void *p)
 void *rt_object_alloc(size_t bytes)
 {
     void *p = malloc(bytes);
-    if (p) ((SimpleosHeapBlock *)p - 1)->span_flags |= SIMPLEOS_HEAP_OBJECT;
+    if (p) simpleos_reclaim_mark_object(&_heap_state, p);
     return p;
 }
 
@@ -3949,7 +3974,26 @@ static struct {
     uint32_t tx_count;      /* total frames sent */
     uint32_t arp_replies;   /* ARP replies sent */
     uint32_t icmp_replies;  /* ICMP echo replies sent */
+    int      card;          /* its PCI address while this driver has it, see _vnet_card */
 } _vnet;
+
+/* The card the Simple driver runs (kernel/net/virtio_net_pci_start.spl), or -1.
+ * Two drivers on one card overwrite each other's rings: the first keeps it. */
+static int _vnet_claimed = -1;
+
+static int _vnet_card(int64_t bus, int64_t dev, int64_t func)
+{
+    return (int)((bus << 8) | (dev << 3) | func);
+}
+
+/* 0: the card is the caller's from now on; -16 (EBUSY): this driver runs it. */
+int64_t simpleos_virtio_net_claim(int64_t bus, int64_t dev, int64_t func)
+{
+    int card = _vnet_card(bus, dev, func);
+    if (_vnet.initialized && _vnet.card == card) return -16;
+    _vnet_claimed = card;
+    return 0;
+}
 
 static inline uint32_t _vnet_rd32(uint16_t off) {
     return inl(_vnet.iobase + off);
@@ -4528,19 +4572,27 @@ static int _virtio_net_init(void)
      *   Legacy device IDs: 0x1000 (net), 0x1041 (modern net)
      *   Or any 0x1AF4 device with class=02 (network controller)
      */
-    int net_idx = -1;
+    int net_idx = -1, skipped = 0;
     for (int i = 0; i < _pci_cache_count; i++) {
         if (_pci_cache[i].vendor == 0x1AF4) {
             /* VirtIO vendor — check if it's a network device */
             if (_pci_cache[i].cls == 0x02 ||
                 _pci_cache[i].devid == 0x1000 ||
                 _pci_cache[i].devid == 0x1041) {
+                if (_vnet_card(_pci_cache[i].bus, _pci_cache[i].dev, _pci_cache[i].func) == _vnet_claimed) {
+                    skipped = 1;
+                    continue;
+                }
                 net_idx = i;
                 break;
             }
         }
     }
 
+    if (net_idx < 0 && skipped) {
+        serial_puts("[net] the Simple driver runs this card, the C driver stays off\r\n");
+        return -16; /* EBUSY */
+    }
     if (net_idx < 0) {
         serial_puts("[net] No VirtIO-net device found on PCI bus\r\n");
         serial_puts("[net] PCI devices:\r\n");
@@ -4565,6 +4617,8 @@ static int _virtio_net_init(void)
     serial_puts(" (vendor="); serial_put_hex(_pci_cache[net_idx].vendor);
     serial_puts(" device="); serial_put_hex(_pci_cache[net_idx].devid);
     serial_puts(")\r\n");
+
+    _vnet.card = _vnet_card(_pci_cache[net_idx].bus, _pci_cache[net_idx].dev, _pci_cache[net_idx].func);
 
     /* Step 1: Read BAR0 — must be an I/O BAR for legacy VirtIO */
     uint32_t pci_addr = 0x80000000
@@ -14544,7 +14598,6 @@ S2(rt_register_isr)
 S1(rt_send_eoi)
 S0(rt_get_interrupt_flag)
 
-S0(rt_time_now_nanos)
 S0(rt_time_monotonic)
 S1(rt_sleep_ms)
 S1(rt_timer_create)
@@ -18639,6 +18692,11 @@ RuntimeValue rt_memory_barrier(void)
 
 /* Monotonic, counted from the start of the kernel: no real-time clock is read
  * yet, so this is no calendar time. */
+RuntimeValue rt_time_now_nanos(void)
+{
+    return (RuntimeValue)(_bm_uptime_us() * 1000ULL);
+}
+
 RuntimeValue rt_time_now_unix_micros(void)
 {
     return (RuntimeValue)_bm_uptime_us();

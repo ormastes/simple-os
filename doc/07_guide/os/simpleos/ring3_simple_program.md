@@ -14,4 +14,6 @@ sh scripts/qemu/ring3_program.shs --simple <checkout of ormastes/simple> --rev <
 - Of all programs only the ring-3 proof has been booted with this malloc. In-guest clang and the Rust programs have not: `doc/08_tracking/todo/libc_new_malloc_existing_programs_2026-12-23.md`.
 - Not there yet: child processes with captured output (`rt_process_*` answer exit code -1 and the reason), paths below a directory descriptor (ENOSYS), sockets in bare-exec mode (ENOSYS).
 
+- The library's network client and servers belong in ring 3: only there does the runtime free what a round of them allocated. The x86_64 kernel keeps everything, measured on 2026-12-24 about 141 KB for a connect, a write and a read. A client linked into a kernel is therefore allowed only as a boot test that states its number of connections (`doc/08_tracking/todo/netstack_tcp_open_points_2026-12-23.md`).
+
 Boot it and read its answers: `test/03_system/os/ring3_proof/ring3_proof.shs` does this for `examples/simple_os/userspace/ring3_proof` (ring, struct equality, Ed25519, event scopes, memory limit, a privileged instruction).
