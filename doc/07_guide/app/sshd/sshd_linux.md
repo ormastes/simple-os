@@ -68,7 +68,8 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
   reduced by 022, whatever the umask of the server is. A later `chmod` is applied as asked. Times cannot be set: with
   `put -p` and `scp -p` the file arrives and the client reports the refusal.
 - A name without a slash in front counts from the home, as in `scp file alice@host:name`.
-  A name with a `..` part is refused, also when it would stay inside the home.
+  `..` is resolved by text, without a look at links; a name that leads above the home is
+  refused.
 - SFTP does not list a folder with more than 1024 entries, does not append, and shows
   neither owner nor times (owner and group read 0). `chmod` takes the permission bits only,
   of a file or folder that the server can read. It refuses names with a backslash, a control
