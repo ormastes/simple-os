@@ -1,7 +1,8 @@
 /* The host's side of tcp_client.shs. The first byte of a connection says what it
  * gets: E its next <total> bytes back and the end, B all of them back, R a reset, S nothing at all,
- * N nothing, and what comes after it is not read either.
- *   tcp_peer <port> <total> */
+ * N nothing, and what comes after it is not read either; C: this side connects to <door>
+ * VISITS times, says V each time and waits until it is closed.
+ *   tcp_peer <port> <total> <door> */
 #include <arpa/inet.h>
 #include <limits.h>
 #include <stdio.h>
@@ -25,9 +26,24 @@ static void echo(int fd, long left)
     }
 }
 
+#define VISITS 500                      /* as in tcp_client_probe_entry.spl */
+
+static void visit(int door)
+{
+    struct sockaddr_in there = {.sin_family = AF_INET, .sin_port = htons((unsigned short)door),
+                                .sin_addr = {htonl(INADDR_LOOPBACK)}};
+    for (int i = 0; i < VISITS; i++) {
+        char what = 'V';
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&there, sizeof there) || write(fd, &what, 1) != 1) { perror("visit"); return; }
+        while (read(fd, &what, 1) > 0) {}
+        close(fd);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
     setpgid(0, 0);                      /* one signal to the group ends the children too */
     struct sockaddr_in here = {.sin_family = AF_INET, .sin_port = htons((unsigned short)atoi(argv[1])),
                                .sin_addr = {htonl(INADDR_LOOPBACK)}};
@@ -45,6 +61,7 @@ int main(int argc, char **argv)
             close(listener);        /* the port is free when the server ends */
             if (read(fd, &what, 1) == 1 && what == 'E') echo(fd, atol(argv[2]));
             if (what == 'B') echo(fd, LONG_MAX);
+            if (what == 'C') visit(atoi(argv[3]));
             if (what == 'N') pause();
             if (what == 'S') while (read(fd, &what, 1) > 0) {}
             if (what == 'R') {
