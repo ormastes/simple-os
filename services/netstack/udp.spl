@@ -7,7 +7,8 @@
 # Header format (8 bytes):
 #   src_port(2) dst_port(2) length(2) checksum(2)
 
-use os.services.netstack.ipv4.{Ipv4Address}
+use os.services.netstack.ipv4.{Ipv4Address, net_u16, net_u32, net_put_u16, net_put_u32}
+use os.services.netstack.tcp_ring.{TcpBytes, TcpRing, tcp_ring_at, tcp_ring_bytes}
 
 val UDP_HEADER_SIZE: u64 = 8
 
@@ -175,107 +176,136 @@ fn udp_checksum(src_ip: Ipv4Address, dst_ip: Ipv4Address, udp_data: [u8]) -> u16
 # UDP Binding Table
 # ============================================================================
 
+# The arrived datagrams of a port lie one behind the other in a ring of this size,
+# made for its place in the table and used again by the next port there. What finds
+# no room is dropped and counted: any host can send, and the kernel frees nothing.
+val UDP_QUEUE_BYTES: i64 = 65536
+val UDP_QUEUE_DATAGRAMS: i64 = 256
+val UDP_MAX_PORTS: i64 = 64
+# In front of each: its length (2), the port (2) and the address (4) of the sender.
+val UDP_QUEUE_HEAD: i64 = 8
+
 struct UdpBinding:
-    """A bound UDP port with incoming datagram queue."""
+    """A bound UDP port. Its ring is the one at the same place in `rings`."""
     port: u16
     task_id: u64        # Owner task
     notif_id: u64       # Notification ID for incoming data
-    recv_queue: [UdpQueueEntry]  # Queued incoming datagrams
+    waiting: i64        # datagrams in the ring
+    dropped: i64        # for want of room, since it was bound
     active: bool
-
-struct UdpQueueEntry:
-    """A queued incoming UDP datagram with sender info."""
-    data: [u8]
-    src_addr: Ipv4Address
-    src_port: u16
 
 struct UdpTable:
     """UDP port binding table for demultiplexing incoming datagrams."""
     bindings: [UdpBinding]
+    bytes: TcpBytes         # one buffer for each place, stored once (tcp_ring.spl)
+    rings: [TcpRing]
+    head: [u8]              # of the datagram that is stored or taken now
+    from_ip: u32            # who sent the one that `take` gave last
+    from_port: u16
+    refused: i64            # calls for a port of somebody else
 
 impl UdpTable:
     static fn new() -> UdpTable:
-        UdpTable(bindings: [])
+        UdpTable(bindings: [], bytes: TcpBytes(at: [], refused: 0), rings: [],
+            head: tcp_ring_bytes(UDP_QUEUE_HEAD), from_ip: 0u32, from_port: 0u16, refused: 0)
 
     me bind(port: u16, task_id: u64, notif_id: u64) -> Result<bool, text>:
         """Bind a UDP port to a task.
 
-        Returns Err if the port is already bound by another task.
+        Returns Err if the port is already bound by another task, or when
+        UDP_MAX_PORTS are bound.
         """
-        # Check for existing binding
-        var i: u64 = 0
-        while i < self.bindings.len():
-            if self.bindings[i].active and self.bindings[i].port == port:
-                if self.bindings[i].task_id == task_id:
-                    return Ok(true)  # Already bound by same task
-                return Err("port {port} already bound")
-            i = i + 1
+        val had = self.index_of(port)
+        if had >= 0:
+            if self.bindings[had].task_id == task_id:
+                return Ok(true)  # Already bound by same task
+            return Err("port {port} already bound")
 
-        # Find an inactive slot or append
-        i = 0
-        while i < self.bindings.len():
-            if not self.bindings[i].active:
-                self.bindings[i].port = port
-                self.bindings[i].task_id = task_id
-                self.bindings[i].notif_id = notif_id
-                self.bindings[i].recv_queue = []
-                self.bindings[i].active = true
-                return Ok(true)
+        var i = 0
+        while i < self.bindings.len() and self.bindings[i].active:
             i = i + 1
-
-        self.bindings.push(UdpBinding(
-            port: port, task_id: task_id, notif_id: notif_id,
-            recv_queue: [], active: true
-        ))
+        if i >= UDP_MAX_PORTS:
+            return Err("too many ports")
+        if i == self.bindings.len():
+            self.bindings.push(UdpBinding(port: port, task_id: task_id, notif_id: notif_id, waiting: 0, dropped: 0, active: true))
+            self.bytes.at.push(tcp_ring_bytes(UDP_QUEUE_BYTES))
+            self.rings.push(tcp_ring_at(self.bytes, i))
+        self.bindings[i].port = port
+        self.bindings[i].task_id = task_id
+        self.bindings[i].notif_id = notif_id
+        self.bindings[i].waiting = 0
+        self.bindings[i].dropped = 0
+        self.bindings[i].active = true
+        self.rings[i].clear()
         Ok(true)
 
     me unbind(port: u16, task_id: u64) -> bool:
         """Unbind a UDP port. Only the owning task can unbind."""
-        var i: u64 = 0
-        while i < self.bindings.len():
-            if (self.bindings[i].active and self.bindings[i].port == port and
-                self.bindings[i].task_id == task_id):
-                self.bindings[i].recv_queue = []
-                self.bindings[i].active = false
-                return true
-            i = i + 1
-        false
+        val i = self._owned(port, task_id)
+        if i < 0:
+            return false
+        self.rings[i].clear()
+        self.bindings[i].waiting = 0
+        self.bindings[i].active = false
+        true
 
-    me deliver(port: u16, data: [u8], src_addr: Ipv4Address, src_port: u16) -> bool:
-        """Deliver a received UDP datagram to the bound port.
-
-        Queues the datagram and returns true if the port is bound,
-        false if no binding exists.
-        """
-        var i: u64 = 0
-        while i < self.bindings.len():
+    me index_of(port: u16) -> i64:
+        """The place of a bound port, or -1. Makes no object."""
+        for i in 0..self.bindings.len():
             if self.bindings[i].active and self.bindings[i].port == port:
-                self.bindings[i].recv_queue.push(UdpQueueEntry(
-                    data: data, src_addr: src_addr, src_port: src_port
-                ))
-                return true
-            i = i + 1
-        false
+                return i
+        -1
 
-    fn find_binding(port: u16) -> UdpBinding?:
-        """Find the binding for a given port."""
-        var i: u64 = 0
-        while i < self.bindings.len():
-            if self.bindings[i].active and self.bindings[i].port == port:
-                return self.bindings[i]
-            i = i + 1
-        nil
+    me _owned(port: u16, task_id: u64) -> i64:
+        """The same; also -1, and counted, when it is the port of another task."""
+        val i = self.index_of(port)
+        if i >= 0 and self.bindings[i].task_id != task_id:
+            self.refused = self.refused + 1
+            return -1
+        i
 
-    me dequeue(port: u16) -> UdpQueueEntry?:
-        """Dequeue the oldest datagram from a bound port's receive queue."""
-        var i: u64 = 0
-        while i < self.bindings.len():
-            if self.bindings[i].active and self.bindings[i].port == port:
-                if self.bindings[i].recv_queue.len() > 0:
-                    val entry = self.bindings[i].recv_queue[0]
-                    # In place: a queue that is replaced is not freed (tcp_ring.spl).
-                    self.bindings[i].recv_queue.remove(0)
-                    return entry
-                return nil
-            i = i + 1
-        nil
+    me deliver(port: u16, data: [u8], from: i64, count: i64, src_ip: u32, src_port: u16) -> bool:
+        """Queue the datagram data[from .. from + count] for its port. False when
+        nobody has the port, and when there is no room: then it is counted."""
+        val i = self.index_of(port)
+        if i < 0:
+            return false
+        val ring = self.rings[i]
+        if self.bindings[i].waiting >= UDP_QUEUE_DATAGRAMS or
+                ring.len() + UDP_QUEUE_HEAD + count > UDP_QUEUE_BYTES:
+            self.bindings[i].dropped = self.bindings[i].dropped + 1
+            return false
+        net_put_u16(self.head, 0, count.to_u16())
+        net_put_u16(self.head, 2, src_port)
+        net_put_u32(self.head, 4, src_ip)
+        ring.put(0, self.head, 0, UDP_QUEUE_HEAD)
+        ring.put(UDP_QUEUE_HEAD, data, from, count)
+        ring.commit(UDP_QUEUE_HEAD + count)
+        self.bindings[i].waiting = self.bindings[i].waiting + 1
+        true
+
+    me next_length(port: u16, task_id: u64) -> i64:
+        """The length of the oldest datagram of this port, -1 when none waits."""
+        val i = self._owned(port, task_id)
+        if i < 0 or self.bindings[i].waiting == 0:
+            return -1
+        val ring = self.rings[i]
+        ring.copy_to(0, self.head, 0, UDP_QUEUE_HEAD)
+        net_u16(self.head, 0).to_i64()
+
+    me take(port: u16, task_id: u64, into: [u8], at: i64, room: i64) -> i64:
+        """The oldest datagram into into[at .. at + room]; what does not fit is lost,
+        as with recvfrom(2). Its length there, and its sender in `from_ip` and
+        `from_port`; -1 when none waits."""
+        val count = self.next_length(port, task_id)
+        if count < 0:
+            return -1
+        val i = self.index_of(port)
+        val ring = self.rings[i]
+        val fits = if count < room: count else: room
+        ring.copy_to(UDP_QUEUE_HEAD, into, at, fits)
+        ring.drop_first(UDP_QUEUE_HEAD + count)
+        self.bindings[i].waiting = self.bindings[i].waiting - 1
+        self.from_port = net_u16(self.head, 2)
+        self.from_ip = net_u32(self.head, 4)
+        fits
