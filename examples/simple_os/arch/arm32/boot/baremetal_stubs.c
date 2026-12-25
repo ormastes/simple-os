@@ -127,6 +127,7 @@ typedef struct {
 } RuntimeString;
 
 #define HEAP_STRING 1
+#include "../../common/boot/baremetal_text_letters.h"
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
 #define HEAP_OBJECT 4
@@ -410,6 +411,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     int64_t len = (int64_t)len_val;
     if (len < 0) rt_heap_exhausted((size_t)-1);
     if (len > 0x100000) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -668,6 +670,7 @@ const char *rt_interp_cstr(RuntimeValue val)
     extern const uint8_t _kernel_end[] __attribute__((weak));
     if (IS_HEAP(val)) {
         uintptr_t object = (uintptr_t)DECODE_PTR(val);
+        if (is_text_letter((const void *)object)) return ((const TextLetter *)object)->data;
         if (object >= (uintptr_t)_heap && object < (uintptr_t)_heap + _heap_off)
             return ((RuntimeString *)object)->hdr.type == HEAP_STRING ? ((RuntimeString *)object)->data : (const char *)0;
     }

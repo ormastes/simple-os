@@ -345,7 +345,7 @@ void check_range2(void) { range(-1, 2); }
 void check_range3(void) { range(MAX_I64, 2); }
 void check_range4(void) { range(2, MAX_I64); }
 
-#if defined(JOINS) || defined(JOIN_ARRAY)
+#if defined(JOINS) || defined(JOIN_ARRAY) || defined(LETTERS)
 #ifdef JOIN_ARRAY /* arm64: rt_string_join has a one-block body of its own */
 #define JOIN rt_array_join
 #else
@@ -370,6 +370,84 @@ static int is_text(i64 text, const char *want, text_len len)
     for (text_len i = 0; i < len; i++) if (data[i] != (unsigned char)want[i]) return 0;
     return data[len] == 0;
 }
+#endif
+
+#ifdef LETTERS
+extern i64 rt_string_new(i64 bytes, i64 len);
+extern i64 rt_string_char_at(i64 text, i64 index);
+extern i64 rt_string_len(i64 text) __attribute__((weak));
+extern i64 rt_string_concat(i64 a, i64 b) __attribute__((weak));
+extern i64 rt_text_to_lower_ascii(i64 text) __attribute__((weak));
+extern i64 rt_text_to_upper_ascii(i64 text) __attribute__((weak));
+extern signed char rt_string_eq(i64 a, i64 b) __attribute__((weak));
+extern i64 rt_free(i64 block) __attribute__((weak));
+extern void free(void *block);
+static i64 letter(int byte) { char c = (char)byte; return rt_string_new((i64)(__SIZE_TYPE__)&c, 1); }
+static i64 text_of(const char *text) { i64 n = 0; while (text[n]) n++; return rt_string_new((i64)(__SIZE_TYPE__)text, n); }
+/* All texts of one byte are the same 256 objects: scanners that cut one letter after
+ * the other left 213 MB behind in the first picture of the desktop. */
+static int letters(void)
+{
+    int step = 0;
+    i64 seen[256];
+    for (int i = 0; i < 256; i++) {
+        char want = (char)i;
+        seen[i] = letter(i);
+        WANT(is_text(seen[i], &want, 1));
+        step--;
+    }
+    step++;
+    for (int i = 0; i < 256; i++) {
+        WANT(letter(i) == seen[i] && (i == 0 || seen[i] != seen[i - 1]));
+        step--;
+    }
+    step++;
+    /* 10,000 letters take no memory. The heaps hand out rising addresses. */
+    i64 word = text_of("aXc"), before = text_of("aa");
+    for (int i = 0; i < 10000; i++) if (rt_string_char_at(word, 1) != seen['X']) return 90;
+    i64 after = text_of("bb");
+    WANT(after - before > 0 && after - before < 256);
+    /* Nobody can give one back, and the blocks made next are others. */
+    for (int i = 0; i < 256; i++) {
+        void *block = (void *)(__SIZE_TYPE__)(seen[i] & ~7LL);
+#ifndef __x86_64__ /* its C free is for the caller of malloc; Simple code has rt_free */
+        free(block);
+#endif
+        if (rt_free) { rt_free((i64)(__SIZE_TYPE__)block); rt_free(seen[i]); }
+    }
+    i64 one = text_of("cc"), two = text_of("dd");
+    WANT(one != two && is_text(one, "cc", 2) && is_text(two, "dd", 2));
+    for (int i = 0; i < 256; i++) {
+        char want = (char)i;
+        WANT(letter(i) == seen[i] && is_text(seen[i], &want, 1) && one != seen[i] && two != seen[i]);
+        step--;
+    }
+    step++;
+    /* A text made to be filled later is its own. */
+    i64 empty = rt_string_new(0, 1), other = rt_string_new(0, 1);
+    WANT(empty != other && empty != seen[0] && is_text(empty, "", 1));
+    /* The other functions know a letter as a text and leave it as it is. */
+#ifndef __arm__ /* there both give the text back unchanged */
+    if (rt_text_to_lower_ascii) WANT(is_text(rt_text_to_lower_ascii(seen['A']), "a", 1));
+    if (rt_text_to_upper_ascii) WANT(is_text(rt_text_to_upper_ascii(seen['a']), "A", 1));
+#endif
+    WANT(is_text(seen['A'], "A", 1) && is_text(seen['a'], "a", 1));
+    if (rt_string_len) WANT(rt_string_len(seen['A']) == rt_string_len(empty));
+    if (rt_string_eq) WANT(rt_string_eq(seen['A'], letter('A')) && !rt_string_eq(seen['A'], seen['B']));
+    if (rt_string_concat) WANT(is_text(rt_string_concat(seen['A'], seen[0xe9]), "A\xe9", 2));
+    return 0;
+}
+void check_letters(void) { leave(letters()); }
+/* Whoever writes into one is stopped. */
+void check_letter_write(void)
+{
+    volatile char *data = (volatile char *)text_at(letter('A')) + sizeof(text_len);
+    data[0] = 'B';
+    leave(1);
+}
+#endif
+
+#if defined(JOINS) || defined(JOIN_ARRAY)
 /* A joined text takes one block, not one for every step: 200 texts of 100 bytes
  * left 4 MB behind. */
 static int join(void)
@@ -396,7 +474,7 @@ static int join(void)
     for (int i = 0; i < 100; i++) hundred[i] = 'x';
     for (int i = 0; i < 200; i++) rt_array_push(many, rt_string_from_cstr(hundred));
     /* The heaps hand out rising addresses. */
-    i64 before = rt_string_from_cstr("a"), all = JOIN(many, empty), after = rt_string_from_cstr("b");
+    i64 before = rt_string_from_cstr("aa"), all = JOIN(many, empty), after = rt_string_from_cstr("bb");
     WANT(*(const text_len *)text_at(all) == 20000);
     WANT(after - before > 20000 && after - before < 40000);
     return 0;
