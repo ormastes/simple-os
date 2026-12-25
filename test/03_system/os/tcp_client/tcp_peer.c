@@ -1,7 +1,9 @@
 /* The host's side of tcp_client.shs. The first byte of a connection says what it
- * gets: E its next <total> bytes back and the end, R a reset, S nothing at all.
+ * gets: E its next <total> bytes back and the end, B all of them back, R a reset, S nothing at all,
+ * N nothing, and what comes after it is not read either.
  *   tcp_peer <port> <total> */
 #include <arpa/inet.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -26,6 +28,7 @@ static void echo(int fd, long left)
 int main(int argc, char **argv)
 {
     if (argc != 3) return 2;
+    setpgid(0, 0);                      /* one signal to the group ends the children too */
     struct sockaddr_in here = {.sin_family = AF_INET, .sin_port = htons((unsigned short)atoi(argv[1])),
                                .sin_addr = {htonl(INADDR_LOOPBACK)}};
     int one = 1, listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -39,7 +42,10 @@ int main(int argc, char **argv)
         if (fork() == 0) {
             char what = 0;
             alarm(600);
+            close(listener);        /* the port is free when the server ends */
             if (read(fd, &what, 1) == 1 && what == 'E') echo(fd, atol(argv[2]));
+            if (what == 'B') echo(fd, LONG_MAX);
+            if (what == 'N') pause();
             if (what == 'S') while (read(fd, &what, 1) > 0) {}
             if (what == 'R') {
                 struct linger now = {1, 0};

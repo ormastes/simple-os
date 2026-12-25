@@ -14,15 +14,16 @@ use os.services.netstack.netstack_service.*
 
 use os.drivers.virtio.virtio_net.{VirtioNetDriver}
 use os.services.netstack.ethernet.{
-    EthAddress, EthFrame, eth_parse, eth_build,
+    EthAddress, EthFrame, eth_parse, eth_build, eth_write_address,
     ETHERTYPE_IPV4, ETHERTYPE_ARP, ETH_MAX_FRAME
 }
 use os.services.netstack.arp.{
-    ArpTable, ArpPacket, arp_parse, arp_build_request, arp_build_reply,
+    ArpTable,
     ARP_REQUEST, ARP_REPLY
 }
 use os.services.netstack.ipv4.{
     Ipv4Address, Ipv4Packet, Ipv4Header, ipv4_parse, ipv4_build, RoutingTable,
+    ipv4_payload_at, ipv4_write_header, net_checksum, net_u16, net_u32, net_put_u16, net_put_u32,
     IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP
 }
 use os.services.netstack.icmp.{
@@ -34,6 +35,7 @@ use os.services.netstack.udp.{
 }
 use os.services.netstack.tcp.{
     TcpState, TcpSegment, TcpHeader, tcp_parse, tcp_build_with_checksum, tcp_checksum,
+    tcp_write_header, tcp_checksum_at,
     TCP_FLAG_SYN, TCP_FLAG_ACK, tcp_has_flag
 }
 use os.services.netstack.tcp_table.{TcpTable}
@@ -66,11 +68,19 @@ impl NetstackService:
         var frame: [u8] = []
         for _ in 0u64..RECV_BUF_SIZE:
             frame.push(0u8)
+        var going: [u8] = []
+        for _ in 0u64..RECV_BUF_SIZE:
+            going.push(0u8)
+        var waiting: [u8] = []
+        for _ in 0u64..RECV_BUF_SIZE:
+            waiting.push(0u8)
+        var tcp = TcpTable.new(Ipv4Address.from_bytes(DEFAULT_IP_A, DEFAULT_IP_B, DEFAULT_IP_C, DEFAULT_IP_D))
+        tcp.direct = true
         NetstackService(
             driver: driver,
             arp_table: ArpTable.new(ARP_TABLE_CAPACITY),
             routing: RoutingTable.new(),
-            tcp: TcpTable.new(Ipv4Address.from_bytes(DEFAULT_IP_A, DEFAULT_IP_B, DEFAULT_IP_C, DEFAULT_IP_D)),
+            tcp: tcp,
             connect_waits: [],
             replies: [],
             udp_table: UdpTable.new(),
@@ -80,11 +90,14 @@ impl NetstackService:
             port_id: 0,
             receive_buffer: request,
             frame_buffer: frame,
+            send_buffer: going,
             running: false,
             next_ephemeral: EPHEMERAL_PORT_START,
             arp_aged_ms: 0,
+            arp_questions: 0,
             arp_wait_ip: 0u32,
-            arp_wait_packet: [],
+            arp_wait_packet: waiting,
+            arp_wait_length: 0,
             owners_asked_ms: 0
         )
 
@@ -201,7 +214,14 @@ impl NetstackService:
         if not self.running:
             return
         self.tcp.now_ms = now_ms
-        val arrived = self.process_incoming_frames()
+        # What has arrived is taken together and then answered together. Not
+        # without a limit: the timers and the other callers have their turn, and
+        # what a full card does not take now would wait in the heap.
+        var arrived = false
+        var frames = 0
+        while frames < FRAMES_A_STEP and self.tcp.out.len() < ANSWERS_WAITING and self.process_incoming_frames():
+            arrived = true
+            frames = frames + 1
         self.process_ipc_requests()
         # Whoever waits polls all the time, and the kernel gives no memory back:
         # a step with nothing to do must not allocate.
@@ -212,8 +232,14 @@ impl NetstackService:
         self.send_replies()
 
         if now_ms >= self.arp_aged_ms + 1000:
-            self.arp_table.age_entries((now_ms - self.arp_aged_ms) / 1000)
-            self.arp_aged_ms = now_ms
+            self.age_neighbours(now_ms)
+
+    me age_neighbours(now_ms: u64):
+        self.arp_table.age_entries((now_ms - self.arp_aged_ms) / 1000)
+        self.arp_aged_ms = now_ms
+        val soon = self.arp_table.to_renew()
+        if soon != 0u32:
+            self._send_arp(ARP_REQUEST, soon)
 
     fn _clock_ms() -> u64:
         """Milliseconds since start, in steps of 10. Stands still without a clock."""
@@ -231,18 +257,54 @@ impl NetstackService:
     me process_incoming_frames() -> bool:
         """Poll for and process an incoming Ethernet frame; false when there is none.
 
-        Uses the non-blocking recv_frame_poll() from the VirtIO driver.
+        Uses the non-blocking receive() of the VirtIO driver.
         Dispatches by EtherType: ARP (0x0806) or IPv4 (0x0800).
         """
         if not self.driver.frame_waiting():
             return false
-        val result = self.driver.recv_frame_poll(bytes_address(self.frame_buffer), self.frame_buffer.len().to_u64())
-        match result:
-            Ok(frame_len):
-                self._dispatch_frame(self._frame(frame_len))
-                return true
-            Err(_): pass
-        false
+        val length = self.driver.receive(bytes_address(self.frame_buffer), self.frame_buffer.len().to_u64())
+        if length <= 0:
+            return false
+        self.take_frame(length.to_u64())
+        true
+
+    me take_frame(length: u64):
+        """Process the frame of this length in `frame_buffer`."""
+        val kind = net_u16(self.frame_buffer, 12)
+        if kind == ETHERTYPE_ARP:
+            self.handle_arp(self.frame_buffer, length.to_i64())
+        else if kind == ETHERTYPE_IPV4 and not self._tcp_frame(length.to_i64()) and self._is_wanted(length.to_i64()):
+            self._dispatch_frame(self._frame(length))
+
+    me _is_wanted(length: i64) -> bool:
+        """Is the IPv4 packet in `frame_buffer` a datagram for a bound port or a ping
+        that can be answered now?
+        Everything else is dropped where it lies: any host can send it, and a copy
+        would stay in the kernel for good. No fragments, nothing joins them.
+        `me`, though it changes nothing: `fn` copies the whole service each time."""
+        val from = ipv4_payload_at(self.frame_buffer, 14, length)
+        val to = net_u32(self.frame_buffer, 30)
+        if from < 0 or from + 8 > length or (to != self.local_ip.value and to != 0xFFFFFFFFu32):
+            return false
+        val said = 14 + net_u16(self.frame_buffer, 16).to_i64()
+        val end = if said < length: said else: length
+        if self.frame_buffer[23] == IP_PROTO_UDP:
+            val size = net_u16(self.frame_buffer, from + 4).to_i64()
+            return size >= 8 and from + size <= end and self.udp_table.find_binding(net_u16(self.frame_buffer, from + 2)).is_some()
+        self.frame_buffer[23] == IP_PROTO_ICMP and self.frame_buffer[from] == ICMP_ECHO_REQUEST and
+            net_checksum(self.frame_buffer, from, end, 0u32) == 0u16 and self.driver.room_to_send()
+
+    me _tcp_frame(length: i64) -> bool:
+        """TCP for our address is read where it lies in `frame_buffer`; false for
+        any other frame. What a frame allocates the kernel never gets back."""
+        if length < 34 or length > self.frame_buffer.len() or net_u16(self.frame_buffer, 12) != ETHERTYPE_IPV4:
+            return false
+        val from = ipv4_payload_at(self.frame_buffer, 14, length)
+        if from < 0 or self.frame_buffer[23] != IP_PROTO_TCP or net_u32(self.frame_buffer, 30) != self.local_ip.value:
+            return false
+        val said = 14 + net_u16(self.frame_buffer, 16).to_i64()
+        self.tcp.input_at(self.frame_buffer, from, if said < length: said else: length, net_u32(self.frame_buffer, 26))
+        true
 
     fn _frame(length: u64) -> [u8]:
         """The frame of this length in the buffer, in an array of its own. Behind
@@ -262,7 +324,7 @@ impl NetstackService:
             Ok(frame):
                 # Not `match`: the seed lets a constant's name as a pattern take every value.
                 if frame.ethertype == ETHERTYPE_ARP:
-                    self.handle_arp(frame)
+                    self.handle_arp(data, data.len())
                 else if frame.ethertype == ETHERTYPE_IPV4:
                     self.handle_ipv4(frame)
 
@@ -270,39 +332,44 @@ impl NetstackService:
     # ARP Handling
     # ========================================================================
 
-    me handle_arp(frame: EthFrame):
-        """Process an ARP request or reply.
+    me handle_arp(data: [u8], length: i64):
+        """An ARP frame, read where it lies. Whoever sent it, its address is learned;
+        a request for our own is answered."""
+        if length < 42 or data[18] != 6u8 or data[19] != 4u8:
+            return
+        val ip = net_u32(data, 28)
+        self.arp_table.insert(ip, data, 22)
+        if self.arp_wait_ip != 0u32 and ip == self.arp_wait_ip:
+            self.arp_wait_ip = 0u32
+            if self.arp_wait_length > 0 and self.driver.room_to_send():
+                self.send_buffer.write_span(self.arp_wait_packet, 14, 0, self.arp_wait_length)
+                self._queue(self._finish(self.arp_table.place_of(ip), 14 + self.arp_wait_length))
+                self.driver.tell_card()
+        if net_u16(data, 20) == ARP_REQUEST and net_u32(data, 38) == self.local_ip.value:
+            self._send_arp(ARP_REPLY, ip)
 
-        - ARP Request for our IP: send ARP Reply with our MAC
-        - ARP Reply: update our ARP cache
-        """
-        val arp_result = arp_parse(frame.payload)
-        match arp_result:
-            Err(msg):
-                log_raw_println("[netstack] ARP parse error: {msg}")
-            Ok(arp):
-                # Always learn the sender's mapping
-                self.arp_table.insert(arp.sender_ip, arp.sender_mac)
-                if self.arp_wait_ip != 0u32 and arp.sender_ip == self.arp_wait_ip:
-                    self.arp_wait_ip = 0u32
-                    self._send_raw_frame(eth_build(arp.sender_mac, self.local_mac, ETHERTYPE_IPV4, self.arp_wait_packet))
-
-                if arp.operation == ARP_REQUEST:
-                    # Is this request for our IP?
-                    if arp.target_ip == self.local_ip.value:
-                        log_raw_println("[netstack] ARP request for our IP from {arp.sender_mac.to_text()}")
-                        val reply_payload = arp_build_reply(
-                            self.local_mac, self.local_ip.value,
-                            arp.sender_mac, arp.sender_ip
-                        )
-                        val eth_frame = eth_build(
-                            arp.sender_mac, self.local_mac,
-                            ETHERTYPE_ARP, reply_payload
-                        )
-                        self._send_raw_frame(eth_frame)
-
-                else if arp.operation == ARP_REPLY:
-                    log_raw_println("[netstack] ARP reply: {Ipv4Address.from_u32(arp.sender_ip).to_text()} -> {arp.sender_mac.to_text()}")
+    me _send_arp(operation: u16, ip: u32):
+        """A question for the hardware address of `ip`, to all, or an answer to it.
+        Dropped when the card is full: both come again, and nobody waits for it."""
+        if not self.driver.room_to_send():
+            return
+        for i in 0..60:
+            self.send_buffer[i] = if i < 6: 0xFFu8 else: 0u8
+        if operation == ARP_REPLY:
+            val place = self.arp_table.place_of(ip)
+            eth_write_address(self.send_buffer, 0, self.arp_table.entries[place].mac)
+            eth_write_address(self.send_buffer, 32, self.arp_table.entries[place].mac)
+        eth_write_address(self.send_buffer, 6, self.local_mac)
+        net_put_u16(self.send_buffer, 12, ETHERTYPE_ARP)
+        net_put_u16(self.send_buffer, 14, 1u16)             # Ethernet and IPv4, 6 and 4 bytes
+        net_put_u16(self.send_buffer, 16, ETHERTYPE_IPV4)
+        net_put_u16(self.send_buffer, 18, 0x0604u16)
+        net_put_u16(self.send_buffer, 20, operation)
+        eth_write_address(self.send_buffer, 22, self.local_mac)
+        net_put_u32(self.send_buffer, 28, self.local_ip.value)
+        net_put_u32(self.send_buffer, 38, ip)
+        self._queue(60)
+        self.driver.tell_card()
 
     # ========================================================================
     # IPv4 Handling
@@ -360,11 +427,72 @@ impl NetstackService:
             self.tcp.input_bytes(packet.payload, packet.header.src)
 
     me send_tcp_output():
-        """Send what TCP has ready."""
-        if self.tcp.out.len() == 0:
-            return
-        for one in self.tcp.take_output():
-            self.send_ipv4(one.remote, IP_PROTO_TCP, self.tcp.encode(one))
+        """Send what TCP has ready. When the card has no free buffer the rest stays
+        with its connection and leaves in a later step."""
+        while self.driver.room_to_send():
+            val length = self.next_tcp_frame()
+            if length < 0:
+                break
+            if length > 0:
+                self._queue(length)
+        self.driver.tell_card()
+
+    me _queue(length: i64):
+        """Hand the frame in `send_buffer` to the driver."""
+        val problem = self.driver.queue_frame(_frame_addr(self.send_buffer), length.to_u64())
+        if problem != "":
+            log_raw_println(problem)        # a new text would stay in the kernel for good
+
+    me next_tcp_frame() -> i64:
+        """Build the frame of the next TCP segment in `send_buffer`. Its length; 0:
+        the segment waits for the hardware address of its next hop; -1: no more.
+        Everything is written at its place there: one small array takes 1 KB in the
+        kernel, for good."""
+        var remote: u32 = 0u32
+        var end = 34
+        if self.tcp.out.len() > 0:
+            val one = self.tcp.out[0]
+            remote = one.remote.value
+            end = end + tcp_write_header(self.send_buffer, 34, one.segment.header)
+            val count = one.segment.data.len()
+            if count > 0:
+                self.send_buffer.write_span(one.segment.data, end, 0, count)
+                end = end + count
+            self.tcp.first_is_sent()
+        else:
+            val i = self.tcp.next_direct()
+            if i < 0:
+                return -1
+            val conn = self.tcp.conns[i]
+            remote = conn.remote_addr.value
+            end = end + tcp_write_header(self.send_buffer, 34, self.tcp.going)
+            val ring = conn.send_ring()     # named: see recv_span
+            ring.copy_to(conn.next_from, self.send_buffer, end, conn.next_count)
+            end = end + conn.next_count
+        net_put_u16(self.send_buffer, 50, tcp_checksum_at(self.local_ip.value, remote, self.send_buffer, 34, end))
+        ipv4_write_header(self.send_buffer, 14, self.local_ip.value, remote, IP_PROTO_TCP, end - 34)
+        var hop = remote                # as _next_hop
+        if (remote & self.subnet_mask.value) != (self.local_ip.value & self.subnet_mask.value):
+            val gateway = self.routing.gateway_of(remote)
+            if gateway != 0u32:
+                hop = gateway
+        val place = self.arp_table.place_of(hop)
+        if place < 0:
+            self._ask_for(hop, self.send_buffer, 14, end - 14)
+            return 0
+        self._finish(place, end)
+
+    me _finish(place: i64, length: i64) -> i64:
+        """The Ethernet header in front of the packet in `send_buffer`, for the
+        neighbour at this place of the ARP table. The length of the frame."""
+        eth_write_address(self.send_buffer, 0, self.arp_table.entries[place].mac)
+        eth_write_address(self.send_buffer, 6, self.local_mac)
+        net_put_u16(self.send_buffer, 12, ETHERTYPE_IPV4)
+        var end = length
+        while end < 60:                 # the shortest frame; not bytes of an earlier one
+            self.send_buffer[end] = 0u8
+            end = end + 1
+        end
 
     # ========================================================================
     # UDP Handling
@@ -403,28 +531,33 @@ impl NetstackService:
         """
         val ip_pkt = ipv4_build(self.local_ip, dst_ip, protocol, payload)
 
-        # Determine next-hop IP (gateway or direct)
-        var next_hop = dst_ip
+        val next_hop = self._next_hop(dst_ip)
+        val place = self.arp_table.place_of(next_hop.value)
+        if place >= 0:
+            self._send_raw_frame(eth_build(self.arp_table.entries[place].mac, self.local_mac, ETHERTYPE_IPV4, ip_pkt))
+        else:
+            self._ask_for(next_hop.value, ip_pkt, 0, ip_pkt.len())
+
+    me _next_hop(dst_ip: Ipv4Address) -> Ipv4Address:
+        """The neighbour that takes a packet for this address: itself or the gateway."""
         if not dst_ip.in_subnet(self.local_ip, self.subnet_mask):
             val gw = self.routing.lookup(dst_ip)
-            if gw.?:
-                next_hop = gw.unwrap()
+            if gw.is_some():
+                return gw.unwrap()
+        dst_ip
 
-        # Resolve MAC for next hop
-        var dst_mac = self.arp_table.lookup(next_hop.value)
-        if dst_mac.?:
-            val mac = dst_mac.unwrap()
-            val eth_frame = eth_build(mac, self.local_mac, ETHERTYPE_IPV4, ip_pkt)
-            self._send_raw_frame(eth_frame)
-        else:
-            # Ask for it. The packet leaves with the answer; without this the first
-            # SYN to a new host always waited for its repetition, a whole second.
-            self.arp_wait_ip = next_hop.value
-            self.arp_wait_packet = ip_pkt
-            log_raw_println("[netstack] ARP miss for {next_hop.to_text()}, sending request")
-            val arp_req = arp_build_request(self.local_mac, self.local_ip.value, next_hop.value)
-            val arp_frame = eth_build(EthAddress.broadcast(), self.local_mac, ETHERTYPE_ARP, arp_req)
-            self._send_raw_frame(arp_frame)
+    me _ask_for(hop: u32, data: [u8], from: i64, count: i64):
+        """Ask for the hardware address of `hop`; the packet data[from .. from + count]
+        leaves with the answer. One packet waits, the last of all; it is overwritten
+        or sent, never kept elsewhere. TCP sends the others again."""
+        self.arp_wait_length = 0
+        if 14 + count <= self.send_buffer.len():
+            self.arp_wait_packet.write_span(data, 0, from, count)
+            self.arp_wait_length = count
+        self.arp_wait_ip = hop
+        if self.arp_table.may_ask(hop, self.tcp.now_ms, self.routing.gateway_of(hop) == hop or self.tcp.needs(hop)):
+            self.arp_questions = self.arp_questions + 1
+            self._send_arp(ARP_REQUEST, hop)
 
     me _send_raw_frame(frame: [u8]):
         """Send a raw Ethernet frame via the VirtIO driver."""

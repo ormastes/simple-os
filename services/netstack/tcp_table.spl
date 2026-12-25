@@ -9,11 +9,13 @@ use os.services.netstack.socket.{SocketTable, SocketProtocol, SockAddr, OsSocket
 use os.services.netstack.tcp.{
     TcpHeader, TcpSegment, TcpState,
     TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_FLAG_SYN,
-    tcp_build_with_checksum, tcp_checksum, tcp_parse, tcp_parse_mss,
-    tcp_has_flag, tcp_state_name, seq_gt, seq_lte
+    tcp_build_with_checksum, tcp_mss_at, tcp_copy_header,
+    tcp_has_flag, tcp_state_name, seq_gt, seq_lte, tcp_header_blank, tcp_read_header, tcp_checksum_at
 }
-use os.services.netstack.tcp_ring.{TcpRing}
-use os.services.netstack.tcp_connection.{TcpConnection, tcp_connection_blank, TCP_SEND_BUFFER_CAP, TCP_RECV_BUFFER_CAP}
+use os.services.netstack.tcp_ring.{TcpPairs}
+use os.services.netstack.tcp_connection.{TcpConnection, TcpSaid, tcp_connection_beside, TCP_RECV_BUFFER_CAP}
+
+# Gives back an array that nobody else holds.
 
 # More are not taken. The longest finished one in TIME_WAIT goes first.
 val TCP_MAX_CONNECTIONS: i64 = 4096
@@ -21,17 +23,31 @@ val TCP_MAX_CONNECTIONS: i64 = 4096
 val TCP_MAX_BUFFERED: i64 = 256
 # Of these half-open: a SYN is answered, the peer has not shown that it exists.
 val TCP_MAX_HALF_OPEN: i64 = 512
+# Of our own connections: no more segments without data wait for the card than there
+# are connections. Each one repeats what it needs, so the rest is dropped. Without
+# this a connection could leave some 8 (its SYN and 7 repeats), 32768 in all, and one
+# that was closed makes room for the next: no limit.
+val TCP_MAX_WAITING: i64 = 4096
 val HALF_OPEN_MIN_MS: u64 = 1000
 val COOKIE_PERIOD_MS: u64 = 65536
 # Less room in the send buffer is not worth waking anybody.
 val TCP_USEFUL_ROOM: u64 = 4096
+
+# Numbers of Linux, for the two calls that answer with a number.
+val TCP_EBADF: i64 = 9
+val TCP_EAGAIN: i64 = 11
+val TCP_EPIPE: i64 = 32
+val TCP_ECONNRESET: i64 = 104
+val TCP_ENOTCONN: i64 = 107
+val TCP_ETIMEDOUT: i64 = 110
 val TCP_MAX_BACKLOG: i64 = 128
 val TCP_EPHEMERAL_START: u32 = 49152
 val TCP_EPHEMERAL_COUNT: u32 = 16384
 
 val NO_SECRET: text = "no random secret: TCP is off"
 
-struct TcpOut:
+# A segment to send. One without data is used again: `_queue` fills it.
+class TcpOut:
     remote: Ipv4Address
     segment: TcpSegment
 
@@ -57,11 +73,21 @@ struct TcpTable:
     secret_1: u64
     cookies_until: u64      # answers to SYN cookies may arrive before this time
     half_full_until: u64    # no half-open one gives way before this time
-    # Used again and again: tcp_ring.spl says why.
+    # Used again and again: tcp_ring.spl says why. `unused_out` holds as many as ever
+    # waited at a time: up to TCP_MAX_WAITING. Strays alone stop at 64, see poll_at.
     unused_conns: [TcpConnection]
-    unused_rings: [TcpRing]
-    no_ring: TcpRing
+    unused_out: [TcpOut]
+    said: TcpSaid
+    pairs: TcpPairs         # the buffers; a connection holds a number
+    no_bytes: [u8]
     buffered: i64           # connections that have buffers
+    # `direct`: the owner builds each segment of an open connection in its own
+    # frame, straight from the send buffer (next_direct), when the card takes it.
+    # Else, and for all other segments, they wait in `out`.
+    direct: bool
+    asked: i64              # next_direct has asked the connections before this one
+    arrived: TcpHeader      # filled again for each segment
+    going: TcpHeader
 
 impl TcpTable:
     static fn new(local_ip: Ipv4Address) -> TcpTable:
@@ -69,7 +95,9 @@ impl TcpTable:
             local_ip: local_ip, now_ms: 0, conns: [], ends: [], sockets: SocketTable.new(),
             out: [], next_conn_id: 1, next_port: 0u32,
             has_secret: false, secret_0: 0, secret_1: 0, cookies_until: 0, half_full_until: 0,
-            unused_conns: [], unused_rings: [], no_ring: TcpRing.new(0), buffered: 0
+            unused_conns: [], unused_out: [],
+            said: TcpSaid.new(), pairs: TcpPairs.new(TCP_RECV_BUFFER_CAP.to_i64()), no_bytes: [], buffered: 0,
+            direct: false, asked: 0, arrived: tcp_header_blank(), going: tcp_header_blank()
         )
 
     me set_secret(bytes: [u8]) -> bool:
@@ -79,8 +107,25 @@ impl TcpTable:
             return false
         self.secret_0 = _word(bytes, 0)
         self.secret_1 = _word(bytes, 8)
+        if not self.has_secret:
+            self._make_places()
         self.has_secret = true
         true
+
+    me _make_places():
+        """The lists that hold every connection get their final size once: an array
+        that is emptied keeps its places. Grown on the way, each would double at
+        some connection, and memory would depend on more than their number."""
+        val one = tcp_connection_beside(self.pairs, self.said)
+        for _ in 0..TCP_MAX_CONNECTIONS:
+            self.conns.push(one)
+            self.ends.push(0u32)
+            self.unused_conns.push(one)
+        for _ in 0..TCP_MAX_CONNECTIONS:
+            self.conns.pop()
+            self.ends.pop()
+            self.unused_conns.pop()
+        self.unused_conns.push(one)
 
     me take_output() -> [TcpOut]:
         var sent: [TcpOut] = []
@@ -88,7 +133,69 @@ impl TcpTable:
             sent.push(one)
         while self.out.len() > 0:
             self.out.pop()
+        while self.direct:
+            val i = self.next_direct()
+            if i < 0:
+                break
+            sent.push(self._direct_segment(i))
         sent
+
+    me next_direct() -> i64:
+        """The connection whose next segment leaves now, its header in `going` and
+        its bytes as TcpConnection.next_segment says; -1: no more for now."""
+        while self.asked < self.conns.len():
+            self.conns[self.asked].now_ms = self.now_ms
+            if self.conns[self.asked].next_segment(self.going):
+                return self.asked
+            self.asked = self.asked + 1
+        -1
+
+    me _direct_segment(i: i64) -> TcpOut:
+        val header = tcp_header_blank()
+        tcp_copy_header(self.going, header)
+        val conn = self.conns[i]
+        TcpOut(remote: Ipv4Address(value: conn.remote_addr.value),
+            segment: TcpSegment(header: header, data: conn.send_ring().peek(conn.next_from, conn.next_count)))
+
+    me _flow(i: u64):
+        """Connection i may have something to send."""
+        if self.direct:
+            self.asked = 0
+        else:
+            self._send(i, self.conns[i].pump())
+
+    me _queue(remote: u32) -> TcpHeader:
+        """The header of a new segment without data at the end of `out`, to be filled."""
+        if self.unused_out.len() == 0:
+            self.unused_out.push(TcpOut(remote: Ipv4Address(value: 0u32),
+                segment: TcpSegment(header: tcp_header_blank(), data: [])))
+        val one = self.unused_out[self.unused_out.len() - 1]
+        self.unused_out.pop()
+        one.remote.value = remote
+        self.out.push(one)
+        one.segment.header
+
+    me _tell(i: u64):
+        """Send what connection i has said, and see whether it has more."""
+        for k in 0..self.said.count:
+            if self.out.len() < TCP_MAX_WAITING:
+                tcp_copy_header(self.said.headers[k], self._queue(self.conns[i].remote_addr.value))
+        self.said.count = 0
+        self._flow(i)
+
+    me needs(remote: u32) -> bool:
+        """Has this host a connection with `remote` that is more than its SYN?"""
+        for i in 0..self.conns.len():
+            if self.conns[i].remote_addr.value == remote and not _half_open(self.conns[i]):
+                return true
+        false
+
+    me first_is_sent():
+        """The oldest of `out` has left."""
+        val one = self.out[0]
+        self.out.remove(0)
+        if one.segment.data.len() == 0:
+            self.unused_out.push(one)
 
     # ---- time and arriving segments ----------------------------------------
 
@@ -97,12 +204,17 @@ impl TcpTable:
         self.now_ms = now_ms
         var i: u64 = 0
         while i < self.conns.len():
-            self._send(i, self.conns[i].tick(now_ms))
-            self._publish(i)
+            if self.direct and (self.conns[i].deadline == 0 or now_ms < self.conns[i].deadline):
+                self.conns[i].now_ms = now_ms       # no timer: only sending, which _flow brings
+            else:
+                self.conns[i].pass_time(now_ms)
+                self._tell(i)
+                self._publish(i)
             i = i + 1
+        self.asked = 0
         self._forget_finished()
 
-    fn due(now_ms: u64) -> bool:
+    me due(now_ms: u64) -> bool:
         """Has a timer of a connection run out?"""
         var i = 0
         while i < self.conns.len():
@@ -111,15 +223,34 @@ impl TcpTable:
             i = i + 1
         false
 
+    me input_at(bytes: [u8], at: i64, end: i64, src: u32) -> bool:
+        """An arriving segment as it was on the wire, bytes[at .. end], read where it
+        lies; false when it is damaged."""
+        val from = self._read(bytes, at, end, src)
+        if from < 0:
+            return false
+        val i = self._find(src, self.arrived.src_port, self.arrived.dst_port)
+        if i >= 0:
+            self.conns[i].now_ms = self.now_ms
+            if self.conns[i].take_usual(self.arrived, bytes, from, end - from):
+                self._flow(i.to_u64())
+                return true
+        self._arrive(self.arrived, bytes, from, end - from, src, tcp_mss_at(bytes, at))
+        true
+
     me input_bytes(raw: [u8], src_ip: Ipv4Address) -> bool:
-        """An arriving segment as it was on the wire; false when it is damaged."""
-        match tcp_parse(raw):
-            Err(_): false
-            Ok(segment):
-                if tcp_checksum(src_ip, self.local_ip, raw) != 0u16:    # RFC 9293 3.1
-                    return false
-                self.input(segment, src_ip, tcp_parse_mss(raw))
-                true
+        """The same without the short way for the usual segments."""
+        val from = self._read(raw, 0, raw.len(), src_ip.value)
+        if from >= 0:
+            self._arrive(self.arrived, raw, from, raw.len() - from, src_ip.value, tcp_mss_at(raw, 0))
+        from >= 0
+
+    me _read(bytes: [u8], at: i64, end: i64, src: u32) -> i64:
+        """Its header into `arrived`; where its data begins, -1 when it is damaged."""
+        val from = tcp_read_header(bytes, at, end, self.arrived)
+        if from >= 0 and tcp_checksum_at(src, self.local_ip.value, bytes, at, end) != 0u16:
+            return -1                   # RFC 9293 3.1
+        from
 
     fn encode(one: TcpOut) -> [u8]:
         val header = one.segment.header
@@ -128,42 +259,49 @@ impl TcpTable:
 
     me input(segment: TcpSegment, src_ip: Ipv4Address, mss: u64):
         """A segment for this host. `mss`: the option of a SYN, or the default."""
-        val flags = segment.header.flags
+        self._arrive(segment.header, segment.data, 0, segment.data.len(), src_ip.value, mss)
+
+    me _arrive(header: TcpHeader, bytes: [u8], from: i64, count: i64, src: u32, mss: u64):
+        """A segment with the data bytes[from .. from + count]."""
+        val flags = header.flags
         val syn = tcp_has_flag(flags, TCP_FLAG_SYN) and not tcp_has_flag(flags, TCP_FLAG_ACK) and
             not tcp_has_flag(flags, TCP_FLAG_RST)
-        var found = self._find(src_ip, segment.header.src_port, segment.header.dst_port)
-        if found < 0 and not tcp_has_flag(flags, TCP_FLAG_RST) and self._take_cookie(segment, src_ip):
+        var found = self._find(src, header.src_port, header.dst_port)
+        if found < 0 and not tcp_has_flag(flags, TCP_FLAG_RST) and self._take_cookie(header, src):
             found = self.conns.len() - 1
         if found >= 0:
             val i = found.to_u64()
             if syn and tcp_state_name(self.conns[i].state) == "TIME_WAIT" and
-                    seq_gt(segment.header.seq_num, self.conns[i].rcv_nxt):
-                # A new connection between the same ends (RFC 9293 3.6.1).
-                self._incoming(segment, src_ip, mss, self.conns[i].conn_id, self.conns[i].snd_max + 128000u32)
+                    seq_gt(header.seq_num, self.conns[i].rcv_nxt) and
+                    (self.conns[i].orphan or self.conns[i].recv_ring().len() == 0):
+                # A new connection between the same ends (RFC 9293 3.6.1), unless
+                # a program still has data of the old one to read.
+                self._incoming(header, count, src, mss, self.conns[i].conn_id, self.conns[i].snd_max + 128000u32)
                 return
-            if _half_open(self.conns[i]) and self.conns[i].opened_by(segment) and not self._opening(self.conns[i]):
+            if _half_open(self.conns[i]) and self.conns[i].opened_by(header, count) and not self._opening(self.conns[i]):
                 return                  # no place now; the SYN+ACK goes out again
             self.conns[i].now_ms = self.now_ms
             if tcp_has_flag(flags, TCP_FLAG_SYN):
                 self.conns[i].peer_mss = mss
-            self._send(i, self.conns[i].process_segment(segment, src_ip))
+            self.conns[i].take(header, bytes, from, count, src)
+            self._tell(i)
             self._publish(i)
             if self.conns[i].is_closed():
                 self._forget_finished()
             return
         if syn:
-            self._incoming(segment, src_ip, mss, 0, 0u32)
+            self._incoming(header, count, src, mss, 0, 0u32)
         else if not tcp_has_flag(flags, TCP_FLAG_RST):
-            self._refuse(segment, src_ip)
+            self._refuse(header, count, src)
 
-    me _incoming(segment: TcpSegment, src_ip: Ipv4Address, mss: u64, old: u64, floor: u32):
+    me _incoming(header: TcpHeader, count: i64, src: u32, mss: u64, old: u64, floor: u32):
         """A SYN that belongs to no connection, or takes the place of `old` in
         TIME_WAIT; that one stays, and with it the floor, until there is a place."""
         if not self.has_secret:
             return
-        val listener = self.sockets.find_listener(segment.header.dst_port)
+        val listener = self.sockets.find_listener(header.dst_port)
         if not listener.?:
-            self._refuse(segment, src_ip)
+            self._refuse(header, count, src)
             return
         val sock = listener.unwrap()
         if sock.accept_queue.len() >= _backlog(sock.backlog):
@@ -171,110 +309,98 @@ impl TcpTable:
         # Buffers are asked for when the handshake ends; there may be some by then.
         if not self._half_open_place(TCP_MAX_HALF_OPEN) or not self._make_room():
             if old == 0:
-                self._send_cookie(segment, src_ip, mss)
+                self._send_cookie(header, src, mss)
             return
         if old != 0:
             self._remove(old)
-        val iss = self._new_iss(src_ip, segment.header.src_port, segment.header.dst_port)
-        val place = self.conns.len()        # where _answer_syn puts the connection
-        val answer = self._answer_syn(segment, src_ip, mss, sock.fd,
-            if old != 0 and seq_lte(iss, floor): floor else: iss)
-        self._send(place, answer)
+        val iss = self._new_iss(src, header.src_port, header.dst_port)
+        self._answer_syn(header, src, mss, sock.fd, if old != 0 and seq_lte(iss, floor): floor else: iss)
+        self._tell(self.conns.len().to_u64() - 1)
 
-    me _answer_syn(segment: TcpSegment, src_ip: Ipv4Address, mss: u64, listener: i32, iss: u32) -> [TcpSegment]:
-        """A half-open connection, the last of `conns`; returns its SYN+ACK."""
-        var conn = self._take_connection(TcpState.Listen, segment.header.dst_port, Ipv4Address.any(), 0u16)
+    me _answer_syn(header: TcpHeader, src: u32, mss: u64, listener: i32, iss: u32):
+        """A half-open connection, the last of `conns`; it has said its SYN+ACK."""
+        val conn = self._take_connection(TcpState.Listen, header.dst_port, 0u32, 0u16)
         conn.conn_id = self.next_conn_id
         self.next_conn_id = self.next_conn_id + 1
         conn.listener_fd = listener
         conn.peer_mss = mss
         conn.now_ms = self.now_ms
         conn.set_iss(iss)
-        val reply = conn.process_segment(segment, src_ip)
+        conn.take(header, self.no_bytes, 0, 0, src)
         self._add(conn)
-        reply
 
     # SYN cookies (RFC 4987 3.6). Without a place for a half-open connection the
     # sequence number of the answer holds what is needed to make one later: its
     # last two bits the segment size, the others a keyed hash of it, of the ends,
     # of the peer's number and of the time. Nothing is kept.
 
-    fn _cookie(src_ip: Ipv4Address, segment: TcpSegment, irs: u32, period: u64, size: u64) -> u32:
+    me _cookie(src: u32, header: TcpHeader, irs: u32, period: u64, size: u64) -> u32:
         # The last word is never 0: no cookie is the number of `_new_iss`.
         val hash = siphash24_words(self.secret_0, self.secret_1,
-            (self.local_ip.value.to_u64() << 32) | src_ip.value.to_u64(),
-            (irs.to_u64() << 32) | (segment.header.dst_port.to_u64() << 16) | segment.header.src_port.to_u64(),
+            (self.local_ip.value.to_u64() << 32) | src.to_u64(),
+            (irs.to_u64() << 32) | (header.dst_port.to_u64() << 16) | header.src_port.to_u64(),
             ((period + 1) << 2) | size)
         (((hash << 2) & 0xFFFFFFFC) | size).to_u32()
 
-    me _send_cookie(segment: TcpSegment, src_ip: Ipv4Address, mss: u64):
+    me _send_cookie(header: TcpHeader, src: u32, mss: u64):
         self.cookies_until = self.now_ms + 2 * COOKIE_PERIOD_MS
         var size: u64 = 3
         while size > 0 and _cookie_mss(size) > mss:
             size = size - 1
-        self.out.push(TcpOut(remote: Ipv4Address(value: src_ip.value), segment: TcpSegment(
-            header: TcpHeader(
-                src_port: segment.header.dst_port, dst_port: segment.header.src_port,
-                seq_num: self._cookie(src_ip, segment, segment.header.seq_num, self.now_ms / COOKIE_PERIOD_MS, size),
-                ack_num: segment.header.seq_num + 1u32,
-                data_offset: 5u8, flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
-                window: TCP_RECV_BUFFER_CAP.to_u16(), checksum: 0u16, urgent_ptr: 0u16
-            ),
-            data: []
-        )))
+        val answer = self._queue(src)
+        answer.src_port = header.dst_port
+        answer.dst_port = header.src_port
+        answer.seq_num = self._cookie(src, header, header.seq_num, self.now_ms / COOKIE_PERIOD_MS, size)
+        answer.ack_num = header.seq_num + 1u32
+        answer.flags = TCP_FLAG_SYN | TCP_FLAG_ACK
+        answer.window = TCP_RECV_BUFFER_CAP.to_u16()
 
-    me _take_cookie(segment: TcpSegment, src_ip: Ipv4Address) -> bool:
+    me _take_cookie(header: TcpHeader, src: u32) -> bool:
         """Is it the answer to a cookie of the last one to two periods? Then its
         half-open connection is there again, as the last of `conns`."""
-        val flags = segment.header.flags
+        val flags = header.flags
         if self.now_ms >= self.cookies_until or tcp_has_flag(flags, TCP_FLAG_SYN) or not tcp_has_flag(flags, TCP_FLAG_ACK):
             return false
-        val listener = self.sockets.find_listener(segment.header.dst_port)
+        val listener = self.sockets.find_listener(header.dst_port)
         if not listener.?:
             return false
-        val cookie = segment.header.ack_num - 1u32
-        val irs = segment.header.seq_num - 1u32
+        val cookie = header.ack_num - 1u32
+        val irs = header.seq_num - 1u32
         val size = (cookie & 3u32).to_u64()
         val period = self.now_ms / COOKIE_PERIOD_MS
-        if cookie != self._cookie(src_ip, segment, irs, period, size) and
-                (period == 0 or cookie != self._cookie(src_ip, segment, irs, period - 1, size)):
+        if cookie != self._cookie(src, header, irs, period, size) and
+                (period == 0 or cookie != self._cookie(src, header, irs, period - 1, size)):
             return false
         val sock = listener.unwrap()
         if sock.accept_queue.len() >= _backlog(sock.backlog) or self.buffered >= TCP_MAX_BUFFERED or
                 not self._make_room():
             return false                # a reset tells the peer; nobody would send again
-        val syn = TcpSegment(
-            header: TcpHeader(
-                src_port: segment.header.src_port, dst_port: segment.header.dst_port,
-                seq_num: irs, ack_num: 0u32, data_offset: 5u8, flags: TCP_FLAG_SYN,
-                window: segment.header.window, checksum: 0u16, urgent_ptr: 0u16
-            ),
-            data: []
-        )
-        self._answer_syn(syn, src_ip, _cookie_mss(size), sock.fd, cookie)
+        # The SYN as it was. `going` is free: no segment is being built now.
+        tcp_copy_header(header, self.going)
+        self.going.seq_num = irs
+        self.going.ack_num = 0u32
+        self.going.flags = TCP_FLAG_SYN
+        self._answer_syn(self.going, src, _cookie_mss(size), sock.fd, cookie)
+        self.said.count = 0             # the cookie was the SYN+ACK
         self.conns[self.conns.len() - 1].rtt_running = false    # when it left is not known
         true
 
-    me _refuse(segment: TcpSegment, src_ip: Ipv4Address):
+    me _refuse(header: TcpHeader, count: i64, src: u32):
         """No connection: a reset (RFC 9293 3.10.7.1)."""
-        val flags = segment.header.flags
+        val flags = header.flags
         val acked = tcp_has_flag(flags, TCP_FLAG_ACK)
-        var length = segment.data.len().to_u32()
+        var length = count.to_u32()
         if tcp_has_flag(flags, TCP_FLAG_SYN):
             length = length + 1u32
         if tcp_has_flag(flags, TCP_FLAG_FIN):
             length = length + 1u32
-        self.out.push(TcpOut(remote: src_ip, segment: TcpSegment(
-            header: TcpHeader(
-                src_port: segment.header.dst_port, dst_port: segment.header.src_port,
-                seq_num: if acked: segment.header.ack_num else: 0u32,
-                ack_num: if acked: 0u32 else: segment.header.seq_num + length,
-                data_offset: 5u8,
-                flags: if acked: TCP_FLAG_RST else: TCP_FLAG_RST | TCP_FLAG_ACK,
-                window: 0u16, checksum: 0u16, urgent_ptr: 0u16
-            ),
-            data: []
-        )))
+        val answer = self._queue(src)
+        answer.src_port = header.dst_port
+        answer.dst_port = header.src_port
+        answer.seq_num = if acked: header.ack_num else: 0u32
+        answer.ack_num = if acked: 0u32 else: header.seq_num + length
+        answer.flags = if acked: TCP_FLAG_RST else: TCP_FLAG_RST | TCP_FLAG_ACK
+        answer.window = 0u16
 
     # ---- calls of the applications -----------------------------------------
 
@@ -309,28 +435,32 @@ impl TcpTable:
 
     me connect(fd: i32, remote: SockAddr) -> Result<u64, text>:
         """Start an active open; returns the connection number."""
+        val problem = self.start_connect(fd, remote.ip.value, remote.port)
+        if problem == "": Ok(self.conns[self.conns.len() - 1].conn_id) else: Err(problem)
+
+    me start_connect(fd: i32, ip: u32, port: u16) -> text:
+        """The same; "" when the SYN is on its way, else why not."""
         if not self.has_secret:
-            return Err(NO_SECRET)
+            return NO_SECRET
         if self.buffered >= TCP_MAX_BUFFERED or not self._make_room():
-            return Err("too many connections")
-        val port = self._local_port(fd, remote)
-        if port == 0u16:
-            return Err("no free port")
-        match self.sockets.connect(fd, remote):
-            Ok(_): pass
-            Err(message): return Err(message)
-        var conn = self._take_connection(TcpState.Closed, port, remote.ip, remote.port)
-        self._give_buffers(conn)
+            return "too many connections"
+        val local = self._local_port(fd, ip, port)
+        if local == 0u16:
+            return "no free port"
+        val problem = self.sockets.start_connect(fd, ip, port)
+        if problem != "":
+            return problem
+        val conn = self._take_connection(TcpState.Closed, local, ip, port)
         conn.conn_id = self.next_conn_id
         self.next_conn_id = self.next_conn_id + 1
+        self._give_buffers(conn)
         conn.now_ms = self.now_ms
-        conn.set_iss(self._new_iss(remote.ip, remote.port, port))
-        val syn = conn.connect()
-        val id = conn.conn_id
+        conn.set_iss(self._new_iss(ip, port, local))
+        conn.start()
         self._add(conn)
-        self.sockets.attach_connecting(fd, SockAddr(ip: self.local_ip, port: port), id)
-        self._send(self.conns.len() - 1, syn)
-        Ok(id)
+        self.sockets.attach(fd, self.local_ip.value, local, conn.conn_id)
+        self._tell(self.conns.len().to_u64() - 1)
+        ""
 
     me accept(fd: i32) -> Result<TcpAccepted, text>:
         """The next waiting connection and its peer."""
@@ -353,7 +483,7 @@ impl TcpTable:
             return Err("not connected")
         self.conns[i.to_u64()].now_ms = self.now_ms
         val queued = self.conns[i.to_u64()].send_data(data)
-        self._send(i.to_u64(), self.conns[i.to_u64()].pump())
+        self._flow(i.to_u64())
         queued
 
     me recv(fd: i32, max: u64) -> Result<[u8], text>:
@@ -363,8 +493,52 @@ impl TcpTable:
             return Err("not connected")
         self.conns[i.to_u64()].now_ms = self.now_ms
         val taken = self.conns[i.to_u64()].recv_data_result(max)
-        self._send(i.to_u64(), self.conns[i.to_u64()].pump())
+        self._flow(i.to_u64())
         taken
+
+    # The same two without an array for each call, for a program that moves much.
+    # At least 1: so many bytes. 0: the end of the stream (only recv_span).
+    # Below 0: an error number of Linux with a minus.
+
+    me send_span(fd: i32, data: [u8], from: i64, length: i64) -> i64:
+        val i = self._of_fd(fd)
+        if i < 0:
+            return self._no_connection(fd)
+        val at = i.to_u64()
+        self.conns[at].now_ms = self.now_ms
+        val taken = self.conns[at].send_span(data, from, length)
+        if taken < 0:
+            return self._failure(at, true)
+        if taken == 0:
+            return 0 - TCP_EAGAIN
+        self._flow(at)
+        taken
+
+    me recv_span(fd: i32, buffer: [u8], from: i64, length: i64) -> i64:
+        val i = self._of_fd(fd)
+        if i < 0:
+            return self._no_connection(fd)
+        val at = i.to_u64()
+        self.conns[at].now_ms = self.now_ms
+        val taken = self.conns[at].recv_span(buffer, from, length)
+        if taken == 0:
+            return self._failure(at, false)
+        self._flow(at)
+        taken
+
+    fn _no_connection(fd: i32) -> i64:
+        if self.sockets.index_of(fd) < 0: 0 - TCP_EBADF else: 0 - TCP_ENOTCONN
+
+    fn _failure(at: u64, writing: bool) -> i64:
+        """Why no byte moved."""
+        val error = self.conns[at].last_error
+        if error == "timeout":
+            return 0 - TCP_ETIMEDOUT
+        if error.len() > 0:
+            return 0 - TCP_ECONNRESET
+        if writing:
+            return 0 - TCP_EPIPE
+        if self.conns[at].peer_closed: 0 else: 0 - TCP_EAGAIN
 
     me recv_text(fd: i32, max: u64) -> Result<[u8], i32>:
         """Like recv, but never cuts a character; no bytes when nothing is there."""
@@ -373,7 +547,7 @@ impl TcpTable:
             return Ok([])
         self.conns[i.to_u64()].now_ms = self.now_ms
         val taken = self.conns[i.to_u64()].recv_text_chunk(max)
-        self._send(i.to_u64(), self.conns[i.to_u64()].pump())
+        self._flow(i.to_u64())
         taken
 
     # Readiness as poll(2) means it: the call after it does not answer
@@ -413,23 +587,39 @@ impl TcpTable:
 
     me close(fd: i32) -> Result<bool, text>:
         """Give the descriptor back. Queued data still goes out, then the FIN."""
+        if self.give_back(fd): Ok(true) else: Err("invalid fd: {fd}")
+
+    me give_back(fd: i32) -> bool:
+        """The same; false when there is no such descriptor."""
         val i = self._of_fd(fd)
-        val closed = self.sockets.close(fd)
-        if closed.is_err():
-            return closed
+        if not self.sockets.give_back(fd):
+            return false
         if i >= 0:
             self.conns[i.to_u64()].now_ms = self.now_ms
             self.conns[i.to_u64()].orphan = true
-            self._send(i.to_u64(), self.conns[i.to_u64()].close())
+            self.conns[i.to_u64()].shut()
+            self._tell(i.to_u64())
         # A listener takes its waiting connections with it.
         var k: u64 = 0
         while k < self.conns.len():
             if self.conns[k].listener_fd == fd:
                 self.conns[k].orphan = true
-                self._send(k, self.conns[k].abort())
+                self.conns[k].cut()
+                self._tell(k)
             k = k + 1
         self._forget_finished()
-        closed
+        true
+
+    me shutdown(fd: i32) -> bool:
+        """No more data from us, but the peer's still arrives (RFC 9293 3.6). False
+        without a connection."""
+        val i = self._of_fd(fd)
+        if i < 0 or not self.conns[i].opened:
+            return false
+        self.conns[i].now_ms = self.now_ms
+        self.conns[i].shut()
+        self._tell(i.to_u64())
+        true
 
     # ---- inside --------------------------------------------------------------
 
@@ -467,7 +657,7 @@ impl TcpTable:
                 self._recycle(i)
             else:
                 if (conn.is_closed() or tcp_state_name(conn.state) == "TIME_WAIT") and
-                        (conn.orphan or conn.recv_buf.len() == 0):
+                        (conn.orphan or conn.recv_ring().len() == 0):
                     self._take_buffers(conn)
                 i = i + 1
 
@@ -478,6 +668,7 @@ impl TcpTable:
 
     me _recycle(i: i64):
         """Connection i is over: the last one takes its place."""
+        self.asked = 0
         val conn = self.conns[i]
         self.conns[i] = self.conns[self.conns.len() - 1]
         self.conns.pop()
@@ -487,33 +678,26 @@ impl TcpTable:
         self.unused_conns.push(conn)
 
     me _take_buffers(conn: TcpConnection):
-        if conn.send_buf.bytes.len() == 0:
-            return
-        self.unused_rings.push(conn.send_buf)
-        self.unused_rings.push(conn.recv_buf)
-        conn.send_buf = self.no_ring
-        conn.recv_buf = self.no_ring
-        self.buffered = self.buffered - 1
+        if self.pairs.give_back(conn.pair, conn.conn_id.to_i64()):
+            self.buffered = self.buffered - 1
+        conn.pair = -1
 
-    me _take_connection(state: TcpState, local_port: u16, remote: Ipv4Address, remote_port: u16) -> TcpConnection:
+    me _take_connection(state: TcpState, local_port: u16, remote: u32, remote_port: u16) -> TcpConnection:
         """An unused connection without buffers; `_make_room` allowed it."""
         if self.unused_conns.len() == 0:
-            self.unused_conns.push(tcp_connection_blank())
+            self.unused_conns.push(tcp_connection_beside(self.pairs, self.said))
         val conn = self.unused_conns[self.unused_conns.len() - 1]
         self.unused_conns.pop()
-        conn.reset(state, self.local_ip, local_port, remote, remote_port, 0u32)
+        conn.reset(state, self.local_ip.value, local_port, remote, remote_port, 0u32)
         conn
 
     me _give_buffers(conn: TcpConnection):
-        conn.send_buf = self._take_ring(TCP_SEND_BUFFER_CAP.to_i64())
-        conn.recv_buf = self._take_ring(TCP_RECV_BUFFER_CAP.to_i64())
-        conn.send_buf.clear()
-        conn.recv_buf.clear()
+        conn.pair = self.pairs.take(conn.conn_id.to_i64())      # both directions have the same size
         self.buffered = self.buffered + 1
 
     me _opening(conn: TcpConnection) -> bool:
         """Buffers for a half-open connection, if its listener has a place."""
-        if conn.send_buf.bytes.len() > 0:
+        if conn.pair >= 0:
             return true
         val listener = self.sockets.get_socket(conn.listener_fd)
         if not listener.?:
@@ -548,13 +732,6 @@ impl TcpTable:
         self._recycle(oldest)
         true
 
-    me _take_ring(capacity: i64) -> TcpRing:
-        if self.unused_rings.len() == 0:
-            return TcpRing.new(capacity)
-        val ring = self.unused_rings[self.unused_rings.len() - 1]
-        self.unused_rings.pop()
-        ring
-
     me _make_room() -> bool:
         """A place in `conns`: the oldest in TIME_WAIT gives way, else the oldest
         half-open one."""
@@ -571,26 +748,26 @@ impl TcpTable:
         self._remove(oldest)
         true
 
-    fn _find(remote: Ipv4Address, remote_port: u16, local_port: u16) -> i64:
+    me _find(remote: u32, remote_port: u16, local_port: u16) -> i64:
         """The connection between these ends; not a closed one that only keeps
         its reason for a descriptor."""
         val key = self._ends_key(remote, remote_port, local_port)
         var i = 0
         while i < self.ends.len():
-            if self.ends[i] == key and self.conns[i].matches_tuple(remote, remote_port, local_port) and
-                    not self.conns[i].is_closed():
+            if self.ends[i] == key and self.conns[i].remote_port == remote_port and self.conns[i].local_port == local_port and
+                    self.conns[i].remote_addr.value == remote and not self.conns[i].is_closed():
                 return i
             i = i + 1
         -1
 
-    fn _ends_key(remote: Ipv4Address, remote_port: u16, local_port: u16) -> u32:
+    me _ends_key(remote: u32, remote_port: u16, local_port: u16) -> u32:
         # The last word is neither that of `_new_iss` nor one of `_cookie`.
-        (siphash24_words(self.secret_0, self.secret_1, remote.value.to_u64(),
+        (siphash24_words(self.secret_0, self.secret_1, remote.to_u64(),
             (local_port.to_u64() << 16) | remote_port.to_u64(), 1) & 0xFFFFFFFF).to_u32()
 
     me _add(conn: TcpConnection):
         self.conns.push(conn)
-        self.ends.push(self._ends_key(conn.remote_addr, conn.remote_port, conn.local_port))
+        self.ends.push(self._ends_key(conn.remote_addr.value, conn.remote_port, conn.local_port))
 
     # `me`, though it changes nothing: a `fn` copies the table, on every poll of a
     # waiting program, and the kernel does not give that memory back.
@@ -606,30 +783,34 @@ impl TcpTable:
         val id = self.sockets.get_conn_id(fd)
         if id == 0: -1 else: self._find_id(id)
 
-    fn _new_iss(remote: Ipv4Address, remote_port: u16, local_port: u16) -> u32:
+    me _new_iss(remote: u32, remote_port: u16, local_port: u16) -> u32:
         """RFC 6528 3: a clock of 4 microseconds plus a keyed hash of the four ends."""
         val clock = ((self.now_ms * 250) & 0xFFFFFFFF).to_u32()
         val hash = siphash24_words(self.secret_0, self.secret_1,
-            (self.local_ip.value.to_u64() << 32) | remote.value.to_u64(),
+            (self.local_ip.value.to_u64() << 32) | remote.to_u64(),
             (local_port.to_u64() << 16) | remote_port.to_u64(), 0)
         clock + (hash & 0xFFFFFFFF).to_u32()
 
-    me _local_port(fd: i32, remote: SockAddr) -> u16:
+    me _local_port(fd: i32, remote: u32, remote_port: u16) -> u16:
         """The bound port, if there is one; 0 when it is taken."""
-        val asked = self.sockets.get_socket(fd)
-        if asked.?:
-            val bound = asked.unwrap().local_addr.port
-            if bound != 0u16:
-                return if self._find(remote.ip, remote.port, bound) < 0: bound else: 0u16
-        self._free_port(remote)
+        val i = self.sockets.index_of(fd)
+        val bound = if i < 0: 0u16 else: self.sockets.sockets[i].local_addr.port
+        if bound == 0u16:
+            return self._free_port(remote, remote_port)
+        if self._find(remote, remote_port, bound) < 0: bound else: 0u16
 
-    me _free_port(remote: SockAddr) -> u16:
-        """A local port with no connection to this peer; 0 when all are in use."""
+    me _free_port(remote: u32, remote_port: u16) -> u16:
+        """A local port with no connection to this peer; 0 when all are in use.
+        Counted from a place that only we know for this peer (RFC 6056 3.3.3): who
+        sees our ports to one host does not know those to another."""
+        # The last word is that of no other use of the secret (_ends_key).
+        val start = (siphash24_words(self.secret_0, self.secret_1, remote.to_u64(),
+            remote_port.to_u64(), 2) % TCP_EPHEMERAL_COUNT.to_u64()).to_u32()
         var tries: u32 = 0
         while tries < TCP_EPHEMERAL_COUNT:
-            val port = (TCP_EPHEMERAL_START + self.next_port).to_u16()
+            val port = (TCP_EPHEMERAL_START + (start + self.next_port) % TCP_EPHEMERAL_COUNT).to_u16()
             self.next_port = (self.next_port + 1u32) % TCP_EPHEMERAL_COUNT
-            if self._find(remote.ip, remote.port, port) < 0:
+            if self._find(remote, remote_port, port) < 0:
                 return port
             tries = tries + 1u32
         0u16
