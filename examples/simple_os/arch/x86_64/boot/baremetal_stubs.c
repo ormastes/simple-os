@@ -16742,6 +16742,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                      * the source). args: a0=addr a1=len a2=prot a3=flags
                      * a4=fd a5=off. fd in the bare table => copy file bytes. */
             struct bare_file *mf = _bare_fd_lookup(a4);
+            if (mf && mf->no_read) { *out = -13; return 1; }  /* -EACCES */
             uint64_t p = _user_heap_bump(a1);
             if (p == 0) { *out = -12; return 1; }
             if (mf && !mf->is_output && !_bare_user_ok(p, a1, 1)) { *out = -14; return 1; }
