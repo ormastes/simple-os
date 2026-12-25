@@ -15,5 +15,6 @@ sh scripts/qemu/ring3_program.shs --simple <checkout of ormastes/simple> --rev <
 - Not there yet: child processes with captured output (`rt_process_*` answer exit code -1 and the reason), paths below a directory descriptor (ENOSYS), sockets in bare-exec mode (ENOSYS).
 
 - The library's network client and servers belong in ring 3: only there does the runtime free what a round of them allocated. The x86_64 kernel keeps everything, measured on 2026-12-24 about 141 KB for a connect, a write and a read. A client linked into a kernel is therefore allowed only as a boot test that states its number of connections (`doc/08_tracking/todo/netstack_tcp_open_points_2026-12-23.md`).
+- Give every connect, read, write and wait a time limit. Without one a program can wait for ever: when the other side goes silent (switched off, cable out), nothing tells it. The stack sends no keepalive, which RFC 9293 3.8.4 wants off until a program asks for it; there is no call for asking yet.
 
 Boot it and read its answers: `test/03_system/os/ring3_proof/ring3_proof.shs` does this for `examples/simple_os/userspace/ring3_proof` (ring, struct equality, Ed25519, event scopes, memory limit, a privileged instruction).

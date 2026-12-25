@@ -1,11 +1,14 @@
 # The network service in front of the TCP table: which packets reach it, and how
 # long the service keeps things. No device: the driver is not started.
 use std.spec.*
-use os.drivers.virtio.virtio_net.{VirtioNetDriver}
-use os.services.netstack.ipv4.{Ipv4Address, ipv4_build, ipv4_parse, IP_PROTO_TCP, IP_PROTO_UDP}
+use os.drivers.virtio.virtio_net.{VirtioNetDriver, DmaAllocResult, VIRTIO_PCI_QUEUE_SIZE}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read16, mmio_write16, mmio_write32}
+use os.services.netstack.ipv4.{Ipv4Address, ipv4_build, ipv4_parse, net_u16, net_u32, IP_PROTO_TCP, IP_PROTO_UDP}
 use os.services.netstack.ethernet.{EthAddress, eth_build, ETHERTYPE_IPV4, ETHERTYPE_ARP}
-use os.services.netstack.arp.{arp_build_reply}
-use os.services.netstack.tcp_table.{TcpTable, TcpAccepted, TcpOut}
+use os.services.netstack.arp.{arp_build_reply, arp_build_request}
+use os.services.netstack.icmp.{icmp_build_echo_request}
+use os.services.netstack.tcp_connection.{tcp_connection_beside}
+use os.services.netstack.tcp_table.{TcpTable, TcpAccepted, TcpOut, TCP_MAX_CONNECTIONS}
 use os.services.netstack.udp.{udp_build}
 use std.nogc_async_mut.service.event_reclaim.{EventReclaim, event_begin, event_end}
 use os.services.netstack.netstack_service.{NetstackService}
@@ -22,6 +25,18 @@ fn service() -> NetstackService:
     svc.tcp.bind(fd, SockAddr.any(80u16))
     svc.tcp.listen(fd, 5u32)
     svc
+
+fn place_errors() -> text:
+    """As many connections as there may be take no bytes beside their objects."""
+    val near = Near(svc: service())
+    val one = tcp_connection_beside(near.svc.tcp.pairs, near.svc.tcp.said)
+    val bytes = rt_heap_aux_live_bytes()
+    while near.svc.tcp.unused_conns.len() < TCP_MAX_CONNECTIONS:
+        near.svc.tcp.unused_conns.push(one)
+        near.svc.tcp.conns.push(one)
+        near.svc.tcp.ends.push(0u32)
+    val more = rt_heap_aux_live_bytes() - bytes
+    if more == 0: "" else: "the lists take {more} bytes more"
 
 fn syn(to: u32) -> [u8]:
     tcp_build_with_checksum(40000u16, 80u16, 7u32, 0u32, TCP_FLAG_SYN, 1000u16, [],
@@ -113,19 +128,647 @@ fn run_service(rounds: i64, compiled: bool) -> text:
         return "grows: {bytes} bytes, {objects} objects, healthy {s.meter.healthy()}"
     ""
 
+# Bulk data through the service, in and out as frames. Its own work must allocate
+# nothing once the buffers are there: the kernel gives nothing back, so what one
+# segment leaves behind limits how much a program can ever transfer. Only the
+# service's steps are measured, without a reclaim scope, which the kernel has not;
+# the peer and the reads of the application are not. The counters know arrays,
+# texts and enum values; copied structs show only in the boot (tcp_client.shs).
+extern fn rt_heap_registry_count() -> i64
+extern fn rt_heap_aux_live_bytes() -> i64
+
+class Bulk:
+    svc: NetstackService
+    client: TcpTable
+    objects: i64
+    bytes: i64
+    from_objects: i64
+    from_bytes: i64
+
+impl Bulk:
+    me start():
+        self.from_objects = rt_heap_registry_count()
+        self.from_bytes = rt_heap_aux_live_bytes()
+
+    me stop():
+        self.objects = self.objects + rt_heap_registry_count() - self.from_objects
+        self.bytes = self.bytes + rt_heap_aux_live_bytes() - self.from_bytes
+
+    me carry():
+        var moving = true
+        while moving:
+            moving = false
+            for one in self.client.take_output():
+                val built: [u8] = frame(IP_PROTO_TCP, self.client.encode(one))
+                self.svc.frame_buffer.write_span(built, 0, 0, built.len())
+                self.start()
+                self.svc.take_frame(built.len().to_u64())
+                self.stop()
+                moving = true
+            while true:
+                self.start()
+                val length = self.svc.next_tcp_frame()
+                self.stop()
+                if length < 0:
+                    break
+                if length > 0:
+                    val packet = ipv4_parse(self.svc.send_buffer.slice(14, length)).unwrap()
+                    self.client.input_bytes(packet.payload, Ipv4Address.from_u32(OURS))
+                moving = true
+
+fn run_bulk(blocks: i64, warm: i64) -> text:
+    """Echo `blocks` blocks of 32 KiB; "" when all is right and nothing has grown
+    after the first `warm` ones."""
+    var svc = service()
+    svc._dispatch_frame(answer(PEER))
+    var client = TcpTable.new(Ipv4Address.from_u32(PEER))
+    client.set_secret([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+    val b = Bulk(svc: svc, client: client, objects: 0, bytes: 0, from_objects: 0, from_bytes: 0)
+    val fd = b.client.open(SocketProtocol.Tcp)
+    b.client.connect(fd, SockAddr(ip: Ipv4Address.from_u32(OURS), port: 80u16))
+    b.carry()
+    val peer = match b.svc.tcp.accept(3):
+        Ok(got): got.fd
+        Err(why): return "accept: {why}"
+    var block: [u8] = []
+    for i in 0..32768:
+        block.push(((i * 7 + i / 256) % 251).to_u8())
+    var held: [u8] = []
+    for i in 0..65536:
+        held.push(0u8)
+    for k in 0..blocks:
+        if k == warm:
+            b.objects = 0
+            b.bytes = 0
+        block[0] = (k % 256).to_u8()
+        if b.client.send(fd, block).unwrap_or(0) != 32768:
+            return "block {k} was not taken whole"
+        b.carry()
+        b.start()
+        val got = b.svc.tcp.recv_span(peer, held, 0, 65536)
+        b.stop()
+        b.carry()
+        b.start()
+        val sent = b.svc.tcp.send_span(peer, held, 0, got)
+        b.stop()
+        if got != 32768 or sent != 32768:
+            return "block {k}: {got} bytes came, {sent} went back"
+        b.carry()
+        val back = b.client.recv_span(fd, held, 0, 65536)
+        b.carry()
+        if back != 32768 or held.slice(0, 32768) != block:
+            return "block {k} came back wrong, {back} bytes"
+    if b.objects > 0 or b.bytes > 0: "grows: {b.objects} objects {b.bytes} bytes in {blocks - warm} blocks" else: ""
+
+fn run_ends(ending: i64, staying: i64) -> text:
+    """`ending` connections leave TIME_WAIT one after the other beside `staying`
+    open ones. The same twice, for the tables have to grow the first time; "" when
+    the second time leaves nothing. The kernel makes also each written TcpState.X
+    anew, which these counters do not know: that shows only in the boot."""
+    var svc = service()
+    svc._dispatch_frame(answer(PEER))
+    var client = TcpTable.new(Ipv4Address.from_u32(PEER))
+    client.set_secret([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+    val b = Bulk(svc: svc, client: client, objects: 0, bytes: 0, from_objects: 0, from_bytes: 0)
+    for k in 0..staying:
+        if _both_ends(b)[1] < 0:
+            return "no connection"
+    var now: u64 = 1000
+    for round in 0..2:
+        for k in 0..ending:
+            now = now + 10
+            b.svc.tcp.tick(now)
+            val ends = _both_ends(b)
+            if ends[1] < 0:
+                return "no connection"
+            b.svc.tcp.close(ends[1])
+            b.carry()
+            b.client.close(ends[0])
+            b.carry()
+        if b.svc.tcp.conns.len() != staying + ending:
+            return "{b.svc.tcp.conns.len()} connections, not {staying + ending}"
+        b.objects = 0
+        b.bytes = 0
+        now = now + 60000 - (ending * 10).to_u64()
+        for k in 0..ending + 1:
+            now = now + 10
+            b.start()
+            b.svc.tcp.tick(now)
+            b.stop()
+        if b.svc.tcp.conns.len() != staying:
+            return "{b.svc.tcp.conns.len()} connections, not {staying}"
+    if b.objects > 0 or b.bytes > 0: "grows: {b.objects} objects {b.bytes} bytes at {ending} ends beside {staying}" else: ""
+
+fn run_calls(in_turn: i64, at_once: i64) -> text:
+    """The service is the client: `in_turn` connections one after the other, then
+    `at_once` at the same time, all ended by it and out of TIME_WAIT. The same
+    twice; "" when the second time leaves nothing: what a connection keeps for good
+    limits how many a program can ever make."""
+    var svc = service()
+    svc._dispatch_frame(answer(PEER))
+    var peer = TcpTable.new(Ipv4Address.from_u32(PEER))
+    peer.set_secret([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+    val b = Bulk(svc: svc, client: peer, objects: 0, bytes: 0, from_objects: 0, from_bytes: 0)
+    val door = b.client.open(SocketProtocol.Tcp)
+    b.client.bind(door, SockAddr.any(90u16))
+    b.client.listen(door, 5u32)
+    var now: u64 = 1000
+    var fds: [i32] = []
+    var theirs: [i32] = []
+    for round in 0..2:
+        b.objects = 0
+        b.bytes = 0
+        for k in 0..in_turn + at_once:
+            b.start()
+            val fd = b.svc.tcp.open(SocketProtocol.Tcp)
+            val problem = b.svc.tcp.start_connect(fd, PEER, 90u16)
+            b.stop()
+            if problem != "":
+                return "connect {k}: {problem}"
+            b.carry()
+            match b.client.accept(door):
+                Ok(got): theirs.push(got.fd)
+                Err(why): return "accept {k}: {why}"
+            fds.push(fd)
+            if k < in_turn:
+                _hang_up(b, fds, theirs)
+                fds.pop()
+                theirs.pop()
+        b.start()
+        b.svc.tcp.tick(now)             # the buffers of a finished one go back with a tick
+        b.stop()
+        if b.svc.tcp.buffered != at_once:
+            return "{b.svc.tcp.buffered} have buffers, not {at_once}"
+        while fds.len() > 0:
+            _hang_up(b, fds, theirs)
+            fds.pop()
+            theirs.pop()
+        now = now + 61000
+        b.start()
+        b.svc.tcp.tick(now)
+        b.stop()
+        b.client.tick(now)
+        if b.svc.tcp.conns.len() + b.client.conns.len() > 0:
+            return "{b.svc.tcp.conns.len()} and {b.client.conns.len()} connections are left"
+        if b.svc.tcp.pairs.bytes.at.len() > 4:
+            return "{b.svc.tcp.pairs.bytes.at.len()} buffers are kept"
+    if b.objects > 0 or b.bytes > 0: "grows: {b.objects} objects {b.bytes} bytes in {in_turn} and {at_once} connections" else: ""
+
+fn _hang_up(b: Bulk, fds: [i32], theirs: [i32]):
+    """The service ends its last connection, then the peer does."""
+    val fd = fds[fds.len() - 1]
+    val their = theirs[theirs.len() - 1]
+    b.start()
+    b.svc.tcp.give_back(fd)
+    b.stop()
+    b.carry()
+    b.client.close(their)
+    b.carry()
+
+fn _both_ends(b: Bulk) -> [i32]:
+    """A new connection: the client's descriptor and the service's, or -1."""
+    val fd = b.client.open(SocketProtocol.Tcp)
+    b.client.connect(fd, SockAddr(ip: Ipv4Address.from_u32(OURS), port: 80u16))
+    b.carry()
+    match b.svc.tcp.accept(3):
+        Ok(got): [fd, got.fd]
+        Err(_): [fd, -1i32]
+
 fn answer(from: u32) -> [u8]:
     """The ARP reply of this neighbour."""
     eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_ARP,
         arp_build_reply(EthAddress.broadcast(), from, EthAddress.zero(), OURS))
 
+class Near:             # a struct would be a copy in the functions below
+    svc: NetstackService
+
+# Whether a packet to PEER at this time makes the service ask for its address.
+fn asks(near: Near, now: u64, byte: u8) -> text:
+    near.svc.tcp.now_ms = now
+    near.svc.send_buffer[13] = 0u8          # the type of a frame built before
+    near.svc.send_ipv4(Ipv4Address.from_u32(PEER), IP_PROTO_UDP, [byte])
+    if near.svc.send_buffer[13] == 6u8: "asked" else: ""
+
+fn _asked_at(near: Near, now: u64) -> bool:
+    """A second goes by; then the segments of a connection leave."""
+    near.svc.send_buffer[13] = 0u8          # the type of a frame built before
+    near.svc.age_neighbours(now)
+    near.svc.send_buffer[13] == 6u8
+
+fn renewal_errors() -> text:
+    """20 minutes with a neighbour in use, then 10 without. Entries last 300 s."""
+    val near = Near(svc: service())
+    near.svc._dispatch_frame(answer(PEER))
+    var requests = 0
+    var now: u64 = 0
+    while now < 1200000:
+        now = now + 1000
+        if near.svc.arp_table.place_of(PEER) < 0:
+            return "forgotten after {now} ms"
+        if _asked_at(near, now):
+            requests = requests + 1
+            near.svc._dispatch_frame(answer(PEER))
+    if requests != 5:
+        return "{requests} requests in 20 minutes"
+    while now < 1800000:
+        now = now + 1000
+        if _asked_at(near, now):
+            requests = requests + 1
+    if requests > 6:
+        return "{requests - 5} requests for nobody"
+    if near.svc.arp_table.place_of(PEER) >= 0: "never forgotten" else: ""
+
+fn unanswered_errors() -> text:
+    """Two next hops that never answer, four times. The packets take turns for the
+    one place where a packet waits, each address is asked for once a second, and
+    the connections end by themselves. "" when the last three leave nothing."""
+    val near = Near(svc: service())
+    val other: u32 = 0x0A000203u32
+    val far = [Ipv4Address.from_u32(PEER), Ipv4Address.from_u32(other)]
+    near.svc.tcp.now_ms = 1000
+    for k in 0..100:
+        near.svc.send_ipv4(far[k % 2], IP_PROTO_UDP, [1u8])
+    if near.svc.arp_questions != 2:
+        return "{near.svc.arp_questions} questions for 100 packets to two addresses"
+    var now: u64 = 10000
+    var objects = 0
+    var bytes = 0
+    for round in 0..4:
+        if round == 1:
+            objects = rt_heap_registry_count()
+            bytes = rt_heap_aux_live_bytes()
+        near.svc.arp_questions = 0
+        near.svc.tcp.now_ms = now
+        val one = near.svc.tcp.open(SocketProtocol.Tcp)
+        val two = near.svc.tcp.open(SocketProtocol.Tcp)
+        if near.svc.tcp.start_connect(one, PEER, 90u16) != "" or near.svc.tcp.start_connect(two, other, 90u16) != "":
+            return "round {round}: no connect"
+        while near.svc.next_tcp_frame() >= 0:
+            pass_dn
+        for _ in 0..600:
+            now = now + 500
+            near.svc.tcp.now_ms = now
+            near.svc.tcp.tick(now)
+            while near.svc.next_tcp_frame() >= 0:
+                pass_dn
+        if near.svc.tcp.sockets.connect_status(one) != "timeout" or near.svc.tcp.sockets.connect_status(two) != "timeout":
+            return "round {round}: {near.svc.tcp.sockets.connect_status(one)} and {near.svc.tcp.sockets.connect_status(two)}"
+        if near.svc.arp_questions != 2 * TCP_MAX_RETRIES.to_i64():
+            return "round {round}: {near.svc.arp_questions} questions"
+        near.svc.tcp.close(one)
+        near.svc.tcp.close(two)
+        near.svc.tcp.tick(now)
+        if near.svc.tcp.conns.len() > 0:
+            return "round {round}: {near.svc.tcp.conns.len()} connections are left"
+    objects = rt_heap_registry_count() - objects
+    bytes = rt_heap_aux_live_bytes() - bytes
+    if objects > 0 or bytes > 0: "grows: {objects} objects {bytes} bytes" else: ""
+
+fn _damaged(good: [u8], at: i64) -> [u8]:
+    var bad = good.slice(0, good.len())      # its own array
+    bad[at] = bad[at] ^ 0x55u8
+    bad
+
+fn _for_nobody() -> [(text, [u8])]:
+    """What any host can send to this one, and nothing here wants."""
+    val from = Ipv4Address.from_u32(PEER)
+    val echo = [8u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8]     # its checksum is wrong
+    val datagram = frame(IP_PROTO_UDP, udp_build(1000u16, 9u16, [1u8, 2u8]))
+    val closed = tcp_build_with_checksum(40000u16, 81u16, 7u32, 0u32, TCP_FLAG_SYN, 1000u16, [], from, Ipv4Address.from_u32(OURS))
+    val stray = tcp_build_with_checksum(40000u16, 81u16, 7u32, 9u32, TCP_FLAG_ACK, 1000u16, [5u8], from, Ipv4Address.from_u32(OURS))
+    val far = eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_IPV4,
+        ipv4_build(from, Ipv4Address.from_u32(OURS + 1u32), IP_PROTO_UDP, udp_build(1000u16, 53u16, [1u8])))
+    val ask = eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_ARP,
+        arp_build_request(EthAddress.broadcast(), PEER, OURS + 1u32))
+    [("IPv6", eth_build(EthAddress.zero(), EthAddress.broadcast(), 0x86DDu16, datagram)),
+        ("less than a header", datagram.slice(0, 9)),
+        ("IPv4 cut short", datagram.slice(0, 30)),
+        ("IPv4 for another", far),
+        ("wrong IPv4 checksum", _damaged(datagram, 24)),
+        ("unknown protocol", frame(99u8, [1u8, 2u8, 3u8])),
+        ("SYN to a closed port", frame(IP_PROTO_TCP, closed)),
+        ("ACK to a closed port", frame(IP_PROTO_TCP, stray)),
+        ("wrong TCP checksum", frame(IP_PROTO_TCP, _damaged(stray, 16))),
+        ("UDP to no port", datagram),
+        ("UDP longer than its packet", _damaged(frame(IP_PROTO_UDP, udp_build(1000u16, 53u16, [1u8])), 38)),
+        ("wrong ICMP checksum", frame(1u8, echo)),
+        ("ICMP of another type", frame(1u8, [3u8, 1u8, 0xFCu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8])),
+        ("ARP for another", ask),
+        ("ARP cut short", ask.slice(0, 30))]
+
+fn _takes(near: Near, data: [u8]):
+    """The frame arrives, and what TCP answers leaves."""
+    near.svc.frame_buffer.write_span(data, 0, 0, data.len())
+    near.svc.take_frame(data.len().to_u64())
+    while near.svc.next_tcp_frame() >= 0:
+        pass_dn
+
+fn for_nobody_errors(times: i64) -> text:
+    """Each kind `times` times, after ten that may fill the tables. "" when none
+    leaves anything: the kernel gives nothing back."""
+    val near = Near(svc: service())
+    near.svc.udp_table.bind(53u16, 1, 0)
+    near.svc._dispatch_frame(answer(PEER))
+    var wrong = ""
+    for (name, data) in _for_nobody():
+        for _ in 0..10:
+            _takes(near, data)
+        val objects = rt_heap_registry_count()
+        val bytes = rt_heap_aux_live_bytes()
+        for _ in 0..times:
+            _takes(near, data)
+        val more_objects = rt_heap_registry_count() - objects
+        val more_bytes = rt_heap_aux_live_bytes() - bytes
+        if more_objects > 0 or more_bytes > 0:
+            wrong = wrong + "{name}: {more_objects} objects {more_bytes} bytes; "
+    if near.svc.udp_table.dequeue(53u16).is_some():
+        wrong = wrong + "one was delivered"
+    wrong
+
+fn wanted_errors() -> text:
+    """A datagram for a bound port, also one sent to all, and a ping are still taken."""
+    val near = Near(svc: service())
+    near.svc.udp_table.bind(53u16, 1, 0)
+    val all = eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_IPV4,
+        ipv4_build(Ipv4Address.from_u32(PEER), Ipv4Address.from_u32(0xFFFFFFFFu32), IP_PROTO_UDP, udp_build(1000u16, 53u16, [6u8])))
+    _takes(near, frame(IP_PROTO_UDP, udp_build(1000u16, 53u16, [5u8])))
+    _takes(near, all)
+    for k in 5u8..7u8:
+        val got = near.svc.udp_table.dequeue(53u16)
+        if got.is_none() or got.unwrap().data != [k]:
+            return "datagram {k} is missing"
+    # The answer waits for the hardware address of PEER, which is not known.
+    _takes(near, frame(1u8, icmp_build_echo_request(7u16, 1u16, [1u8, 2u8])))
+    if near.svc.arp_wait_length != 30: "no answer to a ping: {near.svc.arp_wait_length}" else: ""
+
+# A card played in the test memory of boot/mmio.spl. That memory is not the
+# program's: the frame that arrives is laid into `frame_buffer` by the test, and the
+# last one that left is read in `send_buffer`.
+val CARD: u64 = 0x10000u64
+var g_regions: u64 = 0
+
+fn _region(size: u64) -> DmaAllocResult:
+    g_regions = g_regions + 1
+    DmaAllocResult(virt: 0x100000u64 * g_regions, phys: 0x100000u64 * g_regions, ok: true)
+
+fn _region_back(virt: u64, size: u64) -> bool: true
+
+fn with_card() -> Near:
+    """The service in the kernel's own way, on a card with 128 places."""
+    mmio_reset_for_test()
+    mmio_write16(CARD + VIRTIO_PCI_QUEUE_SIZE, 128u16)
+    g_regions = 0
+    var driver = VirtioNetDriver.new()
+    driver.bar0_virt = CARD
+    driver.start_on_bar(_region, _region_back)
+    var svc = NetstackService.new(driver)
+    svc.init_kernel_transport()
+    val fd = svc.tcp.open(SocketProtocol.Tcp)
+    svc.tcp.bind(fd, SockAddr.any(80u16))
+    svc.tcp.listen(fd, 5u32)
+    Near(svc: svc)
+
+fn _given(near: Near) -> i64:
+    """Frames that the card was given since the start."""
+    mmio_read16(near.svc.driver.tx_avail_virt + 2u64).to_i64()
+
+fn _card_takes(near: Near):
+    """The card has sent all it was given."""
+    mmio_write16(near.svc.driver.tx_used_virt + 2u64, mmio_read16(near.svc.driver.tx_avail_virt + 2u64))
+
+fn _arrives(near: Near, data: [u8], now: u64):
+    """The card has received this frame, unless its 128 places are full; then one
+    step of the service."""
+    near.svc.frame_buffer.write_span(data, 0, 0, data.len())
+    val ring = near.svc.driver.rx_used_virt
+    val had = mmio_read16(ring + 2u64)
+    if had.to_i64() - near.svc.driver.rx_last_used.to_i64() < 128:
+        mmio_write32(ring + 4u64 + (had % 128u16).to_u64() * 8u64, 0u32)
+        mmio_write32(ring + 8u64 + (had % 128u16).to_u64() * 8u64, data.len().to_u32() + 10u32)
+        mmio_write16(ring + 2u64, had + 1u16)
+    near.svc.poll_at(now)
+
+fn _stray(from: u32) -> [u8]:
+    """A segment for a port that nobody has."""
+    val sender = Ipv4Address.from_u32(from)
+    val ours = Ipv4Address.from_u32(OURS)
+    eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_IPV4, ipv4_build(sender, ours, IP_PROTO_TCP,
+        tcp_build_with_checksum(40000u16, 81u16, 7u32, 9u32, TCP_FLAG_ACK, 1000u16, [], sender, ours)))
+
+fn stalled_errors(times: i64) -> text:
+    """The card takes nothing while `times` stray segments arrive. The answers that
+    wait and the memory stop growing; when the card goes on, a connection works."""
+    val near = with_card()
+    near.svc._dispatch_frame(answer(PEER))
+    val stray = _stray(PEER)
+    var most = 0
+    var objects = 0
+    var bytes = 0
+    for k in 0..times:
+        if k == times / 2:
+            objects = rt_heap_registry_count()
+            bytes = rt_heap_aux_live_bytes()
+        _arrives(near, stray, 1000)
+        if near.svc.tcp.out.len() > most:
+            most = near.svc.tcp.out.len()
+    objects = rt_heap_registry_count() - objects
+    bytes = rt_heap_aux_live_bytes() - bytes
+    if most != 64 or _given(near) != 64:
+        return "{most} answers wait, the card has {_given(near)}"
+    if objects > 0 or bytes > 0:
+        return "grows: {objects} objects {bytes} bytes"
+    for _ in 0..20:
+        _card_takes(near)
+        near.svc.poll_at(1000)
+    if near.svc.tcp.out.len() > 0 or near.svc.driver.frame_waiting():
+        return "the card goes on, the service does not"
+    if near.svc.tcp.unused_out.len() > 64:
+        return "{near.svc.tcp.unused_out.len()} unused answers are kept"
+    _echo_errors(near)
+
+fn own_errors(waiting: i64, times: i64) -> text:
+    """The card takes nothing and `waiting` segments wait already, while a program here
+    opens and closes `times` connections. 4096 wait and no more; when the card goes
+    on, a connection works."""
+    val near = with_card()
+    near.svc._dispatch_frame(answer(PEER))
+    for _ in 0..waiting:
+        near.svc.tcp.out.push(TcpOut(remote: Ipv4Address.from_u32(PEER),
+            segment: TcpSegment(header: tcp_header_blank(), data: [])))
+    var objects = 0
+    var bytes = 0
+    for k in 0..times:
+        if k == times / 2:
+            objects = rt_heap_registry_count()
+            bytes = rt_heap_aux_live_bytes()
+        val fd = near.svc.tcp.open(SocketProtocol.Tcp)
+        val problem = near.svc.tcp.start_connect(fd, PEER, 90u16)
+        if problem != "":
+            return "connection {k}: {problem}"
+        near.svc.tcp.give_back(fd)
+    objects = rt_heap_registry_count() - objects
+    bytes = rt_heap_aux_live_bytes() - bytes
+    if near.svc.tcp.out.len() != 4096:
+        return "{near.svc.tcp.out.len()} segments wait"
+    if objects > 0 or bytes > 0:
+        return "grows: {objects} objects {bytes} bytes"
+    if waiting > 0:
+        while near.svc.tcp.out.len() > 0:
+            near.svc.tcp.out.pop()
+    for _ in 0..70:
+        _card_takes(near)
+        near.svc.poll_at(1000)
+    if near.svc.tcp.out.len() > 0 or near.svc.tcp.unused_out.len() > 4096:
+        return "{near.svc.tcp.out.len()} still wait, {near.svc.tcp.unused_out.len()} are kept"
+    _echo_errors(near)
+
+fn _echo_errors(near: Near) -> text:
+    val client = Peer(tcp: TcpTable.new(Ipv4Address.from_u32(PEER)))
+    client.tcp.set_secret([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+    val fd = client.tcp.open(SocketProtocol.Tcp)
+    client.tcp.connect(fd, SockAddr(ip: Ipv4Address.from_u32(OURS), port: 80u16))
+    _talk(near, client)
+    val peer = match near.svc.tcp.accept(3):
+        Ok(got): got.fd
+        Err(why): return "accept: {why}"
+    client.tcp.send(fd, [1u8, 2u8, 3u8])
+    _talk(near, client)
+    near.svc.tcp.send(peer, near.svc.tcp.recv(peer, 100).unwrap())
+    _talk(near, client)
+    if client.tcp.recv(fd, 100).unwrap() == [1u8, 2u8, 3u8]: "" else: "the echo is wrong"
+
+class Peer:
+    tcp: TcpTable
+
+fn _talk(near: Near, client: Peer):
+    """Frames both ways, one at a time: only the last that left can be read."""
+    for _ in 0..8:
+        for one in client.tcp.take_output():
+            val before = _given(near)
+            _arrives(near, frame(IP_PROTO_TCP, client.tcp.encode(one)), 1000)
+            _hears(near, client, before)
+        val before = _given(near)
+        near.svc.poll_at(1000)
+        _hears(near, client, before)
+
+fn _hears(near: Near, client: Peer, before: i64):
+    if _given(near) != before:
+        val packet = ipv4_parse(near.svc.send_buffer.slice(14, 1514)).unwrap()
+        client.tcp.input_bytes(packet.payload, Ipv4Address.from_u32(OURS))
+    _card_takes(near)
+
+fn full_card_errors() -> text:
+    """Nobody waits for a full card to answer a question for our address, to ask one
+    or to answer a ping: 32 of them in one step would stop the kernel."""
+    val near = with_card()
+    near.svc._dispatch_frame(answer(PEER))
+    for _ in 0..5:
+        _arrives(near, _stray(PEER), 1000)
+    _card_takes(near)
+    for _ in 0..70:
+        _arrives(near, _stray(PEER), 1000)
+    if _given(near) != 69 or near.svc.driver.tx_last_used != 0u16:
+        return "the card is not full: {_given(near)}"
+    # A wait leaves the card's own count, 5, in tx_last_used.
+    val ask = eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_ARP,
+        arp_build_request(EthAddress.broadcast(), PEER, OURS))
+    _takes_in(near, ask)
+    if near.svc.driver.tx_last_used != 0u16:
+        return "waits to answer an ARP request"
+    _takes_in(near, frame(1u8, icmp_build_echo_request(7u16, 1u16, [1u8, 2u8])))
+    if near.svc.driver.tx_last_used != 0u16:
+        return "waits to answer a ping"
+    near.svc._send_arp(1u16, PEER)
+    if near.svc.driver.tx_last_used != 0u16 or _given(near) != 69:
+        return "waits to ask"
+    _card_takes(near)
+    _takes_in(near, ask)
+    if _given(near) == 70 and net_u16(near.svc.send_buffer, 20) == 2u16: "" else: "no answer when there is room"
+
+fn _takes_in(near: Near, data: [u8]):
+    near.svc.frame_buffer.write_span(data, 0, 0, data.len())
+    near.svc.take_frame(data.len().to_u64())
+
+fn forged_errors() -> text:
+    """Each second 64 senders that do not exist, as many as there are places for
+    questions. A connection of our own still learns its next hop: a neighbour, and
+    the gateway for an address outside."""
+    val near = with_card()
+    val neighbour: u32 = 0x0A00024Du32
+    for target in [neighbour, 0x0B000001u32]:
+        val hop = if target == neighbour: target else: PEER
+        val start: u64 = if target == neighbour: 1000 else: 10000
+        for second in 1..4:
+            val now = start + second.to_u64() * 1000
+            near.svc.arp_questions = 0
+            for i in 0..64:
+                _takes_in(near, _stray(0x0A000264u32 + i.to_u32()))
+                near.svc.tcp.now_ms = now
+                near.svc.send_tcp_output()
+                _card_takes(near)
+            if second == 2:
+                val fd = near.svc.tcp.open(SocketProtocol.Tcp)
+                val problem = near.svc.tcp.start_connect(fd, target, 90u16)
+                near.svc.send_tcp_output()
+                _card_takes(near)
+                if problem != "" or net_u16(near.svc.send_buffer, 12) != ETHERTYPE_ARP or net_u32(near.svc.send_buffer, 38) != hop:
+                    return "{hop} is not asked for {problem}"
+                _takes_in(near, answer(hop))
+                if net_u16(near.svc.send_buffer, 12) != ETHERTYPE_IPV4 or net_u32(near.svc.send_buffer, 30) != target:
+                    return "the connect to {target} does not leave"
+            if near.svc.arp_questions > 65:
+                return "{near.svc.arp_questions} questions in a second"
+    ""
+
 describe "TCP in the network service":
     it "connections and datagrams through frames leave nothing behind":
         expect(run_service(1, false)).to_equal("")
+
+    it "bulk data goes in and out as frames and comes back the same":
+        expect(run_bulk(2, 2)).to_equal("")
+
+    it "connections that leave TIME_WAIT leave nothing behind":
+        expect(run_ends(3, 2)).to_equal("")
+
+    it "connections that the service makes leave nothing behind, and few buffers":
+        expect(run_calls(3, 5)).to_equal("")
 
 fn number() -> u32:
     var svc = service()
     svc.tcp.input_bytes(syn(OURS), Ipv4Address.from_u32(PEER))
     svc.tcp.take_output()[0].segment.header.seq_num
+
+describe "a range of the caller's array":
+    it "takes what came into its place and tells end, broken pipe and reset apart":
+        var svc = service()
+        svc._dispatch_frame(answer(PEER))
+        var client = TcpTable.new(Ipv4Address.from_u32(PEER))
+        client.set_secret([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8])
+        val b = Bulk(svc: svc, client: client, objects: 0, bytes: 0, from_objects: 0, from_bytes: 0)
+        var fds: [i32] = []
+        var peers: [i32] = []
+        for k in 0..2:
+            fds.push(b.client.open(SocketProtocol.Tcp))
+            b.client.connect(fds[k], SockAddr(ip: Ipv4Address.from_u32(OURS), port: 80u16))
+            b.carry()
+            peers.push(b.svc.tcp.accept(3).unwrap().fd)
+        val held: [u8] = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+        expect(b.svc.tcp.recv_span(peers[0], held, 0, 6)).to_equal(-11)
+        expect(b.client.send_span(fds[0], [7u8, 1u8, 2u8, 3u8, 7u8], 1, 3)).to_equal(3)
+        b.carry()
+        expect(b.svc.tcp.recv_span(peers[0], held, 2, 2)).to_equal(2)
+        expect(held).to_equal([9u8, 9u8, 1u8, 2u8, 9u8, 9u8])
+        b.client.close(fds[0])
+        b.carry()
+        expect(b.svc.tcp.recv_span(peers[0], held, 0, 6)).to_equal(1)
+        expect(b.svc.tcp.recv_span(peers[0], held, 0, 6)).to_equal(0)
+        expect(b.client.send_span(fds[0], held, 0, 1) < 0).to_equal(true)
+        val i = b.client._of_fd(fds[1]).to_u64()
+        b.client._send(i, b.client.conns[i].abort())
+        b.carry()
+        expect(b.svc.tcp.recv_span(peers[1], held, 0, 6)).to_equal(-104)
+        expect(b.svc.tcp.send_span(peers[1], held, 0, 6)).to_equal(-104)
+        expect(b.svc.tcp.recv_span(77, held, 0, 6)).to_equal(-9)
 
 describe "TCP in the network service":
     it "two services at the same time give unrelated initial sequence numbers":
@@ -157,6 +800,26 @@ describe "TCP in the network service":
         expect(svc.tcp.conns.len()).to_equal(0)
         expect(svc.tcp.take_output().len()).to_equal(0)
 
+    it "looks at a frame where it lies, and refuses what is damaged there":
+        val good: [u8] = frame(IP_PROTO_TCP, syn(OURS))
+        # version, header length, fragment, destination, a port, data offset, and the
+        # length of the IP packet; each with the bytes of the good frame behind it
+        for place in [14i64, 20i64, 30i64, 34i64, 46i64, 17i64]:
+            var svc = service()
+            svc.frame_buffer.write_span(good, 0, 0, good.len())
+            svc.frame_buffer[place] = svc.frame_buffer[place] ^ 0x2Fu8
+            svc.take_frame(good.len().to_u64())
+            expect(svc.tcp.conns.len()).to_equal(0)
+        for length in [0i64, 13i64, 14i64, 33i64, 34i64, 53i64]:
+            var svc = service()
+            svc.frame_buffer.write_span(good, 0, 0, good.len())
+            svc.take_frame(length.to_u64())
+            expect(svc.tcp.conns.len()).to_equal(0)
+        var svc = service()
+        svc.frame_buffer.write_span(good, 0, 0, good.len())
+        svc.take_frame(good.len().to_u64())
+        expect(svc.tcp.conns.len()).to_equal(1)
+
     it "a new address counts for TCP too":
         var svc = service()
         svc.set_ip(Ipv4Address.from_u32(0x0A000263u32))
@@ -183,6 +846,50 @@ describe "TCP in the network service":
         expect(svc._frame(2049).len()).to_equal(0)
         expect(svc._frame(0).len()).to_equal(0)
 
+describe "a segment without data, built in the frame":
+    it "RFC 9293 3.7.1: the SYN names its segment size, and only zeros fill the frame":
+        var svc = service()
+        svc._dispatch_frame(answer(PEER))
+        for i in 0..100:
+            svc.send_buffer[i] = 0xAAu8         # an earlier, longer frame
+        val fd = svc.tcp.open(SocketProtocol.Tcp)
+        expect(svc.tcp.start_connect(fd, PEER, 90u16)).to_equal("")
+        expect(svc.next_tcp_frame()).to_equal(60)
+        expect(svc.send_buffer.slice(58, 60)).to_equal([0u8, 0u8])
+        val raw = ipv4_parse(svc.send_buffer.slice(14, 60)).unwrap().payload
+        expect(raw.len()).to_equal(24)
+        expect(tcp_checksum(Ipv4Address.from_u32(OURS), Ipv4Address.from_u32(PEER), raw)).to_equal(0u16)
+        expect(tcp_parse(raw).unwrap().header.flags).to_equal(TCP_FLAG_SYN)
+        expect(tcp_parse_mss(raw)).to_equal(1460)
+        expect(svc.next_tcp_frame()).to_equal(-1)
+
+    it "waits with the packet when the hardware address is not known":
+        var svc = service()
+        val fd = svc.tcp.open(SocketProtocol.Tcp)
+        svc.tcp.start_connect(fd, PEER, 90u16)
+        expect(svc.next_tcp_frame()).to_equal(0)
+        expect(svc.arp_wait_ip).to_equal(PEER)
+        val raw = ipv4_parse(svc.arp_wait_packet).unwrap().payload
+        svc.next_tcp_frame()
+        expect(tcp_parse(raw).unwrap().header.flags).to_equal(TCP_FLAG_SYN)
+        expect(tcp_checksum(Ipv4Address.from_u32(OURS), Ipv4Address.from_u32(PEER), raw)).to_equal(0u16)
+
+    it "takes the segment size of the peer from its SYN+ACK where it lies":
+        var svc = service()
+        svc._dispatch_frame(answer(PEER))
+        val fd = svc.tcp.open(SocketProtocol.Tcp)
+        svc.tcp.start_connect(fd, PEER, 90u16)
+        svc.next_tcp_frame()
+        val port = svc.tcp.conns[0].local_port
+        val iss = svc.tcp.conns[0].iss
+        val reply: [u8] = tcp_build_with_checksum(90u16, port, 7u32, iss + 1u32, TCP_FLAG_SYN | TCP_FLAG_ACK, 1000u16, [],
+            Ipv4Address.from_u32(PEER), Ipv4Address.from_u32(OURS))
+        val built: [u8] = frame(IP_PROTO_TCP, reply)
+        svc.frame_buffer.write_span(built, 0, 0, built.len())
+        svc.take_frame(built.len().to_u64())
+        expect(svc.tcp.sockets.is_write_ready(fd)).to_equal(true)
+        expect(svc.tcp.conns[0].mss).to_equal(1460)
+
 describe "a packet to a neighbour whose hardware address is not known yet":
     it "waits for the answer, and goes only when that neighbour answers":
         # It was thrown away: every first connect took the second until TCP repeats.
@@ -194,3 +901,47 @@ describe "a packet to a neighbour whose hardware address is not known yet":
         expect(svc.arp_wait_ip).to_equal(PEER)
         svc._dispatch_frame(answer(PEER))
         expect(svc.arp_wait_ip).to_equal(0u32)
+        # It left behind an Ethernet header, filled up to the shortest frame.
+        expect(net_u16(svc.send_buffer, 12)).to_equal(ETHERTYPE_IPV4)
+        expect(ipv4_parse(svc.send_buffer.slice(14, 60)).unwrap().payload).to_equal([1u8, 2u8, 3u8])
+
+    it "is asked for once a second, however much waits, and the last packet stays":
+        # 628 segments met an address that was just forgotten: 628 requests, 12 KB each.
+        val near = Near(svc: service())
+        expect(asks(near, 1000, 1u8)).to_equal("asked")
+        expect(asks(near, 1000, 2u8)).to_equal("")
+        expect(asks(near, 1999, 3u8)).to_equal("")
+        expect(ipv4_parse(near.svc.arp_wait_packet).unwrap().payload).to_equal([3u8])
+        expect(asks(near, 2000, 4u8)).to_equal("asked")
+
+    it "gives up on one that never answers, and keeps nothing":
+        expect(unanswered_errors()).to_equal("")
+
+describe "a frame that nothing here wants":
+    it "is dropped and leaves nothing, whatever is wrong with it":
+        expect(for_nobody_errors(100)).to_equal("")
+
+    it "is told from a datagram for a bound port and from a ping":
+        expect(wanted_errors()).to_equal("")
+
+describe "a card that takes no frames":
+    it "stops what waits for it, and a connection works when it goes on":
+        expect(stalled_errors(400)).to_equal("")
+
+    it "is not waited for by answers and questions":
+        expect(full_card_errors()).to_equal("")
+
+    it "leaves 4096 segments of our own connections waiting at most":
+        expect(own_errors(4090, 20)).to_equal("")
+
+describe "senders that do not exist":
+    it "do not keep a connection of our own from its next hop":
+        expect(forged_errors()).to_equal("")
+
+describe "the lists of connections":
+    it "have all their places from the start":
+        expect(place_errors()).to_equal("")
+
+describe "a neighbour that is in use":
+    it "is asked again before its address is forgotten, one that is not used is not":
+        expect(renewal_errors()).to_equal("")
