@@ -282,11 +282,15 @@ int8_t rt_array_push(RuntimeValue array_value, RuntimeValue item)
     return rt_array_push_handle(array_value, item) != NIL_VALUE;
 }
 
+/* DECODE_INT turns a negative number into a large positive one. */
+static int64_t decode_index(RuntimeValue index) { return (int64_t)index >> 3; }
+
 static RuntimeValue rt_array_get(RuntimeValue array_value, RuntimeValue index)
 {
     if (!IS_HEAP(array_value)) return NIL_VALUE;
     RuntimeArray *array = (RuntimeArray *)DECODE_PTR(array_value);
     int64_t i = (int64_t)index;
+    if (array && i < 0) i += (int64_t)array->len;
     if (!array || array->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= array->len) return NIL_VALUE;
     return runtime_array_items(array)[i];
 }
@@ -296,6 +300,7 @@ static int8_t rt_array_set(RuntimeValue array_value, RuntimeValue index, Runtime
     if (!IS_HEAP(array_value)) return 0;
     RuntimeArray *array = (RuntimeArray *)DECODE_PTR(array_value);
     int64_t i = (int64_t)index;
+    if (array && i < 0) i += (int64_t)array->len;
     if (!array || array->hdr.type != HEAP_ARRAY || i < 0 || (uint64_t)i >= array->len) return 0;
     runtime_array_items(array)[i] = item;
     return 1;
@@ -318,12 +323,12 @@ RuntimeValue rt_tuple_new(RuntimeValue len_value)
 
 RuntimeValue rt_tuple_get(RuntimeValue tuple, RuntimeValue index)
 {
-    return rt_array_get(tuple, index);
+    return (int64_t)index < 0 ? NIL_VALUE : rt_array_get(tuple, index);
 }
 
 RuntimeValue rt_tuple_set(RuntimeValue tuple, RuntimeValue index, RuntimeValue item)
 {
-    return rt_array_set(tuple, index, item);
+    return (int64_t)index < 0 ? 0 : rt_array_set(tuple, index, item);
 }
 
 #define TEXT_REPLACE_ALLOC(size) rv_alloc(size)
@@ -486,8 +491,12 @@ RuntimeValue rt_index_get(RuntimeValue value, RuntimeValue index)
     if (!IS_INT(index)) return NIL_VALUE;
     HeapHeader *hdr = hdr0;
     if (!hdr) return NIL_VALUE;
-    if (hdr->type == HEAP_ARRAY) return rt_array_get(value, (RuntimeValue)DECODE_INT(index));
-    if (hdr->type == HEAP_STRING) return rt_string_char_at(value, (RuntimeValue)DECODE_INT(index));
+    if (hdr->type == HEAP_ARRAY) return rt_array_get(value, (RuntimeValue)decode_index(index));
+    if (hdr->type == HEAP_STRING) {
+        int64_t i = decode_index(index);
+        if (i < 0) i += (int64_t)((RuntimeString *)hdr)->len;
+        return rt_string_char_at(value, (RuntimeValue)i);
+    }
     return NIL_VALUE;
 }
 
@@ -508,7 +517,7 @@ RuntimeValue rt_index_set(RuntimeValue value, RuntimeValue index, RuntimeValue i
             return (RuntimeValue)simpleos_dict_store(value, index, item);
     }
     if (!IS_INT(index)) return 0;
-    return rt_array_set(value, (RuntimeValue)DECODE_INT(index), item);
+    return rt_array_set(value, (RuntimeValue)decode_index(index), item);
 }
 
 RuntimeValue rt_enum_new(RuntimeValue enum_id, RuntimeValue discriminant, RuntimeValue payload)

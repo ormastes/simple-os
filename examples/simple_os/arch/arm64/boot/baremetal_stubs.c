@@ -802,6 +802,9 @@ RuntimeValue rt_len(RuntimeValue v)
     return 0;
 }
 
+/* DECODE_INT turns a negative number into a large positive one. */
+static int64_t decode_index(RuntimeValue idx) { return (int64_t)idx >> 3; }
+
 RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
 {
     if (!IS_HEAP(v)) return NIL_VALUE;
@@ -817,11 +820,14 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
          * "" for every char, FAT32 _parse_short_name yielded "." for every
          * dirent, and the /CLANG.ELF open scanned zero entries (NotFound). */
         if (!IS_INT(idx)) return NIL_VALUE;
-        return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
+        int64_t i = decode_index(idx);
+        if (i < 0) i += (int64_t)((RuntimeString *)h)->len;
+        return rt_string_char_at(v, (RuntimeValue)i);
     }
     if (h->type == HEAP_ARRAY) {
-        int64_t i = DECODE_INT(idx);
+        int64_t i = decode_index(idx);
         RuntimeArray *a = (RuntimeArray *)h;
+        if (i < 0) i += (int64_t)a->len;
         if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
         return a->items[i];
     }
@@ -835,8 +841,9 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
     if (!h) return NIL_VALUE;
     if (h->type == HEAP_ARRAY) {
-        int64_t i = DECODE_INT(idx);
+        int64_t i = decode_index(idx);
         RuntimeArray *a = (RuntimeArray *)h;
+        if (i < 0) i += (int64_t)a->len;
         if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
         a->items[i] = val;
         return val;
@@ -2494,14 +2501,16 @@ RuntimeValue rt_array_pop(RuntimeValue arr) {
 RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
-    int64_t i = (int64_t)idx; if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     return a->items[i];
 }
 
 RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY || !_arm64_arr_has_items(a)) return NIL_VALUE;
-    int64_t i = (int64_t)idx; if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx; if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || (uint64_t)i >= a->len) return NIL_VALUE;
     a->items[i] = val; return val;
 }
 
@@ -5761,8 +5770,10 @@ RuntimeValue simpleos_fat32_read_path_array(const char *path, int64_t path_len)
     return ENCODE_PTR(a);
 }
 
+RuntimeValue rt_arm_array_len_u32(RuntimeValue arr);
 int64_t rt_bytes_u8_at(RuntimeValue arr, int64_t idx)
 {
+    if (idx < 0) idx += (int64_t)rt_arm_array_len_u32(arr);
     if (idx < 0) return 0;
     return (int64_t)(uint64_t)rt_arm_array_get_byte_u32(arr, (RuntimeValue)(uint64_t)idx);
 }

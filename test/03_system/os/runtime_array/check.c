@@ -146,7 +146,8 @@ static int packed(void)
     return 0;
 }
 
-/* Reads and writes at an index that the array does not have: 0 or nil, and nothing changes. */
+/* Reads and writes at an index that the array does not have: 0 or nil, and nothing changes. The
+ * helpers rt_arm_array_get_*, which the language does not use for an index, refuse a negative one. */
 #ifdef BYTE_READS
 extern i64 rt_bytes_u8_at(i64 array, i64 index), rt_array_get_byte_raw(i64 array, i64 index);
 extern i64 rt_arm_array_get_byte_u32(i64 array, i64 index), rt_arm_array_get_u16_le(i64 array, i64 index);
@@ -167,7 +168,7 @@ static int bytes(void)
     WANT(seen == 0);
     WANT(rt_arm_array_get_u16_le(a, 4) == 5 && rt_arm_array_get_u32_le(a, 3) == 0x504);
     WANT(rt_arm_array_get_u16_le(a, -1) == 0 && rt_arm_array_get_u32_le(a, -1) == 0 && rt_arm_array_get_u32_le(a, -3) == 0);
-    WANT(!rt_bytes_u8_at(a, -1) && !rt_arm_array_get_byte_u32(a, far) && !rt_arm_array_get_byte_u32(a, -1));
+    WANT(rt_bytes_u8_at(a, -1) == 5 && !rt_bytes_u8_at(a, -6) && !rt_arm_array_get_byte_u32(a, far) && !rt_arm_array_get_byte_u32(a, -1));
     i64 text = rt_string_from_cstr("a text of some length, longer than its header");
     for (i64 i = 0; i < 4; i++) seen |= rt_bytes_u8_at(text, i) | rt_bytes_u8_at(text - 1, i) | rt_bytes_u8_at(INT(5), i) | rt_bytes_u8_at(3, i) | rt_bytes_u8_at(0, i);
     WANT(seen == 0);
@@ -306,6 +307,127 @@ static int blit(void)
     return 0;
 }
 void check_blit(void) { leave(blit()); }
+#endif
+
+/* Negative indexes: the table is in negative_index.c. NEGATIVE is the number of functions of it
+ * that the runtime has, so that a missing one is noticed. */
+#ifdef NEGATIVE
+extern int negative_index_table(i64 array, volatile i64 *items, i64 text);
+static int wrong;
+static void say(const char *text)
+{
+    i64 n = 0;
+    while (text[n]) n++;
+#if defined(__x86_64__)
+    i64 done;
+    __asm__ volatile("syscall" : "=a"(done) : "a"(1LL), "D"(1LL), "S"(text), "d"(n) : "rcx", "r11", "memory");
+#elif defined(__aarch64__)
+    register i64 x0 __asm__("x0") = 1; register const char *x1 __asm__("x1") = text;
+    register i64 x2 __asm__("x2") = n; register i64 x8 __asm__("x8") = 64;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
+#else
+    register i64 a0 __asm__("a0") = 1; register const char *a1 __asm__("a1") = text;
+    register i64 a2 __asm__("a2") = n; register i64 a7 __asm__("a7") = 64;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a7) : "memory");
+#endif
+}
+/* One line for a function, with its first wrong index as a digit where it has one. */
+void negative_index_wrong(const char *what, i64 index)
+{
+    static const char *last;
+    char digit[2] = { index < 0 && index > -10 ? (char)('0' - index) : '?', 0 };
+    wrong++;
+    if (last == what) return;
+    last = what;
+    say("      wrong: "); say(what); say(index < 0 ? " at -" : " at "); say(digit); say("\n");
+}
+#if defined(__riscv)
+/* The riscv64 runtimes take their heap, a third each, from the linker script and read bytes only
+ * there. Array and text are at its end, which nothing here fills. */
+__asm__(".bss\n.balign 16\n.globl __heap_start\n__heap_start: .space 98304\n.globl __heap_end\n__heap_end:\n.text\n");
+extern unsigned char __heap_end[];
+void rv64_stack_guard_check(void) { } /* in boot_entry.c, which is not linked here */
+#define PLACE (__heap_end - 512)
+#else
+static __attribute__((aligned(16))) unsigned char place[512];
+#define PLACE place
+#endif
+#ifdef HEAP_AT
+/* This runtime has its heap at a fixed address. */
+static void map_heap(void)
+{
+#if defined(__aarch64__)
+    register i64 x0 __asm__("x0") = HEAP_AT; register i64 x1 __asm__("x1") = 65536; register i64 x2 __asm__("x2") = 3;
+    register i64 x3 __asm__("x3") = 0x32; register i64 x4 __asm__("x4") = -1; register i64 x5 __asm__("x5") = 0;
+    register i64 x8 __asm__("x8") = 222;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+#else
+    register i64 a0 __asm__("a0") = HEAP_AT; register i64 a1 __asm__("a1") = 65536; register i64 a2 __asm__("a2") = 3;
+    register i64 a3 __asm__("a3") = 0x32; register i64 a4 __asm__("a4") = -1; register i64 a5 __asm__("a5") = 0;
+    register i64 a7 __asm__("a7") = 222;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7) : "memory");
+#endif
+}
+#endif
+static i64 placed_text(void)
+{
+    unsigned char *p = PLACE + 256;
+    *(unsigned *)p = 1; *(unsigned *)(p + 4) = 24; *(u64 *)(p + 8) = 5;
+#ifndef TEXT_DATA
+#define TEXT_DATA 16
+#endif
+    for (int i = 0; i < 6; i++) p[TEXT_DATA + i] = "abcde"[i];
+    return (i64)p | 1;
+}
+static i64 placed_array(void)
+{
+#ifdef BUILT_ARRAY
+    i64 from = new_array();
+    for (int i = 0; i < 128; i++) PLACE[i] = memory[i];
+    i64 a = (i64)PLACE | 1;
+#ifdef ITEMS_PTR32
+    *(unsigned *)(PLACE + 16) = (unsigned)(u64)(PLACE + 32);
+#elif !defined(INLINE_SLOTS)
+    *(void **)(PLACE + 24) = PLACE + 32;
+#endif
+    (void)from;
+    return a;
+#else
+    return new_array();
+#endif
+}
+static int negative(void)
+{
+#ifdef HEAP_AT
+    map_heap();
+#endif
+    i64 a = placed_array();
+#if defined(NO_TEXT)
+    i64 t = 0; /* s[i] needs a second file there */
+#elif defined(BUILT_ARRAY)
+    i64 t = placed_text();
+#else
+    i64 t = rt_string_from_cstr("abcde");
+#endif
+    int rows = negative_index_table(a, slots(a), t);
+#ifdef PACKED
+    extern i64 rt_array_new_with_cap_u64(i64 cap), rt_bytes_u8_at(i64 array, i64 index);
+    extern signed char rt_typed_words_u64_push(i64 array, i64 value), rt_array_set(i64 array, i64 index, i64 value);
+    extern signed char rt_bytes_u8_set(i64 array, i64 index, i64 value);
+    i64 words = rt_array_new_with_cap_u64(8);
+    for (int i = 1; i <= 5; i++) rt_typed_words_u64_push(words, i);
+    if (negative_index_table(words, slots(words), t) != rows) return 90;
+    i64 p = rt_bytes_alloc_packed(INT(3));
+    volatile unsigned char *b = (volatile unsigned char *)slots(p);
+    b[0] = 1; b[1] = 2; b[2] = 3;
+    if (rt_bytes_u8_at(p, -1) != 3 || rt_bytes_u8_at(p, -3) != 1 || rt_bytes_u8_at(p, -4) != 0) negative_index_wrong("packed bytes, read", -1);
+    rt_bytes_u8_set(p, -1, 7); rt_array_set(p, -2, INT(8)); rt_bytes_u8_set(p, -4, 9); rt_array_set(p, -4, INT(9));
+    if (b[0] != 1 || b[1] != 8 || b[2] != 7) negative_index_wrong("packed bytes, write", -1);
+#endif
+    if (rows != NEGATIVE) return 100 + rows;
+    return wrong ? 1 : 0;
+}
+void check_negative(void) { leave(negative()); }
 #endif
 
 /* The contract of rt_any_cast_int in runtime_native.c of ormastes/simple. */

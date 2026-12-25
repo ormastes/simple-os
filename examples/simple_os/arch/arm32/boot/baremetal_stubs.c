@@ -554,11 +554,13 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!h) return NIL_VALUE;
     int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_STRING) {
-        return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
+        if (i < 0) i += (int64_t)((RuntimeString *)h)->len;
+        return rt_string_char_at(v, (RuntimeValue)i);
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || i >= a->len) return NIL_VALUE;
+        if (i < 0) i += (int64_t)a->len;
+        if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
         return a->items[i];
     }
     return NIL_VALUE;
@@ -572,7 +574,8 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     int64_t i = DECODE_INT(idx);
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
-        if (i < 0 || i >= a->len) return NIL_VALUE;
+        if (i < 0) i += (int64_t)a->len;
+        if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
         a->items[i] = val;
         return val;
     }
@@ -958,9 +961,9 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    if (idx > INT32_MAX) return NIL_VALUE;
-    int32_t i = (int32_t)idx;
-    if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx;
+    if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
     return a->items[i];
 }
 
@@ -969,9 +972,9 @@ RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    if (idx > INT32_MAX) return NIL_VALUE;
-    int32_t i = (int32_t)idx;
-    if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
+    int64_t i = (int64_t)idx;
+    if (i < 0) i += (int64_t)a->len;
+    if (i < 0 || i >= (int64_t)a->len) return NIL_VALUE;
     a->items[i] = val;
     return val;
 }
@@ -1554,8 +1557,10 @@ RuntimeValue rt_arm_virtio_blk_read_hello_smf(void)
     return rt_arm_virtio_blk_read_prefix(ENCODE_INT(2063), ENCODE_INT(4264));
 }
 
+RuntimeValue rt_arm_array_len_u32(RuntimeValue arr);
 int64_t rt_bytes_u8_at(RuntimeValue arr, int64_t idx)
 {
+    if (idx < 0) idx += (int64_t)rt_arm_array_len_u32(arr);
     if (idx < 0) return 0;
     return (int64_t)(uint32_t)rt_arm_array_get_byte_u32(arr, (RuntimeValue)idx);
 }

@@ -1623,6 +1623,7 @@ static uint64_t _typed_le(RuntimeValue array, int64_t index, int count, int *ok)
 }
 static int8_t _typed_set(RuntimeValue array, int64_t index, uint64_t value) {
     RuntimeArray *a = _decode_arr(array);
+    if (a && index < 0) index += (int64_t)a->len;
     if (!a || index < 0 || (uint64_t)index >= a->len) return 0;
     if (a->hdr.gc_flags & BAREMETAL_GC_BYTE_PACKED) ((uint8_t *)a->items)[index] = (uint8_t)value;
     else a->items[index] = a->hdr.gc_flags & BAREMETAL_GC_WORDS_PACKED ? (RuntimeValue)value : simpleos_word_value(value);
