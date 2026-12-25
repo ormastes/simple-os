@@ -73,6 +73,16 @@ crypto step runs between `ssh_scratch_begin` and `transient_scope_end`: results
 go into arrays made before the scope, secrets are wiped before its end, and the
 first use of the crypto modules (`ssh_crypto_self_test`) stays outside.
 
+For all servers: storing a list shares it on rc.78, binding copies: wipe the
+field in place, never through a name. `val k = self.key; wipe(k)` and
+`val k = match ..: Ok(x): x; wipe(k)` clear a copy and leave the key;
+`wipe(self.key)` and a wipe inside the match arm reach it. The same holds for a
+function that wipes what it is given, such as the password pool of the library:
+hand over the field itself, not a name for it. To keep a list that somebody else
+goes on writing, bind it first (`var own = row`) and store `own`. The interpreter
+does not share, so a test of this must be compiled natively and look at the
+owner's buffer.
+
 `ssh_channel.spl` holds the channel rules of RFC 4254 (one shell, command or
 SFTP per channel, exact message lengths, no data after EOF, both sides close).
 Merges removed them twice without a failing gate (e274cd33719 and fedb595252e in
@@ -150,9 +160,11 @@ not turned away; they only wait while a password check runs, because checks run 
 the event loop. The library's password pool takes the checks out of the loop.
 
 Open points:
+- The exchange hash, the key derivation, `sha256` and `x25519` copy the shared secret
+  as they work (`_push_bytes` copies at each step). The copies are given back with the
+  scratch memory of the event but not wiped. Wiping that memory when it is given back
+  would cover all of them.
 - A program never learns of the client's EOF: `SshProgramLauncher` has no call for it.
-- The decrypted packet of a password login is not wiped (`ssh_cipher_live.spl`,
-  the buffers `result` and `payload`); only the payload in the session is.
 - `ssh_kex_core.spl` and `ssh_kex_crypto.spl` both have the exchange hash and the
   key derivation; one copy must go.
 - `x86_64_sshd_autostart` has no credential provider.
@@ -162,6 +174,13 @@ Open points:
 - Every account with a home has SFTP; there is no role for it.
 - A missing table of failed logins counts as a first start: no strict window opens,
   so who can delete the file also removes the locks.
+
+Before every landing on the SSH server, and for every new compiler, run
+`test/03_system/os/sshd_hardening/before_landing.shs <library checkout> <compiler>
+<work folder>`. It builds two programs natively and runs them: are the secrets gone
+from the buffers that owned them (`ssh_wiped_secrets_main.spl`), and does an event
+cost no more once passwords can be checked (`event_cost_main.spl`). The CI of this
+repository runs neither these nor the specs, so nothing else notices.
 
 `test/03_system/os/sshd_hardening/host_openssh.shs` runs the session code
 against the ssh and sftp clients of the host, without QEMU and without the

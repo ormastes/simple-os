@@ -1,4 +1,4 @@
-/* Functions of 32-bit boot runtimes that print why the program cannot go on, and halt.
+/* Functions of boot runtimes that print why the program cannot go on, and halt.
  * Compiled code has no other way to stop: what follows a call of rt_panic, or of
  * __simple_intrinsic_bounds_check with a wrong index, must not run.
  * Include it once, after the serial functions, rt_print_value and the value macros. */
@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include "baremetal_index_stop.h"
 
+#ifndef SIMPLEOS_PANIC_BOUNDS_ONLY
 RuntimeValue rt_native_eq(RuntimeValue a, RuntimeValue b);
 
 #define PANIC_TEXT_MAX 4096
@@ -57,5 +58,7 @@ RuntimeValue rt_assert_ne(RuntimeValue a, RuntimeValue b)
     rt_print_value(a);
     panic_halt();
 }
+
+#endif /* SIMPLEOS_PANIC_BOUNDS_ONLY */
 
 #endif

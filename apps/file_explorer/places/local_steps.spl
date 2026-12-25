@@ -1,0 +1,505 @@
+#![allow(primitive_api)] # handles, offsets and sizes as in RemoteSteps
+# The local file systems as a place of the explorer: RemoteSteps over
+# VfsManager. One piece of work is one call of VfsManager, so a slow disk
+# holds a frame for one request and not for a whole file.
+#
+# A new or replaced file is written under a temporary name in the same folder.
+# write_end(true) gives it its name with one rename, which replaces an old file
+# in one step (Linux, and kf_rename of SimpleOS), so the name is never without
+# a whole file. A file system that cannot replace refuses, and the old file
+# stays: there is no detour over a second name.
+
+use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind}
+use os.services.vfs.vfs.{VfsManager, SeekWhence}
+use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, RemoteListing, remote_stat, remote_path_normalize}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, RemoteSteps, remote_fs_over}
+use std.nogc_sync_mut.fs_driver.error.{FsError}
+use std.nogc_sync_mut.fs_driver.types.{DirEntry, FileStat, Inode}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+val READ_MAX: i64 = 65536
+val NAME_TRIES: i64 = 1000
+
+enum LocalOp:
+    Nothing
+    ListFolder
+    Look
+    Read
+    Open
+    Write
+    Commit
+    Abandon
+    MakeFolder
+    Remove
+    Rename
+
+fn _flags(write: bool) -> FileFlags:
+    FileFlags(read: not write, write: write, append: false, create: write, truncate: write, directory: false)
+
+pub fn folder_of(path: text) -> text:
+    val parts = path.split("/")
+    val folder = parts[0:parts.len() - 1].join("/")
+    if folder == "": "/" else: folder
+
+pub fn in_folder(folder: text, name: text) -> text:
+    if folder == "/": "/{name}" else: "{folder}/{name}"
+
+# ponytail: the file systems below VfsManager answer with words only; an error
+# code in Filesystem would replace this table.
+pub fn local_error(said: text) -> FsError:
+    val words = said.lower()
+    if words.contains("read-only") or words.contains("only be read"): FsError.ReadOnly
+    elif words.contains("no such") or words.contains("not found") or words.contains("enoent"): FsError.NotFound
+    elif words.contains("not allowed") or words.contains("denied") or words.contains("eacces") or words.contains("eperm"): FsError.Permission
+    elif words.contains("is full") or words.contains("no space") or words.contains("enospc"): FsError.NoSpace
+    elif words.contains("already in use") or words.contains("exists"): FsError.AlreadyExists
+    elif words.contains("in use") or words.contains("busy"): FsError.Busy
+    elif words.contains("unsupported") or words.contains("not supported"): FsError.Unsupported
+    else: FsError.IoError(code: 0u32)
+
+pub class LocalSteps:
+    vfs: VfsManager
+    op: LocalOp
+    handle: i64
+    pending: bool
+    error: FsError?
+    reason: text
+    stopping: bool
+    path: text
+    other: text
+    is_folder: bool
+    offset: i64
+    read_max: i64
+    data: [u8]
+    stage: i64
+    listing: RemoteListing
+    seen: FileStat
+    has_bytes: bool
+    # The file being read stays open between two reads in a row.
+    reading: bool
+    read_path: text
+    read_fd: u64
+    read_at: i64
+    # The transfer that is being written; 0 is none.
+    transfer: i64
+    target: text
+    temporary: text
+    writing: bool
+    write_fd: u64
+
+    static fn new(vfs: VfsManager) -> LocalSteps:
+        LocalSteps(vfs: vfs, op: LocalOp.Nothing, handle: 0, pending: false, error: None, reason: "", stopping: false,
+            path: "", other: "", is_folder: false, offset: 0, read_max: 0, data: [], stage: 0,
+            listing: RemoteListing(entries: [], skipped: 0), seen: remote_stat(false, 0, -1, -1), has_bytes: false,
+            reading: false, read_path: "", read_fd: 0u64, read_at: 0,
+            transfer: 0, target: "", temporary: "", writing: false, write_fd: 0u64)
+
+    # ---- begin ----
+
+    me _begin(op: LocalOp, path: text) -> Result<i64, FsError>:
+        if self.pending:
+            return Err(FsError.Busy)
+        self.op = op
+        self.path = path
+        self.handle = self.handle + 1
+        self.pending = true
+        self.stopping = false
+        self.error = None
+        self.reason = ""
+        self.stage = 0
+        self.has_bytes = false
+        Ok(self.handle)
+
+    me begin_list(path: text) -> Result<i64, FsError>:
+        val at = remote_path_normalize("/", path)?
+        self._begin(LocalOp.ListFolder, at)
+
+    me begin_stat(path: text) -> Result<i64, FsError>:
+        val at = remote_path_normalize("/", path)?
+        self._begin(LocalOp.Look, at)
+
+    me begin_read_range(path: text, offset: i64, max_bytes: i64) -> Result<i64, FsError>:
+        if offset < 0 or max_bytes <= 0:
+            return Err(FsError.InvalidArg)
+        val at = remote_path_normalize("/", path)?
+        val handle = self._begin(LocalOp.Read, at)?
+        self.offset = offset
+        self.data = []
+        self.read_max = if max_bytes < READ_MAX: max_bytes else: READ_MAX
+        Ok(handle)
+
+    me begin_write_begin(path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
+        """Only whole files: the explorer never writes into the middle of one."""
+        if offset != 0 or not truncate:
+            return Err(FsError.Unsupported)
+        val at = remote_path_normalize("/", path)?
+        if at == "/":
+            return Err(FsError.InvalidArg)
+        if self.transfer != 0:
+            return Err(FsError.Busy)
+        val handle = self._begin(LocalOp.Open, at)?
+        self.target = at
+        self.temporary = ""
+        self.transfer = handle
+        Ok(handle)
+
+    me begin_write_chunk(transfer: i64, data: [u8]) -> Result<i64, FsError>:
+        if transfer == 0 or transfer != self.transfer:
+            return Err(FsError.StaleHandle)
+        val handle = self._begin(LocalOp.Write, self.target)?
+        self.data = data
+        self.offset = 0
+        Ok(handle)
+
+    me begin_write_end(transfer: i64, commit: bool) -> Result<i64, FsError>:
+        if transfer == 0 or transfer != self.transfer:
+            return Err(FsError.StaleHandle)
+        self._begin(if commit: LocalOp.Commit else: LocalOp.Abandon, self.target)
+
+    me begin_mkdir(path: text) -> Result<i64, FsError>:
+        val at = remote_path_normalize("/", path)?
+        self._begin(LocalOp.MakeFolder, at)
+
+    me begin_remove(path: text, is_folder: bool) -> Result<i64, FsError>:
+        val at = remote_path_normalize("/", path)?
+        if at == "/":
+            return Err(FsError.InvalidArg)
+        val handle = self._begin(LocalOp.Remove, at)?
+        self.is_folder = is_folder
+        Ok(handle)
+
+    me begin_rename(from: text, to: text) -> Result<i64, FsError>:
+        val at = remote_path_normalize("/", from)?
+        val new = remote_path_normalize("/", to)?
+        if at == "/" or new == "/" or new.starts_with("{at}/"):
+            return Err(FsError.InvalidArg)
+        val handle = self._begin(LocalOp.Rename, at)?
+        self.other = new
+        Ok(handle)
+
+    # ---- step ----
+
+    me step(handle: i64, budget_ms: i64) -> RemoteStep:
+        if handle != self.handle or handle == 0:
+            return RemoteStep.Failed
+        val until = time_now_monotonic_ms() + budget_ms
+        var more = self.pending
+        while more:
+            self._work()
+            more = self.pending and time_now_monotonic_ms() < until
+        if self.pending: RemoteStep.Pending elif self.error.is_some(): RemoteStep.Failed else: RemoteStep.Done
+
+    me cancel(handle: i64):
+        if handle == self.handle and self.pending:
+            self.stopping = true
+
+    # One piece of work.
+    me _work():
+        if self.stopping:
+            self._stop()
+            return
+        match self.op:
+            case LocalOp.Nothing: self._done()
+            case LocalOp.ListFolder: self._list()
+            case LocalOp.Look: self._look()
+            case LocalOp.Read: self._read()
+            case LocalOp.Open: self._open()
+            case LocalOp.Write: self._write()
+            case LocalOp.Commit: self._commit()
+            case LocalOp.Abandon:
+                if self._clean_up():
+                    self._done()
+            case LocalOp.MakeFolder: self._make_folder()
+            case LocalOp.Remove: self._remove()
+            case LocalOp.Rename: self._rename()
+
+    me _done():
+        self.pending = false
+
+    # `said` is the reason that the user sees.
+    me _fail(error: FsError, said: text):
+        self.error = Some(error)
+        self.reason = if self.reason == "": said else: "{said}; {self.reason}"
+        self.pending = false
+
+    me _refused(said: text):
+        self._fail(local_error(said), said)
+
+    # Stopping any part of a write gives the whole transfer up.
+    me _stop():
+        val writes = match self.op:
+            case LocalOp.Open: true
+            case LocalOp.Write: true
+            case LocalOp.Commit: true
+            case LocalOp.Abandon: true
+            case _: false
+        if writes and not self._clean_up():
+            return
+        self._fail(FsError.Interrupted, "stopped")
+
+    # Removes what a transfer left, one call at a time; true when all is done.
+    # What cannot be removed is told in `reason`.
+    me _clean_up() -> bool:
+        if self.writing:
+            self.writing = false
+            self.vfs.close(self.write_fd)
+            return false
+        if self.temporary != "":
+            val gone = self.vfs.unlink(self.temporary)
+            if gone.is_err():
+                self.reason = "a part stays as {self.temporary}"
+        self.temporary = ""
+        self.transfer = 0
+        true
+
+    me _close_reading():
+        self.reading = false
+        self.vfs.close(self.read_fd)
+
+    me _list():
+        val found = self.vfs.readdir(self.path)
+        if found.is_err():
+            self._refused(found.unwrap_err())
+            return
+        var entries: [DirEntry] = []
+        var skipped = 0
+        for entry in found.unwrap():
+            if entry.name == "" or entry.name.contains("/") or entry.name.contains("\0"):
+                skipped = skipped + 1
+            elif entry.name != "." and entry.name != "..":
+                entries.push(DirEntry(name: entry.name, inode: Inode.null(), is_dir: entry.node.kind == FsNodeKind.Directory, size: entry.node.size.to_i64()))
+        self.listing = RemoteListing(entries: entries, skipped: skipped)
+        self._done()
+
+    me _look():
+        val found = self.vfs.stat(self.path)
+        if found.is_err():
+            self._refused(found.unwrap_err())
+            return
+        val node = found.unwrap()
+        self.seen = remote_stat(node.kind == FsNodeKind.Directory, node.size.to_i64(), node.modified_ns.to_i64() / 1000, node.permissions.to_i64())
+        self._done()
+
+    me _read():
+        if self.reading and (self.read_path != self.path or self.read_at != self.offset):
+            self._close_reading()
+            return
+        if not self.reading:
+            if self.stage == 0:
+                self.stage = 1
+                val found = self.vfs.stat(self.path)
+                if found.is_err():
+                    self._refused(found.unwrap_err())
+                elif found.unwrap().kind == FsNodeKind.Directory:
+                    self._fail(FsError.InvalidArg, "{self.path}: is a folder")
+                return
+            val opened = self.vfs.open(self.path, _flags(false))
+            if opened.is_err():
+                self._refused(opened.unwrap_err())
+                return
+            self.read_fd = opened.unwrap().node
+            self.read_path = self.path
+            self.read_at = self.offset
+            self.reading = true
+            if self.offset > 0:
+                val moved = self.vfs.seek(self.read_fd, self.offset, SeekWhence.Set)
+                if moved.is_err():
+                    self._close_reading()
+                    self._fail(FsError.Unsupported, moved.unwrap_err())
+            return
+        val got = self.vfs.read(self.read_fd, self.read_max.to_u64())
+        if got.is_err():
+            self._close_reading()
+            self._refused(got.unwrap_err())
+            return
+        self.data = got.unwrap()
+        self.has_bytes = true
+        self.read_at = self.read_at + self.data.len()
+        if self.data.len() == 0:
+            self._close_reading()
+        self._done()
+
+    # A free name beside the target, one look at a time: "" while looking.
+    me _free_name() -> text:
+        val name = in_folder(folder_of(self.target), ".part-{self.stage}.tmp")
+        val found = self.vfs.stat(name)
+        self.stage = self.stage + 1
+        if found.is_ok():
+            if self.stage > NAME_TRIES:
+                self._give_up(FsError.AlreadyExists, "no free temporary name")
+            return ""
+        val said = found.unwrap_err()
+        match local_error(said):
+            case FsError.NotFound: name
+            case other:
+                self._give_up(other, said)
+                ""
+
+    # A failure in a transfer: clean up at once, then tell it.
+    me _give_up(error: FsError, said: text):
+        var cleaned = self._clean_up()
+        while not cleaned:
+            cleaned = self._clean_up()
+        self._fail(error, said)
+
+    me _open():
+        if self.stage == 0:
+            self.stage = 1
+            val found = self.vfs.stat(self.target)
+            if found.is_ok() and found.unwrap().kind == FsNodeKind.Directory:
+                self._give_up(FsError.InvalidArg, "{self.target}: is a folder")
+            return
+        if self.temporary == "":
+            self.temporary = self._free_name()
+            return
+        val opened = self.vfs.open(self.temporary, _flags(true))
+        if opened.is_err():
+            val said = opened.unwrap_err()
+            self.temporary = ""
+            self._give_up(local_error(said), said)
+            return
+        self.write_fd = opened.unwrap().node
+        self.writing = true
+        self._done()
+
+    me _write():
+        if self.offset >= self.data.len():
+            self.data = []
+            self._done()
+            return
+        val part = if self.offset == 0: self.data else: self.data[self.offset:self.data.len()]
+        val sent = self.vfs.write(self.write_fd, part)
+        if sent.is_err():
+            val said = sent.unwrap_err()
+            self._give_up(local_error(said), said)
+        elif sent.unwrap() == 0u64:
+            self._give_up(FsError.NoSpace, "the disk is full")
+        else:
+            self.offset = self.offset + sent.unwrap().to_i64()
+
+    me _commit():
+        if self.writing:
+            self.writing = false
+            val closed = self.vfs.close(self.write_fd)
+            if closed.is_err():
+                val said = closed.unwrap_err()
+                self._give_up(local_error(said), said)
+            return
+        val named = self.vfs.rename(self.temporary, self.target)
+        if named.is_err():
+            val said = named.unwrap_err()
+            self._give_up(local_error(said), said)
+            return
+        self.temporary = ""
+        self.transfer = 0
+        self._done()
+
+    me _make_folder():
+        if self.stage == 0:
+            self.stage = 1
+            if self.vfs.stat(self.path).is_ok():
+                self._fail(FsError.AlreadyExists, "{self.path}: this name is already in use")
+            return
+        val made = self.vfs.mkdir(self.path)
+        if made.is_err():
+            self._refused(made.unwrap_err())
+        else:
+            self._done()
+
+    me _remove():
+        if self.reading:
+            self._close_reading()
+            return
+        val gone = if self.is_folder: self.vfs.rmdir(self.path) else: self.vfs.unlink(self.path)
+        if gone.is_err():
+            self._refused(gone.unwrap_err())
+        else:
+            self._done()
+
+    # Never over an existing file: the explorer asks and removes it first.
+    me _rename():
+        if self.reading:
+            self._close_reading()
+            return
+        if self.stage == 0:
+            self.stage = 1
+            if self.vfs.stat(self.other).is_ok():
+                val why = if self.other.lower() == self.path.lower(): "only capital letters differ; use another name in between" else: "this name is already in use"
+                self._fail(FsError.AlreadyExists, "{self.other}: {why}")
+            return
+        val moved = self.vfs.rename(self.path, self.other)
+        if moved.is_err():
+            self._refused(moved.unwrap_err())
+        else:
+            self._done()
+
+    # ---- results ----
+
+    fn result(handle: i64) -> Result<(), FsError>:
+        if handle != self.handle or handle == 0:
+            return Err(FsError.StaleHandle)
+        if self.pending:
+            return Err(FsError.Busy)
+        match self.error:
+            case Some(error): Err(error)
+            case None: Ok(())
+
+    fn result_list(handle: i64) -> Result<RemoteListing, FsError>:
+        self.result(handle)?
+        match self.op:
+            case LocalOp.ListFolder: Ok(self.listing)
+            case _: Err(FsError.StaleHandle)
+
+    fn result_stat(handle: i64) -> Result<FileStat, FsError>:
+        self.result(handle)?
+        match self.op:
+            case LocalOp.Look: Ok(self.seen)
+            case _: Err(FsError.StaleHandle)
+
+    me result_read_range(handle: i64) -> Result<[u8], FsError>:
+        self.result(handle)?
+        if not self.has_bytes:
+            return Err(FsError.StaleHandle)
+        self.has_bytes = false
+        val bytes = self.data
+        self.data = []
+        Ok(bytes)
+
+    fn result_write_begin(handle: i64) -> Result<i64, FsError>:
+        self.result(handle)?
+        if handle == self.transfer: Ok(handle) else: Err(FsError.StaleHandle)
+
+    fn last_error() -> text:
+        self.reason
+
+    # Local calls do not wait, so everything is cleaned up here.
+    me close():
+        if self.pending:
+            self.stopping = true
+        while self.pending:
+            self._work()
+        while not self._clean_up():
+            continue
+        if self.reading:
+            self._close_reading()
+
+    me steps() -> RemoteSteps:
+        val fs = self
+        RemoteSteps(
+            begin_list: \path: fs.begin_list(path), begin_stat: \path: fs.begin_stat(path),
+            begin_read_range: \path, offset, max_bytes: fs.begin_read_range(path, offset, max_bytes),
+            begin_write_begin: \path, offset, truncate: fs.begin_write_begin(path, offset, truncate),
+            begin_write_chunk: \transfer, data: fs.begin_write_chunk(transfer, data),
+            begin_write_end: \transfer, commit: fs.begin_write_end(transfer, commit),
+            begin_mkdir: \path: fs.begin_mkdir(path), begin_remove: \path, folder: fs.begin_remove(path, folder),
+            begin_rename: \from, to: fs.begin_rename(from, to), step: \handle, budget_ms: fs.step(handle, budget_ms),
+            cancel: \handle: fs.cancel(handle), result: \handle: fs.result(handle), result_list: \handle: fs.result_list(handle),
+            result_stat: \handle: fs.result_stat(handle), result_read_range: \handle: fs.result_read_range(handle),
+            result_write_begin: \handle: fs.result_write_begin(handle), is_connected: \: true,
+            last_error: \: fs.last_error(), close: \: fs.close()
+        )
+
+    me remote() -> RemoteFs:
+        remote_fs_over("file", self.steps())
+
+export LocalSteps, local_error, folder_of, in_folder

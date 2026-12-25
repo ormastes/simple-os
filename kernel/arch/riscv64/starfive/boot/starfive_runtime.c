@@ -1,5 +1,7 @@
 #define RT_RISCV_UART_MMIO32 1
 #define SIMPLE_FREESTANDING_RUNTIME_NO_ENTRY 1
+/* The JH7110 counts time at 4 MHz. */
+#define RT_RISCV_TICKS_PER_MS 4000ULL
 
 __asm__(
     ".section .text.entry,\"ax\",@progbits\n"
@@ -102,13 +104,12 @@ void rt_starfive_mmio_write32(spl_u64 address, spl_u64 value) {
 }
 
 void rt_starfive_delay_ms(spl_u64 milliseconds) {
-    /* U74 time CSR runs at the JH7110 4 MHz timebase used by OpenSBI. */
     spl_u64 start;
     spl_u64 now;
     __asm__ volatile("rdtime %0" : "=r"(start));
     do {
         __asm__ volatile("rdtime %0" : "=r"(now));
-    } while ((now - start) < (milliseconds * 4000ULL));
+    } while ((now - start) < (milliseconds * RT_RISCV_TICKS_PER_MS));
 }
 
 /* Bare-metal service fallback: there is no userspace syscall ABI in this
