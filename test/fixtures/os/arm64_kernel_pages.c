@@ -135,6 +135,7 @@ int64_t spl_shim_file_path_authorize(uint64_t operation, uint64_t path, uint64_t
 {
     (void)operation; (void)flags; (void)room;
     __builtin_memcpy((void *)(uintptr_t)out, (void *)(uintptr_t)path, length);
+    ((char *)(uintptr_t)out)[length] = 0;
     return (int64_t)length;
 }
 
@@ -160,7 +161,7 @@ static void file_run(void)
     int modes_kept = arm64_svc_file_write(reader, path, 1) == -9 && arm64_svc_file_ftruncate(reader, 1) == -9 &&
         arm64_svc_file_write(writer, path, 1) == -14 && arm64_svc_file_read(writer, path, 1) == -9 &&
         arm64_svc_file_write(second, path, 1) == -14 && arm64_svc_file_read(second, path, 1) == -14 &&
-        arm64_svc_file_ftruncate(writer, 1) == 0;
+        arm64_svc_file_ftruncate(writer, 1) == 0 && arm64_svc_file_open(path, 4, SVC_O_CREAT | SVC_O_EXCL) == -17;
     serial_puts(modes_kept ? "PAGES files keep their access mode\r\n" : "PAGES a file lost its access mode\r\n");
     serial_puts(kept ? "PAGES open keeps the contents\r\n" : "PAGES open lost the contents\r\n");
     serial_puts(empty ? "PAGES truncate empties the file\r\n" : "PAGES truncate left the old contents\r\n");

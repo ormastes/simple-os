@@ -83,6 +83,8 @@ int main(void)
         int filled = i < 64 || (i >= SECOND && i < SECOND + 64);
         if (MEMORY[i] != (filled ? 0x5a : 0)) { printf("old bytes are left at %u\n", i); wrong++; break; }
     }
+    const uint8_t *memory = (const uint8_t *)MEMORY;
+    if (memory[GIVEN] != 0xaa) { printf("bytes past the program were changed\n"); wrong++; }
     second_at = 0x10000000;
     if (answer(448, 0, 0) <= 0) { printf("a program with an empty segment far away was refused\n"); wrong++; }
 #ifdef ARM64

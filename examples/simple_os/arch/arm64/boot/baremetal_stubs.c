@@ -6544,6 +6544,7 @@ RuntimeValue rt_arm64_user_copyout(RuntimeValue user_value, RuntimeValue src_val
  * this lane reads: /CXX.PCH (~11 MiB, rung R6a) — give it 3x headroom. */
 #define SVC_FAT_BOUNCE_MAX (32u * 1024u * 1024u)
 #define SVC_O_CREAT 64
+#define SVC_O_EXCL 128
 #define SVC_O_TRUNC 512
 #define SVC_O_ACCMODE 3
 #define SVC_O_WRONLY 1
@@ -6881,6 +6882,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     if (fd < 0) return -24; /* EMFILE */
     int ri = svc_ram_find(path);
     if ((flags & SVC_O_CREAT) != 0) {
+        if (ri >= 0 && (flags & SVC_O_EXCL) != 0) return -17; /* EEXIST */
         if (ri < 0) {
             ri = -1;
             for (int i = 0; i < SVC_MAX_RAM_FILES; i++)
@@ -6902,49 +6904,31 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
         for (int i = 0; i < SVC_MAX_FDS; i++)
             if (g_svc_fds[i].used && g_svc_fds[i].ram_index == ri) g_svc_fds[i].size = 0;
     }
-    if ((flags & SVC_O_CREAT) != 0) {
-        g_svc_fds[fd].used = 1;
-        g_svc_fds[fd].owner_root = svc_caller_root();
-        g_svc_fds[fd].writable = svc_write_mode(flags);
-        g_svc_fds[fd].cluster = 0;
-        g_svc_fds[fd].size = g_svc_ram_files[ri].size;
-        g_svc_fds[fd].offset = 0;
-        g_svc_fds[fd].ram_index = ri;
-        g_svc_fds[fd].bounce = 0;
-        return fd;
-    }
     /* Read path: RAM file first (a guest-created output read back), then the
      * image's FAT32. */
+    uint32_t size = 0, cluster = 0;
     if (ri >= 0) {
-        g_svc_fds[fd].used = 1;
-        g_svc_fds[fd].owner_root = svc_caller_root();
-        g_svc_fds[fd].writable = svc_write_mode(flags);
-        g_svc_fds[fd].cluster = 0;
-        g_svc_fds[fd].size = g_svc_ram_files[ri].size;
-        g_svc_fds[fd].offset = 0;
-        g_svc_fds[fd].ram_index = ri;
-        g_svc_fds[fd].bounce = 0;
-        return fd;
+        size = g_svc_ram_files[ri].size;
+    } else {
+        svc_fat32_ensure_queue();
+        cluster = _simpleos_resolve_path(path, (int64_t)path_len, &size, 0);
+        serial_puts("[open] resolve cluster=");
+        serial_put_dec((int64_t)cluster);
+        serial_puts(" size=");
+        serial_put_dec((int64_t)size);
+        serial_puts("\r\n");
+        if (cluster < 2U) return -2; /* ENOENT — see the stat handler: the
+            truthful errno for an absent path; clang's __has_include probe
+            requires it (-ENOSYS reads as "exists", R7 boot-4/5). */
+        if ((flags & SVC_O_TRUNC) != 0) return -30; /* EROFS: the image is not written here */
     }
-    svc_fat32_ensure_queue();
-    uint32_t size = 0;
-    uint32_t cluster = _simpleos_resolve_path(path, (int64_t)path_len, &size, 0);
-    serial_puts("[open] resolve cluster=");
-    serial_put_dec((int64_t)cluster);
-    serial_puts(" size=");
-    serial_put_dec((int64_t)size);
-    serial_puts("\r\n");
-    if (cluster < 2U) return -2; /* ENOENT — see the stat handler: the
-        truthful errno for an absent path; clang's __has_include probe
-        requires it (-ENOSYS reads as "exists", R7 boot-4/5). */
-    if ((flags & SVC_O_TRUNC) != 0) return -30; /* EROFS: the image is not written here */
     g_svc_fds[fd].used = 1;
     g_svc_fds[fd].owner_root = svc_caller_root();
-    g_svc_fds[fd].writable = 0;
+    g_svc_fds[fd].writable = svc_write_mode(flags);
     g_svc_fds[fd].cluster = cluster;
     g_svc_fds[fd].size = size;
     g_svc_fds[fd].offset = 0;
-    g_svc_fds[fd].ram_index = -1;
+    g_svc_fds[fd].ram_index = ri; /* -1 for a file of the image */
     g_svc_fds[fd].bounce = 0;
     return fd;
 }
@@ -7779,8 +7763,8 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         for (uint64_t i = 0; i < filesz; i++) {
             dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, file_off + i);
         }
-        arm64_sync_icache_range((uint64_t)(uintptr_t)dst, memsz);
     }
+    arm64_sync_icache_range(dst_phys, (max_end - min_vaddr + 4095ULL) & ~4095ULL);
     return (RuntimeValue)count;
 }
 

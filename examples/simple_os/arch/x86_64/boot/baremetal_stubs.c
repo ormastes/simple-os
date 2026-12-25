@@ -16504,6 +16504,7 @@ struct bare_file {
     int      used;
     int      is_output;
     int      is_random;     /* /dev/urandom: read() yields hardware entropy */
+    int      no_read;       /* an input that was opened only to write */
     char     name[96];
     uint8_t *data;
     uint64_t size;      /* logical file size */
@@ -16785,6 +16786,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             if (slot < 0) { *out = -24; return 1; }    /* -EMFILE */
             struct bare_file *nf = &_bare_files[slot];
             uint64_t flags = a2;
+            nf->no_read = !(flags & 0x40u) && (flags & 3u) == 1u;
             if (flags & 0x40u) {                       /* O_CREAT => output */
                 /* Log creates too. Only input opens were traced, so a linker's
                  * unique-temp create was INVISIBLE in the serial log and the
@@ -16895,6 +16897,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
         case 31: {  /* read(fd, buf, count) */
             struct bare_file *rf = _bare_fd_lookup(a0);
             if (!rf) { *out = 0; return 1; }           /* std fd 0 / unknown: EOF */
+            if (rf->no_read) { *out = -9; return 1; }  /* -EBADF: an input opened to write */
             if (rf->is_random) {                       /* /dev/urandom */
                 uint64_t want = a2 < (1u << 20) ? a2 : (1u << 20);  /* a short read is allowed */
                 if (!_bare_user_ok(a1, want, 1)) { *out = -14; return 1; }
