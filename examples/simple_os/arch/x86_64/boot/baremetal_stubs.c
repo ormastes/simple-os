@@ -952,6 +952,18 @@ RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
     return (RuntimeValue)(uintptr_t)p;
 }
 
+/* Compiled code gives back a block of rt_alloc that only it still holds, such as its
+ * own copy of a parameter. An address that starts no live block is left alone: a
+ * literal, the middle of a block, or a block that was given back before.
+ * No lock, as in malloc: both need one before two CPUs, or an interrupt handler,
+ * use the heap at the same time. */
+RuntimeValue rt_free(RuntimeValue ptr)
+{
+    void *p = (void *)(uintptr_t)ptr;
+    if (simpleos_reclaim_block(&_heap_state, p)) free(p);
+    return NIL_VALUE;
+}
+
 RuntimeValue rt_dealloc(RuntimeValue ptr)
 {
     /* A raw RuntimeValue does not prove unique ownership. Explicit C scratch

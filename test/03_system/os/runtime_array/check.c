@@ -234,6 +234,27 @@ void check_text(void) { leave(text()); }
 
 /* A width past the end of the pixels copies the rest of the row, in every row. */
 #ifdef __x86_64__
+extern i64 rt_alloc(i64 bytes), rt_free(i64 block);
+/* Only a live block is given back, and only once: two owners would write to it. */
+static int free_steps(void)
+{
+    static const i64 literal[2] __attribute__((aligned(16)));
+    int step = 0;
+    i64 a = rt_alloc(40), b = rt_alloc(40), c;
+    WANT(a && b && a != b);
+    *(volatile i64 *)a = 7;
+    rt_free(0); rt_free(3); rt_free((i64)literal); rt_free(a + 1); rt_free(a + 16);
+    c = rt_alloc(40);
+    WANT(c != a && *(volatile i64 *)a == 7);
+    rt_free(a);
+    WANT(rt_alloc(40) == a && *(volatile i64 *)a == 0);
+    rt_free(a); rt_free(a);
+    WANT(rt_alloc(40) == a);
+    WANT(rt_alloc(40) != a);
+    return 0;
+}
+void check_free(void) { leave(free_steps()); }
+
 extern void rt_fb_blit_array32(i64 to, i64 to_stride, i64 pixels, i64 stride, i64 width, i64 height);
 static int blit(void)
 {
