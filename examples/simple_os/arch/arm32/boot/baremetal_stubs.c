@@ -1941,16 +1941,11 @@ RuntimeValue rt_char_from_code(RuntimeValue code)
 
 RuntimeValue char_from_code(RuntimeValue code) { return rt_char_from_code(code); }
 
+#define TEXT_JOIN_PART(array, i) rt_value_to_string((array)->items[i])
+#include "../../common/boot/baremetal_text_join.h"
 RuntimeValue rt_string_join(RuntimeValue parts, RuntimeValue sep)
 {
-    if (!IS_HEAP(parts)) return rt_string_from_cstr("");
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(parts);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue out = rt_value_to_string(a->items[0]);
-    for (uint32_t i = 1; i < a->len; i++) {
-        out = rt_string_concat(rt_string_concat(out, sep), rt_value_to_string(a->items[i]));
-    }
-    return out;
+    return text_join(parts, sep);
 }
 
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)

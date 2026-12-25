@@ -14,6 +14,11 @@ extern i64 rt_string_from_cstr(const char *text);
 #define INT(v) ((i64)((u64)(v) << 3))
 #define WANT(cond) do { step++; if (!(cond)) return step; } while (0)
 
+#ifdef OWN_HEAP /* what a riscv64 kernel gets from its linker script */
+__asm__(".bss\n.balign 16\n.globl __heap_start, __heap_end\n__heap_start: .zero 0x3000000\n__heap_end:\n.text");
+void rv64_stack_guard_check(void) {}
+#endif
+
 static void leave(i64 code)
 {
 #if defined(__x86_64__)
@@ -21,6 +26,9 @@ static void leave(i64 code)
 #elif defined(__aarch64__)
     register i64 x0 __asm__("x0") = code; register i64 x8 __asm__("x8") = 93;
     __asm__ volatile("svc 0" : : "r"(x0), "r"(x8));
+#elif defined(__arm__)
+    register int r0 __asm__("r0") = (int)code; register int r7 __asm__("r7") = 1;
+    __asm__ volatile("svc 0" : : "r"(r0), "r"(r7));
 #else
     register i64 a0 __asm__("a0") = code; register i64 a7 __asm__("a7") = 93;
     __asm__ volatile("ecall" : : "r"(a0), "r"(a7));
@@ -78,6 +86,7 @@ static i64 new_array(void)
 static i64 ranged;
 static void stopped(void) { leave(ranged && same(ranged, 1, 2, 3, 4, 5) ? 77 : 99); }
 void rt_array_range_fail(void) { stopped(); }
+void rt_heap_exhausted(__SIZE_TYPE__ bytes) { leave(88); }
 #ifdef SPL_SHIM
 void rt_panic(i64 message) { stopped(); }
 void rt_print_char(i64 value) { stopped(); }
@@ -335,3 +344,76 @@ void check_range1(void) { range(3, 3); }
 void check_range2(void) { range(-1, 2); }
 void check_range3(void) { range(MAX_I64, 2); }
 void check_range4(void) { range(2, MAX_I64); }
+
+#if defined(JOINS) || defined(JOIN_ARRAY)
+#ifdef JOIN_ARRAY /* arm64: rt_string_join has a one-block body of its own */
+#define JOIN rt_array_join
+#else
+#define JOIN rt_string_join
+#endif
+#ifdef __arm__
+typedef unsigned text_len;
+#else
+typedef u64 text_len;
+#endif
+extern i64 JOIN(i64 array, i64 separator);
+#ifdef OWN_HEAP /* that runtime has no rt_string_from_cstr */
+extern i64 rt_string_new(i64 bytes, i64 len);
+i64 rt_string_from_cstr(const char *text) { i64 n = 0; while (text[n]) n++; return rt_string_new((i64)text, n); }
+#endif
+static const unsigned char *text_at(i64 text) { return (const unsigned char *)(__SIZE_TYPE__)(text & ~7LL) + 8; }
+/* 1 when `text` is a text of exactly these bytes. */
+static int is_text(i64 text, const char *want, text_len len)
+{
+    if ((text & 7) != 1 || *(const text_len *)text_at(text) != len) return 0;
+    const unsigned char *data = text_at(text) + sizeof(text_len);
+    for (text_len i = 0; i < len; i++) if (data[i] != (unsigned char)want[i]) return 0;
+    return data[len] == 0;
+}
+/* A joined text takes one block, not one for every step: 200 texts of 100 bytes
+ * left 4 MB behind. */
+static int join(void)
+{
+    int step = 0;
+    i64 none = rt_array_new_with_cap(INT(4)), some = rt_array_new_with_cap(INT(4));
+    i64 comma = rt_string_from_cstr(", "), empty = rt_string_from_cstr("");
+    WANT(is_text(JOIN(none, comma), "", 0));
+    WANT(is_text(JOIN(3, comma), "", 0));
+    rt_array_push(some, rt_string_from_cstr("ab"));
+    WANT(is_text(JOIN(some, comma), "ab", 2));
+    rt_array_push(some, empty); rt_array_push(some, INT(42)); rt_array_push(some, rt_string_from_cstr("\xc3\xa9"));
+#ifdef JOIN_TEXTS_ONLY /* riscv64: a number adds nothing */
+#define NUMBER ""
+#else
+#define NUMBER "42"
+#endif
+    WANT(is_text(JOIN(some, comma), "ab, , " NUMBER ", \xc3\xa9", 10 + sizeof(NUMBER) - 1));
+    WANT(is_text(JOIN(some, empty), "ab" NUMBER "\xc3\xa9", 4 + sizeof(NUMBER) - 1));
+    WANT(is_text(JOIN(some, INT(7)), "ab" NUMBER "\xc3\xa9", 4 + sizeof(NUMBER) - 1));
+    WANT(is_text(JOIN(some, some), "ab" NUMBER "\xc3\xa9", 4 + sizeof(NUMBER) - 1));
+    i64 many = rt_array_new_with_cap(INT(200));
+    static char hundred[101];
+    for (int i = 0; i < 100; i++) hundred[i] = 'x';
+    for (int i = 0; i < 200; i++) rt_array_push(many, rt_string_from_cstr(hundred));
+    /* The heaps hand out rising addresses. */
+    i64 before = rt_string_from_cstr("a"), all = JOIN(many, empty), after = rt_string_from_cstr("b");
+    WANT(*(const text_len *)text_at(all) == 20000);
+    WANT(after - before > 20000 && after - before < 40000);
+    return 0;
+}
+/* 4097 parts of 1 MiB: the length, cut to 32 bits, would be 1 MiB. Not on x86_64
+ * and arm64: their heaps report a large request on the serial port first. */
+void check_join_long(void)
+{
+    static char page[4097]; /* the longest text of the riscv64 runtime */
+    for (int i = 0; i < 4096; i++) page[i] = 'x';
+    i64 pages = rt_array_new_with_cap(INT(256)), parts = rt_array_new_with_cap(INT(4097));
+    i64 empty = rt_string_from_cstr("");
+    for (int i = 0; i < 256; i++) rt_array_push(pages, rt_string_from_cstr(page));
+    i64 mega = JOIN(pages, empty);
+    for (int i = 0; i < 4097; i++) rt_array_push(parts, mega);
+    JOIN(parts, empty);
+    leave(1);
+}
+void check_join(void) { leave(join()); }
+#endif
