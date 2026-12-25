@@ -973,6 +973,21 @@ RuntimeValue rt_free(RuntimeValue ptr)
     return NIL_VALUE;
 }
 
+/* The two records of a system call (syscall_shim_state.spl), read and given back. */
+int64_t rt_syscall_result(RuntimeValue record)
+{
+    RuntimeValue block = record & ~(RuntimeValue)7;
+    int64_t value = *(int64_t *)(uintptr_t)block;
+    rt_free(block);
+    return value;
+}
+
+int64_t rt_syscall_end(RuntimeValue args, int64_t value)
+{
+    rt_free(args & ~(RuntimeValue)7);
+    return value;
+}
+
 RuntimeValue rt_dealloc(RuntimeValue ptr)
 {
     /* A raw RuntimeValue does not prove unique ownership. Explicit C scratch
