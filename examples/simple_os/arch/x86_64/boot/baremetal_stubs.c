@@ -4954,6 +4954,7 @@ enum tcp_state {
 struct tcp_socket {
     int      in_use;
     enum tcp_state state;
+    uint8_t  local_ip[4];   /* of a listener; 0.0.0.0: all of this host */
     uint16_t local_port;
     uint16_t remote_port;
     uint8_t  remote_ip[4];
@@ -5080,6 +5081,14 @@ static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t
     if (flags & (TCP_SYN | TCP_FIN)) s->snd_nxt += 1;
 }
 
+/* Does this socket listen on the port and address that a packet was sent to? */
+static int _tcp_listens(const struct tcp_socket *s, const uint8_t ip[4], uint16_t port)
+{
+    static const uint8_t all[4];
+    return s->in_use && s->state == TCP_LISTEN && s->local_port == port &&
+           (__builtin_memcmp(s->local_ip, all, 4) == 0 || __builtin_memcmp(s->local_ip, ip, 4) == 0);
+}
+
 /* Handle incoming TCP segment */
 static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 {
@@ -5119,9 +5128,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
     int listen_sid = -1;
     if (sid < 0 && (flags & TCP_SYN)) {
         for (int i = 0; i < MAX_SOCKETS; i++) {
-            if (!_sockets[i].in_use) continue;
-            if (_sockets[i].state == TCP_LISTEN &&
-                _sockets[i].local_port == dst_port) {
+            if (_tcp_listens(&_sockets[i], ip->dst_ip, dst_port)) {
                 listen_sid = i;
                 break;
             }
@@ -5206,8 +5213,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 
             /* Add to listening socket's accept queue */
             for (int i = 0; i < MAX_SOCKETS; i++) {
-                if (_sockets[i].in_use && _sockets[i].state == TCP_LISTEN &&
-                    _sockets[i].local_port == s->local_port) {
+                if (_tcp_listens(&_sockets[i], ip->dst_ip, s->local_port)) {
                     struct tcp_socket *ls = &_sockets[i];
                     if (ls->aq_count < TCP_ACCEPT_QUEUE) {
                         ls->accept_queue[ls->aq_tail] = sid;
@@ -5292,6 +5298,8 @@ static void _vnet_handle_ipv4(const uint8_t *frame, uint16_t frame_len)
     /* The lengths come from the sender: what lies behind the frame is not theirs. */
     uint16_t ihl = (uint16_t)((ip->ver_ihl & 0x0F) * 4), total = _net_ntohs(ip->total_len);
     if (ihl < 20 || total < ihl || ETH_HLEN + (uint32_t)total > frame_len) return;
+    /* For this host, and from outside: 127.0.0.0/8 never comes from a network. */
+    if (__builtin_memcmp(ip->dst_ip, _vnet.our_ip, 4) != 0 || ip->src_ip[0] == 127) return;
     if (ip->protocol == 1) {
         _vnet_handle_icmp(frame, frame_len);
     } else if (ip->protocol == 6) {
@@ -5396,6 +5404,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
             _ipc_reply.status = -9; /* EBADF */
             break;
         }
+        __builtin_memcpy(_sockets[fd].local_ip, payload + 8, 4);
         _sockets[fd].local_port = port_num;
         _ipc_reply.status = 0;
         serial_puts("[tcp] Socket ");
