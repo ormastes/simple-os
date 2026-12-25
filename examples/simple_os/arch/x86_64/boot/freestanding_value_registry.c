@@ -28,3 +28,7 @@ __attribute__((noreturn)) static void simpleos_x86_fv_panic(const char *message)
 #define SIMPLEOS_FV_ALLOC(size) malloc(size)
 #define SIMPLEOS_FV_PANIC(message) simpleos_x86_fv_panic(message)
 #include "../../common/boot/freestanding_value_registry_impl.h"
+
+/* A self-hosted compiler boxes an i64 with this name; the signature is that of
+ * rt_value_int, which keeps an integer that a tag cannot hold in a box. */
+RuntimeValue rt_value_int_wide(RuntimeValue value) { return rt_value_int(value); }
