@@ -52,10 +52,12 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
 - Accounts and host key are read at the start only.
 - `state_dir` and the folder of the audit log must not be links: every start with one is
   refused, because a new file in it could not be synced.
-- `limits.preauth_deadline_ms`, `limits.max_frame_bytes`, `limits.max_send_queue_bytes` and
-  `limits.max_auth_attempts`
-  have no effect: sshd has its own login limits, the others follow from the buffers of a
-  session. The keys of `tls` are refused.
+- `limits.max_send_queue_bytes` is what may wait for a client that reads slowly, 131072 without the
+  key. Below 65536 the start is refused. Every connection keeps a buffer of this size: the line
+  `memory: up to ...` at the start names the sum.
+- `limits.preauth_deadline_ms`, `limits.max_frame_bytes` and `limits.max_auth_attempts` have no
+  effect: sshd has its own login limits, the frame size follows from the buffer of a session.
+  The keys of `tls` are refused.
 - SFTP reaches files only through the opened home folder, step by step and never through a
   link (`std.nogc_sync_mut.fs.confined_home`). A folder that is exchanged for a link during
   a transfer leads nowhere. Links in a home are listed, their text can be read, and they can
