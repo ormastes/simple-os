@@ -6448,6 +6448,11 @@ static int arm64_user_range_accessible(uint64_t ptr, uint64_t len,
     }
 }
 
+int64_t rt_arm64_user_range_accessible(uint64_t ptr, uint64_t len, int64_t write)
+{
+    return arm64_user_range_accessible(ptr, len, write != 0);
+}
+
 RuntimeValue rt_arm64_user_copyin(RuntimeValue dst_value, RuntimeValue user_value,
                                   RuntimeValue len_value)
 {
