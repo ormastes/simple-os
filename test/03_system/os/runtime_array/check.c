@@ -255,6 +255,37 @@ static int free_steps(void)
 }
 void check_free(void) { leave(free_steps()); }
 
+extern signed char rt_array_extend_i64(i64 to, i64 from, i64 count);
+extern i64 rt_array_get(i64 array, i64 index);
+extern i64 rt_array_len(i64 array);
+extern i64 rt_dict_new(i64 capacity);
+extern i64 rt_dict_set(i64 dict, i64 key, i64 value);
+extern i64 rt_dict_get(i64 dict, i64 key);
+extern i64 rt_dict_copy(i64 dict);
+static int extend(void)
+{
+    int step = 0;
+    i64 to = new_array(), from = new_array(), bytes = rt_bytes_alloc_packed(0), more = rt_bytes_alloc_packed(300);
+    WANT(rt_array_extend_i64(to, from, 2) && rt_array_len(to) == 7);
+    WANT(same(to, 1, 2, 3, 4, 5) && slots(to)[5] == INT(1) && slots(to)[6] == INT(2));
+    WANT(!rt_array_extend_i64(to, from, 6) && rt_array_len(to) == 7);
+    WANT(rt_array_extend_i64(to, from, 0) && !rt_array_extend_i64(to, 0, 1) && rt_array_len(to) == 7);
+    WANT(rt_array_extend_i64(to, to, 7) && rt_array_len(to) == 14 && slots(to)[13] == INT(2));
+    rt_array_fill_span(more, 0, 300, 200);
+    WANT(rt_array_extend_i64(bytes, more, 300) && rt_array_extend_i64(bytes, from, 5));
+    WANT(rt_array_len(bytes) == 305 && rt_array_get(bytes, 299) == 200 && rt_array_get(bytes, 304) == 5);
+    WANT(rt_array_extend_i64(from, more, 300) && rt_array_len(from) == 305 && slots(from)[304] == INT(200));
+    i64 dict = rt_dict_new(8), copy;
+    for (i64 i = 1; i <= 40; i++) rt_dict_set(dict, INT(i), INT(i * 2));
+    copy = rt_dict_copy(dict);
+    WANT(copy != dict && rt_dict_get(copy, INT(40)) == INT(80));
+    rt_dict_set(copy, INT(1), INT(9));
+    WANT(rt_dict_get(dict, INT(1)) == INT(2) && rt_dict_get(copy, INT(1)) == INT(9));
+    WANT(rt_dict_copy(3) == 3 && rt_dict_copy(from) == from);
+    return 0;
+}
+void check_extend(void) { leave(extend()); }
+
 extern void rt_fb_blit_array32(i64 to, i64 to_stride, i64 pixels, i64 stride, i64 width, i64 height);
 static int blit(void)
 {
