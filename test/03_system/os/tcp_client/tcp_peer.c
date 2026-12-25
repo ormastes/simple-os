@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include <signal.h>
 
@@ -30,6 +31,7 @@ static void echo(int fd, long left)
 
 static void visit(int door)
 {
+    time_t began = time(NULL);
     struct sockaddr_in there = {.sin_family = AF_INET, .sin_port = htons((unsigned short)door),
                                 .sin_addr = {htonl(INADDR_LOOPBACK)}};
     for (int i = 0; i < VISITS; i++) {
@@ -38,6 +40,7 @@ static void visit(int door)
         if (fd < 0 || connect(fd, (struct sockaddr *)&there, sizeof there) || write(fd, &what, 1) != 1) { perror("visit"); return; }
         while (read(fd, &what, 1) > 0) {}
         close(fd);
+        if (i % 100 == 99) { printf("%ld s: %d visits\n", (long)(time(NULL) - began), i + 1); fflush(stdout); }
     }
 }
 
