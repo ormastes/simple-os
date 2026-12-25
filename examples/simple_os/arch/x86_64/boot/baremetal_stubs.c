@@ -5276,6 +5276,7 @@ static struct {
     int      valid;
     int32_t  status;
     int32_t  value;
+    int      length;    /* 4 when there is no value: the end of a stream has no data */
 } _ipc_reply;
 
 /* Available bytes in socket receive buffer */
@@ -5340,6 +5341,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
     _ipc_reply.valid = 1;
     _ipc_reply.status = 0;
     _ipc_reply.value = 0;
+    _ipc_reply.length = 8;
 
     switch (ipc_method) {
     case 1: { /* NET_SOCKET: payload = [method(4)] + [proto_byte(1)] */
@@ -5459,7 +5461,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
             _tcp_send_segment(fd, TCP_ACK | TCP_PSH, data + sent, chunk);
             sent += chunk;
         }
-        _ipc_reply.status = (int32_t)sent;
+        _ipc_reply.value = (int32_t)sent;
         break;
     }
     case 7: { /* NET_RECV: payload = [method(4)] + [fd(4)] + [max_len(4)] */
@@ -5479,7 +5481,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
         uint32_t avail = _tcp_rx_available(fd);
         if (avail == 0) {
             if (_sockets[fd].state != TCP_ESTABLISHED) {
-                _ipc_reply.status = 0; /* EOF */
+                _ipc_reply.length = 4; /* EOF: status 0 and no data */
             } else {
                 _ipc_reply.status = -11; /* EAGAIN */
             }
@@ -5539,14 +5541,14 @@ static int64_t _ipc_recv_handler(uint64_t port, uint64_t buf_addr, uint64_t max_
 
     /* For NET_RECV with data, copy data into reply buffer */
     /* The data was already stored in reply_data by IPC_SEND handler */
-    int total = 8;
+    int total = _ipc_reply.length;
 
     /* Check if any socket has pending reply data */
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (_sockets[i].has_reply && _sockets[i].reply_data_len > 0) {
             int copy_len = _sockets[i].reply_data_len + 4; /* status + data */
-            if ((uint64_t)(total + copy_len) <= max_len) {
-                /* Copy status + data into reply */
+            if ((uint64_t)copy_len <= max_len) {
+                /* Status + data take the place of status + value */
                 __builtin_memcpy(reply_buf, _sockets[i].reply_data, copy_len);
                 total = copy_len;
             }
@@ -17103,6 +17105,25 @@ int64_t rt_x86_tss_init(void) {
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
+}
+
+/* The gates of the keyboard and the mouse (stubs in crt0.s). The highest task
+ * priority holds back whatever else a device or the firmware left for the local
+ * APIC; it does not stop the old interrupt controller. */
+extern const uint8_t _ps2_stubs[] __attribute__((weak));
+void rt_x86_ps2_gates(void)
+{
+    static const uint8_t vectors[5] = { 0x21, 0x27, 0x2C, 0x2F, 0xFF };
+    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
+    __asm__ __volatile__("sidt %0" : "=m"(idt));
+    for (int i = 0; i < 5; i++) {
+        uint64_t stub = (uint64_t)(uintptr_t)_ps2_stubs + 16u * (unsigned)i;
+        uint8_t *gate = (uint8_t *)(uintptr_t)(idt.base + 16u * vectors[i]);
+        *(volatile uint16_t *)(void *)gate = (uint16_t)stub;
+        *(volatile uint16_t *)(void *)(gate + 6) = (uint16_t)(stub >> 16);
+        *(volatile uint32_t *)(void *)(gate + 8) = (uint32_t)(stub >> 32);
+    }
+    __asm__ __volatile__("movq %0, %%cr8" : : "r"(15ULL) : "memory");
 }
 
 /* ----------------------------------------------------------------------------
