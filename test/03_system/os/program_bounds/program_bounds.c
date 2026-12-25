@@ -23,6 +23,9 @@ static void arm64_sync_icache_range(uint64_t a, uint64_t n) { (void)a; (void)n; 
 #include "loader.inc.c"
 static int load(void) { memset(page, 0xaa, sizeof page); return (int)rt_arm_stage_elf64_load_image((uint64_t)(uintptr_t)page, 1); }
 static int copied(void) { return page[0] != 0xaa; }
+#define MEMORY page
+#define GIVEN 4096u /* the pages that the program gets */
+#define SECOND 0x100u
 #else
 #define MACHINE 243
 #define ROOM 8192u
@@ -40,6 +43,9 @@ static int load(void)
     return riscv_load_elf_process(file_, FILE_BYTES, 0, "");
 }
 static int copied(void) { return g_riscv_process_arena[0][0] != 0xaa; }
+#define MEMORY g_riscv_process_arena[0]
+#define GIVEN 8192u
+#define SECOND 64u /* segments follow each other without a gap */
 #endif
 
 static uint64_t second_at = 0x1040;
@@ -71,6 +77,14 @@ int main(void)
 {
     if (answer(448, 64, 128) <= 0 || !copied()) { printf("a right program was refused\n"); wrong++; }
     if (answer(448, 64, ROOM - 64) <= 0) { printf("a program that just fits was refused\n"); wrong++; }
+    second_at = 0x1100;
+    if (answer(448, 64, 128) <= 0) { printf("a program with a gap was refused\n"); wrong++; }
+    for (uint32_t i = 0; i < GIVEN; i++) {
+        int filled = i < 64 || (i >= SECOND && i < SECOND + 64);
+        if (MEMORY[i] != (filled ? 0x5a : 0)) { printf("old bytes are left at %u\n", i); wrong++; break; }
+    }
+    const uint8_t *memory = (const uint8_t *)MEMORY;
+    if (memory[GIVEN] != 0xaa) { printf("bytes past the program were changed\n"); wrong++; }
     second_at = 0x10000000;
     if (answer(448, 0, 0) <= 0) { printf("a program with an empty segment far away was refused\n"); wrong++; }
 #ifdef ARM64
