@@ -1877,13 +1877,14 @@ RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needl
     return -1;
 }
 
-RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end)
+/* Self-hosted compilers call this for `.slice` on a list. */
+RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, RuntimeValue step)
 {
     if (IS_HEAP(value)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
         if (h && h->type == HEAP_STRING) return rt_string_slice(value, start, end);
     }
-    return NIL_VALUE;
+    return simpleos_array_slice(value, start, end, step);
 }
 
 RuntimeValue str_substring_impl(RuntimeValue str, RuntimeValue start, RuntimeValue end) __asm__("str.substring");

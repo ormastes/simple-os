@@ -11221,17 +11221,6 @@ static void _tls_hmac_sha256(const uint8_t *key, uint32_t key_len, const uint8_t
     memcpy(outer_input, opad, 64U);
     memcpy(outer_input + 64U, inner_hash, 32U);
     _tls_sha256_digest(outer_input, 96U, out);
-    if (key_len == 13U && data_len == 22U && key && data && key[0] == 0U && key[12] == 12U && data[0] == 11U) {
-        serial_puts("[DBG_C] hmac inner=");
-        serial_put_dec((int64_t)inner_hash[0]); serial_puts(" ");
-        serial_put_dec((int64_t)inner_hash[1]); serial_puts(" ");
-        serial_put_dec((int64_t)inner_hash[2]); serial_puts(" ");
-        serial_put_dec((int64_t)inner_hash[3]); serial_puts(" out=");
-        serial_put_dec((int64_t)out[0]); serial_puts(" ");
-        serial_put_dec((int64_t)out[1]); serial_puts(" ");
-        serial_put_dec((int64_t)out[2]); serial_puts(" ");
-        serial_put_dec((int64_t)out[3]); serial_puts("\r\n");
-    }
 }
 
 static uint8_t *_tls_copy_runtime_bytes(RuntimeValue rv, uint32_t *out_len)
@@ -11898,17 +11887,6 @@ int64_t rt_tls13_hkdf_extract_into(RuntimeValue salt_rv, RuntimeValue ikm_rv, Ru
         if (ikm_heap) free(ikm_heap);
         return 0;
     }
-    serial_puts("[DBG_C] hkdf_extract_into salt_len=");
-    serial_put_dec((int64_t)salt_len);
-    serial_puts(" ikm_len=");
-    serial_put_dec((int64_t)ikm_len);
-    serial_puts(" salt0=");
-    serial_put_dec(salt_len > 0 ? (int64_t)salt[0] : -1);
-    serial_puts(" salt12=");
-    serial_put_dec(salt_len > 12 ? (int64_t)salt[12] : -1);
-    serial_puts(" ikm0=");
-    serial_put_dec(ikm_len > 0 ? (int64_t)ikm[0] : -1);
-    serial_puts("\r\n");
     if (salt_len == 0) {
         memset(zero_salt, 0, sizeof(zero_salt));
         _tls_hmac_sha256(zero_salt, 32, ikm, ikm_len, out);
