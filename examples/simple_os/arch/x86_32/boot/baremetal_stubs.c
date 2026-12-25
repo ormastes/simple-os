@@ -2175,8 +2175,9 @@ _Bool rt_math_is_finite(double x) {
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
 /* --- Timer / Clock --- */
-S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
-S1(rt_sleep_ms) S1(rt_timer_create) S1(rt_timer_cancel)
+#include "../../common/boot/baremetal_clock32.h"
+S0(rt_time_monotonic)
+S1(rt_timer_create) S1(rt_timer_cancel)
 
 /* --- Network --- */
 S2(rt_net_connect) S1(rt_net_listen) S2(rt_net_send) S1(rt_net_recv)
@@ -2215,7 +2216,7 @@ S1(rt_typeof)
 
 /* --- Threading --- */
 S1(rt_thread_create) S1(rt_thread_join) S0(rt_thread_yield)
-S0(rt_thread_current) S1(rt_thread_sleep)
+S0(rt_thread_current)
 S0(rt_mutex_new) S1(rt_mutex_lock) S1(rt_mutex_unlock) S1(rt_mutex_try_lock)
 S0(rt_condvar_new) S1(rt_condvar_wait) S1(rt_condvar_notify) S1(rt_condvar_notify_all)
 
@@ -2428,19 +2429,28 @@ int32_t simpleos_x86_32_dispatch_int80_probe(
     return -38;
 }
 
+/* The program gets back every register but EAX, also those of the FPU and SSE, which
+ * the kernel uses for 8-byte values. */
 __attribute__((naked)) void x86_32_int80_probe_handler(void)
 {
     __asm__ volatile(
         "pusha\n\t"
+        "movl %esp, %ebx\n\t"                    /* the called function keeps EBX */
+        "subl $512, %esp\n\t"
+        "andl $-16, %esp\n\t"
+        "fxsave (%esp)\n\t"
+        "subl $4, %esp\n\t"                      /* seven arguments and this: 32 bytes */
         "pushl $0\n\t"
-        "pushl 4(%esp)\n\t"
-        "pushl 12(%esp)\n\t"
-        "pushl 32(%esp)\n\t"
-        "pushl 40(%esp)\n\t"
-        "pushl 36(%esp)\n\t"
-        "pushl 52(%esp)\n\t"
+        "pushl 0(%ebx)\n\t"
+        "pushl 4(%ebx)\n\t"
+        "pushl 20(%ebx)\n\t"
+        "pushl 24(%ebx)\n\t"
+        "pushl 16(%ebx)\n\t"
+        "pushl 28(%ebx)\n\t"
         "call simpleos_x86_32_dispatch_int80_probe\n\t"
-        "addl $28, %esp\n\t"
+        "addl $32, %esp\n\t"
+        "fxrstor (%esp)\n\t"
+        "movl %ebx, %esp\n\t"
         "movl %eax, 28(%esp)\n\t"
         "popa\n\t"
         "iret\n\t"
@@ -2979,11 +2989,12 @@ RuntimeValue rt_x86_32_context_roundtrip_probe(void)
     return 1;
 }
 
+/* fpu_state names 512 bytes at a multiple of 16: the registers of the FPU and of SSE. */
 RuntimeValue rt_x86_32_fpu_save(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("fnsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 
@@ -2991,7 +3002,7 @@ RuntimeValue rt_x86_32_fpu_restore(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("frstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxrstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 

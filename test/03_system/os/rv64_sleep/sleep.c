@@ -16,6 +16,6 @@ int64_t spl_start(void)
     do { digits[n++] = (char)('0' + took % 10); took /= 10; } while (took > 0);
     for (const char *p = "[clock] slept "; *p; p++) rv64_console_putc(*p);
     while (n > 0) rv64_console_putc(digits[--n]);
-    rv64_console_putc('\r'); rv64_console_putc('\n');
+    rv64_console_putc('.'); rv64_console_putc('\r'); rv64_console_putc('\n');
     return 0;
 }

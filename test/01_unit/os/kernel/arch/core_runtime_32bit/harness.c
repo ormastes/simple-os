@@ -59,6 +59,10 @@ static void byte_checks(void);
 #if !defined(__riscv)
 static void index_checks(void);
 #endif
+static void clock_checks(void);
+#if defined(__i386__)
+static void sse_checks(void);
+#endif
 void probe_check(int64_t id, int64_t got, int64_t want)
 {
     if (id == 0) {
@@ -69,6 +73,10 @@ void probe_check(int64_t id, int64_t got, int64_t want)
 #endif
 #if !defined(__riscv)
         index_checks();
+#endif
+        clock_checks();
+#if defined(__i386__)
+        sse_checks();
 #endif
         number("[core] checks=", checks);
         number("[core] failures=", failures);
@@ -262,6 +270,95 @@ static void index_checks(void)
     probe_check(158, (int64_t)ints.items[0], 11 << 3);
     probe_check(159, ((uint32_t *)((uint32_t)rt_string_slice(hello, 0, far) & ~7u))[2], 5);
     probe_check(160, ((uint32_t *)((uint32_t)rt_string_slice(hello, far, far + 8) & ~7u))[2], 0);
+}
+#endif
+int64_t rt_time_now_unix_micros(void);
+int64_t rt_time_now_ms(void);
+void rt_thread_sleep(int64_t millis);
+/* A number that the clock chip, which nothing else here uses, changes after every
+ * CHIP_STEP microseconds: PL031, the CMOS clock, or Goldfish, which counts nanoseconds. */
+#if defined(__riscv)
+#define CHIP_STEP 1073741                        /* 2^30 ns */
+#else
+#define CHIP_STEP 1000000
+#endif
+static uint32_t chip_step(void)
+{
+#if defined(__arm__)
+    return *(volatile uint32_t *)0x09010000u;
+#elif defined(__riscv)
+    return *(volatile uint32_t *)0x101000u >> 30;
+#else
+    uint8_t second;
+    __asm__ volatile("outb %%al, $0x70; inb $0x71, %%al" : "=a"(second) : "a"((uint8_t)0));
+    return second;
+#endif
+}
+/* `took` microseconds must be `want`, or up to a tenth more. */
+static void check_time(int64_t id, int64_t took, int64_t want)
+{
+    probe_check(id, took >= want && took * 10 <= want * 11 ? want : took, want);
+}
+static void clock_checks(void)
+{
+    uint32_t step = chip_step();
+    while (chip_step() == step) { }
+    int64_t start = rt_time_now_unix_micros(), millis = rt_time_now_ms();
+    step = chip_step();
+    while (chip_step() == step) { }
+    int64_t took = rt_time_now_unix_micros() - start;
+    /* The chip may tick a little early or late. */
+    check_time(170, took + 50000, CHIP_STEP);
+    check_time(171, (rt_time_now_ms() - millis) * 1000 + 50000, CHIP_STEP);
+    start = rt_time_now_unix_micros();
+    rt_thread_sleep(300);
+    check_time(172, rt_time_now_unix_micros() - start, 300000);
+}
+#if defined(__i386__)
+/* The call entry of programs gives back the SSE registers, whatever the kernel does with them. */
+extern void x86_32_int80_probe_handler(void);
+uint32_t rt_x86_32_fpu_save(uint32_t context);
+uint32_t rt_x86_32_fpu_restore(uint32_t context);
+static uint32_t last_argument;
+static void use_registers(void)
+{
+    __asm__ volatile("pcmpeqd %xmm0, %xmm0; pcmpeqd %xmm7, %xmm7; fninit; fldz");
+}
+int32_t x86_32_dispatch_installed_syscall_abi(uint32_t id, uint32_t a, uint32_t b, uint32_t c,
+                                              uint32_t d, uint32_t e, uint32_t f)
+{
+    use_registers();
+    last_argument = f;
+    return (int32_t)(id + a + 10 * b + 100 * c + 1000 * d + 10000 * e);
+}
+static void sse_checks(void)
+{
+    struct { uint16_t limit; uint32_t base; } __attribute__((packed)) table = { sizeof(idt) - 1, (uint32_t)idt };
+    static uint8_t area[512] __attribute__((aligned(16)));
+    uint32_t context[15] = { [14] = (uint32_t)area };
+    uint32_t low = 0x12345678, seven = 0x9abcdef0, got_low, got_seven, answer;
+    int32_t one = 0;
+    uint16_t cs;
+    __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+    idt[2 * 128] = ((uint32_t)cs << 16) | ((uint32_t)x86_32_int80_probe_handler & 0xffffu);
+    idt[2 * 128 + 1] = ((uint32_t)x86_32_int80_probe_handler & 0xffff0000u) | 0x8e00u;
+    __asm__ volatile("lidt %0" : : "m"(table));
+    last_argument = 1;
+    __asm__ volatile("movd %5, %%xmm0; movd %6, %%xmm7; fninit; fld1; int $0x80;"
+                     "movd %%xmm0, %1; movd %%xmm7, %2; fistpl %3"
+                     : "=a"(answer), "=m"(got_low), "=m"(got_seven), "=m"(one)
+                     : "a"(900000), "m"(low), "m"(seven), "b"(1), "c"(2), "d"(3), "S"(4), "D"(5) : "memory");
+    probe_check(180, answer, 954321);
+    probe_check(181, last_argument, 0);
+    probe_check(182, got_low, low);
+    probe_check(183, got_seven, seven);
+    probe_check(184, one, 1);
+    __asm__ volatile("movd %0, %%xmm7" : : "m"(seven));
+    rt_x86_32_fpu_save((uint32_t)context);
+    use_registers();
+    rt_x86_32_fpu_restore((uint32_t)context);
+    __asm__ volatile("movd %%xmm7, %0" : "=m"(got_seven));
+    probe_check(185, got_seven, seven);
 }
 #endif
 int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }
