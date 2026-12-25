@@ -127,6 +127,7 @@ typedef struct {
 } RuntimeString;
 
 #define HEAP_STRING 1
+#include "../../common/boot/baremetal_text_letters.h"
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
 #define HEAP_OBJECT 4
@@ -410,6 +411,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     int64_t len = (int64_t)len_val;
     if (len < 0) rt_heap_exhausted((size_t)-1);
     if (len > 0x100000) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -668,6 +670,7 @@ const char *rt_interp_cstr(RuntimeValue val)
     extern const uint8_t _kernel_end[] __attribute__((weak));
     if (IS_HEAP(val)) {
         uintptr_t object = (uintptr_t)DECODE_PTR(val);
+        if (is_text_letter((const void *)object)) return ((const TextLetter *)object)->data;
         if (object >= (uintptr_t)_heap && object < (uintptr_t)_heap + _heap_off)
             return ((RuntimeString *)object)->hdr.type == HEAP_STRING ? ((RuntimeString *)object)->data : (const char *)0;
     }
@@ -1033,8 +1036,9 @@ _Bool rt_math_is_finite(double x) {
 
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
-S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
-S1(rt_sleep_ms) S1(rt_timer_create) S1(rt_timer_cancel)
+#include "../../common/boot/baremetal_clock32.h"
+S0(rt_time_monotonic)
+S1(rt_timer_create) S1(rt_timer_cancel)
 
 S2(rt_net_connect) S1(rt_net_listen) S2(rt_net_send) S1(rt_net_recv)
 S1(rt_net_close) S2(rt_net_bind) S1(rt_net_accept)
@@ -1066,7 +1070,7 @@ S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
 S1(rt_typeof)
 
 S1(rt_thread_create) S1(rt_thread_join) S0(rt_thread_yield)
-S0(rt_thread_current) S1(rt_thread_sleep)
+S0(rt_thread_current)
 S0(rt_mutex_new) S1(rt_mutex_lock) S1(rt_mutex_unlock) S1(rt_mutex_try_lock)
 S0(rt_condvar_new) S1(rt_condvar_wait) S1(rt_condvar_notify) S1(rt_condvar_notify_all)
 
@@ -1873,13 +1877,14 @@ RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needl
     return -1;
 }
 
-RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end)
+/* Self-hosted compilers call this for `.slice` on a list. */
+RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, RuntimeValue step)
 {
     if (IS_HEAP(value)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
         if (h && h->type == HEAP_STRING) return rt_string_slice(value, start, end);
     }
-    return NIL_VALUE;
+    return simpleos_array_slice(value, start, end, step);
 }
 
 RuntimeValue str_substring_impl(RuntimeValue str, RuntimeValue start, RuntimeValue end) __asm__("str.substring");
@@ -1939,16 +1944,11 @@ RuntimeValue rt_char_from_code(RuntimeValue code)
 
 RuntimeValue char_from_code(RuntimeValue code) { return rt_char_from_code(code); }
 
+#define TEXT_JOIN_PART(array, i) rt_value_to_string((array)->items[i])
+#include "../../common/boot/baremetal_text_join.h"
 RuntimeValue rt_string_join(RuntimeValue parts, RuntimeValue sep)
 {
-    if (!IS_HEAP(parts)) return rt_string_from_cstr("");
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(parts);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue out = rt_value_to_string(a->items[0]);
-    for (uint32_t i = 1; i < a->len; i++) {
-        out = rt_string_concat(rt_string_concat(out, sep), rt_value_to_string(a->items[i]));
-    }
-    return out;
+    return text_join(parts, sep);
 }
 
 RuntimeValue rt_tuple_new(RuntimeValue len_rv)

@@ -11,42 +11,46 @@
 
 typedef int64_t RuntimeValue;
 
+/* Order of memory that a device shares with the CPU; defined below. */
+void rt_load_barrier(void);
+void rt_store_barrier(void);
+RuntimeValue rt_memory_barrier(void);
 
 #if defined(__x86_64__) || defined(__i386__)
 
 static inline void outb(uint16_t port, uint8_t val)
 {
-    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint8_t inb(uint16_t port)
 {
     uint8_t r;
-    __asm__ volatile("inb %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inb %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
 static inline void outw(uint16_t port, uint16_t val)
 {
-    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint16_t inw(uint16_t port)
 {
     uint16_t r;
-    __asm__ volatile("inw %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inw %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
 static inline void outl(uint16_t port, uint32_t val)
 {
-    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
+    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port) : "memory");
 }
 
 static inline uint32_t inl(uint16_t port)
 {
     uint32_t r;
-    __asm__ volatile("inl %1, %0" : "=a"(r) : "Nd"(port));
+    __asm__ volatile("inl %1, %0" : "=a"(r) : "Nd"(port) : "memory");
     return r;
 }
 
@@ -381,6 +385,8 @@ static inline RuntimeValue *runtime_array_items(RuntimeArray *a)
     return a->items ? a->items : runtime_array_inline_items(a);
 }
 
+#include "../../common/boot/baremetal_text_letters.h"
+
 void *malloc(size_t sz);
 
 /* ---- byte-array (packed [u8]) helpers, native-contract compliant ----
@@ -403,7 +409,8 @@ static RuntimeValue _rt_bytes_new(const uint8_t *buf, uint64_t len)
     a->cap = len;
     a->items = (RuntimeValue *)((uint8_t *)a + sizeof(RuntimeArray));
     uint8_t *dst = (uint8_t *)a->items;
-    for (uint64_t i = 0; i < len; i++) dst[i] = buf ? buf[i] : 0;
+    if (buf) __builtin_memcpy(dst, buf, (size_t)len);
+    else __builtin_memset(dst, 0, (size_t)len);
     return (RuntimeValue)((uint64_t)(uintptr_t)a | 1 /* TAG_HEAP */);
 }
 
@@ -904,6 +911,7 @@ void *rt_object_alloc(size_t bytes)
 
 int rt_object_has_header(const void *object)
 {
+    if (is_text_letter(object)) return 1;
     const SimpleosHeapBlock *block = simpleos_reclaim_block(&_heap_state, object);
     return block && (block->span_flags & SIMPLEOS_HEAP_OBJECT) != 0;
 }
@@ -947,6 +955,18 @@ RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
     return (RuntimeValue)(uintptr_t)p;
 }
 
+/* Compiled code gives back a block of rt_alloc that only it still holds, such as its
+ * own copy of a parameter. An address that starts no live block is left alone: a
+ * literal, the middle of a block, or a block that was given back before.
+ * No lock, as in malloc: both need one before two CPUs, or an interrupt handler,
+ * use the heap at the same time. */
+RuntimeValue rt_free(RuntimeValue ptr)
+{
+    void *p = (void *)(uintptr_t)ptr;
+    if (simpleos_reclaim_block(&_heap_state, p)) free(p);
+    return NIL_VALUE;
+}
+
 RuntimeValue rt_dealloc(RuntimeValue ptr)
 {
     /* A raw RuntimeValue does not prove unique ownership. Explicit C scratch
@@ -960,13 +980,17 @@ void *memcpy(void *dst, const void *src, size_t n)
 {
     volatile uint8_t *d = (volatile uint8_t *)dst;
     const uint8_t    *s = (const uint8_t *)src;
-    if (n >= 8 && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+    /* The destination is aligned, the source need not be. Every word is read before
+     * the next one is written, so an overlap with the source above is right too:
+     * memmove relies on it. */
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if (n >= 8U) {
         while (((uintptr_t)d & 7U) != 0U) {
             *d++ = *s++;
             n--;
         }
         while (n >= 32U) {
-            const uint64_t *ws = (const uint64_t *)s;
+            const word *ws = (const word *)s;
             volatile uint64_t *wd = (volatile uint64_t *)d;
             wd[0] = ws[0];
             wd[1] = ws[1];
@@ -977,7 +1001,7 @@ void *memcpy(void *dst, const void *src, size_t n)
             n -= 32U;
         }
         while (n >= 8U) {
-            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            *(volatile uint64_t *)d = *(const word *)s;
             d += 8;
             s += 8;
             n -= 8U;
@@ -1024,12 +1048,37 @@ void *memset(void *dst, int c, size_t n)
 
 void *memmove(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    typedef uint64_t __attribute__((aligned(1), may_alias)) word;
+    if ((uintptr_t)dst <= (uintptr_t)src) return memcpy(dst, src, n);
+    /* From the end down, for the same reason. */
+    volatile uint8_t *d = (volatile uint8_t *)dst + n;
+    const uint8_t    *s = (const uint8_t *)src + n;
+    if (n >= 8U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        while (n >= 32U) {
+            d -= 32;
+            s -= 32;
+            const word *ws = (const word *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[3] = ws[3];
+            wd[2] = ws[2];
+            wd[1] = ws[1];
+            wd[0] = ws[0];
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            d -= 8;
+            s -= 8;
+            *(volatile uint64_t *)d = *(const word *)s;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *--d = *--s;
+        n--;
     }
     return dst;
 }
@@ -1096,10 +1145,12 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     int64_t len = len_val;
     if (len < 0) rt_heap_exhausted((size_t)-1);
     if (len > 0x100000) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     /* len == 0 is valid: every empty text is one shared object, as in the hosted
        runtime. Text is immutable and never reclaimed here, so a poll loop that
        evaluates "" would otherwise exhaust the heap while idle. The object must
-       come from _heap: _is_heap_string_val classifies text by that range. Two
+       come from _heap: _is_heap_string_val classifies text by that range (and
+       knows the letters above). Two
        CPUs racing on first use at worst leave one extra object. */
     static RuntimeValue shared_empty;
     if (len == 0) {
@@ -1123,7 +1174,7 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
     size_t len = strlen(cstr);
-    if (len == 0) return rt_string_new(0, 0);
+    if (len <= 1) return rt_string_new((RuntimeValue)(uintptr_t)cstr, (RuntimeValue)len);
     RuntimeString *s = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -1337,6 +1388,7 @@ static int _is_in_baremetal_heap(uintptr_t p, size_t min_bytes)
 {
     uintptr_t base = (uintptr_t)_heap;
     uintptr_t end  = base + sizeof(_heap);
+    if (is_text_letter((const void *)p)) return min_bytes <= sizeof(TextLetter);
     if (min_bytes > sizeof(_heap)) return 0;
     return p >= base && p <= end - min_bytes;
 }
@@ -1349,6 +1401,7 @@ static int _is_heap_string_val(RuntimeValue v)
     HeapHeader *h = (HeapHeader *)p;
     if (h->object_type != HEAP_STRING) return 0;
     RuntimeString *s = (RuntimeString *)p;
+    if (is_text_letter(s)) return 1;
     uintptr_t end = (uintptr_t)_heap + sizeof(_heap);
     size_t avail = (size_t)(end - (p + sizeof(RuntimeString)));
     return s->len < avail;
@@ -1375,7 +1428,7 @@ int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
     _kernel_syscall_from_kernel = 1;
     int64_t result = rt_syscall_dispatch(id, a0, a1, a2, a3, a4, 0);
     _kernel_syscall_from_kernel = before;
-    if (flags & 0x200) __asm__ volatile("sti");
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
     return result;
 }
 
@@ -1535,6 +1588,9 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     return NIL_VALUE;
 }
 
+#define SIMPLEOS_PANIC_BOUNDS_ONLY
+#include "../../common/boot/baremetal_panic.h"
+
 RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
 {
     if (!HAS_HEADER(v)) return 0;
@@ -1542,7 +1598,11 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     if (!h) return 0;
     if (h->object_type == HEAP_ARRAY) {
         if (!rt_is_int(idx)) return 0;
-        return rt_array_set(v, (RuntimeValue)rt_value_as_int(idx), val);
+        /* A write outside the array stops here. Reads, and the writes that compiled code
+         * does itself ([u8], [text]), never come here and still go on. */
+        int64_t i = rt_value_as_int(idx), len = (int64_t)((RuntimeArray *)h)->len;
+        if (i < -len || i >= len) __simple_intrinsic_bounds_check(i, len);
+        return rt_array_set(v, (RuntimeValue)i, val);
     }
     if (h->object_type == HEAP_MAP) {
         /* Map indexing: key is the idx argument */
@@ -1846,8 +1906,9 @@ again:
                 if (!_elements_equal(xa, xb, i)) return 0;
             return 1;
         }
-        /* Same enum, same variant, equal payload. Each use of a variant is its
-         * own allocation, so the address says nothing. Loops: no stack use. */
+        /* Same enum, same variant, equal payload. A variant with a
+         * payload is a new object at each use, so the address says nothing.
+         * Loops: no stack use. */
         if (ha && hb && ha->object_type == HEAP_ENUM && hb->object_type == HEAP_ENUM) {
             RuntimeEnum *ea = (RuntimeEnum *)ha;
             RuntimeEnum *eb = (RuntimeEnum *)hb;
@@ -2073,6 +2134,7 @@ static void nvme_free_aligned(void *ptr)
 static void nvme_ring_sq_doorbell(uint16_t qid, uint16_t tail)
 {
     uint64_t off = 0x1000 + (uint64_t)(2 * qid) * _nvme.db_stride;
+    rt_store_barrier();   /* the controller must see the whole entry first */
     nvme_wr32(_nvme.bar0 + off, tail);
 }
 
@@ -2110,6 +2172,7 @@ static int nvme_admin_cmd(uint8_t opcode, uint32_t nsid,
         uint16_t status_raw = cqe->status;
         uint8_t phase = status_raw & 1;
         if (phase == _nvme.admin_cq_phase) {
+            rt_load_barrier();   /* the data was written before the answer */
             /* Completion arrived */
             uint16_t sc = (status_raw >> 1) & 0x7FFF;
             _nvme.admin_cq_head = (_nvme.admin_cq_head + 1) % NVME_ADMIN_DEPTH;
@@ -2158,6 +2221,7 @@ static int nvme_io_cmd(uint8_t opcode, uint32_t nsid,
         uint16_t status_raw = cqe->status;
         uint8_t phase = status_raw & 1;
         if (phase == _nvme.io_cq_phase) {
+            rt_load_barrier();   /* the data was written before the answer */
             uint16_t sc = (status_raw >> 1) & 0x7FFF;
             _nvme.io_cq_head = (_nvme.io_cq_head + 1) % NVME_IO_DEPTH;
             if (_nvme.io_cq_head == 0)
@@ -4123,12 +4187,12 @@ static void _vnet_rx_fill(void)
         _vnet.rx_avail->ring[i] = i;
     }
     /* Memory barrier: ensure descriptors + ring entries are visible */
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     _vnet.rx_avail->idx = _vnet.rx_qsize;
     _vnet.rx_last_used = 0;
 
     /* Memory barrier: ensure idx is visible before we notify */
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
 
     /* Notify device about RX buffers (queue 0) */
     _vnet_wr16(0x10, 0);
@@ -4146,8 +4210,9 @@ static int _vnet_reclaim_tx(void)
     if (!_vnet.initialized) return -19;
 
     int reclaimed = 0;
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     uint16_t used_idx = _vnet.tx_used->idx;
+    rt_load_barrier();   /* the entries were written before the index */
 
     while (_vnet.tx_last_used != used_idx) {
         uint16_t slot = _vnet.tx_last_used % _vnet.tx_qsize;
@@ -4212,10 +4277,11 @@ static int _vnet_send_frame(const void *frame, uint16_t frame_len)
     /* Add to available ring */
     uint16_t avail_idx = _vnet.tx_avail->idx;
     _vnet.tx_avail->ring[avail_idx % _vnet.tx_qsize] = di;
-    __asm__ volatile("mfence" ::: "memory");
+    rt_memory_barrier();
     _vnet.tx_avail->idx = avail_idx + 1;
 
     /* Notify device (queue 1 = TX) */
+    rt_store_barrier();
     _vnet_wr16(0x10, 1);
     _vnet.tx_count++;
 
@@ -4439,10 +4505,11 @@ static int _virtio_net_poll(void)
 
     while (1) {
         /* Read used ring idx (device updates this) */
-        __asm__ volatile("mfence" ::: "memory");
+        rt_memory_barrier();
         uint16_t used_idx = _vnet.rx_used->idx;
 
         if (_vnet.rx_last_used == used_idx) break; /* no new frames */
+        rt_load_barrier();   /* entry and frame were written before the index */
 
         /* Get the used element */
         uint16_t slot = _vnet.rx_last_used % _vnet.rx_qsize;
@@ -4472,7 +4539,7 @@ static int _virtio_net_poll(void)
 
         uint16_t avail_idx = _vnet.rx_avail->idx;
         _vnet.rx_avail->ring[avail_idx % _vnet.rx_qsize] = (uint16_t)desc_id;
-        __asm__ volatile("mfence" ::: "memory");
+        rt_memory_barrier();
         _vnet.rx_avail->idx = avail_idx + 1;
 
         processed++;
@@ -4480,6 +4547,7 @@ static int _virtio_net_poll(void)
 
     /* Notify device if we recycled any buffers (queue 0 = RX) */
     if (processed > 0) {
+        rt_store_barrier();
         _vnet_wr16(0x10, 0);
     }
 
@@ -5222,6 +5290,7 @@ static struct {
     int      valid;
     int32_t  status;
     int32_t  value;
+    int      length;    /* 4 when there is no value: the end of a stream has no data */
 } _ipc_reply;
 
 /* Available bytes in socket receive buffer */
@@ -5286,6 +5355,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
     _ipc_reply.valid = 1;
     _ipc_reply.status = 0;
     _ipc_reply.value = 0;
+    _ipc_reply.length = 8;
 
     switch (ipc_method) {
     case 1: { /* NET_SOCKET: payload = [method(4)] + [proto_byte(1)] */
@@ -5405,7 +5475,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
             _tcp_send_segment(fd, TCP_ACK | TCP_PSH, data + sent, chunk);
             sent += chunk;
         }
-        _ipc_reply.status = (int32_t)sent;
+        _ipc_reply.value = (int32_t)sent;
         break;
     }
     case 7: { /* NET_RECV: payload = [method(4)] + [fd(4)] + [max_len(4)] */
@@ -5425,7 +5495,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
         uint32_t avail = _tcp_rx_available(fd);
         if (avail == 0) {
             if (_sockets[fd].state != TCP_ESTABLISHED) {
-                _ipc_reply.status = 0; /* EOF */
+                _ipc_reply.length = 4; /* EOF: status 0 and no data */
             } else {
                 _ipc_reply.status = -11; /* EAGAIN */
             }
@@ -5485,14 +5555,14 @@ static int64_t _ipc_recv_handler(uint64_t port, uint64_t buf_addr, uint64_t max_
 
     /* For NET_RECV with data, copy data into reply buffer */
     /* The data was already stored in reply_data by IPC_SEND handler */
-    int total = 8;
+    int total = _ipc_reply.length;
 
     /* Check if any socket has pending reply data */
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (_sockets[i].has_reply && _sockets[i].reply_data_len > 0) {
             int copy_len = _sockets[i].reply_data_len + 4; /* status + data */
-            if ((uint64_t)(total + copy_len) <= max_len) {
-                /* Copy status + data into reply */
+            if ((uint64_t)copy_len <= max_len) {
+                /* Status + data take the place of status + value */
                 __builtin_memcpy(reply_buf, _sockets[i].reply_data, copy_len);
                 total = copy_len;
             }
@@ -11158,17 +11228,6 @@ static void _tls_hmac_sha256(const uint8_t *key, uint32_t key_len, const uint8_t
     memcpy(outer_input, opad, 64U);
     memcpy(outer_input + 64U, inner_hash, 32U);
     _tls_sha256_digest(outer_input, 96U, out);
-    if (key_len == 13U && data_len == 22U && key && data && key[0] == 0U && key[12] == 12U && data[0] == 11U) {
-        serial_puts("[DBG_C] hmac inner=");
-        serial_put_dec((int64_t)inner_hash[0]); serial_puts(" ");
-        serial_put_dec((int64_t)inner_hash[1]); serial_puts(" ");
-        serial_put_dec((int64_t)inner_hash[2]); serial_puts(" ");
-        serial_put_dec((int64_t)inner_hash[3]); serial_puts(" out=");
-        serial_put_dec((int64_t)out[0]); serial_puts(" ");
-        serial_put_dec((int64_t)out[1]); serial_puts(" ");
-        serial_put_dec((int64_t)out[2]); serial_puts(" ");
-        serial_put_dec((int64_t)out[3]); serial_puts("\r\n");
-    }
 }
 
 static uint8_t *_tls_copy_runtime_bytes(RuntimeValue rv, uint32_t *out_len)
@@ -11835,17 +11894,6 @@ int64_t rt_tls13_hkdf_extract_into(RuntimeValue salt_rv, RuntimeValue ikm_rv, Ru
         if (ikm_heap) free(ikm_heap);
         return 0;
     }
-    serial_puts("[DBG_C] hkdf_extract_into salt_len=");
-    serial_put_dec((int64_t)salt_len);
-    serial_puts(" ikm_len=");
-    serial_put_dec((int64_t)ikm_len);
-    serial_puts(" salt0=");
-    serial_put_dec(salt_len > 0 ? (int64_t)salt[0] : -1);
-    serial_puts(" salt12=");
-    serial_put_dec(salt_len > 12 ? (int64_t)salt[12] : -1);
-    serial_puts(" ikm0=");
-    serial_put_dec(ikm_len > 0 ? (int64_t)ikm[0] : -1);
-    serial_puts("\r\n");
     if (salt_len == 0) {
         memset(zero_salt, 0, sizeof(zero_salt));
         _tls_hmac_sha256(zero_salt, 32, ikm, ikm_len, out);
@@ -13720,6 +13768,38 @@ static void _array_append(RuntimeValue dst, RuntimeArray *from, uint64_t i)
     else rt_array_push_handle(dst, _array_get(from, i));
 }
 
+/* Elements start..start + count of `src` behind those of `dst`, as one block.
+ * 1 when done. 0, with nothing written, when they must go one by one: slots
+ * hold values, and storage of different kinds needs conversion. Also 0 when
+ * `dst` has no room for them or is `src` itself. */
+int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t start, uint64_t count)
+{
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!d || !s || d == s) return 0;
+    uint8_t kind = s->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED);
+    if (!kind || kind != (d->hdr.gc_flags & (BYTE_PACKED | WORDS_PACKED))) return 0;
+    /* Against what is left, so that no sum can wrap. */
+    if (start > s->len || count > s->len - start || d->len > d->cap || count > d->cap - d->len) return 0;
+    size_t width = kind & BYTE_PACKED ? 1 : sizeof(RuntimeValue);
+    __builtin_memcpy((uint8_t *)runtime_array_items(d) + d->len * width,
+                     (const uint8_t *)runtime_array_items(s) + start * width, (size_t)count * width);
+    d->len += count;
+    return 1;
+}
+
+/* a.merge(b), a.extend(b), and the array a `mut` parameter hands back: the first
+ * `count` elements of `src` behind those of `dst`, converted to its storage. */
+int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
+{
+    if (count <= 0) return 1;
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!s || (uint64_t)count > s->len || !runtime_array_from_abi(dst)) return 0;
+    if (simpleos_array_append_block(dst, src, 0, (uint64_t)count)) return 1;
+    for (uint64_t i = 0; i < (uint64_t)count; i++) _array_append(dst, s, i);
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -13728,6 +13808,7 @@ RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
     if (start < 0) start = 0;
     if (end > len) end = len;
     RuntimeValue result = _array_like(a, end > start ? (uint64_t)(end - start) : 0);
+    if (end <= start || simpleos_array_append_block(result, arr, (uint64_t)start, (uint64_t)(end - start))) return result;
     for (int64_t i = start; i < end; i++) _array_append(result, a, (uint64_t)i);
     return result;
 }
@@ -13940,16 +14021,14 @@ S2(rt_array_every)
 S2(rt_array_some)
 
 /* rt_array_join(arr, sep) — join string array with separator */
+#define TEXT_JOIN_ARRAY(value) runtime_array_from_abi(value)
+#define TEXT_JOIN_PART(array, i) rt_value_to_string(_array_get(array, i))
+#define TEXT_JOIN_DECODE(value) decode_string(value)
+#define TEXT_JOIN_ALLOC(size) rt_object_alloc(size)
+#include "../../common/boot/baremetal_text_join.h"
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
 {
-    RuntimeArray *a = runtime_array_from_abi(arr);
-    if (!a || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue result = rt_value_to_string(_array_get(a, 0));
-    for (uint64_t i = 1; i < a->len; i++) {
-        if (HAS_HEADER(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(_array_get(a, i)));
-    }
-    return result;
+    return text_join(arr, sep);
 }
 
 /* The result is packed only when both inputs are. */
@@ -13959,9 +14038,13 @@ RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b)
     RuntimeArray *b = runtime_array_from_abi(arr_b);
     if (!a || !b) return NIL_VALUE;
     RuntimeArray *model = a->hdr.gc_flags & BYTE_PACKED ? b : a;
+    /* No heap holds that many; the sum or its size in bytes would wrap. */
+    if (a->len > SIZE_MAX / 32 || b->len > SIZE_MAX / 32) rt_heap_exhausted(SIZE_MAX);
     RuntimeValue result = _array_like(model, a->len + b->len);
-    for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
-    for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
+    if (!simpleos_array_append_block(result, arr_a, 0, a->len))
+        for (uint64_t i = 0; i < a->len; i++) _array_append(result, a, i);
+    if (!simpleos_array_append_block(result, arr_b, 0, b->len))
+        for (uint64_t i = 0; i < b->len; i++) _array_append(result, b, i);
     return result;
 }
 
@@ -13988,18 +14071,62 @@ S2(rt_array_zip)
 S1(rt_array_uniq)
 S1(rt_array_compact)
 
+/* Variants without a payload, one object for each type and variant, as in the
+ * hosted runtime (enum_new_unit_singleton, runtime_native.c). Compiled code
+ * builds the right side of `state == State.Closed` at every comparison and
+ * nobody releases it. nil, 0, true, false and the untagged 1 (a bool in a
+ * native Option) count as "no payload". Nothing but the None mark is written
+ * after an enum is built, and a release function that comes later must leave
+ * these alone. The desktop kernel has 1,442 places that build one from nil or
+ * 0. A value that finds no slot in 64 probes is a new object each time, as
+ * before, and the log says so once. No lock: a slot is claimed (1), then published. An interrupt
+ * or another CPU that meets a claimed slot passes it; at worst there are two
+ * equal objects, and equality compares type, variant and payload. */
+#define SHARED_ENUMS 2048u /* a power of two */
+#define SHARED_ENUM_PROBES 64u
+static struct {
+    uint32_t     enum_id;
+    uint32_t     discriminant;
+    RuntimeValue payload;
+    RuntimeValue value; /* 0 free, 1 claimed, else the object */
+} _shared_enums[SHARED_ENUMS];
+static int _shared_enums_full;
+
 /* rt_enum_new(enum_id, discriminant, payload) → heap-allocated RuntimeEnum.
  * Calling convention: (i32, i32, i64) → i64 (ENCODE_PTR).
  * Matches Rust runtime RuntimeEnum layout (24 bytes). */
 RuntimeValue rt_enum_new(RuntimeValue enum_id_rv, RuntimeValue disc_rv, RuntimeValue payload)
 {
+    uint32_t enum_id = (uint32_t)(int32_t)enum_id_rv, discriminant = (uint32_t)(int32_t)disc_rv;
+    int shared = payload == NIL_VALUE || payload == 0 || payload == 1 || payload == TRUE_VALUE || payload == FALSE_VALUE;
+    uint32_t at = ((enum_id * 31u + discriminant) * 31u + (uint32_t)payload) * 2654435769u >> 21;
+    uint32_t probe = 0;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue value = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+        if (value == 0) break;
+        if (value != 1 && slot->enum_id == enum_id && slot->discriminant == discriminant && slot->payload == payload)
+            return value;
+    }
     RuntimeEnum *e = (RuntimeEnum *)rt_object_alloc(sizeof(RuntimeEnum));
     if (!e) return NIL_VALUE;
     e->hdr.type = HEAP_ENUM;
     e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
-    e->enum_id = (uint32_t)(int32_t)enum_id_rv;
-    e->discriminant = (uint32_t)(int32_t)disc_rv;
+    e->enum_id = enum_id;
+    e->discriminant = discriminant;
     e->payload = payload;
+    for (; shared && probe < SHARED_ENUM_PROBES; probe++) {
+        __typeof__(&_shared_enums[0]) slot = &_shared_enums[(at + probe) % SHARED_ENUMS];
+        RuntimeValue expected = 0;
+        if (!__atomic_compare_exchange_n(&slot->value, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        slot->enum_id = enum_id;
+        slot->discriminant = discriminant;
+        slot->payload = payload;
+        __atomic_store_n(&slot->value, ENCODE_PTR(e), __ATOMIC_RELEASE);
+        break;
+    }
+    if (shared && probe == SHARED_ENUM_PROBES && !__atomic_exchange_n(&_shared_enums_full, 1, __ATOMIC_RELAXED))
+        serial_puts("[runtime] no slot for a shared enum value; such values now use heap at each use\r\n");
     return ENCODE_PTR(e);
 }
 
@@ -14354,6 +14481,12 @@ RuntimeValue rt_map_clone(RuntimeValue map)
         rt_map_set(new_map, m->keys[i], m->values[i]);
     }
     return new_map;
+}
+
+/* A dict that is copied by value. Anything else is handed back, as in the hosted runtime. */
+RuntimeValue rt_dict_copy(RuntimeValue dict)
+{
+    return decode_map(dict) ? rt_map_clone(dict) : dict;
 }
 
 /* rt_map_merge(map_a, map_b) — merge b into a copy of a */
@@ -15248,31 +15381,31 @@ RuntimeValue rt_virtio_gpu_write_ctrl_hdr(RuntimeValue addr, RuntimeValue cmd_ty
 
 RuntimeValue rt_hlt_real(void)
 {
-    __asm__ volatile("hlt");
+    __asm__ volatile("hlt" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_sti_real(void)
 {
-    __asm__ volatile("sti");
+    __asm__ volatile("sti" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_cli_real(void)
 {
-    __asm__ volatile("cli");
+    __asm__ volatile("cli" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_enable_interrupts_real(void)
 {
-    __asm__ volatile("sti");
+    __asm__ volatile("sti" ::: "memory");
     return NIL_VALUE;
 }
 
 RuntimeValue rt_disable_interrupts_real(void)
 {
-    __asm__ volatile("cli");
+    __asm__ volatile("cli" ::: "memory");
     return NIL_VALUE;
 }
 
@@ -15530,118 +15663,6 @@ RuntimeValue rt_parse_auth_verify(RuntimeValue arr_rv, RuntimeValue exp_user_rv,
 
     #undef READ_STR
     return 1;
-}
-
-struct _ssh_channel {
-    uint32_t local_id;
-    uint32_t remote_id;
-    uint32_t local_window;
-    uint32_t remote_window;
-    uint32_t max_packet;
-    int      active;     /* 1 = open, 0 = closed */
-};
-static struct _ssh_channel _channels[32];
-static int _channel_count = 0;
-
-/* rt_ssh_ch_open(remote_id, remote_window, max_pkt) -> local_id (raw int)
- * local_window always starts at DEFAULT_WINDOW_SIZE (2 MiB = 2097152). */
-#define SSH_DEFAULT_WINDOW_SIZE 2097152
-int64_t rt_ssh_ch_open(int64_t remote_id, int64_t remote_window, int64_t max_pkt)
-{
-    if (_channel_count >= 32) return -1;
-    int id = _channel_count++;
-    _channels[id].local_id      = (uint32_t)id;
-    _channels[id].remote_id     = (uint32_t)remote_id;
-    _channels[id].local_window  = SSH_DEFAULT_WINDOW_SIZE;
-    _channels[id].remote_window = (uint32_t)remote_window;
-    _channels[id].max_packet    = (uint32_t)max_pkt;
-    _channels[id].active        = 1;
-    return (int64_t)id;
-}
-
-/* rt_ssh_ch_find(local_id) -> 1 if found & active, 0 if not */
-int64_t rt_ssh_ch_find(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return 1;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_get_remote_id(local_id) -> remote_id (raw) */
-int64_t rt_ssh_ch_get_remote_id(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return (int64_t)_channels[i].remote_id;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_get_local_window(local_id) -> local_window */
-int64_t rt_ssh_ch_get_local_window(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return (int64_t)_channels[i].local_window;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_get_remote_window(local_id) -> remote_window */
-int64_t rt_ssh_ch_get_remote_window(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return (int64_t)_channels[i].remote_window;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_close(local_id) -> 0 */
-int64_t rt_ssh_ch_close(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id) {
-            _channels[i].active = 0;
-            return 0;
-        }
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_adjust_window(local_id, bytes) -> 0 */
-int64_t rt_ssh_ch_adjust_window(int64_t local_id, int64_t bytes)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active) {
-            _channels[i].local_window += (uint32_t)bytes;
-            return 0;
-        }
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_consume_window(local_id, bytes) -> 1 if ok, 0 if insufficient */
-int64_t rt_ssh_ch_consume_window(int64_t local_id, int64_t bytes)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active) {
-            if (_channels[i].remote_window < (uint32_t)bytes)
-                return 0;
-            _channels[i].remote_window -= (uint32_t)bytes;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_reset() -> 0   (for test isolation) */
-int64_t rt_ssh_ch_reset(void)
-{
-    _channel_count = 0;
-    return 0;
 }
 
 RuntimeValue rt_build_byte_range(RuntimeValue count_rv)
@@ -16219,7 +16240,7 @@ int64_t rt_x86_slice_run(uint64_t pid, uint64_t rip, uint64_t rsp, uint64_t cr3)
     _bare_exec_halt_on_exit = halt_on_exit;
     __asm__ volatile("cld; fninit; fldcw %0; ldmxcsr %1" : : "m"(fcw), "m"(mxcsr) : "memory");
     if (_slice_end != SLICE_PAUSED) memset(c, 0, sizeof *c);
-    if (flags & 0x200) __asm__ volatile("sti");
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
     return _slice_end | rt_x86_ring3_exit_rc();
 }
 
@@ -16393,6 +16414,7 @@ struct bare_file {
     int      used;
     int      is_output;
     int      is_random;     /* /dev/urandom: read() yields hardware entropy */
+    int      no_read;       /* an input that was opened only to write */
     char     name[96];
     uint8_t *data;
     uint64_t size;      /* logical file size */
@@ -16624,10 +16646,13 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             *out = 0; return 1;
         case 4:   /* getpid/getppid — non-negative so libc's linux probe is false */
             *out = (a0 == 1) ? 1 : 2; return 1;
+        case 9:   /* GetParentPid: the parent of the pid call 4 answers */
+            *out = 1; return 1;
         case 10: {  /* mmap: anon bump, OR file-backed (LLVM MemoryBuffer maps
                      * the source). args: a0=addr a1=len a2=prot a3=flags
                      * a4=fd a5=off. fd in the bare table => copy file bytes. */
             struct bare_file *mf = _bare_fd_lookup(a4);
+            if (mf && mf->no_read) { *out = -13; return 1; }  /* -EACCES */
             uint64_t p = _user_heap_bump(a1);
             if (p == 0) { *out = -12; return 1; }
             if (mf && !mf->is_output && !_bare_user_ok(p, a1, 1)) { *out = -14; return 1; }
@@ -16672,6 +16697,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             if (slot < 0) { *out = -24; return 1; }    /* -EMFILE */
             struct bare_file *nf = &_bare_files[slot];
             uint64_t flags = a2;
+            nf->no_read = !(flags & 0x40u) && (flags & 3u) == 1u;
             if (flags & 0x40u) {                       /* O_CREAT => output */
                 /* Log creates too. Only input opens were traced, so a linker's
                  * unique-temp create was INVISIBLE in the serial log and the
@@ -16782,6 +16808,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
         case 31: {  /* read(fd, buf, count) */
             struct bare_file *rf = _bare_fd_lookup(a0);
             if (!rf) { *out = 0; return 1; }           /* std fd 0 / unknown: EOF */
+            if (rf->no_read) { *out = -9; return 1; }  /* -EBADF: an input opened to write */
             if (rf->is_random) {                       /* /dev/urandom */
                 uint64_t want = a2 < (1u << 20) ? a2 : (1u << 20);  /* a short read is allowed */
                 if (!_bare_user_ok(a1, want, 1)) { *out = -14; return 1; }
@@ -17068,6 +17095,25 @@ int64_t rt_x86_tss_init(void) {
     _tss_installed = 1;
     serial_puts("[tss] rsp0 installed sel=0x30\r\n");
     return 0;
+}
+
+/* The gates of the keyboard and the mouse (stubs in crt0.s). The highest task
+ * priority holds back whatever else a device or the firmware left for the local
+ * APIC; it does not stop the old interrupt controller. */
+extern const uint8_t _ps2_stubs[] __attribute__((weak));
+void rt_x86_ps2_gates(void)
+{
+    static const uint8_t vectors[5] = { 0x21, 0x27, 0x2C, 0x2F, 0xFF };
+    struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
+    __asm__ __volatile__("sidt %0" : "=m"(idt));
+    for (int i = 0; i < 5; i++) {
+        uint64_t stub = (uint64_t)(uintptr_t)_ps2_stubs + 16u * (unsigned)i;
+        uint8_t *gate = (uint8_t *)(uintptr_t)(idt.base + 16u * vectors[i]);
+        *(volatile uint16_t *)(void *)gate = (uint16_t)stub;
+        *(volatile uint16_t *)(void *)(gate + 6) = (uint16_t)(stub >> 16);
+        *(volatile uint32_t *)(void *)(gate + 8) = (uint32_t)(stub >> 32);
+    }
+    __asm__ __volatile__("movq %0, %%cr8" : : "r"(15ULL) : "memory");
 }
 
 /* ----------------------------------------------------------------------------
@@ -19334,17 +19380,17 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
 void simpleos_x86_64_port_out_v1(int64_t width, int64_t port, int64_t value)
 {
     uint16_t p = (uint16_t)port;
-    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p));
-    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p));
-    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p));
+    if (width == 1) __asm__ volatile("outb %0, %1" : : "a"((uint8_t)value), "Nd"(p) : "memory");
+    else if (width == 2) __asm__ volatile("outw %0, %1" : : "a"((uint16_t)value), "Nd"(p) : "memory");
+    else __asm__ volatile("outl %0, %1" : : "a"((uint32_t)value), "Nd"(p) : "memory");
 }
 
 int64_t simpleos_x86_64_port_in_v1(int64_t width, int64_t port)
 {
     uint16_t p = (uint16_t)port;
-    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v;
+    if (width == 1) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v; }
+    if (width == 2) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v; }
+    uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p) : "memory"); return v;
 }
 
 /* ------------------------------------------------------------------------
@@ -19425,7 +19471,8 @@ RuntimeValue rt_file_is_char_device(RuntimeValue path)
 RuntimeValue rt_enum_new_none(int32_t enum_id, int32_t discriminant, RuntimeValue payload)
 {
     RuntimeValue value = rt_enum_new(enum_id, discriminant, payload);
-    if (HAS_HEADER(value)) ((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved |= ENUM_IS_NONE;
+    /* The object may be shared; the mark is the same for each of its holders. */
+    if (HAS_HEADER(value)) __atomic_fetch_or(&((RuntimeEnum *)DECODE_PTR(value))->hdr.reserved, ENUM_IS_NONE, __ATOMIC_RELAXED);
     return value;
 }
 
@@ -19555,11 +19602,11 @@ static RuntimeValue _ascii_case(RuntimeValue text, char from, int shift)
     if (!HAS_HEADER(text)) return text;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(text);
     if (!s || s->hdr.object_type != HEAP_STRING) return text;
-    RuntimeValue copy = rt_string_new((RuntimeValue)(uintptr_t)s->data, (RuntimeValue)s->len);
+    RuntimeValue copy = rt_string_new(0, (RuntimeValue)s->len); /* its own: a letter is shared */
     if (!HAS_HEADER(copy)) return copy;
     char *data = ((RuntimeString *)DECODE_PTR(copy))->data;
     for (uint64_t i = 0; i < s->len; i++)
-        if (data[i] >= from && data[i] < from + 26) data[i] = (char)(data[i] + shift);
+        data[i] = (char)(s->data[i] >= from && s->data[i] < from + 26 ? s->data[i] + shift : s->data[i]);
     return copy;
 }
 RuntimeValue rt_text_to_lower_ascii(RuntimeValue text) { return _ascii_case(text, 'A', 32); }
@@ -19666,7 +19713,7 @@ int64_t rt_value_not_callable(RuntimeValue callee)
  * machine check (18): the hardware failed, whoever was running. */
 __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rbp)
 {
-    static int again;
+    static volatile int again;   /* a fault in here must find it set */
     if (again++) for (;;) __asm__ volatile("cli; hlt");
     uint64_t cr2;
     __asm__ volatile("movq %%cr2, %0" : "=r"(cr2));

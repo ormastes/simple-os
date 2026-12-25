@@ -1382,10 +1382,24 @@ static void uart_line(const char *text) {
     uart_put_byte(10);
 }
 
+/* How often the time counter counts in a millisecond: 10 MHz on QEMU virt. A
+ * board with another rate defines it before it includes this file. */
+#ifndef RT_RISCV_TICKS_PER_MS
+#define RT_RISCV_TICKS_PER_MS 10000ULL
+#endif
+
 spl_i64 rt_time_now_unix_micros(void) {
     spl_u64 cycles;
+#if __riscv_xlen == 32
+    spl_u32 high, low, again;                    /* read again if the low half ran over between */
+    do {
+        __asm__ volatile("rdtimeh %0; rdtime %1; rdtimeh %2" : "=&r"(high), "=&r"(low), "=&r"(again));
+    } while (high != again);
+    cycles = (spl_u64)high << 32 | low;
+#else
     __asm__ volatile("rdtime %0" : "=r"(cycles));
-    return (spl_i64)(cycles / 10ULL);
+#endif
+    return (spl_i64)(cycles / (RT_RISCV_TICKS_PER_MS / 1000ULL));
 }
 
 void rt_thread_sleep(spl_i64 millis) {
