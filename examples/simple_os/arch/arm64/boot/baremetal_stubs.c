@@ -348,8 +348,11 @@ static void *_heap_alloc(size_t sz)
     return _heap_alloc_lr(sz, (uintptr_t)__builtin_return_address(0));
 }
 
+#include "../../common/boot/baremetal_text_letters.h"
+
 static int arm64_heap_contains(const void *p, size_t min_size)
 {
+    if (is_text_letter(p)) return min_size <= sizeof(TextLetter);
     uintptr_t addr = (uintptr_t)p;
     uintptr_t base = (uintptr_t)_heap;
     uintptr_t used_end = base + _heap_off;
@@ -605,6 +608,7 @@ char *strcat(char *dst, const char *src)
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     int64_t len = len_val;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     if (len < 0) rt_heap_exhausted((size_t)-1);
     if (len > 0x100000) return NIL_VALUE;
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
@@ -2076,6 +2080,7 @@ static RuntimeString *decode_string(RuntimeValue v) {
     uintptr_t addr = (uintptr_t)DECODE_PTR(v);
     uintptr_t heap_lo = (uintptr_t)_heap;
     uintptr_t heap_hi = heap_lo + sizeof(_heap);
+    if (is_text_letter((const void *)addr)) return (RuntimeString *)addr;
     if (addr < heap_lo || addr + sizeof(RuntimeString) > heap_hi) return (RuntimeString *)0;
     RuntimeString *s = (RuntimeString *)addr;
     if (s->hdr.type != HEAP_STRING) return (RuntimeString *)0;
@@ -2542,14 +2547,11 @@ RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx) {
     a->len--; a->items[a->len] = NIL_VALUE; return removed;
 }
 
-RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep) {
-    if (!IS_HEAP(arr)) return rt_string_from_cstr(""); RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue result = rt_value_to_string(a->items[0]);
-    for (uint32_t i = 1; i < a->len; i++) {
-        if (IS_HEAP(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(a->items[i]));
-    } return result;
+#define TEXT_JOIN_PART(array, i) rt_value_to_string((array)->items[i])
+#include "../../common/boot/baremetal_text_join.h"
+RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
+{
+    return text_join(arr, sep);
 }
 
 RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b) {
@@ -8100,11 +8102,11 @@ RuntimeValue rt_text_to_lower_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
     if (!_rt_str_view(value, &p, &n)) return value;
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
         for (uint64_t i = 0; i < s->len; i++) {
-            if (s->data[i] >= 'A' && s->data[i] <= 'Z') s->data[i] = (char)(s->data[i] + 32);
+            s->data[i] = (char)(p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]);
         }
     }
     return out;
@@ -8114,11 +8116,11 @@ RuntimeValue rt_text_to_upper_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
     if (!_rt_str_view(value, &p, &n)) return value;
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
         for (uint64_t i = 0; i < s->len; i++) {
-            if (s->data[i] >= 'a' && s->data[i] <= 'z') s->data[i] = (char)(s->data[i] - 32);
+            s->data[i] = (char)(p[i] >= 'a' && p[i] <= 'z' ? p[i] - 32 : p[i]);
         }
     }
     return out;

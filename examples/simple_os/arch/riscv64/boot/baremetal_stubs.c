@@ -65,6 +65,7 @@ typedef struct {
     uint64_t len;
     char data[];
 } RuntimeString;
+#include "../../common/boot/baremetal_text_letters.h"
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16");
 
@@ -413,6 +414,7 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     uintptr_t len = (uintptr_t)len_val;
     if ((int64_t)len_val < 0) rt_heap_exhausted((size_t)-1);
     if (len > 4096U) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + len + 1U);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
