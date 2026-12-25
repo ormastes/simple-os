@@ -15887,6 +15887,8 @@ __attribute__((weak)) int64_t spl_handle_get_parent_pid(uint64_t, uint64_t, uint
 __attribute__((weak)) int64_t spl_handle_mmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_munmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_mprotect(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_sys_mmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_handle_sys_munmap(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_spawn_binary(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_enter_user_blocking(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_brk(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -17157,6 +17159,8 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 10: return spl_handle_mmap(a0, a1, a2, a3, a4, a5);
         case 11: return spl_handle_munmap(a0, a1, a2, a3, a4, a5);
         case 12: return spl_handle_mprotect(a0, a1, a2, a3, a4, a5);
+        case 103: return spl_handle_sys_mmap(a0, a1, a2, a3, a4, a5);
+        case 104: return spl_handle_sys_munmap(a0, a1, a2, a3, a4, a5);
         case 13: return spl_handle_spawn_binary(a0, a1, a2, a3, a4, a5);
         /* Only kernel code starts a program and waits for it. A program that did
          * so would lose its own call: both would use the system call stack. */
@@ -17353,6 +17357,18 @@ __attribute__((weak)) int64_t spl_handle_munmap(uint64_t a0, uint64_t a1, uint64
 
 __attribute__((weak)) int64_t spl_handle_mprotect(uint64_t a0, uint64_t a1, uint64_t a2,
                                                    uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_sys_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                  uint64_t a3, uint64_t a4, uint64_t a5) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return -38;
+}
+
+__attribute__((weak)) int64_t spl_handle_sys_munmap(uint64_t a0, uint64_t a1, uint64_t a2,
+                                                    uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return -38;
 }
