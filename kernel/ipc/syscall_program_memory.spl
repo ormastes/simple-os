@@ -1,0 +1,273 @@
+#![allow(primitive_api)] # SimpleOS kernel memory syscall ABI uses raw address, size, prot, and errno primitives
+# Calls 10, 11, 12, 15, 103 and 104 of a program. On x86_64 they work on the page
+# table of the calling task and on the areas recorded for it. A task without a
+# table of its own is refused: the kernel's table is never used for a program.
+#
+# Pages are mapped when the call is made: ring-3 faults end the program (nothing
+# pages on demand), and the kernel's own copies walk the page table.
+
+use os.kernel.types.syscall_types.{SyscallArgs, SyscallResult}
+use os.kernel.types.task_types.{TaskId, AddressSpace}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, x86_user_range_allowed}
+use os.kernel.types.vmspace_types.{ProcessVmSpace, VmArea, VMA_ANON, VMA_READ, VMA_WRITE, VMA_EXEC}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.memory.vmm.{vmm_mmap_result, PAGE_SIZE, PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ADDR_MASK, PTE_NO_EXECUTE, VMM_MAX_VMAS}
+use os.kernel.memory.vmm_vma.{vma_add, vma_find, vma_remove, vma_join_last}
+use os.kernel.memory.vmm_address_space.{vmm_map_user_page_rw, vmm_read_pte_in, vmm_replace_pte_in, vmm_unmap_page_in, vmm_zero_phys_range}
+use os.kernel.memory.vmm_copy.{_vmm_open_user_tables, _vmm_close_user_tables}
+use os.kernel.memory.vmm_core.{PTE_SHARED_TABLE, _phys_to_virt, _read_pte}
+use os.kernel.memory.pmm.{pmm_alloc_page_raw, pmm_free_page_raw, pmm_unref_page}
+use os.kernel.ipc.capability.{task_vmspace_of, register_task_vmspace}
+use os.kernel.ipc.syscall_memory.{_handle_memory_map, _handle_memory_unmap, _handle_memory_protect, memory_quota_reserve_for_task, memory_quota_release_for_task}
+use os.kernel.ipc.syscall_shared.{USER_BRK_BASE, USER_BRK_LIMIT}
+use os.kernel.ipc.syscall_spm.{_handle_brk_for_task}
+
+val PROGRAM_MAP_MAX: u64 = 0x40000000      # bytes of one mapping call
+val PROGRAM_SPAN_MAX: u64 = 0x8000000000   # no user window is larger
+
+fn _range_bytes(addr: u64, len: u64) -> u64:
+    """`len` in whole pages, or 0 when [addr, addr + bytes) is no user range."""
+    if len == 0 or len > PROGRAM_SPAN_MAX or addr % PAGE_SIZE != 0:
+        return 0
+    val bytes = ((len + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE
+    if not x86_user_range_allowed(addr, bytes):
+        return 0
+    bytes
+
+fn _areas_copy(space: ProcessVmSpace) -> ProcessVmSpace:
+    """The area functions may write into the list they are given."""
+    var copy = space
+    copy.areas = space.areas.slice(0, space.vma_count.to_i64())
+    copy
+
+fn _own_anonymous(space: ProcessVmSpace, addr: u64, bytes: u64) -> bool:
+    """All of the range was handed to this task by calls 10, 15 or 103."""
+    var at = addr
+    while at < addr + bytes:
+        val found = vma_find(space, at)
+        if found == nil:
+            return false
+        val area = found
+        if area.kind != VMA_ANON:
+            return false
+        at = area.start + area.len
+    true
+
+fn _leaf_bits(prot: u64) -> u64:
+    """A program's page; never writable and executable at once."""
+    var bits: u64 = PTE_PRESENT | PTE_USER
+    if (prot & 2) != 0:
+        bits = bits | PTE_WRITABLE | PTE_NO_EXECUTE
+    elif (prot & 4) == 0:
+        bits = bits | PTE_NO_EXECUTE
+    bits
+
+fn _area_flags(prot: u64) -> u32:
+    var flags: u32 = VMA_READ
+    if (prot & 2) != 0:
+        flags = flags | VMA_WRITE
+    if (prot & 4) != 0:
+        flags = flags | VMA_EXEC
+    flags
+
+fn _forked(table: AddressSpace, start: u64, bytes: u64) -> bool:
+    """A fork shares the tables under these top entries with another space
+    (vmm_cow_clone_pages marks them): a change there would reach both."""
+    var slot = start >> 39
+    while slot <= (start + bytes - 1) >> 39:
+        if (_read_pte(_phys_to_virt(table.phys_root), slot) & PTE_SHARED_TABLE) != 0:
+            return true
+        slot = slot + 1
+    false
+
+fn _user_leaf(table: AddressSpace, va: u64) -> u64:
+    """The entry of a page of the program at `va`, or 0."""
+    val pte = vmm_read_pte_in(table, VirtAddr(addr: va))
+    if (pte & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER):
+        return 0
+    pte
+
+fn _take_pages(table: AddressSpace, start: u64, pages: u64) -> u64:
+    """Unmap the program's pages in the range; clear and free their frames."""
+    var taken: u64 = 0
+    var i: u64 = 0
+    while i < pages:
+        val va = start + i * PAGE_SIZE
+        val pte = _user_leaf(table, va)
+        if pte != 0 and vmm_unmap_page_in(table, VirtAddr(addr: va)):
+            val phys = pte & PTE_ADDR_MASK
+            if pmm_unref_page(phys) == 0:
+                vmm_zero_phys_range(phys, PAGE_SIZE)
+                pmm_free_page_raw(phys)
+            taken = taken + 1
+        i = i + 1
+    taken
+
+fn _give_pages(scheduler: Scheduler, owner: TaskId, table: AddressSpace, start: u64, pages: u64, prot: u64) -> i64:
+    """Fresh zeroed pages at the range, all of them or none. 0, or a negative errno."""
+    if _forked(table, start, pages * PAGE_SIZE):
+        return -1
+    var i: u64 = 0
+    while i < pages:
+        # The image, the stack and device pages are in no area list.
+        if _user_leaf(table, start + i * PAGE_SIZE) != 0:
+            return -17
+        i = i + 1
+    if not memory_quota_reserve_for_task(scheduler, owner, pages):
+        return -12
+    var done: u64 = 0
+    while done < pages:
+        val va = VirtAddr(addr: start + done * PAGE_SIZE)
+        val phys = pmm_alloc_page_raw()
+        if phys == 0:
+            break
+        vmm_zero_phys_range(phys, PAGE_SIZE)
+        if not vmm_map_user_page_rw(table, va, PhysAddr(addr: phys)):
+            pmm_free_page_raw(phys)
+            break
+        # The rights asked for, and the old translation of the address is flushed.
+        val _set = vmm_replace_pte_in(table, va, vmm_read_pte_in(table, va), phys | _leaf_bits(prot))
+        done = done + 1
+    if done == pages:
+        return 0
+    val _taken = _take_pages(table, start, done)
+    val _released = memory_quota_release_for_task(owner, pages)
+    return -12
+
+fn _program_map(scheduler: Scheduler, owner: TaskId, space: ProcessVmSpace, hint: u64, len: u64, prot: u64) -> i64:
+    if len == 0 or len > PROGRAM_MAP_MAX or hint % PAGE_SIZE != 0:
+        return -22
+    var start = hint
+    if start == 0:
+        val free = vmm_mmap_result(_areas_copy(space), 0, len, VMA_READ, VMA_ANON, 0, 0)
+        if free.code < 0:
+            return free.code
+        start = free.code as u64
+    val bytes = _range_bytes(start, len)
+    if bytes == 0:
+        return -1
+    # A fixed address over an area is refused (-17): nothing is replaced.
+    val added = vmm_mmap_result(_areas_copy(space), start, bytes, _area_flags(prot), VMA_ANON, 0, 0)
+    if added.code < 0:
+        return added.code
+    val table = AddressSpace(phys_root: space.pml4, id: space.id)
+    val given = _give_pages(scheduler, owner, table, start, bytes / PAGE_SIZE, prot)
+    if given < 0:
+        return given
+    register_task_vmspace(owner.id.to_u32(), vma_join_last(added.space))
+    return start as i64
+
+fn _program_unmap(owner: TaskId, space: ProcessVmSpace, addr: u64, len: u64) -> i64:
+    val bytes = _range_bytes(addr, len)
+    if bytes == 0:
+        return -22
+    val table = AddressSpace(phys_root: space.pml4, id: space.id)
+    if not _own_anonymous(space, addr, bytes):
+        return -1
+    if _forked(table, addr, bytes):
+        return -1
+    val left = vma_remove(_areas_copy(space), addr, bytes)
+    if left.vma_count > VMM_MAX_VMAS:
+        return -12
+    val taken = _take_pages(table, addr, bytes / PAGE_SIZE)
+    register_task_vmspace(owner.id.to_u32(), left)
+    val _released = memory_quota_release_for_task(owner, taken)
+    return 0
+
+fn _program_protect(owner: TaskId, space: ProcessVmSpace, addr: u64, len: u64, prot: u64) -> i64:
+    val bytes = _range_bytes(addr, len)
+    if bytes == 0:
+        return -22
+    val table = AddressSpace(phys_root: space.pml4, id: space.id)
+    if not _own_anonymous(space, addr, bytes):
+        return -1
+    if _forked(table, addr, bytes):
+        return -1
+    val left = vma_remove(_areas_copy(space), addr, bytes)
+    val added = vma_add(left, VmArea(start: addr, len: bytes, kind: VMA_ANON, flags: _area_flags(prot),
+        backing: 0, backing_offset: 0))
+    if added.code != 0:
+        return -12
+    var va = addr
+    while va < addr + bytes:
+        if _user_leaf(table, va) == 0:
+            return -14
+        va = va + PAGE_SIZE
+    va = addr
+    while va < addr + bytes:
+        val pte = _user_leaf(table, va)
+        val _set = vmm_replace_pte_in(table, VirtAddr(addr: va), pte, (pte & PTE_ADDR_MASK) | _leaf_bits(prot))
+        va = va + PAGE_SIZE
+    register_task_vmspace(owner.id.to_u32(), vma_join_last(added.space))
+    return 0
+
+fn _program_brk(scheduler: Scheduler, owner: TaskId, space: ProcessVmSpace, args: SyscallArgs) -> i64:
+    val query = SyscallArgs(id: 15, arg0: 0, arg1: 0, arg2: 0, arg3: 0, arg4: 0, arg5: 0)
+    val now = _handle_brk_for_task(query, owner.id).value
+    val wanted = args.arg0
+    if wanted == 0:
+        return now
+    if wanted < USER_BRK_BASE or wanted < now as u64:
+        return -22
+    if wanted > USER_BRK_LIMIT:
+        return -12
+    val old_page = ((now as u64 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE
+    val new_page = ((wanted + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE
+    if new_page > old_page:
+        # Ask the area list first: the record below must not fail after the pages.
+        val room = vmm_mmap_result(_areas_copy(space), old_page, new_page - old_page, VMA_READ, VMA_ANON, 0, 0)
+        if room.code < 0:
+            return room.code
+        val table = AddressSpace(phys_root: space.pml4, id: space.id)
+        val given = _give_pages(scheduler, owner, table, old_page, (new_page - old_page) / PAGE_SIZE, 3)
+        if given < 0:
+            return given
+    _handle_brk_for_task(args, owner.id).value
+
+fn _program_call(scheduler: Scheduler, owner: TaskId, args: SyscallArgs) -> i64:
+    val found = task_vmspace_of(owner.id.to_u32())
+    if found == nil:
+        return -1
+    val space = found
+    if space.pml4 <= 1:
+        return -1
+    if args.id == 10:
+        return _program_map(scheduler, owner, space, args.arg0, args.arg1, args.arg2)
+    if args.id == 103:
+        # (address, length, VMA flags, kind, backing, offset): anonymous only.
+        if args.arg3 != VMA_ANON as u64:
+            return -22
+        return _program_map(scheduler, owner, space, args.arg0, args.arg1, args.arg2)
+    if args.id == 11 or args.id == 104:
+        return _program_unmap(owner, space, args.arg0, args.arg1)
+    if args.id == 12:
+        return _program_protect(owner, space, args.arg0, args.arg1, args.arg2)
+    if args.id == 15:
+        return _program_brk(scheduler, owner, space, args)
+    return -38
+
+@cfg(x86_64)
+fn handle_program_memory(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    var sched = scheduler
+    val owner = sched.get_current()
+    # A call runs with the program's root in CR3: tables and frames are touched with
+    # the kernel's.
+    val caller = _vmm_open_user_tables()
+    val value = _program_call(sched, owner, args)
+    _vmm_close_user_tables(caller)
+    SyscallResult(value: value)
+
+@cfg(not(x86_64))
+fn handle_program_memory(args: SyscallArgs, scheduler: Scheduler) -> SyscallResult:
+    var sched = scheduler
+    if args.id == 10:
+        return _handle_memory_map(args, sched)
+    if args.id == 11:
+        return _handle_memory_unmap(args, sched)
+    if args.id == 12:
+        return _handle_memory_protect(args, sched)
+    if args.id == 15:
+        return _handle_brk_for_task(args, sched.get_current().id)
+    SyscallResult(value: -38)
+
+export handle_program_memory

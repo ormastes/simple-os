@@ -1,0 +1,400 @@
+# Ring-3 programs use the memory that calls 10, 15 and 103 give them, and lose it
+# with 11 and 104. Built and judged by test/03_system/os/program_memory/program_memory.shs.
+# Each program writes its answers into its stack page and ends with a fault (ud2
+# where no other fault is the point).
+extern fn serial_println(msg: text)
+extern fn rt_x86_tss_init() -> i64
+extern fn rt_x86_syscall(id: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64
+extern fn rt_x86_64_heap_used_bytes() -> i64
+extern fn _get_kernel_start() -> u64
+
+use os.kernel.abi.syscall_shim.{shim_init}
+use os.kernel.abi.syscall_shim_state.{g_shim_scheduler}
+use os.kernel.arch.x86_64.arch_init.{arch_x86_64_early_init}
+use os.kernel.arch.x86_64.context.{arch_x86_64_enter_user_scalars}
+use os.kernel.boot.mmio.{mmio_read64}
+use os.kernel.boot.mmio_hardware.{boot_kernel_end}
+use os.kernel.fd_table.{fd_table_init, fd_activate_task}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.memory.pmm.{pmm_init_identity_range, pmm_free_pages, g_pmm}
+use os.kernel.memory.task_memory_budget.{task_memory_budget_pages}
+use os.kernel.memory.vmm.{vmm_init}
+use os.kernel.memory.vmm_address_space.{vmm_read_pte_in}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.types.capability_types.{CapabilitySet}
+use os.kernel.types.memory_types.{VirtAddr}
+use os.kernel.types.task_types.{AddressSpace, TaskId, TaskPriority, UserLoadSegment, UserProcessImage}
+
+val CODE: u64 = 0x8000000000
+val STACK_TOP: u64 = 0x00007FFFFFFFF000
+val STACK: u64 = 0x00007FFFFFFFEFF0
+val STACK_PAGE: u64 = 0x00007FFFFFFFE000
+val SHARED_AT: u64 = 0x18000000000       # the address two programs ask for
+val LOW_AT: u64 = 0x48000000             # inside the kernel's own 512 GiB
+val BRK_BASE: u64 = 0x28000000000
+val FORK_AT: u64 = 0x20000000000
+val SECRET: u64 = 0x5EC2E70000000001
+
+# ---- machine code -----------------------------------------------------------
+
+fn _little(bytes: [u8], value: u64, count: i64) -> [u8]:
+    var out = bytes
+    var rest = value
+    var i = 0
+    while i < count:
+        out.push((rest & 255).to_u8())
+        rest = rest >> 8
+        i = i + 1
+    out
+
+fn _start_of_program() -> [u8]:
+    _little([0x49, 0xBC], STACK_PAGE, 8) + [0x45, 0x31, 0xF6]        # mov r12, STACK_PAGE; xor r14d, r14d
+
+fn _register(code: [u8], index: i64, value: u64) -> [u8]:
+    """movabs into argument register 0..5: rdi rsi rdx r10 r8 r9."""
+    var out = code
+    out.push(if index < 3: 0x48u8 else: 0x49u8)
+    out.push([0xBFu8, 0xBEu8, 0xBAu8, 0xBAu8, 0xB8u8, 0xB9u8][index])
+    _little(out, value, 8)
+
+fn _call(code: [u8], number: u64, args: [u64]) -> [u8]:
+    var out = code
+    var i = 0
+    while i < args.len():
+        out = _register(out, i, args[i])
+        i = i + 1
+    _little(out + [0xB8], number, 4) + [0x0F, 0x05]                  # mov eax, number; syscall
+
+fn _call_on(code: [u8], number: u64, rest: [u64]) -> [u8]:
+    """A call whose first argument is the address in rbx."""
+    var out = code + [0x48, 0x89, 0xDF]                              # mov rdi, rbx
+    var i = 0
+    while i < rest.len():
+        out = _register(out, i + 1, rest[i])
+        i = i + 1
+    _little(out + [0xB8], number, 4) + [0x0F, 0x05]
+
+fn _keep(code: [u8]) -> [u8]:
+    code + [0x48, 0x89, 0xC3]                                        # mov rbx, rax
+
+fn _at(code: [u8], address: u64) -> [u8]:
+    _little(code + [0x48, 0xBB], address, 8)                         # mov rbx, address
+
+fn _answer(code: [u8], slot: u64) -> [u8]:
+    _little(code + [0x49, 0x89, 0x84, 0x24], slot * 8, 4)            # mov [r12 + slot], rax
+
+fn _mark(code: [u8], slot: u64) -> [u8]:
+    _little(code + [0x49, 0xC7, 0x84, 0x24], slot * 8, 4) + [1, 0, 0, 0]
+
+fn _count(code: [u8], offset: u64, words: u64, slot: u64) -> [u8]:
+    """Count the words from rbx + offset on that are not zero."""
+    var out = _little(code + [0x48, 0x8D, 0xB3], offset, 4)          # lea rsi, [rbx + offset]
+    out = _little(out + [0x31, 0xC0, 0xB9], words, 4)                # xor eax, eax; mov ecx, words
+    _answer(out + [
+        0x48, 0x83, 0x3E, 0x00, 0x74, 0x03,                          # cmp qword [rsi], 0; je over
+        0x48, 0xFF, 0xC0,                                            # inc rax
+        0x48, 0x83, 0xC6, 0x08, 0xFF, 0xC9, 0x75, 0xEF               # add rsi, 8; dec ecx; jnz
+    ], slot)
+
+fn _write(code: [u8], offset: u64, value: u64) -> [u8]:
+    var out = _little(code + [0x48, 0xB8], value, 8)                 # mov rax, value
+    _little(out + [0x48, 0x89, 0x83], offset, 4)                     # mov [rbx + offset], rax
+
+fn _read(code: [u8], offset: u64, slot: u64) -> [u8]:
+    _answer(_little(code + [0x48, 0x8B, 0x83], offset, 4), slot)     # mov rax, [rbx + offset]
+
+fn _end(code: [u8]) -> [u8]:
+    code + [0x0F, 0x0B, 0xEB, 0xFE]                                  # ud2
+
+# ---- programs ---------------------------------------------------------------
+
+# Slots: 1 address, 2 words not zero, 3 read back, 4 answer of the unmap,
+# 5 reached the access that must fault, 6 got past it.
+fn _used_then_unmapped(give: [u8], unmap: u64) -> [u8]:
+    var code = _answer(_keep(give), 1)
+    code = _count(code, 0, 1024, 2)
+    code = _read(_write(_write(code, 4096, SECRET), 8184, SECRET), 8184, 3)
+    code = _answer(_call_on(code, unmap, [8192]), 4)
+    _end(_mark(_read(_mark(code, 5), 4096, 7), 6))
+
+fn _mmap_program() -> [u8]:
+    _used_then_unmapped(_call(_start_of_program(), 10, [0, 8192, 3]), 11)
+
+fn _vma_program() -> [u8]:
+    _used_then_unmapped(_call(_start_of_program(), 103, [0, 8192, 3, 0, 0, 0]), 104)
+
+fn _low_program() -> [u8]:
+    _used_then_unmapped(_call(_start_of_program(), 10, [LOW_AT, 8192, 3]), 11)
+
+# Slots: 1 first break, 2 grown, 3 words not zero, 4 grown again, 5 words not zero,
+# 6 read back, 7 done.
+fn _brk_program() -> [u8]:
+    var code = _answer(_call(_start_of_program(), 15, [0]), 1)
+    code = _answer(_call(code, 15, [BRK_BASE + 0x1800]), 2)
+    code = _count(_at(code, BRK_BASE), 0, 1024, 3)
+    code = _write(code, 0x1FF8, SECRET)
+    code = _answer(_call(code, 15, [BRK_BASE + 0x3000]), 4)
+    code = _count(_at(code, BRK_BASE + 0x2000), 0, 512, 5)
+    code = _read(_at(code, BRK_BASE), 0x1FF8, 6)
+    _end(_mark(code, 7))
+
+# Slots: 1 address, 2 answer of protect, 3 read back, 4 reached the write, 5 past it.
+fn _read_only_program() -> [u8]:
+    var code = _answer(_keep(_call(_start_of_program(), 10, [0, 8192, 3])), 1)
+    code = _write(code, 0, SECRET)
+    code = _answer(_call_on(code, 12, [4096, 1]), 2)
+    code = _read(code, 0, 3)
+    code = _write(code, 4096, SECRET)                                # the other page stays writable
+    _end(_mark(_write(_mark(code, 4), 0, 1), 5))
+
+# Slots: 1 address, 2 words not zero before the program writes, 3 read back.
+fn _same_address_program(secret: u64) -> [u8]:
+    var code = _answer(_keep(_call(_start_of_program(), 10, [SHARED_AT, 4096, 3])), 1)
+    code = _count(code, 0, 512, 2)
+    _end(_read(_write(code, 0, secret), 0, 3))
+
+# Slots: 1 reached the read, 2 what it read.
+fn _stranger_program() -> [u8]:
+    var code = _at(_start_of_program(), SHARED_AT)
+    _end(_read(_mark(code, 1), 0, 2))
+
+# Slots 1 to 14: calls that must be refused. 15 own address, 16 its word after all
+# that, 17 and 18 memory asked as writable and executable, 19 done.
+fn _refused_program() -> [u8]:
+    var code = _keep(_call(_start_of_program(), 10, [0, 8192, 3]))
+    code = _answer(code + [0x48, 0x89, 0xD8], 15)                    # mov rax, rbx
+    code = _write(code, 0, SECRET)
+    code = _answer(_call(code, 10, [STACK_PAGE, 4096, 3]), 1)        # over the stack
+    code = _answer(_call(code, 10, [0x100000, 4096, 3]), 2)          # the kernel
+    code = _answer(_call(code, 10, [0, 0xFFFFFFFFFFFFF000, 3]), 3)   # no such size
+    code = _answer(_call(code, 10, [0xFFFFFFFFFFFFF000, 8192, 3]), 4)    # the sum wraps
+    code = _answer(_call(code, 10, [STACK_PAGE, 8192, 3]), 5)        # over the top
+    code = _answer(_call(code, 11, [STACK_PAGE, 4096]), 6)           # not mapped by a call
+    code = _answer(_call(code, 11, [0x100000, 4096]), 7)
+    code = _answer(_call(code, 12, [CODE, 4096, 3]), 8)              # its own code writable
+    code = _answer(_call(code, 104, [STACK_PAGE, 4096]), 9)
+    code = _answer(_call(code, 103, [0, 4096, 3, 2, 0, 0]), 10)      # a shared mapping
+    code = _answer(_call_on(code, 11, [0xFFFFFFFFFFFFF000]), 11)
+    code = _answer(_call_on(code, 11, [16384]), 12)                  # more than it got
+    code = _answer(_call_on(code, 12, [16384, 1]), 13)
+    code = _answer(_call(code, 15, [0xFFFFFFFFFFFFF000]), 14)
+    # A fixed address over an own mapping.
+    code = code + [0x48, 0x89, 0xDF]                                 # mov rdi, rbx
+    code = _register(_register(code, 1, 4096), 2, 3)
+    code = _answer(_little(code + [0xB8], 10, 4) + [0x0F, 0x05], 20)
+    code = _read(code, 0, 16)
+    code = _answer(_call(code, 10, [0, 4096, 7]), 17)
+    code = _answer(_call(code, 103, [0, 4096, 7, 0, 0, 0]), 18)
+    _end(_mark(code, 19))
+
+# Slots: 1 answers of the unmaps, ored, 2 done.
+fn _rounds_program(rounds: u64) -> [u8]:
+    var code = _little(_start_of_program() + [0x41, 0xBF], rounds, 4)    # mov r15d, rounds
+    var body = _keep(_call([], 10, [0, 8192, 3]))
+    body = _write(_write(body, 0, 1), 4096, 1)
+    body = _call_on(body, 11, [8192]) + [0x49, 0x09, 0xC6]          # or r14, rax
+    body = _keep(_call(body, 103, [0, 8192, 3, 0, 0, 0]))
+    body = _write(_write(body, 0, 1), 4096, 1)
+    body = _call_on(body, 104, [8192]) + [0x49, 0x09, 0xC6]
+    body = body + [0x49, 0xFF, 0xCF, 0x0F, 0x85]                     # dec r15; jnz
+    val back = 0x100000000 - (body.len() + 4).to_u64()
+    code = code + _little(body, back, 4)
+    code = code + [0x4C, 0x89, 0xF0]                                 # mov rax, r14
+    _end(_mark(_answer(code, 1), 2))
+
+# A fork shares the tables of its parent. Four entries in one code page: the
+# parent maps two pages and writes them; the child maps, protects and unmaps next
+# to them; the parent unmaps, protects and writes after the fork; the parent reads
+# where the child mapped.
+fn _padded(code: [u8], size: i64) -> [u8]:
+    var out = code
+    while out.len() < size:
+        out.push(0xCC)
+    out
+
+fn _fork_program() -> [u8]:
+    var parent = _call(_start_of_program(), 10, [FORK_AT, 8192, 3])
+    parent = _answer(_keep(parent), 1)
+    parent = _end(_write(_write(parent, 0, SECRET), 4096, SECRET))
+    var child = _call([], 10, [FORK_AT + 8192, 4096, 3])
+    child = _call(child, 12, [FORK_AT + 8192, 4096, 1])
+    child = _call(child, 11, [FORK_AT + 8192, 4096])
+    child = _end(_call(child, 10, [FORK_AT + 8192, 4096, 3]))
+    var after = _call([], 11, [FORK_AT + 4096, 4096])
+    after = _call(after, 12, [FORK_AT, 4096, 3])
+    after = _end(_write(_at(after, FORK_AT), 0, 2))
+    val look = _end(_at([], FORK_AT + 8192) + [0x48, 0x8B, 0x03])  # mov rax, [rbx]
+    _padded(_padded(_padded(parent, 0x400) + child, 0x800) + after, 0xC00) + look
+
+# ---- the kernel side --------------------------------------------------------
+
+fn _image(code: [u8]) -> UserProcessImage:
+    UserProcessImage(
+        binary_path: "/bin/memory", entry: CODE,
+        stack_top: STACK_TOP, stack_size: 65536,
+        argv: ["/bin/memory"], envp: [],
+        segments: [UserLoadSegment(virt_addr: CODE, file_offset: 0u64, mem_size: 4096u64,
+            file_size: code.len().to_u64(), flags: 5, align: 0x1000, data: code)],
+        segment_count: 1, file_bytes: code,
+        initial_sp: STACK, initial_stack_bytes: [1u8, 2u8, 3u8, 4u8]
+    )
+
+fn _program(code: [u8]) -> TaskId:
+    g_shim_scheduler.finish_adopted_user_task_v1(TaskId(id: 0u64), TaskId(id: 0u64), 0)
+    TaskId(id: g_shim_scheduler.create_user_task_pid(_image(code), TaskPriority.Normal, CapabilitySet.full()))
+
+fn _leaf(root: u64, address: u64) -> u64:
+    vmm_read_pte_in(AddressSpace(phys_root: root, id: 0), VirtAddr(addr: address))
+
+fn _run(name: text, id: TaskId) -> [u64]:
+    _run_at(name, id, CODE)
+
+fn _run_at(name: text, id: TaskId, entry: u64) -> [u64]:
+    """The program in ring 3 from `entry` until it faults. Its answers: the words of its stack page."""
+    val root: u64 = g_shim_scheduler.get_task(id).unwrap().address_space
+    val page = _leaf(root, STACK_PAGE) & 0x000FFFFFFFFFF000
+    g_shim_scheduler.finish_adopted_user_task_v1(TaskId(id: 0u64), id, 0)
+    fd_activate_task(id.id)
+    serial_println("[pm] run {name}")
+    arch_x86_64_enter_user_scalars(entry, STACK, root)
+    serial_println("")
+    var answers: [u64] = []
+    while answers.len() < 24:
+        answers.push(mmio_read64(page + answers.len().to_u64() * 8))
+    answers
+
+fn _collect(id: TaskId) -> bool:
+    g_shim_scheduler.finish_adopted_user_task_v1(TaskId(id: 0u64), TaskId(id: 0u64), 0)
+    g_shim_scheduler.exit_task_by_id(id, 139)
+    val _collected = g_shim_scheduler.wait_for_collect(TaskId(id: 0u64), id, false)
+    task_memory_budget_pages(id) == 0
+
+fn _refused(value: u64) -> i64:
+    if (value as i64) < 0: 1 else: 0
+
+fn _unmapped_case(name: text, code: [u8]):
+    val free = pmm_free_pages().to_i64()
+    val id = _program(code)
+    val a = _run(name, id)
+    val given = (a[1] as i64) > 0
+    val returned = _collect(id)
+    serial_println("[pm] {name}: given={given} nonzero={a[2]} read={a[3] == SECRET} unmap={a[4] as i64} before={a[5]} after={a[6]} quota={returned} lost={free - pmm_free_pages().to_i64()}")
+
+fn _brk_case():
+    val free = pmm_free_pages().to_i64()
+    val id = _program(_brk_program())
+    val a = _run("brk", id)
+    val returned = _collect(id)
+    serial_println("[pm] brk: base={a[1] == BRK_BASE} grown={a[2] == BRK_BASE + 0x1800} nonzero={a[3]} again={a[4] == BRK_BASE + 0x3000} more_nonzero={a[5]} read={a[6] == SECRET} done={a[7]} quota={returned} lost={free - pmm_free_pages().to_i64()}")
+
+fn _read_only_case():
+    val free = pmm_free_pages().to_i64()
+    val id = _program(_read_only_program())
+    val a = _run("read-only", id)
+    val returned = _collect(id)
+    serial_println("[pm] read-only: given={(a[1] as i64) > 0} protect={a[2] as i64} read={a[3] == SECRET} before={a[4]} after={a[5]} quota={returned} lost={free - pmm_free_pages().to_i64()}")
+
+fn _two_programs_case():
+    val free = pmm_free_pages().to_i64()
+    val first = _program(_same_address_program(SECRET))
+    val a = _run("first", first)
+    val second = _program(_same_address_program(2))
+    val b = _run("second", second)
+    val stranger = _program(_stranger_program())
+    val c = _run("stranger", stranger)
+    val root: u64 = g_shim_scheduler.get_task(first).unwrap().address_space
+    val frame = _leaf(root, SHARED_AT) & 0x000FFFFFFFFFF000
+    val kept = frame != 0 and mmio_read64(frame) == SECRET
+    val one = _collect(first)
+    val two = _collect(second)
+    val three = _collect(stranger)
+    serial_println("[pm] first: here={a[1] == SHARED_AT} nonzero={a[2]} read={a[3] == SECRET}")
+    serial_println("[pm] second: here={b[1] == SHARED_AT} nonzero={b[2]} read={b[3] == 2} first_kept={kept}")
+    serial_println("[pm] stranger: before={c[1]} got={c[2]} quota={one and two and three} lost={free - pmm_free_pages().to_i64()}")
+
+fn _refused_case():
+    val free = pmm_free_pages().to_i64()
+    val id = _program(_refused_program())
+    val a = _run("refused", id)
+    var refused: i64 = 0
+    var which = ""
+    var slot = 1
+    while slot <= 14:
+        refused = refused + _refused(a[slot])
+        if _refused(a[slot]) == 0:
+            which = which + " {slot}"
+        slot = slot + 1
+    val root: u64 = g_shim_scheduler.get_task(id).unwrap().address_space
+    var write_and_execute: i64 = 0
+    var there: i64 = 0
+    for at in [a[17], a[18]]:
+        val pte = _leaf(root, at)
+        if (pte & 1) != 0:
+            there = there + 1
+        if (pte & 2) != 0 and (pte >> 63) == 0:
+            write_and_execute = write_and_execute + 1
+    val returned = _collect(id)
+    serial_println("[pm] refused: refused={refused} over_own={_refused(a[20])} kept={a[16] == SECRET} there={there} wx={write_and_execute} done={a[19]} quota={returned} lost={free - pmm_free_pages().to_i64()} let_through:{which}")
+
+fn _frame_holds(pte: u64, value: u64) -> bool:
+    (pte & 1) != 0 and mmio_read64(pte & 0x000FFFFFFFFFF000) == value
+
+fn _fork_case():
+    val id = _program(_fork_program())
+    val a = _run("fork-parent", id)
+    val root: u64 = g_shim_scheduler.get_task(id).unwrap().address_space
+    val child = g_shim_scheduler.clone_task(id)
+    val child_root: u64 = g_shim_scheduler.get_task(child).unwrap().address_space
+    val first = _leaf(root, FORK_AT)
+    val second = _leaf(root, FORK_AT + 4096)
+    val _c = _run_at("fork-child", child, CODE + 0x400)
+    val near = _leaf(root, FORK_AT + 8192) & 1
+    val kept = _leaf(root, FORK_AT) == first and _leaf(root, FORK_AT + 4096) == second and _frame_holds(first, SECRET) and _frame_holds(second, SECRET)
+    val _p = _run_at("fork-after", id, CODE + 0x800)
+    val child_kept = _frame_holds(_leaf(child_root, FORK_AT), SECRET) and _frame_holds(_leaf(child_root, FORK_AT + 4096), SECRET)
+    val _l = _run_at("fork-look", id, CODE + 0xC00)
+    val _one = _collect(child)
+    val _two = _collect(id)
+    serial_println("[pm] fork: given={a[1] == FORK_AT} child={child.id != 0} parent_near={near} parent_kept={kept} child_kept={child_kept}")
+
+fn _rounds_case(name: text, rounds: u64) -> i64:
+    val free = pmm_free_pages().to_i64()
+    val id = _program(_rounds_program(rounds))
+    val heap = rt_x86_64_heap_used_bytes()
+    val a = _run(name, id)
+    val grown = rt_x86_64_heap_used_bytes() - heap
+    val used = free - pmm_free_pages().to_i64()
+    val charged = task_memory_budget_pages(id)
+    val returned = _collect(id)
+    serial_println("[pm] {name}: unmapped={a[1] as i64} done={a[2]} charged={charged} quota={returned} lost={free - pmm_free_pages().to_i64()} used={used} heap={grown}")
+    used
+
+fn _start():
+    arch_x86_64_early_init()
+    if not pmm_init_identity_range(0x80000000, _get_kernel_start(), boot_kernel_end()):
+        serial_println("[pm] no memory")
+        return
+    vmm_init(g_pmm, 0)
+    rt_x86_tss_init()
+    fd_table_init()
+    shim_init(Scheduler.new(), IpcManager.new(), KernelLog.new(8))
+    # The kernel makes the calls here and no task runs: there is no table to use.
+    val mmap = rt_x86_syscall(10, 0, 4096, 3, 0, 0)
+    val brk = rt_x86_syscall(15, BRK_BASE + 4096, 0, 0, 0, 0)
+    val vma = rt_x86_syscall(103, 0, 4096, 3, 0, 0)
+    serial_println("[pm] no-table: mmap={mmap} brk={brk} vma={vma}")
+    _unmapped_case("mmap", _mmap_program())
+    _brk_case()
+    _unmapped_case("vma", _vma_program())
+    _unmapped_case("low", _low_program())
+    _read_only_case()
+    _two_programs_case()
+    _refused_case()
+    _fork_case()
+    val once = _rounds_case("round", 1)
+    val often = _rounds_case("rounds", 1000)
+    serial_println("[pm] frames: same={once == often}")
+    serial_println("[pm] end")
+    while true:
+        pass_dn
