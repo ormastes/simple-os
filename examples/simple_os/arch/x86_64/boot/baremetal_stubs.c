@@ -385,6 +385,8 @@ static inline RuntimeValue *runtime_array_items(RuntimeArray *a)
     return a->items ? a->items : runtime_array_inline_items(a);
 }
 
+#include "../../common/boot/baremetal_text_letters.h"
+
 void *malloc(size_t sz);
 
 /* ---- byte-array (packed [u8]) helpers, native-contract compliant ----
@@ -915,6 +917,7 @@ void *rt_object_alloc(size_t bytes)
 
 int rt_object_has_header(const void *object)
 {
+    if (is_text_letter(object)) return 1;
     const SimpleosHeapBlock *block = simpleos_reclaim_block(&_heap_state, object);
     return block && (block->span_flags & SIMPLEOS_HEAP_OBJECT) != 0;
 }
@@ -1148,10 +1151,12 @@ RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
     int64_t len = len_val;
     if (len < 0) rt_heap_exhausted((size_t)-1);
     if (len > 0x100000) return NIL_VALUE;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     /* len == 0 is valid: every empty text is one shared object, as in the hosted
        runtime. Text is immutable and never reclaimed here, so a poll loop that
        evaluates "" would otherwise exhaust the heap while idle. The object must
-       come from _heap: _is_heap_string_val classifies text by that range. Two
+       come from _heap: _is_heap_string_val classifies text by that range (and
+       knows the letters above). Two
        CPUs racing on first use at worst leave one extra object. */
     static RuntimeValue shared_empty;
     if (len == 0) {
@@ -1175,7 +1180,7 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 {
     if (!cstr) return NIL_VALUE;
     size_t len = strlen(cstr);
-    if (len == 0) return rt_string_new(0, 0);
+    if (len <= 1) return rt_string_new((RuntimeValue)(uintptr_t)cstr, (RuntimeValue)len);
     RuntimeString *s = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + len + 1);
     if (!s) return NIL_VALUE;
     s->hdr.type = HEAP_STRING;
@@ -1389,6 +1394,7 @@ static int _is_in_baremetal_heap(uintptr_t p, size_t min_bytes)
 {
     uintptr_t base = (uintptr_t)_heap;
     uintptr_t end  = base + sizeof(_heap);
+    if (is_text_letter((const void *)p)) return min_bytes <= sizeof(TextLetter);
     if (min_bytes > sizeof(_heap)) return 0;
     return p >= base && p <= end - min_bytes;
 }
@@ -1401,6 +1407,7 @@ static int _is_heap_string_val(RuntimeValue v)
     HeapHeader *h = (HeapHeader *)p;
     if (h->object_type != HEAP_STRING) return 0;
     RuntimeString *s = (RuntimeString *)p;
+    if (is_text_letter(s)) return 1;
     uintptr_t end = (uintptr_t)_heap + sizeof(_heap);
     size_t avail = (size_t)(end - (p + sizeof(RuntimeString)));
     return s->len < avail;
@@ -1587,6 +1594,9 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     return NIL_VALUE;
 }
 
+#define SIMPLEOS_PANIC_BOUNDS_ONLY
+#include "../../common/boot/baremetal_panic.h"
+
 RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
 {
     if (!HAS_HEADER(v)) return 0;
@@ -1594,7 +1604,11 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     if (!h) return 0;
     if (h->object_type == HEAP_ARRAY) {
         if (!rt_is_int(idx)) return 0;
-        return rt_array_set(v, (RuntimeValue)rt_value_as_int(idx), val);
+        /* A write outside the array stops here. Reads, and the writes that compiled code
+         * does itself ([u8], [text]), never come here and still go on. */
+        int64_t i = rt_value_as_int(idx), len = (int64_t)((RuntimeArray *)h)->len;
+        if (i < -len || i >= len) __simple_intrinsic_bounds_check(i, len);
+        return rt_array_set(v, (RuntimeValue)i, val);
     }
     if (h->object_type == HEAP_MAP) {
         /* Map indexing: key is the idx argument */
@@ -13281,16 +13295,14 @@ S2(rt_array_every)
 S2(rt_array_some)
 
 /* rt_array_join(arr, sep) — join string array with separator */
+#define TEXT_JOIN_ARRAY(value) runtime_array_from_abi(value)
+#define TEXT_JOIN_PART(array, i) rt_value_to_string(_array_get(array, i))
+#define TEXT_JOIN_DECODE(value) decode_string(value)
+#define TEXT_JOIN_ALLOC(size) rt_object_alloc(size)
+#include "../../common/boot/baremetal_text_join.h"
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
 {
-    RuntimeArray *a = runtime_array_from_abi(arr);
-    if (!a || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue result = rt_value_to_string(_array_get(a, 0));
-    for (uint64_t i = 1; i < a->len; i++) {
-        if (HAS_HEADER(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(_array_get(a, i)));
-    }
-    return result;
+    return text_join(arr, sep);
 }
 
 /* The result is packed only when both inputs are. */
@@ -18814,11 +18826,11 @@ static RuntimeValue _ascii_case(RuntimeValue text, char from, int shift)
     if (!HAS_HEADER(text)) return text;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(text);
     if (!s || s->hdr.object_type != HEAP_STRING) return text;
-    RuntimeValue copy = rt_string_new((RuntimeValue)(uintptr_t)s->data, (RuntimeValue)s->len);
+    RuntimeValue copy = rt_string_new(0, (RuntimeValue)s->len); /* its own: a letter is shared */
     if (!HAS_HEADER(copy)) return copy;
     char *data = ((RuntimeString *)DECODE_PTR(copy))->data;
     for (uint64_t i = 0; i < s->len; i++)
-        if (data[i] >= from && data[i] < from + 26) data[i] = (char)(data[i] + shift);
+        data[i] = (char)(s->data[i] >= from && s->data[i] < from + 26 ? s->data[i] + shift : s->data[i]);
     return copy;
 }
 RuntimeValue rt_text_to_lower_ascii(RuntimeValue text) { return _ascii_case(text, 'A', 32); }
