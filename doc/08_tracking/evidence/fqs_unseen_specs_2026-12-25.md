@@ -15,4 +15,7 @@ Host: aarch64 Linux. Tested commit: fc80ef339e2d9656bfe980ea5cbbe97c932f084a. In
 Two causes together made the last two fail: the case had no simulated memory, and the kernel refused two tasks
 with the same generation.
 
+After the review, at 036042bb77cd2907aab99230ffa39cdc69c7788b: `test/01_unit/os/kernel/fs/fd_table_descriptor_owner_lifecycle_spec.spl` 4/4; before, one case
+failed and the run did not end.
+
 Not run: a kernel in QEMU with these changes, and the specs on an x86_64 machine.
