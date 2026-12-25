@@ -8,7 +8,7 @@ A multi-architecture microkernel operating system written in the [Simple languag
 
 ## Status
 
-Under active development; QEMU is the development harness. Package manifest: `package.sdn` (`simple-os` 0.1.0).
+Under active development; QEMU is the development harness. Package manifest: `package.sdn` (`simple-os` 0.1.1).
 
 Targets: x86_64 (QEMU q35), AArch64 (QEMU virt), RISC-V 64 (QEMU virt + OpenSBI), RISC-V 32 (QEMU virt + OpenSBI, requires the LLVM backend).
 
