@@ -401,6 +401,61 @@ _fault_handler:
     addq $16, %rsp                /* vector and error code */
     iretq
 
+/* Keyboard and mouse (IRQ 1 and 12) and the three vectors that can come without
+ * a cause: 0x27 and 0x2F of the two old interrupt controllers, 0xFF of the local
+ * APIC, which wants no answer. rt_x86_ps2_gates puts them into the IDT.
+ *
+ * The gates turn interrupts off. The frame is on the stack of the interrupted
+ * code: kernel code keeps nothing below its stack pointer. A fault in the handler
+ * makes a frame of its own, so simpleos_fault prints the handler's address.
+ */
+.align 16
+.global _ps2_stubs
+_ps2_stubs:
+.irp vector, 0x21, 0x27, 0x2C, 0x2F
+    .align 16
+    pushq $\vector
+    jmp _ps2_interrupt
+.endr
+    .align 16
+    iretq                         /* 0xFF */
+
+.weak spl_ps2_interrupt
+_ps2_interrupt:
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    subq $512, %rsp
+    andq $-16, %rsp
+    fxsave (%rsp)
+    fxrstor _clean_fpu_state(%rip)
+    cld
+    movq 8(%rbp), %rdi
+    movabsq $spl_ps2_interrupt, %rax
+    call *%rax
+    fxrstor (%rsp)
+    leaq -72(%rbp), %rsp
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    popq %rbp
+    addq $8, %rsp                 /* vector */
+    iretq
+
 /* Runtime W^X probe.
  *
  * Converts the 2 MiB huge-page mapping of this code into 4 KiB pages, clears

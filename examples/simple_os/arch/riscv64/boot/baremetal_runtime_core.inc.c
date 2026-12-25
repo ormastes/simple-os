@@ -2717,10 +2717,14 @@ RV_RUNTIME_TRAP_5(rt_process_run_bounded)   /* + timeout_ms, max_output_bytes   
 RV_RUNTIME_TRAP_3(rt_process_run_tuple)     /* (cmd_ptr, cmd_len, args) -> i64  */
 RV_RUNTIME_TRAP_5(rt_process_run_bounded_tuple)
 
+/* Waits by the clock, as on the other machines. Without a clock it has no end
+ * to wait for and stops with its name. */
 void rt_thread_sleep(int64_t millis)
 {
-    (void)millis;
-    rv_runtime_trap_unimplemented("rt_thread_sleep");
+    if (millis <= 0) return;
+    int64_t start = rt_time_now_unix_micros();
+    if (start == 0) rv_runtime_trap_unimplemented("rt_thread_sleep without a clock");
+    while ((rt_time_now_unix_micros() - start) / 1000 < millis) __asm__ volatile("nop");
 }
 
 /* ---- Capability / identity queries. Truthful DEFINED answers where the
