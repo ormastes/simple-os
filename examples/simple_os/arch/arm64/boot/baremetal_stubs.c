@@ -8427,7 +8427,7 @@ RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
     return rt_string_new(data, len_val);
 }
 
-/* rt_any_lt, rt_any_gt, and rt_raw_i64_to_string are owned by value_runtime_owner.c. */
+/* rt_any_lt and rt_any_gt are owned by value_runtime_owner.c. */
 
 /* Enum identity for the unwrap trap below. Heap enums only; anything else is
  * not an enum (hosted twin: rt_enum_id). */
@@ -9568,6 +9568,49 @@ int64_t rt_atomic_int_compare_exchange(int64_t h, int64_t expected, int64_t desi
     int64_t *p = (int64_t *)(uintptr_t)h;
     if (*p == expected) { *p = desired; return 1; }
     return 0;
+}
+
+void rt_atomic_int_free(int64_t h) { free((void *)(uintptr_t)h); }
+
+/* The kernel is compiled code: nothing in it runs from a JIT. */
+_Bool rt_is_jit_runtime(void) { return 0; }
+
+/* Raw position, or -1. An array compares its elements as `==` does; anything
+ * else is a text, and -1 when it is no text either. */
+RuntimeValue rt_index_of(RuntimeValue receiver, RuntimeValue needle)
+{
+    if (!rt_is_array(receiver)) return rt_string_find(receiver, needle);
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(receiver);
+    for (uint64_t i = 0; i < a->len; i++)
+        if (rt_native_eq(a->items[i], needle)) return (RuntimeValue)i;
+    return -1;
+}
+
+RuntimeValue rt_value_is_array(RuntimeValue v) { return rt_is_array(v); }
+
+/* -1 for a value that is no tuple, as in runtime_native.c. */
+int64_t rt_tuple_len(int64_t tuple)
+{
+    if (!IS_HEAP(tuple)) return -1;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(tuple);
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return -1;
+    return (int64_t)a->len;
+}
+
+int64_t rt_value_not_callable(RuntimeValue callee)
+{
+    (void)callee;
+    rt_panic(rt_string_from_cstr("call of a value that is not a function"));
+    return 0;
+}
+
+/* value_runtime_owner.c has the same function. A minimal image is linked
+ * without that file, so this one is weak. */
+__attribute__((weak)) RuntimeValue rt_raw_i64_to_string(RuntimeValue raw)
+{
+    if (raw >= 0) return rt_raw_u64_to_string(raw);
+    RuntimeValue digits = rt_raw_u64_to_string((RuntimeValue)(0 - (uint64_t)raw));
+    return rt_string_concat(rt_string_from_cstr("-"), digits);
 }
 
 /* --- ARM64 NEON SIMD & Framebuffer Fast Paths --- */
