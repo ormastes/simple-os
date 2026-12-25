@@ -4398,6 +4398,7 @@ static void _vnet_handle_icmp(const uint8_t *frame, uint16_t frame_len)
     if (icmp->type != ICMP_ECHO_REQ || icmp->code != 0) return;
 
     uint16_t ip_total = _net_ntohs(ip->total_len);
+    if (ip_total < ihl + sizeof(struct icmp_hdr)) return;
     uint16_t icmp_len = (uint16_t)(ip_total - ihl);
 
     serial_puts("[net] ICMP echo request from ");
@@ -4461,7 +4462,7 @@ static void _vnet_handle_frame(const uint8_t *frame, uint16_t frame_len)
     serial_put_dec(frame_len);
     serial_puts(" type=0x");
     serial_put_hex(ethertype);
-    if (ethertype == ETH_P_IP) {
+    if (ethertype == ETH_P_IP && frame_len >= ETH_HLEN + 20) {
         const struct ipv4_hdr *ip = (const struct ipv4_hdr *)(frame + ETH_HLEN);
         serial_puts(" proto=");
         serial_put_dec(ip->protocol);
@@ -4531,8 +4532,8 @@ static int _virtio_net_poll(void)
 
         /* The buffer contains: virtio_net_hdr (10 bytes) + ethernet frame */
         uint8_t *buf = _vnet.rx_buffers + (size_t)desc_id * VIRTIO_NET_BUF_SIZE;
-        if (used_len <= VIRTIO_NET_HDR_SIZE) {
-            /* Runt — no frame data */
+        if (used_len <= VIRTIO_NET_HDR_SIZE || used_len > VIRTIO_NET_BUF_SIZE) {
+            /* Runt — no frame data; or more than the buffer holds */
         } else {
             uint16_t frame_len = (uint16_t)(used_len - VIRTIO_NET_HDR_SIZE);
             uint8_t *frame = buf + VIRTIO_NET_HDR_SIZE;
@@ -5090,7 +5091,8 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
     const struct tcp_hdr *tcp = (const struct tcp_hdr *)(frame + ETH_HLEN + ip_hlen);
     uint16_t tcp_hlen = (tcp->data_off >> 4) * 4;
     uint16_t ip_total = _net_ntohs(ip->total_len);
-    uint16_t tcp_data_len = (ip_total > ip_hlen + tcp_hlen) ? ip_total - ip_hlen - tcp_hlen : 0;
+    if (ip_total < ip_hlen + 20 || tcp_hlen < 20 || ip_total < ip_hlen + tcp_hlen) return;
+    uint16_t tcp_data_len = ip_total - ip_hlen - tcp_hlen;
     const uint8_t *tcp_data = frame + ETH_HLEN + ip_hlen + tcp_hlen;
 
     uint16_t dst_port = _net_ntohs(tcp->dst_port);
@@ -5287,6 +5289,9 @@ static void _vnet_handle_ipv4(const uint8_t *frame, uint16_t frame_len)
 {
     if (frame_len < ETH_HLEN + 20) return;
     const struct ipv4_hdr *ip = (const struct ipv4_hdr *)(frame + ETH_HLEN);
+    /* The lengths come from the sender: what lies behind the frame is not theirs. */
+    uint16_t ihl = (uint16_t)((ip->ver_ihl & 0x0F) * 4), total = _net_ntohs(ip->total_len);
+    if (ihl < 20 || total < ihl || ETH_HLEN + (uint32_t)total > frame_len) return;
     if (ip->protocol == 1) {
         _vnet_handle_icmp(frame, frame_len);
     } else if (ip->protocol == 6) {
