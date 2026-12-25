@@ -1588,6 +1588,9 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     return NIL_VALUE;
 }
 
+#define SIMPLEOS_PANIC_BOUNDS_ONLY
+#include "../../common/boot/baremetal_panic.h"
+
 RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
 {
     if (!HAS_HEADER(v)) return 0;
@@ -1595,7 +1598,11 @@ RuntimeValue rt_index_set(RuntimeValue v, RuntimeValue idx, RuntimeValue val)
     if (!h) return 0;
     if (h->object_type == HEAP_ARRAY) {
         if (!rt_is_int(idx)) return 0;
-        return rt_array_set(v, (RuntimeValue)rt_value_as_int(idx), val);
+        /* A write outside the array stops here. Reads, and the writes that compiled code
+         * does itself ([u8], [text]), never come here and still go on. */
+        int64_t i = rt_value_as_int(idx), len = (int64_t)((RuntimeArray *)h)->len;
+        if (i < -len || i >= len) __simple_intrinsic_bounds_check(i, len);
+        return rt_array_set(v, (RuntimeValue)i, val);
     }
     if (h->object_type == HEAP_MAP) {
         /* Map indexing: key is the idx argument */
