@@ -38,7 +38,7 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
 - No shell and no command is started. For an account with the role `ssh-shell` or
   `ssh-exec` such a request ends with 126; without the role it is refused.
 - One password is checked at a time, and all other clients wait for it.
-- A login has 60 s in all. That is a hard limit, also when the server itself was busy
+- A login has 60 s in all, or the time of `limits.preauth_deadline_ms`. That is a hard limit, also when the server itself was busy
   meanwhile; it can end a login at most one round of the event loop late.
 - SIGTERM, SIGINT or the stop file end it in order: running transfers have 30 s, so the
   stop takes at most 30 s. A second signal does nothing.
@@ -52,10 +52,19 @@ Build: `ENTRY=src/os/hosted/sshd/main.spl test/03_system/os/sshd_hardening/host_
 - Accounts and host key are read at the start only.
 - `state_dir` and the folder of the audit log must not be links: every start with one is
   refused, because a new file in it could not be synced.
-- `limits.preauth_deadline_ms`, `limits.max_frame_bytes`, `limits.max_send_queue_bytes` and
-  `limits.max_auth_attempts`
-  have no effect: sshd has its own login limits, the others follow from the buffers of a
-  session. The keys of `tls` are refused.
+- `limits.max_send_queue_bytes` is what may wait for a client that reads slowly, 131072 without the
+  key. Below 65536 the start is refused. Every connection keeps a buffer of this size: the line
+  `memory: up to ...` at the start names the sum.
+- `limits.preauth_deadline_ms` is the time for a login, 5000 to 600000, 60000 without the key.
+  Below about 32000 correct passwords can be refused while somebody guesses, because their
+  turn comes too late. A longer time does not let a password wait longer: after 60 s, or at
+  once when its address must wait longer than that, it is refused. Keys are not affected.
+- `limits.max_auth_attempts` is how many login requests one connection may send, 3 to 10, 6
+  without the key. Asking for the login methods, asking whether a key is known, a signature and a
+  password are one request each, so a key login needs three. A client that offers many keys needs
+  more. The limit for failures from one address is another one and has no key.
+- `limits.max_frame_bytes` is refused, because the size is fixed by the buffer of a session.
+  The keys of `tls` are refused.
 - SFTP reaches files only through the opened home folder, step by step and never through a
   link (`std.nogc_sync_mut.fs.confined_home`). A folder that is exchanged for a link during
   a transfer leads nowhere. Links in a home are listed, their text can be read, and they can
