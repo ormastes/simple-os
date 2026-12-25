@@ -17,3 +17,8 @@ and boots from UEFI firmware (OVMF) in QEMU without hardware acceleration. No bo
 The x86_64 program opens a file with truncate, sees size 0, writes to it, and gets an error for a taken
 mmap range. It does not call execve and does not use the memory that mmap gives: that still does not
 work (simpleos_brk_mmap_reserve_only_x86_64_2026-12-24, open).
+
+After the merge with main (#264, one munmap) the specs ran again at 74b0a7142a04162c75e8bad7334c7c4085a1477c:
+`syscall_mmap` 17/17, `vmm_munmap` 6/6, `vmm_shared_mmap` 46/46, `vmm_vma` 18/18, `vmm_cow` 18/18,
+`syscall_file_open_flag_honesty` 7/7, `execve` 8/8.
+The x86_64 boot of `open_truncate` ran again on UEFI firmware in QEMU after the merge: 11 of 11 answers.
