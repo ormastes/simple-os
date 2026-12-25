@@ -259,8 +259,8 @@ The `src/os/qemu_runner.spl` serial contract expects these markers for each tool
 
 | Spec | Location | Coverage |
 |------|----------|----------|
-| Process apps unit | `src/os/process_apps/process_apps_spec.spl` (323 lines) | ProcessRecord, AppManifest, SyscallResult, WmWindowHandle |
-| FS apps integration | `src/os/services/fs_apps/fs_apps_spec.spl` (504 lines) | VfsReadProof, ProcessBackedProof, BrowserProof, ToolchainProof, LauncherAppEntry |
+| Process apps unit | `test/01_unit/os/process_apps/process_apps_spec.spl` (323 lines) | ProcessRecord, AppManifest, SyscallResult, WmWindowHandle |
+| FS apps integration | `test/01_unit/os/services/fs_apps/fs_apps_spec.spl` (504 lines) | VfsReadProof, ProcessBackedProof, BrowserProof, ToolchainProof, LauncherAppEntry |
 | x86_64 exec/spawn | `test/03_system/compiler/x86_64_fs_exec_spawn_spec.spl` (19 lines) | Basic spawn contract |
 | QEMU integration | `test/03_system/arm_smf_appscan_qemu_spec.spl` (83 lines) | ARM QEMU smoke |
 
