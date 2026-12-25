@@ -69,9 +69,13 @@ capacity. The command prints an exact challenge and warns that the next action
 destroys that namespace. Enter exactly:
 
 ```text
-nvme format FORMAT:<printed-serial>:<printed-nsid>:<printed-lba-count>
+nvme format FORMAT:<40 hex digits of the printed serial>:<printed-nsid>:<printed-lba-count>
 ls /nvme
 ```
+
+Model, serial and firmware are printed as `hex:` and two digits for each byte the
+device gave, padding included; the challenge holds the digits of the serial
+without `hex:`. A challenge with the serial in another form is refused.
 
 Success reports GPT partition 1, FAT32 label `SIMPLEOS`, flushed write and
 fresh-adapter readback, followed by `/nvme/proof.txt`. Never reuse a challenge
