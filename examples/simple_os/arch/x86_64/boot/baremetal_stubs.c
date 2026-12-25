@@ -952,6 +952,18 @@ RuntimeValue rt_alloc_zeroed(RuntimeValue sz)
     return (RuntimeValue)(uintptr_t)p;
 }
 
+/* Compiled code gives back a block of rt_alloc that only it still holds, such as its
+ * own copy of a parameter. An address that starts no live block is left alone: a
+ * literal, the middle of a block, or a block that was given back before.
+ * No lock, as in malloc: both need one before two CPUs, or an interrupt handler,
+ * use the heap at the same time. */
+RuntimeValue rt_free(RuntimeValue ptr)
+{
+    void *p = (void *)(uintptr_t)ptr;
+    if (simpleos_reclaim_block(&_heap_state, p)) free(p);
+    return NIL_VALUE;
+}
+
 RuntimeValue rt_dealloc(RuntimeValue ptr)
 {
     /* A raw RuntimeValue does not prove unique ownership. Explicit C scratch
@@ -13782,6 +13794,18 @@ int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t sta
     return 1;
 }
 
+/* a.merge(b), a.extend(b), and the array a `mut` parameter hands back: the first
+ * `count` elements of `src` behind those of `dst`, converted to its storage. */
+int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
+{
+    if (count <= 0) return 1;
+    RuntimeArray *s = runtime_array_from_abi(src);
+    if (!s || (uint64_t)count > s->len || !runtime_array_from_abi(dst)) return 0;
+    if (simpleos_array_append_block(dst, src, 0, (uint64_t)count)) return 1;
+    for (uint64_t i = 0; i < (uint64_t)count; i++) _array_append(dst, s, i);
+    return 1;
+}
+
 RuntimeValue rt_array_slice(RuntimeValue arr, int64_t start, int64_t end)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -14465,6 +14489,12 @@ RuntimeValue rt_map_clone(RuntimeValue map)
         rt_map_set(new_map, m->keys[i], m->values[i]);
     }
     return new_map;
+}
+
+/* A dict that is copied by value. Anything else is handed back, as in the hosted runtime. */
+RuntimeValue rt_dict_copy(RuntimeValue dict)
+{
+    return decode_map(dict) ? rt_map_clone(dict) : dict;
 }
 
 /* rt_map_merge(map_a, map_b) — merge b into a copy of a */
@@ -15643,118 +15673,6 @@ RuntimeValue rt_parse_auth_verify(RuntimeValue arr_rv, RuntimeValue exp_user_rv,
     return 1;
 }
 
-struct _ssh_channel {
-    uint32_t local_id;
-    uint32_t remote_id;
-    uint32_t local_window;
-    uint32_t remote_window;
-    uint32_t max_packet;
-    int      active;     /* 1 = open, 0 = closed */
-};
-static struct _ssh_channel _channels[32];
-static int _channel_count = 0;
-
-/* rt_ssh_ch_open(remote_id, remote_window, max_pkt) -> local_id (raw int)
- * local_window always starts at DEFAULT_WINDOW_SIZE (2 MiB = 2097152). */
-#define SSH_DEFAULT_WINDOW_SIZE 2097152
-int64_t rt_ssh_ch_open(int64_t remote_id, int64_t remote_window, int64_t max_pkt)
-{
-    if (_channel_count >= 32) return -1;
-    int id = _channel_count++;
-    _channels[id].local_id      = (uint32_t)id;
-    _channels[id].remote_id     = (uint32_t)remote_id;
-    _channels[id].local_window  = SSH_DEFAULT_WINDOW_SIZE;
-    _channels[id].remote_window = (uint32_t)remote_window;
-    _channels[id].max_packet    = (uint32_t)max_pkt;
-    _channels[id].active        = 1;
-    return (int64_t)id;
-}
-
-/* rt_ssh_ch_find(local_id) -> 1 if found & active, 0 if not */
-int64_t rt_ssh_ch_find(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return 1;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_get_remote_id(local_id) -> remote_id (raw) */
-int64_t rt_ssh_ch_get_remote_id(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return (int64_t)_channels[i].remote_id;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_get_local_window(local_id) -> local_window */
-int64_t rt_ssh_ch_get_local_window(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return (int64_t)_channels[i].local_window;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_get_remote_window(local_id) -> remote_window */
-int64_t rt_ssh_ch_get_remote_window(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active)
-            return (int64_t)_channels[i].remote_window;
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_close(local_id) -> 0 */
-int64_t rt_ssh_ch_close(int64_t local_id)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id) {
-            _channels[i].active = 0;
-            return 0;
-        }
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_adjust_window(local_id, bytes) -> 0 */
-int64_t rt_ssh_ch_adjust_window(int64_t local_id, int64_t bytes)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active) {
-            _channels[i].local_window += (uint32_t)bytes;
-            return 0;
-        }
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_consume_window(local_id, bytes) -> 1 if ok, 0 if insufficient */
-int64_t rt_ssh_ch_consume_window(int64_t local_id, int64_t bytes)
-{
-    for (int i = 0; i < _channel_count; i++) {
-        if (_channels[i].local_id == (uint32_t)local_id && _channels[i].active) {
-            if (_channels[i].remote_window < (uint32_t)bytes)
-                return 0;
-            _channels[i].remote_window -= (uint32_t)bytes;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* rt_ssh_ch_reset() -> 0   (for test isolation) */
-int64_t rt_ssh_ch_reset(void)
-{
-    _channel_count = 0;
-    return 0;
-}
-
 RuntimeValue rt_build_byte_range(RuntimeValue count_rv)
 {
     int64_t count = (int64_t)count_rv;  /* raw i64, not tagged */
@@ -16504,6 +16422,7 @@ struct bare_file {
     int      used;
     int      is_output;
     int      is_random;     /* /dev/urandom: read() yields hardware entropy */
+    int      no_read;       /* an input that was opened only to write */
     char     name[96];
     uint8_t *data;
     uint64_t size;      /* logical file size */
@@ -16741,6 +16660,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                      * the source). args: a0=addr a1=len a2=prot a3=flags
                      * a4=fd a5=off. fd in the bare table => copy file bytes. */
             struct bare_file *mf = _bare_fd_lookup(a4);
+            if (mf && mf->no_read) { *out = -13; return 1; }  /* -EACCES */
             uint64_t p = _user_heap_bump(a1);
             if (p == 0) { *out = -12; return 1; }
             if (mf && !mf->is_output && !_bare_user_ok(p, a1, 1)) { *out = -14; return 1; }
@@ -16785,6 +16705,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             if (slot < 0) { *out = -24; return 1; }    /* -EMFILE */
             struct bare_file *nf = &_bare_files[slot];
             uint64_t flags = a2;
+            nf->no_read = !(flags & 0x40u) && (flags & 3u) == 1u;
             if (flags & 0x40u) {                       /* O_CREAT => output */
                 /* Log creates too. Only input opens were traced, so a linker's
                  * unique-temp create was INVISIBLE in the serial log and the
@@ -16895,6 +16816,7 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
         case 31: {  /* read(fd, buf, count) */
             struct bare_file *rf = _bare_fd_lookup(a0);
             if (!rf) { *out = 0; return 1; }           /* std fd 0 / unknown: EOF */
+            if (rf->no_read) { *out = -9; return 1; }  /* -EBADF: an input opened to write */
             if (rf->is_random) {                       /* /dev/urandom */
                 uint64_t want = a2 < (1u << 20) ? a2 : (1u << 20);  /* a short read is allowed */
                 if (!_bare_user_ok(a1, want, 1)) { *out = -14; return 1; }
