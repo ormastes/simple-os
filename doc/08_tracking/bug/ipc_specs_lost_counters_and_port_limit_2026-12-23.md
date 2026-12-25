@@ -1,6 +1,7 @@
 # IPC: two lost counters, one outdated case, and no limit on ports
 
-Status: OPEN. Lane L28. Read, and run on the Rust seed; nothing was booted.
+Status: parts 1 and 3 are repaired (2026-12-25, row ipc_specs_lost_counters_and_port_limit_2026-12-23);
+part 2 waits for a decision about the spec. First written by reading and on the Rust seed (lane L28).
 
 ## 1. `queued_message_count` and `queued_owned_payload_bytes` are gone
 
@@ -13,9 +14,10 @@ Eleven cases stop at the missing methods: nine in `ipc_spec`, one in
 `ipc_endpoint_namespace_spec`, one in `ipc_port_destroy_spec`. The limits on queue
 length and bytes are therefore untested on main.
 
-Repair: `7626e0db` (lane L29) restores both unchanged. It is in eleven open branches
-and not on main. It should land as it is, not be written a second time. The tenth red
-case of `ipc_spec` (a grant with depth 0) is corrected on L29's branch.
+Repaired: both are back unchanged from `0fce018eda3`. The earlier repair `7626e0db`
+(lane L29) is on no remote branch and in no local clone any more. The tenth red case
+of `ipc_spec` used a token with depth 0, which may not be passed on; it has a depth
+now, and a second case shows the refusal. `ipc_spec` passes with 32 of 32 cases.
 
 ## 2. Is a port without a name refused to a task without rights?
 
@@ -34,14 +36,19 @@ Allowing it is right: every client needs such a port for its answers. It gives n
 authority: it cannot be found by name, call 132 refuses requests to it from other
 tasks, and only its owner receives from it. The case is outdated for call 22, not the
 kernel. What it should ask is that a NAME is refused without the right. The spec is
-unchanged; its owner has to decide.
+unchanged; its owner has to decide. `ipc_ports_per_task_spec` asks for exactly that in
+the meantime.
 
-## 3. Open hole: one task can take all ports
+## 3. One task could take all ports
 
-`create_port` has no limit per task and the table has 1024 places for everybody. A
-program without any right can take them all with call 22. After that no service can
-start and no client gets a port for its answer, until that program ends. L29's door
+`create_port` had no limit per task and the table has 1024 places for everybody. A
+program without any right could take them all with call 22. After that no service could
+start and no client got a port for its answer. L29's door
 does not change this.
 
-Repair: a limit per task in `create_port_authorized_v1`, with a case in which one task
-reaches it and another still gets a port.
+Repaired: `create_port_authorized_v1` gives one task at most 64 ports and then answers
+-EMFILE. `ipc_ports_per_task_spec` fills one task and shows that another still gets a port.
+
+The ports of a program that ended stayed in the table as well
+(`simpleos_ports_of_ended_programs_stay_open_2026-12-24`). When a place or a name is
+wanted and not free, call 22 takes back the ports whose owner has ended and tries again.
