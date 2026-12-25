@@ -124,6 +124,27 @@ int8_t rt_array_insert(RuntimeValue arr, RuntimeValue index, RuntimeValue value)
     return 1;
 }
 
+/* `.slice` on a list: a new array. Self-hosted compilers call rt_slice for it, the Rust
+ * seed rt_slice_text_bytes; the runtimes hand a list from both names to this function.
+ * A negative index counts from the end, and nil is the answer for anything but an array. */
+RuntimeValue simpleos_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue end, RuntimeValue step)
+{
+    RuntimeArray *a = array_ptr((uintptr_t)arr);
+    int64_t from = (int64_t)start, to = (int64_t)end, by = (int64_t)step;
+    if (!a || by < 1) return NIL_VALUE;
+    if (from < 0) from += a->len;
+    if (to < 0) to += a->len;
+    if (from < 0) from = 0;
+    if (to > a->len) to = a->len;
+    RuntimeArray *out = array_new(by == 1 && from < to ? (uint32_t)(to - from) : 0);
+    while (from < to) {
+        array_append(out, a->items[(uint32_t)from]);
+        if (by >= to - from) break;
+        from += by;
+    }
+    return ENCODE_PTR(out);
+}
+
 #ifdef ARRAY_EQUAL
 RuntimeValue rt_array_last_index_of(RuntimeValue arr, RuntimeValue value)
 {
