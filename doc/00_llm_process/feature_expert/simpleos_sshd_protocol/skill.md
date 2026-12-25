@@ -186,3 +186,31 @@ repository runs neither these nor the specs, so nothing else notices.
 against the ssh and sftp clients of the host, without QEMU and without the
 SimpleOS VFS; `host_build.shs` beside it builds the server natively. `sshd_accounts_entry.spl` (x86_64) is the image for the exit test
 `sshd_hardening_exit.shs`; it reads the accounts from the disk.
+
+### Folder layout for the specs
+
+The specs need this repository as `src/os` beside the library, in one real tree.
+`N` is a checkout of this repository, `L` one of ormastes/simple, `T` a new folder:
+
+```sh
+mkdir -p $T/src/os $T/test $T/examples/09_embedded/simple_os $T/build/os
+for d in src/lib src/runtime config scripts tools/counterpart; do
+    mkdir -p $T/$d; rsync -a --delete $L/$d/ $T/$d/
+done
+rsync -a --delete --exclude .git --exclude /test --exclude /examples --exclude /.build $N/ $T/src/os/
+rsync -a --delete $N/examples/simple_os/ $T/examples/09_embedded/simple_os/
+rsync -a --delete $N/test/ $T/test/
+[ -d $T/.git ] || git init -q $T
+cd $T && SIMPLE_LIB=$T/src <seed> test --no-session-daemon test/01_unit/os/apps/sshd/ssh_wiped_secrets_spec.spl
+```
+
+Other layouts fail although the code is right (25 Dec 2026, 15 to 18 of 21 cases of
+`sshd_event_session_spec` red):
+
+- **Links into git checkouts** instead of copies: `variable ... not found` for a
+  constant of the same file, or `ambiguous call`.
+- **No `.git` at the root of the tree, or no `scripts/check/private_import_baseline.txt`
+  there** (it comes with `scripts` of the library): `private fn ... is not visible`.
+
+Such an error says nothing about the server: check the layout first.
+
