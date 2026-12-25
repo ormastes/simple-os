@@ -110,6 +110,9 @@ void rt_panic(const char *text, int64_t len);
 uint64_t rt_assert_eq(uint64_t a, uint64_t b);
 uint64_t rt_assert_ne(uint64_t a, uint64_t b);
 void rt_abort(uint64_t message);
+#if !defined(__riscv)
+uint64_t rt_map_new(void); /* one of the functions without a body */
+#endif
 static char zeros[5000];
 #if defined(__i386__)
 /* Timer ticks that write to the serial line: none may show up inside a message. */
@@ -149,7 +152,10 @@ void probe_c_stop(int64_t id)
     if (id == 10) rt_assert_ne(24, 24);
     for (uint32_t i = 0; i < sizeof(zeros); i++) zeros[i] = '0';
     if (id == 12) rt_panic(zeros, (int64_t)(((uint64_t)0xdeadbeefu << 32) | 9u));
-    if (id == 13) { start_ticks(); rt_panic(zeros, 4000); }
+#if !defined(__riscv)
+    if (id == 13) rt_map_new();
+#endif
+    if (id == 14) { start_ticks(); rt_panic(zeros, 4000); }
 }
 void probe_went_on(void) { line("[core] went on"); line("[core] end"); for (;;) { } }
 
