@@ -203,7 +203,7 @@ listed here is not SOSIX V1 and must be probed or avoided.
 | nodename | `simpleos` (FreeBSD-like node name; settable via id 97) | `SOSIX_UTSNAME_NODENAME` |
 | release | `1.0.0` — FreeBSD-like `release` field | `os.packages.os_packages.os_version()` |
 | version | `SimpleOS 1.0.0 sosix-1` | `os_version()` + `SOSIX_INTERFACE_VERSION` |
-| machine | `aarch64` on arm64 lanes | arch constant |
+| machine | `x86_64`, `i686`, `aarch64`, `armv7`, `riscv64` or `riscv32` | `SOSIX_UTSNAME_MACHINE`, one per target |
 
 The guest libc keeps its local `uname()` (`src/os/libc/simpleos_utsname.c`)
 as the portable fallback; the syscall is the canonical source once the C

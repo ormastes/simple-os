@@ -8,7 +8,7 @@ A multi-architecture microkernel operating system written in the [Simple languag
 
 ## Status
 
-Under active development; QEMU is the development harness. Package manifest: `package.sdn` (`simple-os` 0.1.0).
+Under active development; QEMU is the development harness. Package manifest: `package.sdn` (`simple-os` 0.1.1).
 
 Targets: x86_64 (QEMU q35), AArch64 (QEMU virt), RISC-V 64 (QEMU virt + OpenSBI), RISC-V 32 (QEMU virt + OpenSBI, requires the LLVM backend).
 
@@ -23,24 +23,24 @@ Features: capability-based microkernel, desktop GUI (compositor, window manager,
 ## Quick start
 
 ```sh
-# Build for x86_64
-simple native-build --entry arch/x86_64/entry.spl \
-  --target x86_64-unknown-none -o build/simpleos.elf \
-  --linker-script arch/x86_64/linker.ld --entry-closure
-
-# Run in QEMU
-qemu-system-x86_64 -machine q35 -m 128M -serial stdio \
-  -display none -kernel build/simpleos.elf
+# Build an x86_64 kernel and start it in QEMU on UEFI firmware
+IMAGE=scripts/qemu/x86_64_image.shs
+sh $IMAGE build --simple <checkout of ormastes/simple> --compiler <simple> \
+  --entry launched_program_probe_entry.spl --out build/x86_64
+sh $IMAGE boot --out build/x86_64 --wait '[launched] all done' --seconds 300
+sh $IMAGE stop --out build/x86_64
 ```
 
-`-kernel` is a development shortcut. The real-firmware path (OVMF pflash, FAT32 ESP, no `-kernel`) that mirrors hardware boot is `sh scripts/qualify_ovmf_live_wm.shs`; it needs `OVMF_CODE_4M.fd`, `qemu-system-x86_64`, clang, `lld-link` and `objcopy`.
+`--entry` takes any kernel entry of `examples/simple_os/arch/x86_64`. The serial output is in `build/x86_64/serial.log`.
+
+The desktop is checked on firmware with `sh scripts/qualify_ovmf_live_wm.shs`; it needs `OVMF_CODE_4M.fd`, `qemu-system-x86_64`, clang, `lld-link` and `objcopy`.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `kernel/` | Microkernel: boot, memory, scheduler, IPC, interrupts |
-| `arch/` | Per-architecture boot entries and linker scripts |
+| `examples/simple_os/arch/` | Per-architecture boot entries and linker scripts |
 | `drivers/` | Framebuffer, input, PCI, virtio and other drivers |
 | `compositor/`, `desktop/`, `gui/` | Compositor, desktop shell, UI |
 | `apps/` | GUI and command-line applications |

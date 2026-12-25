@@ -348,8 +348,11 @@ static void *_heap_alloc(size_t sz)
     return _heap_alloc_lr(sz, (uintptr_t)__builtin_return_address(0));
 }
 
+#include "../../common/boot/baremetal_text_letters.h"
+
 static int arm64_heap_contains(const void *p, size_t min_size)
 {
+    if (is_text_letter(p)) return min_size <= sizeof(TextLetter);
     uintptr_t addr = (uintptr_t)p;
     uintptr_t base = (uintptr_t)_heap;
     uintptr_t used_end = base + _heap_off;
@@ -605,6 +608,7 @@ char *strcat(char *dst, const char *src)
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val)
 {
     int64_t len = len_val;
+    if (len == 1 && data) return text_letter((const void *)(uintptr_t)data);
     if (len < 0) rt_heap_exhausted((size_t)-1);
     if (len > 0x100000) return NIL_VALUE;
     g_array_ctor_caller_lr = (uintptr_t)__builtin_return_address(0);
@@ -2077,6 +2081,7 @@ static RuntimeString *decode_string(RuntimeValue v) {
     uintptr_t addr = (uintptr_t)DECODE_PTR(v);
     uintptr_t heap_lo = (uintptr_t)_heap;
     uintptr_t heap_hi = heap_lo + sizeof(_heap);
+    if (is_text_letter((const void *)addr)) return (RuntimeString *)addr;
     if (addr < heap_lo || addr + sizeof(RuntimeString) > heap_hi) return (RuntimeString *)0;
     RuntimeString *s = (RuntimeString *)addr;
     if (s->hdr.type != HEAP_STRING) return (RuntimeString *)0;
@@ -2543,14 +2548,11 @@ RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx) {
     a->len--; a->items[a->len] = NIL_VALUE; return removed;
 }
 
-RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep) {
-    if (!IS_HEAP(arr)) return rt_string_from_cstr(""); RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!a || a->hdr.type != HEAP_ARRAY || a->len == 0) return rt_string_from_cstr("");
-    RuntimeValue result = rt_value_to_string(a->items[0]);
-    for (uint32_t i = 1; i < a->len; i++) {
-        if (IS_HEAP(sep)) result = rt_string_concat(result, sep);
-        result = rt_string_concat(result, rt_value_to_string(a->items[i]));
-    } return result;
+#define TEXT_JOIN_PART(array, i) rt_value_to_string((array)->items[i])
+#include "../../common/boot/baremetal_text_join.h"
+RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
+{
+    return text_join(arr, sep);
 }
 
 RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b) {
@@ -3446,8 +3448,8 @@ int64_t rt_time_now_ms(void) { return (int64_t)rt_time_now_unix_micros() / 1000;
 void rt_thread_sleep(int64_t millis)
 {
     if (millis <= 0) return;
-    int64_t start = rt_time_now_ms();
-    while (rt_time_now_ms() - start < millis) __asm__ volatile("yield");
+    int64_t start = (int64_t)rt_time_now_unix_micros();   /* whole ms could end 1 ms early */
+    while (((int64_t)rt_time_now_unix_micros() - start) / 1000 < millis) __asm__ volatile("yield");
 }
 
 /* Boxed RuntimeValue mutex (was a FATAL S-stub: module inits -- e.g. the
@@ -6459,6 +6461,11 @@ static int arm64_user_range_accessible(uint64_t ptr, uint64_t len,
     }
 }
 
+int64_t rt_arm64_user_range_accessible(uint64_t ptr, uint64_t len, int64_t write)
+{
+    return arm64_user_range_accessible(ptr, len, write != 0);
+}
+
 RuntimeValue rt_arm64_user_copyin(RuntimeValue dst_value, RuntimeValue user_value,
                                   RuntimeValue len_value)
 {
@@ -6900,6 +6907,12 @@ static int64_t arm64_svc_file_stat(uint64_t path_va, uint64_t path_len, uint64_t
     return svc_user_memcpy_to(stat_va, st, sizeof(st)) == sizeof(st) ? 0 : -14;
 }
 
+static int svc_write_mode(uint64_t flags)
+{
+    int mode = (int)(flags & SVC_O_ACCMODE);
+    return mode == SVC_O_ACCMODE ? 0 : mode;
+}
+
 /* syscall 30: open(path, len, flags). Returns fd >= 3, or -errno. */
 static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t flags)
 {
@@ -6920,7 +6933,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     /* RAM file first (a guest-created output read back), then the image's
      * FAT32. A new file is always a RAM file. */
     int ri = svc_ram_find(path);
-    if (ri >= 0 && (flags & SVC_O_CREAT) && (flags & SVC_O_EXCL)) return -17;
+    if (ri >= 0 && (flags & SVC_O_CREAT) && (flags & SVC_O_EXCL)) return -17; /* EEXIST */
     if (ri < 0 && (flags & SVC_O_CREAT)) {
         if (path_len >= sizeof(g_svc_ram_files[0].path)) return -36; /* never a cut-off name */
         for (int i = 0; i < SVC_MAX_RAM_FILES; i++)
@@ -6928,13 +6941,20 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
         if (ri < 0) return -28; /* ENOSPC */
         uint8_t *ram = (uint8_t *)malloc(SVC_RAM_FILE_MAX);
         if (!ram) return -12;
+        __builtin_memset(&g_svc_ram_files[ri], 0, sizeof(g_svc_ram_files[ri]));
         g_svc_ram_files[ri].ram = ram;
         g_svc_ram_files[ri].size = 0;
         __builtin_memcpy(g_svc_ram_files[ri].path, path, path_len + 1);
         g_svc_ram_files[ri].used = 1;
     }
     if (ri >= 0) {
-        if (flags & SVC_O_TRUNC) g_svc_ram_files[ri].size = 0;
+        if (flags & SVC_O_TRUNC) {
+            /* Zeros, so that a descriptor further on leaves no old bytes in a gap. */
+            __builtin_memset(g_svc_ram_files[ri].ram, 0, g_svc_ram_files[ri].size);
+            g_svc_ram_files[ri].size = 0;
+            for (int i = 0; i < SVC_MAX_FDS; i++)
+                if (g_svc_fds[i].used && g_svc_fds[i].ram_index == ri) g_svc_fds[i].size = 0;
+        }
         g_svc_fds[fd].used = 1;
         g_svc_fds[fd].owner_root = svc_caller_root();
         g_svc_fds[fd].mode = mode;
@@ -6943,6 +6963,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
         g_svc_fds[fd].offset = 0;
         g_svc_fds[fd].ram_index = ri;
         g_svc_fds[fd].bounce = 0;
+        g_svc_fds[fd].size = g_svc_ram_files[ri].size;
         return fd;
     }
     svc_fat32_ensure_queue();
@@ -6956,7 +6977,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     if (cluster < 2U) return -2; /* ENOENT — see the stat handler: the
         truthful errno for an absent path; clang's __has_include probe
         requires it (-ENOSYS reads as "exists", R7 boot-4/5). */
-    if (mode != 0) return -30; /* EROFS — image files are read-only here */
+    if (mode != 0 || (flags & SVC_O_TRUNC) != 0) return -30; /* EROFS — image files are read-only here */
     g_svc_fds[fd].used = 1;
     g_svc_fds[fd].owner_root = svc_caller_root();
     g_svc_fds[fd].mode = 0;
@@ -6964,7 +6985,7 @@ static int64_t arm64_svc_file_open(uint64_t path_va, uint64_t path_len, uint64_t
     g_svc_fds[fd].cluster = cluster;
     g_svc_fds[fd].size = size;
     g_svc_fds[fd].offset = 0;
-    g_svc_fds[fd].ram_index = -1;
+    g_svc_fds[fd].ram_index = ri; /* -1 for a file of the image */
     g_svc_fds[fd].bounce = 0;
     return fd;
 }
@@ -6974,8 +6995,8 @@ static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t coun
 {
     if (fd_v >= SVC_MAX_FDS) return -9; /* before it is cut to an int */
     int fd = (int)fd_v;
-    if (fd < 3 || !svc_fd_visible(fd)) return -9;
-    if (g_svc_fds[fd].mode == SVC_O_WRONLY) return -9;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
+    if (g_svc_fds[fd].mode == SVC_O_WRONLY) return -9; /* EBADF */
     if (count == 0) return 0;
     if (!arm64_user_range_accessible(buf_va, count, 1)) return -14;
     uint32_t size = svc_fd_size(fd);
@@ -7020,8 +7041,9 @@ static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t cou
     int ri = g_svc_fds[fd].ram_index;
     if (ri >= 0 && !g_svc_fds[fd].mode) return -9; /* opened read-only */
     if (count == 0) return 0;
-    if (!arm64_user_range_accessible(buf_va, count, 0)) return -14;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
+    if (!g_svc_fds[fd].mode) return -9; /* EBADF: opened for reading */
+    if (!arm64_user_range_accessible(buf_va, count, 0)) return -14;
     uint32_t old = g_svc_ram_files[ri].size;
     uint32_t offset = g_svc_fds[fd].append ? old : g_svc_fds[fd].offset;
     if (offset > SVC_RAM_FILE_MAX || count > SVC_RAM_FILE_MAX - offset) return -27; /* EFBIG */
@@ -7030,6 +7052,7 @@ static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t cou
     if (offset > old) __builtin_memset(g_svc_ram_files[ri].ram + old, 0, offset - old);
     g_svc_fds[fd].offset = offset + (uint32_t)r;
     if (g_svc_fds[fd].offset > old) g_svc_ram_files[ri].size = g_svc_fds[fd].offset;
+    g_svc_fds[fd].size = g_svc_ram_files[ri].size;
     return (int64_t)r;
 }
 
@@ -7078,7 +7101,7 @@ static int64_t arm64_svc_file_ftruncate(uint64_t fd_v, uint64_t size_v)
     if (fd < 3 || !svc_fd_visible(fd)) return -9;
     int ri = g_svc_fds[fd].ram_index;
     if (ri < 0) return -30; /* EROFS — image files are read-only here */
-    if (!g_svc_fds[fd].mode) return -9; /* opened read-only */
+    if (!g_svc_fds[fd].mode) return -9; /* EBADF: opened for reading */
     if (size_v > SVC_RAM_FILE_MAX) return -27; /* EFBIG */
     uint32_t old = g_svc_ram_files[ri].size;
     if (size_v > old) __builtin_memset(g_svc_ram_files[ri].ram + old, 0, (size_t)(size_v - old));
@@ -7163,6 +7186,7 @@ static int64_t arm64_svc_file_fcntl(uint64_t fd_v, uint64_t cmd_v, uint64_t arg)
     if (fd < 3 || !svc_fd_visible(fd)) return -9;
     if (cmd_v > INT32_MAX) return -22;
     int cmd = (int)cmd_v;
+    if (fd < 3 || fd >= SVC_MAX_FDS || !svc_fd_visible(fd)) return -9;
     if (cmd == 3) return g_svc_fds[fd].mode | (g_svc_fds[fd].append ? SVC_O_APPEND : 0); /* F_GETFL */
     if (cmd == 1) return 0;   /* F_GETFD */
     if (cmd == 2) return 0;   /* F_SETFD */
@@ -7806,6 +7830,8 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         serial_puts("\r\n");
         return 0;
     }
+    /* The program gets whole pages: no old bytes between or behind its segments. */
+    __builtin_memset((void *)(uintptr_t)dst_phys, 0, (max_end - min_vaddr + 4095ULL) & ~4095ULL);
 
     for (uint32_t idx = 0; idx < count; idx++) {
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
@@ -7819,11 +7845,8 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         for (uint64_t i = 0; i < filesz; i++) {
             dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, file_off + i);
         }
-        for (uint64_t i = filesz; i < memsz; i++) {
-            dst[i] = 0;
-        }
-        arm64_sync_icache_range((uint64_t)(uintptr_t)dst, memsz);
     }
+    arm64_sync_icache_range(dst_phys, (max_end - min_vaddr + 4095ULL) & ~4095ULL);
     return (RuntimeValue)count;
 }
 
@@ -8154,11 +8177,11 @@ RuntimeValue rt_text_to_lower_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
     if (!_rt_str_view(value, &p, &n)) return value;
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
         for (uint64_t i = 0; i < s->len; i++) {
-            if (s->data[i] >= 'A' && s->data[i] <= 'Z') s->data[i] = (char)(s->data[i] + 32);
+            s->data[i] = (char)(p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]);
         }
     }
     return out;
@@ -8168,11 +8191,11 @@ RuntimeValue rt_text_to_upper_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
     if (!_rt_str_view(value, &p, &n)) return value;
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)p, (RuntimeValue)n);
+    RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
         for (uint64_t i = 0; i < s->len; i++) {
-            if (s->data[i] >= 'a' && s->data[i] <= 'z') s->data[i] = (char)(s->data[i] - 32);
+            s->data[i] = (char)(p[i] >= 'a' && p[i] <= 'z' ? p[i] - 32 : p[i]);
         }
     }
     return out;
