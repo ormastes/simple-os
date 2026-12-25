@@ -3445,8 +3445,8 @@ int64_t rt_time_now_ms(void) { return (int64_t)rt_time_now_unix_micros() / 1000;
 void rt_thread_sleep(int64_t millis)
 {
     if (millis <= 0) return;
-    int64_t start = rt_time_now_ms();
-    while (rt_time_now_ms() - start < millis) __asm__ volatile("yield");
+    int64_t start = (int64_t)rt_time_now_unix_micros();   /* whole ms could end 1 ms early */
+    while (((int64_t)rt_time_now_unix_micros() - start) / 1000 < millis) __asm__ volatile("yield");
 }
 
 /* Boxed RuntimeValue mutex (was a FATAL S-stub: module inits -- e.g. the

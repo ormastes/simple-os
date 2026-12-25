@@ -3364,9 +3364,27 @@ SPL_P10_TRAP(rt_msync)
 SPL_P10_TRAP(rt_munmap)
 
 /* time / thread (3) */
-SPL_P10_TRAP(rt_thread_sleep)
-SPL_P10_TRAP(rt_time_now_monotonic_ms)
-SPL_P10_TRAP(rt_time_now_unix_micros)
+/* Microseconds since the timer of the processor started; no calendar time. */
+spl_i64 rt_time_now_unix_micros(void)
+{
+    spl_u64 ticks, hz;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(ticks));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    if (hz == 0) rt_trap_unimplemented("a clock with a known frequency");
+    return (spl_i64)(ticks / hz * 1000000ULL + ticks % hz * 1000000ULL / hz);
+}
+
+spl_i64 rt_time_now_monotonic_ms(void)
+{
+    return rt_time_now_unix_micros() / 1000;
+}
+
+void rt_thread_sleep(spl_i64 millis)
+{
+    if (millis <= 0) return;
+    spl_i64 start = rt_time_now_unix_micros();
+    while ((rt_time_now_unix_micros() - start) / 1000 < millis) __asm__ volatile("yield");
+}
 
 /* browser renderer (2) */
 SPL_P10_TRAP(rt_browser_renderer_sandbox_enter)
