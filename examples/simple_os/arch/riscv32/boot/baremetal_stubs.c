@@ -125,6 +125,7 @@ RuntimeValue rt_string_data(RuntimeValue text)
     return IS_HEAP(text) ? (RuntimeValue)(uintptr_t)((RuntimeString *)DECODE_PTR(text))->data : 0;
 }
 #include "../../common/boot/baremetal_panic.h"
+#include "../../common/boot/baremetal_clock32.h"
 
 static uint32_t riscv32_harden_mix32(uint32_t value)
 {

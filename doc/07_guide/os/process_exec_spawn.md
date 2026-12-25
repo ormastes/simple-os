@@ -100,9 +100,8 @@ The exec syscall (**syscall 59**) replaces the current process image while prese
 2. Copies path bytes from userspace via `_copy_user_bytes()`
 3. Resolves executable bytes via `resolve_executable_bytes_from_path_bytes()`
 4. Optionally copies argv/envp from userspace via `vmm_copyin_string_vector()`
-5. Tears down the old address space via `vmm_teardown_user_space()`
-6. Builds a new `UserProcessImage` from the loaded ELF
-7. Replaces the current task's image in the scheduler
+5. Builds a new `UserProcessImage` from the loaded ELF
+6. Replaces the current task's image in the scheduler, which releases the old address space and records the new one
 
 Error codes returned by exec:
 

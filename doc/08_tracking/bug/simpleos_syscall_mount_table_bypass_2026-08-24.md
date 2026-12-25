@@ -99,7 +99,7 @@ board boot paths not run — QEMU/WSL lane unavailable in this session).
   "global mutation lacked checked serialization" and
   blocking-lock defects; owner critical sections do no driver I/O. Descriptor
   lookup stays O(1) by slot index plus generation.
-- Spec: `src/os/kernel/fs/test/lockless_owner_claim_v1_spec.spl` covers
+- Spec: `test/01_unit/os/kernel/fs/lockless_owner_claim_v1_spec.spl` covers
   exclusive claim / Busy / NotHeld, release after every OFD operation, and
   `O_RDONLY`/`O_WRONLY` enforcement on the shared description.
 
