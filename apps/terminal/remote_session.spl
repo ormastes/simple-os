@@ -1,0 +1,316 @@
+# One terminal tab: the screen, the link to a program, and for SSH the dialog
+# around it. One thread; the owner calls step() from its loop and draws with a
+# TerminalPainter afterwards.
+#
+# A flood of output cannot shut out the keyboard: step() draws for at most
+# budget_ms and returns, and what is not drawn stays in the link's window, so
+# the server has to wait.
+
+use os.apps.ssh_client.connection.ssh_connection.{ssh_connect_options}
+use os.apps.ssh_client.ssh_client_kex.{ssh_client_host_key_algorithm}
+use os.apps.ssh_client.ssh_known_hosts.{
+    SshHostTrust, SshKnownHostsDb, ssh_host_key_fingerprint, ssh_known_host_name}
+use os.apps.ssh_client.ssh_terminal_transport.{SshTerminalTransport}
+use std.common.term.keys.{terminal_key_bytes, terminal_paste_bytes, terminal_paste_lines}
+use std.common.term.screen.{TerminalScreen}
+use os.apps.terminal.ssh_dialer.{SshDialer, DIAL_IDLE, DIAL_WORKING, DIAL_DONE}
+use os.apps.terminal.ssh_login.{
+    SshLogin, LOGIN_LEFT, LOGIN_OPEN, ACTION_CONNECT, ACTION_KEY, ACTION_PASSWORD, ACTION_HANG_UP}
+use os.apps.terminal.transport.{
+    TerminalLink, link_write, link_backlog, link_poll, link_input, link_consume, link_resize, link_is_open,
+    link_last_error, link_exit_status, link_close}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.time_prim.{thread_sleep, time_now_monotonic_ms}
+
+val SESSION_SCROLLBACK: i64 = 1000
+val _SLICE: i64 = 1024
+val _CONNECT_MS: i64 = 10000
+# Answers to the program are dropped while more than this waits to be sent, so
+# that questions of a hostile program cannot fill the queue of the keyboard.
+val _MAX_ANSWER_BACKLOG: i64 = 4096
+
+# An attached session never logs in.
+fn _no_files(path: text) -> Result<[u8], text>:
+    Err("no files")
+
+# Until the host passes a keeper in (keep_hosts_with).
+fn _no_keeper(host: text, algorithm: text, key: [u8]) -> Result<(), text>:
+    Err("this terminal has no known hosts file")
+
+pub class TerminalSession:
+    screen: TerminalScreen
+    link: TerminalLink
+    is_ssh: bool
+    login: SshLogin
+    known_hosts: SshKnownHostsDb
+    dialer: SshDialer                         # until the shell is open
+    keep_host: fn(text, text, [u8]) -> Result<(), text> # the host's: stores an accepted key
+    dialing: i64                              # the ACTION_ the dialer works on
+    refused_input: i64                        # keys or pastes that did not fit
+    held_paste: text                          # waits for answer_paste()
+    held_lines: i64                           # its lines; 0 when nothing waits
+
+    # Shows the SSH dialog. The session calls no file function: `known_hosts`
+    # is what the host read and parsed (a file it could not read must end the
+    # start, never count as empty), and `read_file` reads a key file.
+    static fn ssh(cols: i64, rows: i64, known_hosts: SshKnownHostsDb, read_file: fn(text) -> Result<[u8], text>) -> TerminalSession:
+        var made = TerminalSession._with(TerminalLink.Offline, cols, rows, known_hosts, true, read_file)
+        made._show_dialog()
+        made
+
+    # On a link that is already open.
+    static fn attached(link: TerminalLink, cols: i64, rows: i64) -> TerminalSession:
+        val made = TerminalSession._with(link, cols, rows, SshKnownHostsDb(entries: []), false, _no_files)
+        link_resize(link, made.screen.grid.cols, made.screen.grid.rows)
+        made
+
+    static fn _with(link: TerminalLink, cols: i64, rows: i64, known_hosts: SshKnownHostsDb, is_ssh: bool, read_file: fn(text) -> Result<[u8], text>) -> TerminalSession:
+        TerminalSession(screen: TerminalScreen.sized(cols, rows, SESSION_SCROLLBACK), link: link, is_ssh: is_ssh,
+            login: SshLogin.new(), known_hosts: known_hosts, dialer: SshDialer.new(read_file),
+            keep_host: _no_keeper, dialing: 0, refused_input: 0, held_paste: "", held_lines: 0)
+
+    # The host's way to store a key the user accepted: the name as known
+    # hosts files have it, the algorithm, the key. The session calls no file
+    # function. Without one, or when it fails, the key counts for this
+    # session only and the user is told.
+    me keep_hosts_with(keep: fn(text, text, [u8]) -> Result<(), text>):
+        self.keep_host = keep
+
+    # Answer the first questions of the dialog: host, port, user, key file.
+    me dial(answers: [text]):
+        self.login.answer(answers)
+        self._show_dialog()
+
+    fn link_open() -> bool:
+        link_is_open(self.link)
+
+    # ---------------------------------------------------------------- input
+
+    fn _in_dialog() -> bool:
+        self.is_ssh and self.login.stage != LOGIN_OPEN
+
+    # The first n bytes as typed on a keyboard that speaks the xterm language.
+    me type_bytes(data: [u8], n: i64):
+        if self.held_lines > 0:
+            self.answer_paste(n == 1 and (data[0] == 121u8 or data[0] == 89u8))
+            return
+        self.screen.grid.scroll_view(0)
+        if self._in_dialog():
+            self.login.type_bytes(data, n)
+            self._show_dialog()
+        elif not link_write(self.link, data, n):
+            self.refused_input = self.refused_input + 1
+
+    # While a paste waits, "y" sends it and every other key drops it.
+    me key(name: text, modifiers: i64):
+        # An SSH link copies the bytes into its fixed queue; others may keep them.
+        val scoped = self.is_ssh and not self._in_dialog() and self.held_lines == 0 and transient_scope_begin()
+        val data = terminal_key_bytes(name, modifiers, self.screen.application_cursor)
+        self.type_bytes(data, data.len())
+        if scoped:
+            transient_scope_end()
+
+    # All of it or, when it is too large to queue, nothing. Without bracket mode
+    # every line end acts as Enter, so then the user is asked first: the owner
+    # shows paste_question() and the next key answers. The dialog takes one line
+    # and leaves Enter to the user, so that no pasted "yes" accepts a host key.
+    me paste(pasted: text):
+        if self.held_lines > 0:
+            return
+        if self._in_dialog():
+            self._paste_field(pasted)
+            return
+        val lines = if self.screen.bracketed_paste: 0 else: terminal_paste_lines(pasted)
+        if lines > 0:
+            self.held_paste = pasted
+            self.held_lines = lines
+        else:
+            self._paste_now(pasted)
+
+    me _paste_now(pasted: text):
+        val data = terminal_paste_bytes(pasted, self.screen.bracketed_paste)
+        self.type_bytes(data, data.len())
+
+    me _paste_field(pasted: text):
+        val data = terminal_paste_bytes(pasted, false)
+        var n = 0
+        while n < data.len() and data[n] != 13u8:
+            n = n + 1
+        self.type_bytes(data, n)
+
+    # "" when no paste waits.
+    fn paste_question() -> text:
+        if self.held_lines == 0:
+            return ""
+        "Paste {self.held_lines} line(s)? The program runs each line at once. y = paste, any other key = no"
+
+    me answer_paste(wanted: bool):
+        val pasted = self.held_paste
+        self.held_paste = ""
+        self.held_lines = 0
+        if wanted:
+            self._paste_now(pasted)
+
+    me resize(cols: i64, rows: i64):
+        self.screen.resize(cols, rows)
+        link_resize(self.link, self.screen.grid.cols, self.screen.grid.rows)
+
+    # ----------------------------------------------------------------- work
+
+    # True while there is or may be a session: an open link or the SSH dialog.
+    fn is_alive() -> bool:
+        (self.is_ssh and self.login.stage != LOGIN_LEFT) or link_is_open(self.link)
+
+    # Work once: at most one dialog step, or output for about budget_ms.
+    # Waits up to wait_ms when there is nothing to do.
+    me step(wait_ms: i64, budget_ms: i64):
+        val action = if self.is_ssh: self.login.take_action() else: 0
+        if action != 0:
+            self._do(action)
+            self._show_dialog()
+        elif self.dialing != 0:
+            self._dialed(self.dialer.step(wait_ms))
+            self._show_dialog()
+        elif not link_is_open(self.link):
+            thread_sleep(wait_ms)             # the dialog waits for the user
+        else:
+            val ready = link_poll(self.link, wait_ms)
+            if ready > 0:
+                self._draw(ready, budget_ms)
+            self._after_poll(ready)
+
+    me _after_poll(ready: i64):
+        if ready < 0:
+            val why = link_last_error(self.link)
+            self._hang_up()
+            if self.is_ssh:
+                self.login.on_lost(why)
+                self._show_dialog()
+        elif ready == 0 and not link_is_open(self.link):
+            val status = link_exit_status(self.link)
+            self._hang_up()
+            if self.is_ssh:
+                self.login.on_exit(status)
+                self._show_dialog()
+
+    me _draw(ready: i64, budget_ms: i64):
+        val input = link_input(self.link)
+        val stop = time_now_monotonic_ms() + budget_ms
+        var left = ready
+        while left > 0:
+            val straight = input.capacity() - input.head
+            var n = if left < _SLICE: left else: _SLICE
+            if n > straight:
+                n = straight
+            self.screen.feed(input.buf, input.head, n)
+            link_consume(self.link, n)
+            self._answer()
+            left = left - n
+            if time_now_monotonic_ms() >= stop:
+                left = 0
+
+    me _answer():
+        if self.screen.reply_len > 0 and link_backlog(self.link) < _MAX_ANSWER_BACKLOG:
+            link_write(self.link, self.screen.reply, self.screen.reply_len)
+        self.screen.reply_len = 0
+
+    # The window title: chosen by the program, made harmless by the screen.
+    fn title() -> text:
+        val shown = self.screen.title()
+        if self.is_ssh and self.login.stage == LOGIN_OPEN:
+            return if shown == "": self._address() else: "{self._address()}: {shown}"
+        shown
+
+    fn _address() -> text:
+        "{self.login.user}@{self.login.host}"
+
+    # ------------------------------------------------------------------ SSH
+
+    me _show_dialog():
+        val words = self.login.take_output()
+        if words != "":
+            self.screen.feed_text(words)
+
+    me _do(action: i64):
+        if action == ACTION_HANG_UP:
+            self._hang_up()
+            return
+        self.dialing = action
+        if action == ACTION_CONNECT:
+            val trust = SshHostTrust(known_hosts: self.known_hosts, accept_once: self.login.accepted)
+            var options = ssh_connect_options(self.login.host, self.login.port, trust)
+            options.timeout_ms = _CONNECT_MS
+            self.dialer.begin_connect(options)
+        elif action == ACTION_KEY:
+            self.dialer.begin_key(self.login.user, self.login.key_file)
+        elif action == ACTION_PASSWORD:
+            self.dialer.begin_password(self.login.user, self.login.field, self.login.field_len)
+            self.login.wipe()
+
+    me _dialed(outcome: i64):
+        if outcome == DIAL_WORKING or outcome == DIAL_IDLE:
+            return
+        val action = self.dialing
+        self.dialing = 0
+        if action == ACTION_CONNECT:
+            self._connected(outcome == DIAL_DONE)
+        elif outcome == DIAL_DONE:
+            self._open_shell()
+        else:
+            self.login.on_refused(self.dialer.why, self.dialer.is_connected())
+
+    me _connected(good: bool):
+        if good:
+            self._keep_accepted()
+            self.login.on_connected()
+            return
+        val key = self.dialer.offered_key()
+        val shown = if key.len() > 0: ssh_host_key_fingerprint(key) else: ""
+        self.login.on_connect_failed(self.dialer.fault(), self.dialer.why, key, shown)
+        self.dialer.cancel()
+
+    # Runs after the server proved it holds the key the user accepted.
+    me _keep_accepted():
+        val key = self.login.accepted
+        if key.len() == 0:
+            return
+        val kept = match ssh_client_host_key_algorithm(key):
+            case Ok(algorithm): self.keep_host(ssh_known_host_name(self.login.host, self.login.port), algorithm, key)
+            case Err(why): Err(why)
+        match kept:
+            case Ok(_): pass_dn
+            case Err(why): self.login.note("The host key is accepted for this session only: {why}.\r\n")
+
+    me _open_shell():
+        val connection = self.dialer.take()
+        match SshTerminalTransport.open_shell(connection, self.screen.grid.cols, self.screen.grid.rows):
+            case Err(why):
+                connection.close()
+                self.login.on_refused(why, false)
+            case Ok(transport):
+                self.link = TerminalLink.Ssh(transport)
+                self.login.on_open()
+
+    # End the program or the attempt; the screen is the user's again.
+    me _hang_up():
+        link_close(self.link)
+        self.link = TerminalLink.Offline
+        self.dialer.cancel()
+        self.dialing = 0
+        self.answer_paste(false)
+        self.screen.end_program()
+
+    # The user ends the session, whatever the server does.
+    me disconnect():
+        if self._in_dialog() or not link_is_open(self.link):
+            return
+        self._hang_up()
+        if self.is_ssh:
+            self.login.on_lost("closed by you")
+            self._show_dialog()
+
+    me close():
+        self._hang_up()
+        self.login.wipe()
+
+export TerminalSession, SESSION_SCROLLBACK
