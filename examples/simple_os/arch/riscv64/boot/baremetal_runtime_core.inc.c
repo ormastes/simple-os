@@ -1040,18 +1040,12 @@ RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start_v, RuntimeValue end
     return out;
 }
 
+#define TEXT_JOIN_PART(array, i) runtime_array_items(array)[i]
+#define TEXT_JOIN_ALLOC(size) rv_alloc(size)
+#include "../../common/boot/baremetal_text_join.h"
 RuntimeValue rt_string_join(RuntimeValue array_value, RuntimeValue separator)
 {
-    RuntimeValue out = rt_string_new((RuntimeValue)(uintptr_t)"", 0);
-    if (!IS_HEAP(array_value)) return out;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(array_value);
-    if (!a || a->hdr.type != HEAP_ARRAY) return out;
-    RuntimeValue *items = runtime_array_items(a);
-    for (uint64_t i = 0; i < a->len; i++) {
-        if (i != 0) out = rt_string_concat(out, separator);
-        out = rt_string_concat(out, items[i]);
-    }
-    return out;
+    return text_join(array_value, separator);
 }
 
 /* `for x in <text>` must bind one 1-char text per CODEPOINT, not per byte.
