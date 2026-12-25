@@ -19,7 +19,7 @@ extern "C" {
 #define EOF       (-1)
 #define BUFSIZ    4096
 #define FILENAME_MAX 256
-#define FOPEN_MAX    256
+#define FOPEN_MAX    128   /* MAX_OPEN_FILES_PER_TASK of the kernel */
 
 #define SEEK_SET  0
 #define SEEK_CUR  1

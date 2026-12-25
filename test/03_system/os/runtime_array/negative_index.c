@@ -47,12 +47,16 @@ static int len; /* of the array: 5 or 0 */
 static i64 tagged(i64 i) { return i == SMALLEST ? i : INT(i); }
 static i64 get_index(Array a, i64 i) { return rt_index_get(a, tagged(i)); }
 static void set_index(Array a, i64 i, i64 v) { rt_index_set(a, tagged(i), v); }
-static i64 get_f64(Array a, i64 i)
+__attribute__((noinline)) static i64 get_f64(Array a, i64 i)
 {
     union { double number; i64 bits; } f = { rt_typed_f64_at(a, i) };
     return f.bits;
 }
-static void set_f64(Array a, i64 i, i64 v) { rt_typed_f64_set(a, i, (double)(v >> 3)); }
+__attribute__((noinline)) static void set_f64(Array a, i64 i, i64 v)
+{
+    union { i64 bits; double number; } f = { (v >> 3) == 9 ? 0x4022000000000000LL : v };
+    rt_typed_f64_set(a, i, f.number);
+}
 
 static void reads(const char *name, i64 (*get)(Array, i64), Array a)
 {

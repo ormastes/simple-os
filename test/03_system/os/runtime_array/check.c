@@ -14,6 +14,11 @@ extern i64 rt_string_from_cstr(const char *text);
 #define INT(v) ((i64)((u64)(v) << 3))
 #define WANT(cond) do { step++; if (!(cond)) return step; } while (0)
 
+#ifdef OWN_HEAP /* what a riscv64 kernel gets from its linker script */
+__asm__(".bss\n.balign 16\n.globl __heap_start, __heap_end\n__heap_start: .zero 0x3000000\n__heap_end:\n.text");
+void rv64_stack_guard_check(void) {}
+#endif
+
 static void leave(i64 code)
 {
 #if defined(__x86_64__)
@@ -21,6 +26,9 @@ static void leave(i64 code)
 #elif defined(__aarch64__)
     register i64 x0 __asm__("x0") = code; register i64 x8 __asm__("x8") = 93;
     __asm__ volatile("svc 0" : : "r"(x0), "r"(x8));
+#elif defined(__arm__)
+    register int r0 __asm__("r0") = (int)code; register int r7 __asm__("r7") = 1;
+    __asm__ volatile("svc 0" : : "r"(r0), "r"(r7));
 #else
     register i64 a0 __asm__("a0") = code; register i64 a7 __asm__("a7") = 93;
     __asm__ volatile("ecall" : : "r"(a0), "r"(a7));
@@ -78,6 +86,7 @@ static i64 new_array(void)
 static i64 ranged;
 static void stopped(void) { leave(ranged && same(ranged, 1, 2, 3, 4, 5) ? 77 : 99); }
 void rt_array_range_fail(void) { stopped(); }
+void rt_heap_exhausted(__SIZE_TYPE__ bytes) { leave(88); }
 #ifdef SPL_SHIM
 void rt_panic(i64 message) { stopped(); }
 void rt_print_char(i64 value) { stopped(); }
@@ -235,6 +244,58 @@ void check_text(void) { leave(text()); }
 
 /* A width past the end of the pixels copies the rest of the row, in every row. */
 #ifdef __x86_64__
+extern i64 rt_alloc(i64 bytes), rt_free(i64 block);
+/* Only a live block is given back, and only once: two owners would write to it. */
+static int free_steps(void)
+{
+    static const i64 literal[2] __attribute__((aligned(16)));
+    int step = 0;
+    i64 a = rt_alloc(40), b = rt_alloc(40), c;
+    WANT(a && b && a != b);
+    *(volatile i64 *)a = 7;
+    rt_free(0); rt_free(3); rt_free((i64)literal); rt_free(a + 1); rt_free(a + 16);
+    c = rt_alloc(40);
+    WANT(c != a && *(volatile i64 *)a == 7);
+    rt_free(a);
+    WANT(rt_alloc(40) == a && *(volatile i64 *)a == 0);
+    rt_free(a); rt_free(a);
+    WANT(rt_alloc(40) == a);
+    WANT(rt_alloc(40) != a);
+    return 0;
+}
+void check_free(void) { leave(free_steps()); }
+
+extern signed char rt_array_extend_i64(i64 to, i64 from, i64 count);
+extern i64 rt_array_get(i64 array, i64 index);
+extern i64 rt_array_len(i64 array);
+extern i64 rt_dict_new(i64 capacity);
+extern i64 rt_dict_set(i64 dict, i64 key, i64 value);
+extern i64 rt_dict_get(i64 dict, i64 key);
+extern i64 rt_dict_copy(i64 dict);
+static int extend(void)
+{
+    int step = 0;
+    i64 to = new_array(), from = new_array(), bytes = rt_bytes_alloc_packed(0), more = rt_bytes_alloc_packed(300);
+    WANT(rt_array_extend_i64(to, from, 2) && rt_array_len(to) == 7);
+    WANT(same(to, 1, 2, 3, 4, 5) && slots(to)[5] == INT(1) && slots(to)[6] == INT(2));
+    WANT(!rt_array_extend_i64(to, from, 6) && rt_array_len(to) == 7);
+    WANT(rt_array_extend_i64(to, from, 0) && !rt_array_extend_i64(to, 0, 1) && rt_array_len(to) == 7);
+    WANT(rt_array_extend_i64(to, to, 7) && rt_array_len(to) == 14 && slots(to)[13] == INT(2));
+    rt_array_fill_span(more, 0, 300, 200);
+    WANT(rt_array_extend_i64(bytes, more, 300) && rt_array_extend_i64(bytes, from, 5));
+    WANT(rt_array_len(bytes) == 305 && rt_array_get(bytes, 299) == 200 && rt_array_get(bytes, 304) == 5);
+    WANT(rt_array_extend_i64(from, more, 300) && rt_array_len(from) == 305 && slots(from)[304] == INT(200));
+    i64 dict = rt_dict_new(8), copy;
+    for (i64 i = 1; i <= 40; i++) rt_dict_set(dict, INT(i), INT(i * 2));
+    copy = rt_dict_copy(dict);
+    WANT(copy != dict && rt_dict_get(copy, INT(40)) == INT(80));
+    rt_dict_set(copy, INT(1), INT(9));
+    WANT(rt_dict_get(dict, INT(1)) == INT(2) && rt_dict_get(copy, INT(1)) == INT(9));
+    WANT(rt_dict_copy(3) == 3 && rt_dict_copy(from) == from);
+    return 0;
+}
+void check_extend(void) { leave(extend()); }
+
 extern void rt_fb_blit_array32(i64 to, i64 to_stride, i64 pixels, i64 stride, i64 width, i64 height);
 static int blit(void)
 {
@@ -405,3 +466,154 @@ void check_range1(void) { range(3, 3); }
 void check_range2(void) { range(-1, 2); }
 void check_range3(void) { range(MAX_I64, 2); }
 void check_range4(void) { range(2, MAX_I64); }
+
+#if defined(JOINS) || defined(JOIN_ARRAY) || defined(LETTERS)
+#ifdef JOIN_ARRAY /* arm64: rt_string_join has a one-block body of its own */
+#define JOIN rt_array_join
+#else
+#define JOIN rt_string_join
+#endif
+#ifdef __arm__
+typedef unsigned text_len;
+#else
+typedef u64 text_len;
+#endif
+extern i64 JOIN(i64 array, i64 separator);
+#ifdef OWN_HEAP /* that runtime has no rt_string_from_cstr */
+extern i64 rt_string_new(i64 bytes, i64 len);
+i64 rt_string_from_cstr(const char *text) { i64 n = 0; while (text[n]) n++; return rt_string_new((i64)text, n); }
+#endif
+static const unsigned char *text_at(i64 text) { return (const unsigned char *)(__SIZE_TYPE__)(text & ~7LL) + 8; }
+/* 1 when `text` is a text of exactly these bytes. */
+static int is_text(i64 text, const char *want, text_len len)
+{
+    if ((text & 7) != 1 || *(const text_len *)text_at(text) != len) return 0;
+    const unsigned char *data = text_at(text) + sizeof(text_len);
+    for (text_len i = 0; i < len; i++) if (data[i] != (unsigned char)want[i]) return 0;
+    return data[len] == 0;
+}
+#endif
+
+#ifdef LETTERS
+extern i64 rt_string_new(i64 bytes, i64 len);
+extern i64 rt_string_char_at(i64 text, i64 index);
+extern i64 rt_string_len(i64 text) __attribute__((weak));
+extern i64 rt_string_concat(i64 a, i64 b) __attribute__((weak));
+extern i64 rt_text_to_lower_ascii(i64 text) __attribute__((weak));
+extern i64 rt_text_to_upper_ascii(i64 text) __attribute__((weak));
+extern signed char rt_string_eq(i64 a, i64 b) __attribute__((weak));
+extern i64 rt_free(i64 block) __attribute__((weak));
+extern void free(void *block);
+static i64 letter(int byte) { char c = (char)byte; return rt_string_new((i64)(__SIZE_TYPE__)&c, 1); }
+static i64 text_of(const char *text) { i64 n = 0; while (text[n]) n++; return rt_string_new((i64)(__SIZE_TYPE__)text, n); }
+/* All texts of one byte are the same 256 objects: scanners that cut one letter after
+ * the other left 213 MB behind in the first picture of the desktop. */
+static int letters(void)
+{
+    int step = 0;
+    i64 seen[256];
+    for (int i = 0; i < 256; i++) {
+        char want = (char)i;
+        seen[i] = letter(i);
+        WANT(is_text(seen[i], &want, 1));
+        step--;
+    }
+    step++;
+    for (int i = 0; i < 256; i++) {
+        WANT(letter(i) == seen[i] && (i == 0 || seen[i] != seen[i - 1]));
+        step--;
+    }
+    step++;
+    /* 10,000 letters take no memory. The heaps hand out rising addresses. */
+    i64 word = text_of("aXc"), before = text_of("aa");
+    for (int i = 0; i < 10000; i++) if (rt_string_char_at(word, 1) != seen['X']) return 90;
+    i64 after = text_of("bb");
+    WANT(after - before > 0 && after - before < 256);
+    /* Nobody can give one back, and the blocks made next are others. */
+    for (int i = 0; i < 256; i++) {
+        void *block = (void *)(__SIZE_TYPE__)(seen[i] & ~7LL);
+#ifndef __x86_64__ /* its C free is for the caller of malloc; Simple code has rt_free */
+        free(block);
+#endif
+        if (rt_free) { rt_free((i64)(__SIZE_TYPE__)block); rt_free(seen[i]); }
+    }
+    i64 one = text_of("cc"), two = text_of("dd");
+    WANT(one != two && is_text(one, "cc", 2) && is_text(two, "dd", 2));
+    for (int i = 0; i < 256; i++) {
+        char want = (char)i;
+        WANT(letter(i) == seen[i] && is_text(seen[i], &want, 1) && one != seen[i] && two != seen[i]);
+        step--;
+    }
+    step++;
+    /* A text made to be filled later is its own. */
+    i64 empty = rt_string_new(0, 1), other = rt_string_new(0, 1);
+    WANT(empty != other && empty != seen[0] && is_text(empty, "", 1));
+    /* The other functions know a letter as a text and leave it as it is. */
+#ifndef __arm__ /* there both give the text back unchanged */
+    if (rt_text_to_lower_ascii) WANT(is_text(rt_text_to_lower_ascii(seen['A']), "a", 1));
+    if (rt_text_to_upper_ascii) WANT(is_text(rt_text_to_upper_ascii(seen['a']), "A", 1));
+#endif
+    WANT(is_text(seen['A'], "A", 1) && is_text(seen['a'], "a", 1));
+    if (rt_string_len) WANT(rt_string_len(seen['A']) == rt_string_len(empty));
+    if (rt_string_eq) WANT(rt_string_eq(seen['A'], letter('A')) && !rt_string_eq(seen['A'], seen['B']));
+    if (rt_string_concat) WANT(is_text(rt_string_concat(seen['A'], seen[0xe9]), "A\xe9", 2));
+    return 0;
+}
+void check_letters(void) { leave(letters()); }
+/* Whoever writes into one is stopped. */
+void check_letter_write(void)
+{
+    volatile char *data = (volatile char *)text_at(letter('A')) + sizeof(text_len);
+    data[0] = 'B';
+    leave(1);
+}
+#endif
+
+#if defined(JOINS) || defined(JOIN_ARRAY)
+/* A joined text takes one block, not one for every step: 200 texts of 100 bytes
+ * left 4 MB behind. */
+static int join(void)
+{
+    int step = 0;
+    i64 none = rt_array_new_with_cap(INT(4)), some = rt_array_new_with_cap(INT(4));
+    i64 comma = rt_string_from_cstr(", "), empty = rt_string_from_cstr("");
+    WANT(is_text(JOIN(none, comma), "", 0));
+    WANT(is_text(JOIN(3, comma), "", 0));
+    rt_array_push(some, rt_string_from_cstr("ab"));
+    WANT(is_text(JOIN(some, comma), "ab", 2));
+    rt_array_push(some, empty); rt_array_push(some, INT(42)); rt_array_push(some, rt_string_from_cstr("\xc3\xa9"));
+#ifdef JOIN_TEXTS_ONLY /* riscv64: a number adds nothing */
+#define NUMBER ""
+#else
+#define NUMBER "42"
+#endif
+    WANT(is_text(JOIN(some, comma), "ab, , " NUMBER ", \xc3\xa9", 10 + sizeof(NUMBER) - 1));
+    WANT(is_text(JOIN(some, empty), "ab" NUMBER "\xc3\xa9", 4 + sizeof(NUMBER) - 1));
+    WANT(is_text(JOIN(some, INT(7)), "ab" NUMBER "\xc3\xa9", 4 + sizeof(NUMBER) - 1));
+    WANT(is_text(JOIN(some, some), "ab" NUMBER "\xc3\xa9", 4 + sizeof(NUMBER) - 1));
+    i64 many = rt_array_new_with_cap(INT(200));
+    static char hundred[101];
+    for (int i = 0; i < 100; i++) hundred[i] = 'x';
+    for (int i = 0; i < 200; i++) rt_array_push(many, rt_string_from_cstr(hundred));
+    /* The heaps hand out rising addresses. */
+    i64 before = rt_string_from_cstr("aa"), all = JOIN(many, empty), after = rt_string_from_cstr("bb");
+    WANT(*(const text_len *)text_at(all) == 20000);
+    WANT(after - before > 20000 && after - before < 40000);
+    return 0;
+}
+/* 4097 parts of 1 MiB: the length, cut to 32 bits, would be 1 MiB. Not on x86_64
+ * and arm64: their heaps report a large request on the serial port first. */
+void check_join_long(void)
+{
+    static char page[4097]; /* the longest text of the riscv64 runtime */
+    for (int i = 0; i < 4096; i++) page[i] = 'x';
+    i64 pages = rt_array_new_with_cap(INT(256)), parts = rt_array_new_with_cap(INT(4097));
+    i64 empty = rt_string_from_cstr("");
+    for (int i = 0; i < 256; i++) rt_array_push(pages, rt_string_from_cstr(page));
+    i64 mega = JOIN(pages, empty);
+    for (int i = 0; i < 4097; i++) rt_array_push(parts, mega);
+    JOIN(parts, empty);
+    leave(1);
+}
+void check_join(void) { leave(join()); }
+#endif

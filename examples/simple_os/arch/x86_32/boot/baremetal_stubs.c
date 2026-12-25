@@ -2089,12 +2089,14 @@ RuntimeValue rt_string_chars(RuntimeValue str)
  * 10. No-op stubs — macro-generated runtime function stubs
  * =================================================================== */
 
-#define S0(n) RuntimeValue n(void) { return 0; }
-#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; return 0; }
-#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; return 0; }
-#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; return 0; }
-#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; return 0; }
-#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
+/* A function that has no body here must not answer: 0 would be taken for a result. */
+static __attribute__((noreturn, cold)) void not_written(const char *name);
+#define S0(n) RuntimeValue n(void) { not_written(#n); }
+#define S1(n) RuntimeValue n(RuntimeValue a) { (void)a; not_written(#n); }
+#define S2(n) RuntimeValue n(RuntimeValue a, RuntimeValue b) { (void)a; (void)b; not_written(#n); }
+#define S3(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c) { (void)a; (void)b; (void)c; not_written(#n); }
+#define S4(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d) { (void)a; (void)b; (void)c; (void)d; not_written(#n); }
+#define S5(n) RuntimeValue n(RuntimeValue a, RuntimeValue b, RuntimeValue c, RuntimeValue d, RuntimeValue e) { (void)a; (void)b; (void)c; (void)d; (void)e; not_written(#n); }
 
 #define V0(n) void n(void) {}
 #define V1(n) void n(RuntimeValue a) { (void)a; }
@@ -2144,7 +2146,7 @@ S1(rt_map_entries) S1(rt_map_len) S1(rt_map_clear)
 S1(rt_map_clone) S2(rt_map_merge) S2(rt_map_for_each)
 
 /* --- File I/O --- */
-S1(rt_file_read) S2(rt_file_write) S1(rt_file_exists) S1(rt_file_delete)
+S1(rt_file_read) S2(rt_file_write) S1(rt_file_delete)
 S2(rt_file_append) S1(rt_file_size) S2(rt_file_copy) S2(rt_file_move)
 S2(rt_file_rename) S1(rt_file_is_dir) S1(rt_file_is_file)
 S1(rt_file_read_bytes) S2(rt_file_write_bytes) S1(rt_file_stat) S1(rt_file_realpath)
@@ -2158,7 +2160,7 @@ S0(rt_dir_cwd) S1(rt_dir_chdir) S0(rt_dir_home) S0(rt_dir_temp)
 S2(rt_process_run) S3(rt_process_run_timeout) S1(rt_process_spawn)
 S1(rt_process_kill) S1(rt_process_wait) S0(rt_process_pid)
 S1(rt_cli_get_args) S0(rt_cli_args) S0(rt_exit_code)
-S1(rt_exit) S1(rt_env_get) S2(rt_env_set) S0(rt_env_all)
+S1(rt_exit) S2(rt_env_set) S0(rt_env_all)
 
 /* --- Math --- */
 S1(rt_math_sqrt) S1(rt_math_sin) S1(rt_math_cos) S1(rt_math_tan)
@@ -2180,8 +2182,9 @@ _Bool rt_math_is_finite(double x) {
 S2(rt_register_isr) S1(rt_send_eoi) S0(rt_get_interrupt_flag)
 
 /* --- Timer / Clock --- */
-S1(rt_time_now_ms) S0(rt_time_now_nanos) S0(rt_time_monotonic)
-S1(rt_sleep_ms) S1(rt_timer_create) S1(rt_timer_cancel)
+#include "../../common/boot/baremetal_clock32.h"
+S0(rt_time_monotonic)
+S1(rt_timer_create) S1(rt_timer_cancel)
 
 /* --- Network --- */
 S2(rt_net_connect) S1(rt_net_listen) S2(rt_net_send) S1(rt_net_recv)
@@ -2214,13 +2217,28 @@ S0(rt_bdd_suite_start) S0(rt_bdd_suite_end) S0(rt_bdd_report)
 /* --- Misc / Debug --- */
 S1(rt_hash) S2(rt_hash_combine) S1(rt_debug_print) S1(rt_debug_dump)
 #include "../../common/boot/baremetal_panic.h"
+
+static void not_written(const char *name)
+{
+    panic_begin("[PANIC] this kernel has no ");
+    serial_puts(name);
+    panic_halt();
+}
+
+/* These answer rightly without a body: nothing collects garbage, no file system of a host
+ * is there, and no environment. */
+RuntimeValue rt_gc_collect(void) { return 0; }
+RuntimeValue rt_gc_disable(void) { return 0; }
+RuntimeValue rt_gc_enable(void) { return 0; }
+RuntimeValue rt_file_exists(RuntimeValue path) { (void)path; return 0; }
+RuntimeValue rt_env_get(RuntimeValue name) { (void)name; return NIL_VALUE; }
 S0(rt_debug_break)
-S0(rt_gc_collect) S0(rt_gc_disable) S0(rt_gc_enable) S0(rt_gc_stats)
+S0(rt_gc_stats)
 S1(rt_typeof)
 
 /* --- Threading --- */
 S1(rt_thread_create) S1(rt_thread_join) S0(rt_thread_yield)
-S0(rt_thread_current) S1(rt_thread_sleep)
+S0(rt_thread_current)
 S0(rt_mutex_new) S1(rt_mutex_lock) S1(rt_mutex_unlock) S1(rt_mutex_try_lock)
 S0(rt_condvar_new) S1(rt_condvar_wait) S1(rt_condvar_notify) S1(rt_condvar_notify_all)
 
@@ -2433,19 +2451,30 @@ int32_t simpleos_x86_32_dispatch_int80_probe(
     return -38;
 }
 
+/* The program gets back every register but EAX, also those of the FPU and SSE, which
+ * the kernel uses for 8-byte values. */
 __attribute__((naked)) void x86_32_int80_probe_handler(void)
 {
     __asm__ volatile(
         "pusha\n\t"
+        "movl %esp, %ebx\n\t"                    /* the called function keeps EBX */
+        "subl $512, %esp\n\t"
+        "andl $-16, %esp\n\t"
+        "fxsave (%esp)\n\t"
+        "fninit\n\t"                             /* not the program's exception masks */
+        "pushl $0x1F80\n\t"
+        "ldmxcsr (%esp)\n\t"
         "pushl $0\n\t"
-        "pushl 4(%esp)\n\t"
-        "pushl 12(%esp)\n\t"
-        "pushl 32(%esp)\n\t"
-        "pushl 40(%esp)\n\t"
-        "pushl 36(%esp)\n\t"
-        "pushl 52(%esp)\n\t"
+        "pushl 0(%ebx)\n\t"
+        "pushl 4(%ebx)\n\t"
+        "pushl 20(%ebx)\n\t"
+        "pushl 24(%ebx)\n\t"
+        "pushl 16(%ebx)\n\t"
+        "pushl 28(%ebx)\n\t"
         "call simpleos_x86_32_dispatch_int80_probe\n\t"
-        "addl $28, %esp\n\t"
+        "addl $32, %esp\n\t"
+        "fxrstor (%esp)\n\t"
+        "movl %ebx, %esp\n\t"
         "movl %eax, 28(%esp)\n\t"
         "popa\n\t"
         "iret\n\t"
@@ -2984,11 +3013,12 @@ RuntimeValue rt_x86_32_context_roundtrip_probe(void)
     return 1;
 }
 
+/* fpu_state names 512 bytes at a multiple of 16: the registers of the FPU and of SSE. */
 RuntimeValue rt_x86_32_fpu_save(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("fnsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxsave (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 
@@ -2996,7 +3026,7 @@ RuntimeValue rt_x86_32_fpu_restore(RuntimeValue ctx_ptr_val)
 {
     X86_32SavedContext *ctx = (X86_32SavedContext *)(uintptr_t)(uint32_t)ctx_ptr_val;
     if (!ctx || !ctx->fpu_state) return NIL_VALUE;
-    __asm__ volatile("frstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
+    __asm__ volatile("fxrstor (%0)" : : "r"((uintptr_t)ctx->fpu_state) : "memory");
     return NIL_VALUE;
 }
 

@@ -1362,11 +1362,6 @@ RuntimeValue rt_uuid_v4(void) {
     return rt_string_from_cstr(buf);
 }
 
-RuntimeValue rt_free(RuntimeValue ptr) {
-    (void)ptr; /* bump allocator */
-    return NIL_VALUE;
-}
-
 RuntimeValue rt_list_dir_recursive(RuntimeValue path) {
     (void)path;
     /* No filesystem on baremetal — return empty array */
