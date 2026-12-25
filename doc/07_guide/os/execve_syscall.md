@@ -60,13 +60,11 @@ _handle_exec(args, scheduler)
     |         d. Update TCB: entry_point, context, user_context,
     |            address_space, user_stack, isolation, exit_code
     |         e. Set user_context RIP = new entry, RSP = new stack
-    |         f. Re-enqueue task if it was ready
+    |         f. Register the new space (register_task_vmspace)
+    |         g. Re-enqueue task if it was ready
     |
     +-- 7. Close CLOEXEC file descriptors
-    |       - _close_cloexec_fds_with_backends()
-    |
-    +-- 8. Register new VMSpace
-            - vmm_new_process_space() + register_task_vmspace()
+            - _close_cloexec_fds_with_backends()
 ```
 
 ## Atomicity Guarantees
@@ -123,7 +121,6 @@ success.
 | `src/os/kernel/ipc/syscall.spl` | `_handle_exec()` — syscall entry point |
 | `src/os/kernel/scheduler/scheduler.spl` | `exec_image()` — TCB + address space replacement |
 | `src/os/kernel/scheduler/scheduler.spl` | `_release_task_address_space()` — old AS cleanup |
-| `src/os/kernel/memory/vmm.spl` | `vmm_teardown_user_space()` — VMA + page teardown |
 | `src/os/kernel/loader/process_image.spl` | `build_user_process_image()` — ELF to image |
 | `src/os/kernel/loader/executable_source.spl` | `resolve_executable_bytes()` — path resolution |
 | `test/01_unit/os/kernel/ipc/execve_spec.spl` | BDD specification |

@@ -31,3 +31,14 @@ attempts.
 
 Creating the throttle key is the same code in sshd and ftpd. It moves to the
 library together with the limit of audit entries, after ftpd has landed.
+
+## Seen in a boot (2026-12-25)
+
+The image of `sshd_accounts_entry.spl`, booted in QEMU (UEFI firmware, FAT32 disk
+on NVMe, no board), reads the accounts and then stops with "cannot restrict SSH
+host key /etc/hostseed to its owner". This is the refusal described above. Until
+the secret tree exists, `sshd_hardening_exit.shs` cannot log in to this image.
+
+The refused start leaves an empty `/etc/hostseed`, because the file is created
+before its mode is set. By the code, the next start then reports a damaged key,
+which hides the real reason.
