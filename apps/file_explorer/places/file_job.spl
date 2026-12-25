@@ -1,0 +1,381 @@
+#![allow(primitive_api)] # byte counts, budgets and handles as in RemoteSteps
+# Copies, moves and deletes files and folders in and between any two places,
+# one piece of work at a time, so that the window goes on being drawn.
+# Download, upload and copy are the same job with other places.
+#
+# A source is removed only after its copy has got its name (write_end true).
+# The first failure ends the job; what was copied before it stays.
+
+use os.apps.file_explorer.places.local_steps.{in_folder}
+use std.nogc_async_mut.ftp.client_channel.{ftp_release_chunk}
+use std.nogc_async_mut.remote_fs.remote_fs.{remote_display_name, remote_local_name, remote_stat_is_dir}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, RemoteSteps}
+use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of, ENOENT}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+val PART_BYTES: i64 = 65536
+
+pub enum JobState:
+    Running
+    Asking                                    # `question` is a name in use; answer() goes on
+    Over                                      # `problem` is "" when all went well
+
+pub enum JobAnswer:
+    Replace
+    ReplaceAll
+    Skip
+    Stop
+
+enum JobPhase:
+    NextItem
+    LookSource
+    LookTarget
+    Question
+    MakeFolder
+    ListFolder
+    FirstPart
+    OpenTarget
+    WritePart
+    ReadPart
+    Publish
+    RemoveSource
+    DropTarget
+    Ended
+
+# What is still to do. The last one is next.
+struct JobItem:
+    from: text
+    to: text
+    is_folder: bool
+    looked: bool                              # is_folder is known
+    remove_only: bool
+
+pub class FileJob:
+    from: RemoteSteps
+    to: RemoteSteps
+    copies: bool
+    removes: bool
+    local_names: bool
+    items: [JobItem]
+    item: JobItem
+    phase: JobPhase
+    on_target: bool                           # which of the two has the operation
+    handle: i64                               # 0: none
+    transfer: i64
+    part: [u8]
+    replace_all: bool
+    kept: bool                                # a source stays, so its folders stay too
+    stopping: bool
+    question: text
+    problem: text
+    notes: [text]
+    bytes: i64
+    item_bytes: i64
+    files: i64
+
+    static fn _new(from: RemoteSteps, to: RemoteSteps, copies: bool, removes: bool, local_names: bool, first: JobItem) -> FileJob:
+        FileJob(from: from, to: to, copies: copies, removes: removes, local_names: local_names, items: [first], item: first,
+            phase: JobPhase.NextItem, on_target: false, handle: 0, transfer: 0, part: [], replace_all: false, kept: false,
+            item_bytes: 0, stopping: false, question: "", problem: "", notes: [], bytes: 0, files: 0)
+
+    # Copy or move `source` to the full name `target`. `local_names`: the
+    # target is on this machine and the names come from a server, so names
+    # that a host could read as a path are refused.
+    static fn copy(from: RemoteSteps, source: text, to: RemoteSteps, target: text, removes_source: bool, local_names: bool) -> FileJob:
+        FileJob._new(from, to, true, removes_source, local_names,
+            JobItem(from: source, to: target, is_folder: false, looked: false, remove_only: false))
+
+    # Deletes a file, or a folder with all that is in it. For good.
+    static fn delete(place: RemoteSteps, path: text) -> FileJob:
+        FileJob._new(place, place, false, true, false,
+            JobItem(from: path, to: "", is_folder: false, looked: false, remove_only: false))
+
+    fn state() -> JobState:
+        match self.phase:
+            case JobPhase.Question: JobState.Asking
+            case JobPhase.Ended: JobState.Over
+            case _: JobState.Running
+
+    # The line in the window.
+    fn line() -> text:
+        val name = remote_display_name(self.item.from)
+        if not self.copies: "Deleting {name}"
+        elif self.removes: "Moving {name}: {self.bytes} bytes"
+        else: "Copying {name}: {self.bytes} bytes"
+
+    me answer(what: JobAnswer):
+        match self.phase:
+            case JobPhase.Question:
+                self.question = ""
+                match what:
+                    case JobAnswer.Replace: self._start_file()
+                    case JobAnswer.ReplaceAll:
+                        self.replace_all = true
+                        self._start_file()
+                    case JobAnswer.Skip:
+                        self.notes.push("{remote_display_name(self.item.from)}: skipped")
+                        self.kept = true
+                        self.phase = JobPhase.NextItem
+                    case JobAnswer.Stop: self._end("stopped")
+            case _: pass
+
+    # Returns at once; tick() cleans up and then ends the job.
+    me stop():
+        match self.phase:
+            case JobPhase.Ended: pass
+            case JobPhase.Question: self._end("stopped")
+            case _:
+                self.stopping = true
+                if self.handle != 0:
+                    val side = self._side()
+                    side.cancel(self.handle)
+
+    # Works for `budget_ms`, or less when there is nothing to do but wait.
+    me tick(budget_ms: i64) -> JobState:
+        val until = time_now_monotonic_ms() + budget_ms
+        var more = true
+        while more:
+            more = self._work(until) and time_now_monotonic_ms() < until
+        self.state()
+
+    fn _side() -> RemoteSteps:
+        if self.on_target: self.to else: self.from
+
+    # False when nothing can be done now.
+    me _work(until: i64) -> bool:
+        match self.state():
+            case JobState.Running: pass
+            case _: return false
+        if self.handle == 0:
+            self._begin()
+            return true
+        val side = self._side()
+        val left = until - time_now_monotonic_ms()
+        match side.step(self.handle, if left > 0: left else: 0):
+            case RemoteStep.Pending: return false
+            case RemoteStep.Failed:
+                val said = side.last_error()
+                val ended = side.result(self.handle)
+                self.handle = 0
+                self._failed(ended, said)
+            case RemoteStep.Done:
+                val handle = self.handle
+                self.handle = 0
+                self._ended(side, handle)
+        true
+
+    me _end(problem: text):
+        self.problem = problem
+        self.part = []
+        self.items = []
+        self.phase = JobPhase.Ended
+
+    # Ends the job, but gives an open transfer up first.
+    me _give_up(problem: text):
+        if self.transfer == 0:
+            self._end(problem)
+            return
+        self.problem = problem
+        self.phase = JobPhase.DropTarget
+
+    me _failed(ended: Result<(), FsError>, said: text):
+        val path = if self.on_target and self.item.to != "": self.item.to else: self.item.from
+        val problem = if self.stopping: "stopped" else: "{remote_display_name(path)}: {said}"
+        match self.phase:
+            case JobPhase.LookTarget:
+                val free = match ended:
+                    case Err(error): errno_of(error) == ENOENT
+                    case Ok(_): false
+                if free and not self.stopping:
+                    self._start_file()
+                else:
+                    self._end(problem)
+            # A failed write has given itself up already.
+            case JobPhase.OpenTarget: self._end(problem)
+            case JobPhase.WritePart: self._end(problem)
+            case JobPhase.Publish: self._end(if said.contains("too late"): "stopped: {said}" else: problem)
+            case JobPhase.DropTarget: self._end("{self.problem}; {said}")
+            case _: self._give_up(problem)
+
+    # Begins the operation of this phase.
+    me _begin():
+        if self.stopping:
+            match self.phase:
+                case JobPhase.DropTarget: pass
+                case _:
+                    self._give_up("stopped")
+                    if self.transfer == 0:
+                        return
+        match self.phase:
+            case JobPhase.NextItem: self._next_item()
+            case JobPhase.LookSource:
+                val side = self._use(false)
+                self._begun(side.begin_stat(self.item.from), side)
+            case JobPhase.LookTarget:
+                val side = self._use(true)
+                self._begun(side.begin_stat(self.item.to), side)
+            case JobPhase.MakeFolder:
+                val side = self._use(true)
+                self._begun(side.begin_mkdir(self.item.to), side)
+            case JobPhase.ListFolder:
+                val side = self._use(false)
+                self._begun(side.begin_list(self.item.from), side)
+            case JobPhase.FirstPart:
+                val side = self._use(false)
+                self._begun(side.begin_read_range(self.item.from, 0, PART_BYTES), side)
+            case JobPhase.OpenTarget:
+                val side = self._use(true)
+                self._begun(side.begin_write_begin(self.item.to, 0, true), side)
+            case JobPhase.WritePart:
+                val side = self._use(true)
+                self._begun(side.begin_write_chunk(self.transfer, self.part), side)
+            case JobPhase.ReadPart:
+                val side = self._use(false)
+                self._begun(side.begin_read_range(self.item.from, self.item_bytes, PART_BYTES), side)
+            case JobPhase.Publish:
+                val side = self._use(true)
+                self._begun(side.begin_write_end(self.transfer, true), side)
+            case JobPhase.DropTarget:
+                val side = self._use(true)
+                self._begun(side.begin_write_end(self.transfer, false), side)
+            case JobPhase.RemoveSource:
+                val side = self._use(false)
+                self._begun(side.begin_remove(self.item.from, self.item.is_folder), side)
+            case _: pass
+
+    me _use(target: bool) -> RemoteSteps:
+        self.on_target = target
+        self._side()
+
+    me _begun(begun: Result<i64, FsError>, side: RemoteSteps):
+        match begun:
+            case Ok(handle): self.handle = handle
+            case Err(_):
+                val refused: Result<(), FsError> = Err(FsError.InvalidArg)
+                self._failed(refused, "cannot be used here")
+
+    me _next_item():
+        if self.items.len() == 0:
+            self._end("")
+            return
+        val last = self.items.len() - 1
+        self.item = self.items[last]
+        self.items = self.items[0:last]
+        self.item_bytes = 0
+        if self.item.remove_only:
+            # When something was left out, a copied folder is not empty yet.
+            if not (self.copies and self.kept):
+                self.phase = JobPhase.RemoveSource
+        elif self.item.looked:
+            self._start_item()
+        else:
+            self.phase = JobPhase.LookSource
+
+    # The kind of the source is known.
+    me _start_item():
+        if not self.copies:
+            self.phase = if self.item.is_folder: JobPhase.ListFolder else: JobPhase.RemoveSource
+        else:
+            self.phase = JobPhase.LookTarget
+
+    # The target is free, or may be replaced.
+    me _start_file():
+        self.phase = if self.item.is_folder: JobPhase.MakeFolder else: JobPhase.FirstPart
+
+    me _push_children(side: RemoteSteps, handle: i64):
+        match side.result_list(handle):
+            case Err(_): self._give_up("{remote_display_name(self.item.from)}: cannot be listed")
+            case Ok(listing):
+                if listing.skipped > 0:
+                    self.notes.push("{remote_display_name(self.item.from)}: {listing.skipped} entries cannot be read")
+                    self.kept = true
+                val folder = self.item
+                if self.removes:
+                    self.items.push(JobItem(from: folder.from, to: "", is_folder: true, looked: true, remove_only: true))
+                for entry in listing.entries:
+                    var name = entry.name
+                    if self.local_names:
+                        match remote_local_name(in_folder(folder.from, entry.name)):
+                            case Ok(local): name = local
+                            case Err(why):
+                                self._give_up("{remote_display_name(entry.name)}: {why}")
+                                return
+                    val to = if self.copies: in_folder(folder.to, name) else: ""
+                    self.items.push(JobItem(from: in_folder(folder.from, entry.name), to: to, is_folder: entry.is_dir, looked: true, remove_only: false))
+                self.phase = JobPhase.NextItem
+
+    # The operation of this phase was good.
+    me _ended(side: RemoteSteps, handle: i64):
+        match self.phase:
+            case JobPhase.LookSource:
+                match side.result_stat(handle):
+                    case Err(_): self._end("{remote_display_name(self.item.from)}: cannot be read")
+                    case Ok(stat):
+                        self.item.is_folder = remote_stat_is_dir(stat)
+                        self._start_item()
+            case JobPhase.LookTarget:
+                match side.result_stat(handle):
+                    case Err(_): self._end("{remote_display_name(self.item.to)}: cannot be read")
+                    case Ok(stat): self._target_there(remote_stat_is_dir(stat))
+            case JobPhase.MakeFolder: self.phase = JobPhase.ListFolder
+            case JobPhase.ListFolder: self._push_children(side, handle)
+            case JobPhase.FirstPart: self._read(side, handle, JobPhase.OpenTarget)
+            case JobPhase.ReadPart: self._read(side, handle, JobPhase.WritePart)
+            case JobPhase.OpenTarget:
+                self.transfer = handle
+                self.phase = if self.part.len() > 0: JobPhase.WritePart else: JobPhase.Publish
+            case JobPhase.WritePart:
+                self.bytes = self.bytes + self.part.len()
+                self.item_bytes = self.item_bytes + self.part.len()
+                ftp_release_chunk(self.part)
+                self.part = []
+                self.phase = JobPhase.ReadPart
+            case JobPhase.Publish:
+                self.transfer = 0
+                self.files = self.files + 1
+                val said = side.last_error()
+                if said != "":
+                    self.notes.push(said)
+                self.phase = if self.removes: JobPhase.RemoveSource else: JobPhase.NextItem
+            case JobPhase.RemoveSource: self.phase = JobPhase.NextItem
+            case JobPhase.DropTarget:
+                self.transfer = 0
+                self._end(self.problem)
+            case _: pass
+
+    # An empty part is the confirmed end of the file.
+    me _read(side: RemoteSteps, handle: i64, after: JobPhase):
+        match side.result_read_range(handle):
+            case Err(_): self._give_up("{remote_display_name(self.item.from)}: cannot be read")
+            case Ok(part):
+                self.part = part
+                val ended = part.len() == 0 and self.transfer != 0
+                self.phase = if ended: JobPhase.Publish else: after
+
+    me _target_there(is_folder: bool):
+        if is_folder and self.item.is_folder:
+            # The folders are put together; each file in them asks.
+            self.phase = JobPhase.ListFolder
+        elif is_folder or self.item.is_folder:
+            self._end("{remote_display_name(self.item.to)}: a file and a folder have the same name")
+        elif self.replace_all:
+            self._start_file()
+        else:
+            self.question = self.item.to
+            self.phase = JobPhase.Question
+
+pub fn job_target(source: text, folder: text, local_names: bool) -> Result<text, text>:
+    """The full name for `source` in `folder`."""
+    if local_names:
+        val name = remote_local_name(source)?
+        return Ok(in_folder(folder, name))
+    val parts = source.split("/")
+    Ok(in_folder(folder, parts[parts.len() - 1]))
+
+pub fn job_refusal(source: text, target: text) -> text:
+    """Why nothing can be copied or moved like this inside one place; "" when it can."""
+    if source == target: "{source}: source and target are the same"
+    elif target.starts_with("{source}/"): "{source}: a folder cannot go into itself"
+    else: ""
+
+export FileJob, JobState, JobAnswer, job_target, job_refusal
