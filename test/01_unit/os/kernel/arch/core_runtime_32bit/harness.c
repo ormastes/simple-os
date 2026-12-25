@@ -319,7 +319,7 @@ static void clock_checks(void)
 extern void x86_32_int80_probe_handler(void);
 uint32_t rt_x86_32_fpu_save(uint32_t context);
 uint32_t rt_x86_32_fpu_restore(uint32_t context);
-static uint32_t last_argument;
+static uint32_t last_argument, kernel_mxcsr;
 static void use_registers(void)
 {
     __asm__ volatile("pcmpeqd %xmm0, %xmm0; pcmpeqd %xmm7, %xmm7; fninit; fldz");
@@ -327,6 +327,7 @@ static void use_registers(void)
 int32_t x86_32_dispatch_installed_syscall_abi(uint32_t id, uint32_t a, uint32_t b, uint32_t c,
                                               uint32_t d, uint32_t e, uint32_t f)
 {
+    __asm__ volatile("stmxcsr %0" : "=m"(kernel_mxcsr));
     use_registers();
     last_argument = f;
     return (int32_t)(id + a + 10 * b + 100 * c + 1000 * d + 10000 * e);
@@ -336,7 +337,7 @@ static void sse_checks(void)
     struct { uint16_t limit; uint32_t base; } __attribute__((packed)) table = { sizeof(idt) - 1, (uint32_t)idt };
     static uint8_t area[512] __attribute__((aligned(16)));
     uint32_t context[15] = { [14] = (uint32_t)area };
-    uint32_t low = 0x12345678, seven = 0x9abcdef0, got_low, got_seven, answer;
+    uint32_t low = 0x12345678, seven = 0x9abcdef0, got_low, got_seven, answer, odd = 0x3f80;
     int32_t one = 0;
     uint16_t cs;
     __asm__ volatile("mov %%cs, %0" : "=r"(cs));
@@ -344,6 +345,7 @@ static void sse_checks(void)
     idt[2 * 128 + 1] = ((uint32_t)x86_32_int80_probe_handler & 0xffff0000u) | 0x8e00u;
     __asm__ volatile("lidt %0" : : "m"(table));
     last_argument = 1;
+    __asm__ volatile("ldmxcsr %0" : : "m"(odd));
     __asm__ volatile("movd %5, %%xmm0; movd %6, %%xmm7; fninit; fld1; int $0x80;"
                      "movd %%xmm0, %1; movd %%xmm7, %2; fistpl %3"
                      : "=a"(answer), "=m"(got_low), "=m"(got_seven), "=m"(one)
@@ -353,6 +355,9 @@ static void sse_checks(void)
     probe_check(182, got_low, low);
     probe_check(183, got_seven, seven);
     probe_check(184, one, 1);
+    __asm__ volatile("stmxcsr %0" : "=m"(answer));
+    probe_check(186, kernel_mxcsr, 0x1f80);
+    probe_check(187, answer, odd);
     __asm__ volatile("movd %0, %%xmm7" : : "m"(seven));
     rt_x86_32_fpu_save((uint32_t)context);
     use_registers();

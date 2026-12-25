@@ -59,6 +59,7 @@ static uint32_t clock32_measure_khz(void)
     uint64_t start = clock32_ticks();
     outb(0x61, (control & 0xFC) | 1);
     uint32_t polls = 0;
+    if (inb(0x61) & 0x20) polls = 10000000U;     /* over at once: there is no such chip */
     while (!(inb(0x61) & 0x20) && polls < 10000000U) polls++;
     uint64_t took = clock32_ticks() - start;
     outb(0x61, control);

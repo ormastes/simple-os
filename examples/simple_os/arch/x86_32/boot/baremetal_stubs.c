@@ -2439,7 +2439,9 @@ __attribute__((naked)) void x86_32_int80_probe_handler(void)
         "subl $512, %esp\n\t"
         "andl $-16, %esp\n\t"
         "fxsave (%esp)\n\t"
-        "subl $4, %esp\n\t"                      /* seven arguments and this: 32 bytes */
+        "fninit\n\t"                             /* not the program's exception masks */
+        "pushl $0x1F80\n\t"
+        "ldmxcsr (%esp)\n\t"
         "pushl $0\n\t"
         "pushl 0(%ebx)\n\t"
         "pushl 4(%ebx)\n\t"
