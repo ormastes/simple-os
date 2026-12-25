@@ -7746,6 +7746,12 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         return 0;
     }
 
+    /* The program gets whole pages: clear them all, also between the segments
+     * and behind the last one, where nothing is copied. */
+    uint64_t image_bytes = (max_end - min_vaddr + 4095ULL) & ~4095ULL;
+    volatile uint8_t *image = (volatile uint8_t *)(uintptr_t)dst_phys;
+    for (uint64_t i = 0; i < image_bytes; i++) image[i] = 0;
+
     for (uint32_t idx = 0; idx < count; idx++) {
         uint64_t ph = arm64_elf64_load_phoff(bytes_val, idx);
         if (ph == UINT64_MAX) return 0;
@@ -7757,9 +7763,6 @@ RuntimeValue rt_arm_stage_elf64_load_image(RuntimeValue dst_phys_val, RuntimeVal
         volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)(dst_phys + (vaddr - min_vaddr));
         for (uint64_t i = 0; i < filesz; i++) {
             dst[i] = (uint8_t)arm64_array_byte_at_raw_index(bytes_val, file_off + i);
-        }
-        for (uint64_t i = filesz; i < memsz; i++) {
-            dst[i] = 0;
         }
         arm64_sync_icache_range((uint64_t)(uintptr_t)dst, memsz);
     }
