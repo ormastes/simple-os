@@ -23,7 +23,7 @@ Boot at 3840x2160, Calculator, both picture repairs in: 12.5 MB per key frame, b
 - page layout: `_hnode_*_memo`, `_last_layout_hit_snapshot`, `_layout_images`, `g_lay_*`, `_web_doc_cache_*`
 - fonts: `_run_memo_*`, `_gid_vals`, `_glyph_quad_memo_*`, `_sfnt_memo_*`, `_ttf_*`, `_pgt_*`
 - window frames: `_sw_win_css_*`, `_wm_dock_icon_*`, `_wm_last_win_*`
-- besides globals, fields of the desktop object: `baremetal_web_caches`, `baremetal_frame_cache_*`, the engines and the compositor
+- besides globals, fields of the desktop object: `kept_content`, the engines and the compositor
 
 **How a value leaves.** A deep move out of the scope before its end, for the result and for every changed cache. The hosted runtime does this (`transient_promote`). It has had several faults of the missed-value kind, for example `transient_walk_misses_text_pointer_below_64k_2026-12-24`. Copying only the finished pixels out is simple; the caches are the hard part. They would have to be filled before the scope, cleared at its end, or moved out one by one.
 
