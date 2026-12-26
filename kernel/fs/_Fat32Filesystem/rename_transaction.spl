@@ -1,0 +1,344 @@
+# Rename and replace that survive a power cut, with their repair at mount.
+#
+# The same protocol as the library engine (std.fs_driver.fat32_dir_ops), so that
+# either engine repairs what the other one left:
+#   1. mark the volume as not clean (FAT entry 1)
+#   2. mark the old entry (byte 12, 0x40)
+#   3. rename: write the new entry. Replace: one sector write gives the target
+#      entry the data of the old one, so the target always exists.
+#   4. delete the old entry, free the replaced data, mark the volume clean
+# After a cut the next mount deletes a marked entry only when exactly one other
+# entry has the same data; else it only removes the mark. The volume stays marked
+# as not clean, because only a disk checker knows what else happened to it. A note
+# in FSInfo tells later mounts that they need not search it again.
+# Limit: with two engines on one volume at the same time, one can write the note
+# after the other marked an entry; a cut then leaves the mark until the next rename.
+# "fsck.vfat -a" before our mount empties the second of two names of the same data.
+use os.kernel.errno.{EIO}
+use os.kernel.fs.fat32.*
+
+val _FAT32_CLEAN_VOLUME: u32 = 0x08000000u32
+val _FAT32_RENAME_SOURCE: u8 = 0x40u8
+val _FAT32_NO_RENAME_BITS: u8 = 0xBFu8
+# FAT32_NO_RENAME_MARKS of the library engine: reserved bytes 496 to 499 of FSInfo.
+val _FAT32_NO_MARKS_NOTE: u32 = 0x4B4D4F4Eu32
+
+struct Fat32FoundEntry:
+    loc: Fat32DirEntryLoc
+    flags: u8               # byte 12 of the entry
+
+struct Fat32RenameSearch:
+    entries: [Fat32FoundEntry]
+    complete: bool          # false when a damaged directory was passed over
+
+fn fat32_u32_at(data: [u8], at: i32) -> u32:
+    data[at].to_u32() | (data[at + 1].to_u32() << 8u32) | (data[at + 2].to_u32() << 16u32) | (data[at + 3].to_u32() << 24u32)
+
+fn _is_fs_info(sector: [u8]) -> bool:
+    """The same two signatures, "RRaA" and "rrAa", as the library engine asks for."""
+    fat32_u32_at(sector, 0) == 0x41615252u32 and fat32_u32_at(sector, 484) == 0x61417272u32
+
+impl Fat32Filesystem:
+    fn _order_writes(self, dev: BlockDevice) -> Result<(), i32>:
+        """Everything written so far reaches the disk before any later write. A
+        device without flush gives no promise about its write order."""
+        if not self.flush_works:
+            return Ok(())
+        val flushed = dev.flush()
+        if flushed.is_err() or not flushed.unwrap():
+            return Err(-EIO)
+        Ok(())
+
+    fn _write_dirent_bytes(self, dev: BlockDevice, loc: Fat32DirEntryLoc, at: i32, bytes: [u8]) -> Result<(), i32>:
+        """Change bytes of one directory entry in one sector write."""
+        val read = self._read_sector(dev, loc.dirent_sector)
+        if read.is_err():
+            return Err(-EIO)
+        var sector = read.unwrap()
+        var i = 0
+        while i < bytes.len():
+            sector[loc.dirent_offset + at + i] = bytes[i]
+            i = i + 1
+        val written = dev.write_sector(loc.dirent_sector, sector)
+        if written.is_err() or not written.unwrap():
+            self.root_dir_data = []         # it can be written after all
+            return Err(-EIO)
+        if loc.dir_cluster == self.root_cluster:
+            # The bytes are written; without a copy, lookups read the disk.
+            val _cached = self._refresh_root_cache(dev)
+        Ok(())
+
+    fn _dirent_bytes(self, dev: BlockDevice, loc: Fat32DirEntryLoc) -> Result<[u8], i32>:
+        val read = self._read_sector(dev, loc.dirent_sector)
+        if read.is_err():
+            return Err(-EIO)
+        Ok(read.unwrap()[loc.dirent_offset:loc.dirent_offset + 32])
+
+    fn _volume_state(self, dev: BlockDevice) -> Result<u32, i32>:
+        """FAT entry 1, which has the clean mark. The copies can differ after a
+        power cut between two writes; that must not stop every later rename."""
+        val copy = if self.fat_mirroring_enabled: 0u32 else: self.active_fat_index
+        val state_r = self._read_fat_entry_copy(dev, copy, 1u32)
+        if state_r.is_err():
+            return Err(-EIO)
+        Ok(state_r.unwrap())
+
+    fn _set_volume_state(self, dev: BlockDevice, state: u32) -> Result<(), i32>:
+        """Write FAT entry 1 to every copy. The first copy is the one a mount reads:
+        it says "not clean" first and "clean" last, so that an error between two
+        writes never leaves it "clean"."""
+        val first = if self.fat_mirroring_enabled: 0u32 else: self.active_fat_index
+        val copies = if self.fat_mirroring_enabled: self.fat_count else: 1u32
+        val clean = (state & _FAT32_CLEAN_VOLUME) != 0u32
+        var i = 0u32
+        while i < copies:
+            val copy = if clean: first + copies - 1u32 - i else: first + i
+            if self._write_fat_entry_copy(dev, copy, 1u32, state).is_err():
+                return Err(-EIO)
+            i = i + 1u32
+        Ok(())
+
+    fn _begin_rename(self, dev: BlockDevice, source: Fat32DirEntryLoc) -> Result<bool, i32>:
+        """Steps 1 and 2, after everything written so far, the data of the source
+        included. Returns whether the volume was clean."""
+        val entry_r = self._dirent_bytes(dev, source)
+        if entry_r.is_err():
+            return Err(-EIO)
+        val state_r = self._volume_state(dev)
+        if state_r.is_err() or self._order_writes(dev).is_err() or self._note_no_marks(dev, false).is_err():
+            return Err(-EIO)
+        val state = state_r.unwrap()
+        val was_clean = (state & _FAT32_CLEAN_VOLUME) != 0u32
+        val flags = (entry_r.unwrap()[12] & _FAT32_NO_RENAME_BITS) | _FAT32_RENAME_SOURCE
+        if was_clean:
+            if self._set_volume_state(dev, state - _FAT32_CLEAN_VOLUME).is_err():
+                return Err(-EIO)
+        if self._order_writes(dev).is_err():
+            return Err(-EIO)
+        val marked = self._write_dirent_bytes(dev, source, 12, [flags])
+        if marked.is_err():
+            return Err(-EIO)
+        if self._order_writes(dev).is_err():
+            return Err(-EIO)
+        Ok(was_clean)
+
+    fn _unmark_rename(self, dev: BlockDevice, source: Fat32DirEntryLoc) -> Result<(), i32>:
+        val entry_r = self._dirent_bytes(dev, source)
+        if entry_r.is_err():
+            return Err(-EIO)
+        self._write_dirent_bytes(dev, source, 12, [entry_r.unwrap()[12] & _FAT32_NO_RENAME_BITS])
+
+    fn _end_rename(self, dev: BlockDevice, was_clean: bool):
+        """Mark the volume clean again, if it was. An error here undoes nothing:
+        the next mount then only looks for marked entries."""
+        if not was_clean or self._order_writes(dev).is_err():
+            return
+        val state_r = self._volume_state(dev)
+        if state_r.is_ok():
+            val _marked = self._set_volume_state(dev, state_r.unwrap() | _FAT32_CLEAN_VOLUME)
+
+    fn _replace_locked(self, dev: BlockDevice, source: Fat32DirEntryLoc, target: Fat32DirEntryLoc, in_use: [u32]) -> Result<(), i32>:
+        """Give the target entry the data of the source and delete the source."""
+        # Read the old chain first: a damaged one must not stop us halfway.
+        val frees = target.start_cluster >= 2u32 and target.start_cluster != source.start_cluster
+        if frees:
+            val data_r = self.read_cluster_chain(dev, target.start_cluster)
+            if data_r.is_err() or self._check_own_data(dev, target, data_r.unwrap()).is_err():
+                return Err(-EIO)
+        val old_r = self._dirent_bytes(dev, source)
+        val before_r = self._dirent_bytes(dev, target)
+        if old_r.is_err() or before_r.is_err():
+            return Err(-EIO)
+        val old = old_r.unwrap()
+        val before = before_r.unwrap()
+        # Everything but the name comes from the source.
+        var rest: [u8] = [old[11], before[12] & _FAT32_NO_RENAME_BITS]
+        for i in 13..32:
+            rest.push(old[i])
+        val begun = self._begin_rename(dev, source)
+        if begun.is_err():
+            return Err(begun.unwrap_err())
+        if self._write_dirent_bytes(dev, target, 11, rest).is_err():
+            # The write can have reached the disk, so ask the disk.
+            val now = self._dirent_bytes(dev, target)
+            if now.is_ok() and now.unwrap() == before:
+                if self._unmark_rename(dev, source).is_err():
+                    self._block_changes("the mark of a failed replace cannot be removed")
+                return Err(-EIO)
+            if now.is_err() or now.unwrap()[11:32] != rest:
+                # Perhaps both names have the data now. The mark stays: with it
+                # the next mount can tell, and leaves one name.
+                self._entry_lost(source)
+                self._entry_lost(target)
+                self._block_changes("a failed replace can have left two names for one file")
+                return Err(-EIO)
+        # From here on both names can have the same data. If that cannot be
+        # ended, a delete of one name would free the data of the other.
+        if self._order_writes(dev).is_err() or self._unlink_dirent_chain(dev, source).is_err() or self._order_writes(dev).is_err():
+            self._entry_lost(source)
+            self._entry_lost(target)
+            self._block_changes("a replace has left two names for one file")
+            return Err(-EIO)
+        if frees:
+            self.unnamed_data.push(target.start_cluster)
+            self._free_unnamed(dev, in_use)
+        self._end_rename(dev, begun.unwrap())
+        Ok(())
+
+    fn _free_unnamed(self, dev: BlockDevice, in_use: [u32]):
+        """Free the data of files without a name that nobody has open. After an
+        error, clusters stay in use that no file has; that does no harm."""
+        var kept: [u32] = []
+        for first in self.unnamed_data:
+            if in_use.contains(first):
+                kept.push(first)
+            else:
+                val chain_r = self.read_cluster_chain(dev, first)
+                if chain_r.is_err():
+                    kept.push(first)        # try again at the next close
+                else:
+                    for cluster in chain_r.unwrap():
+                        val _freed = self._write_fat_entry(dev, cluster, 0u32)
+        self.unnamed_data = kept
+
+    fn _forget_free_count(self, dev: BlockDevice):
+        """Before the first cluster is taken or freed: the count of free clusters in
+        FSInfo becomes "unknown", which FAT32 allows. It is a hint for others, so
+        an error here stops nothing and the next change tries again."""
+        if self.fs_info_sector == 0u32 or self.free_count_unknown:
+            return
+        val read = dev.read_sector(self.fs_info_sector.to_u64())
+        if read.is_err() or read.unwrap().len() != self.bytes_per_sector.to_i64():
+            return
+        var info = read.unwrap()
+        if _is_fs_info(info) and fat32_u32_at(info, 488) != 0xFFFFFFFFu32:
+            for at in 488..492:
+                info[at] = 0xFFu8
+            val written = dev.write_sector(self.fs_info_sector.to_u64(), info)
+            if written.is_err() or not written.unwrap():
+                return
+        self.free_count_unknown = true
+
+    fn _no_marks_noted(self, dev: BlockDevice) -> bool:
+        if self.fs_info_sector == 0u32:
+            return false
+        val read = self._read_sector(dev, self.fs_info_sector.to_u64())
+        if read.is_err():
+            return false
+        val info = read.unwrap()
+        _is_fs_info(info) and fat32_u32_at(info, 496) == _FAT32_NO_MARKS_NOTE
+
+    fn _note_no_marks(self, dev: BlockDevice, none: bool) -> Result<(), i32>:
+        """Write or remove the note. It must be gone before an entry is
+        marked, so a sector that cannot be read is an error."""
+        if self.fs_info_sector == 0u32:
+            return Ok(())
+        val read = self._read_sector(dev, self.fs_info_sector.to_u64())
+        if read.is_err():
+            return Err(-EIO)
+        var info = read.unwrap()
+        if not _is_fs_info(info) or (fat32_u32_at(info, 496) == _FAT32_NO_MARKS_NOTE) == none:
+            return Ok(())
+        val note = if none: _FAT32_NO_MARKS_NOTE else: 0u32
+        var i = 0
+        while i < 4:
+            info[496 + i] = ((note >> (i * 8).to_u32()) & 0xFFu32).to_u8()
+            i = i + 1
+        val written = dev.write_sector(self.fs_info_sector.to_u64(), info)
+        if written.is_err() or not written.unwrap():
+            return Err(-EIO)
+        Ok(())
+
+    fn _find_rename_entries(self, dev: BlockDevice, clusters: [u32]) -> Result<Fat32RenameSearch, i32>:
+        """Every marked entry of the volume, and every entry with one of these
+        first clusters. A directory that the disk cannot read is an error: it
+        could hide one. A damaged directory is passed over: nobody can reach the
+        names in it."""
+        self.device_failed = false
+        var complete = true
+        var found: [Fat32FoundEntry] = []
+        var directories: [u32] = [self.root_cluster]
+        var next = 0
+        while next < directories.len():
+            val directory = directories[next]
+            next = next + 1
+            val chain_r = self._dir_chain(dev, directory)
+            val data_r = if chain_r.is_ok(): self._read_dir_data(dev, directory) else: Err(-EIO)
+            if data_r.is_err():
+                if self.device_failed:
+                    return Err(-EIO)
+                complete = false
+                continue
+            val chain = chain_r.unwrap()
+            val data = data_r.unwrap()
+            var off = 0
+            while off + 32 <= data.len() and data[off] != 0x00u8:
+                val attr = data[off + 11]
+                # Skip deleted entries, "." and "..", long names and the label.
+                if data[off] != 0xE5u8 and data[off] != 0x2Eu8 and (attr & 0x08u8) == 0u8:
+                    val cluster = fat32_entry_start_cluster(data, off)
+                    val is_dir = (attr & FAT32_ATTR_DIR_BYTE) != 0u8
+                    if (data[off + 12] & _FAT32_RENAME_SOURCE) != 0u8 or clusters.contains(cluster):
+                        val at = self._dirent_addr(chain, off)
+                        found.push(Fat32FoundEntry(flags: data[off + 12], loc: Fat32DirEntryLoc(
+                            found: true, dir_cluster: directory, entry_offset: off,
+                            dirent_sector: at.sector, dirent_offset: at.offset,
+                            start_cluster: cluster, file_size: fat32_entry_file_size(data, off), is_dir: is_dir)))
+                    if is_dir and cluster >= 2u32 and not directories.contains(cluster):
+                        directories.push(cluster)
+                off = off + 32
+        Ok(Fat32RenameSearch(entries: found, complete: complete))
+
+    fn _finish_cut_renames(self, dev: BlockDevice) -> text:
+        """Finish a rename or replace that a power cut stopped. Changes nothing on
+        a clean volume, and nothing but marked entries on any other.
+
+        "" when changes may begin. Else a disk error leaves it open whether two
+        names have the same data, and the text says which; then nothing may be
+        changed. A damaged directory can hide the other
+        name of a marked entry; then the mark stays and no note is written, so that
+        a mount after the repair of that directory can tell."""
+        val state_r = self._volume_state(dev)
+        if state_r.is_err():
+            return "the clean mark cannot be read"
+        if (state_r.unwrap() & _FAT32_CLEAN_VOLUME) != 0u32 or self._no_marks_noted(dev):
+            return ""
+        val marked_r = self._find_rename_entries(dev, [])
+        if marked_r.is_err():
+            return "a directory cannot be searched for cut renames"
+        var clusters: [u32] = []
+        for marked in marked_r.unwrap().entries:
+            if marked.loc.start_cluster >= 2u32:
+                clusters.push(marked.loc.start_cluster)
+        val entries_r = if clusters.len() == 0: marked_r else: self._find_rename_entries(dev, clusters)
+        if entries_r.is_err():
+            return "a directory cannot be searched for cut renames"
+        val entries = entries_r.unwrap().entries
+        val complete = entries_r.unwrap().complete
+        for source in entries:
+            if (source.flags & _FAT32_RENAME_SOURCE) != 0u8:
+                if self._finish_one_rename(dev, source.loc, entries, complete).is_err():
+                    return "a cut rename could not be repaired"
+        if complete and self._order_writes(dev).is_ok():
+            val _noted = self._note_no_marks(dev, true)
+        ""
+
+    fn _finish_one_rename(self, dev: BlockDevice, source: Fat32DirEntryLoc, entries: [Fat32FoundEntry], complete: bool) -> Result<(), i32>:
+        var users = 0
+        var other_directory = 0u32
+        for entry in entries:
+            if source.start_cluster >= 2u32 and entry.loc.start_cluster == source.start_cluster:
+                users = users + 1
+                if (entry.flags & _FAT32_RENAME_SOURCE) == 0u8:
+                    other_directory = entry.loc.dir_cluster
+        if users < 2 and not complete:
+            return Ok(())
+        # An empty file has no data to compare, so it stays.
+        if users != 2 or other_directory == 0u32:
+            return self._unmark_rename(dev, source)
+        if source.is_dir and other_directory != source.dir_cluster and source.start_cluster != self.root_cluster:
+            val fixed = self._write_dotdot(dev, source.start_cluster, other_directory)
+            if fixed.is_err():
+                return fixed
+        self._entry_lost(source)
+        self._unlink_dirent_chain(dev, source)

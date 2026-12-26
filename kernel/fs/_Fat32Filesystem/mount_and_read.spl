@@ -1,6 +1,8 @@
 # FAT32 mount, lookup, positioned-read, and cluster-chain operations.
+use os.kernel.errno.{EBUSY, EINVAL, EIO, ENOENT, ENOSYS, EROFS}
 use os.kernel.fs.fat32.*
-use os.kernel.fs.fat32_atomic_replace.{Fat32ReplaceError, fat32_atomic_replace_recover_device, fat32_atomic_replace_publish_caps}
+use os.kernel.log.klog_api.{log_raw_println}
+use os.kernel.fs.fat32_atomic_replace.{Fat32ReplaceError, fat32_atomic_replace_recover_device, fat32_atomic_replace_publish_caps, fat32_atomic_replace_caps}
 
 impl Fat32Filesystem:
     static fn new(device_id: u64) -> Fat32Filesystem:
@@ -22,23 +24,68 @@ impl Fat32Filesystem:
             fat_mirroring_enabled: true,
             active_fat_index: 0u32,
             mutation_active: false,
+            unnamed_data: [],
             root_dir_data: []
         )
 
-    fn _mutation_enter(self) -> bool:
-        if self.mutation_active or self.changes_blocked:
-            return false
+    fn _mutation_enter(self, dev: BlockDevice) -> i32:
+        """0 when the change can begin. After a disk error, try the repair. The
+        change is refused even when it works, because the caller has seen names
+        that can be gone now."""
+        if self.mutation_active:
+            return -EBUSY
         self.mutation_active = true
-        true
+        if not self.changes_blocked and not self.read_only:
+            return 0
+        val refusal = if self.read_only: -EROFS else: -EBUSY
+        self._repair(dev)
+        self.mutation_active = false
+        refusal
+
+    fn _block_changes(self, reason: text):
+        if not self.changes_blocked:
+            log_raw_println("[fat32] changes are blocked: {reason}")
+        self.changes_blocked = true
+
+    fn _repair(self, dev: BlockDevice):
+        """Mount again, which finishes the journal and a cut rename, but keep what
+        the open files need."""
+        val unnamed = self.unnamed_data
+        val lost = self.lost_entries
+        # Lookups read the disk when the mount stops halfway.
+        self.root_dir_data = []
+        val mounted = self.mount(dev)
+        self.unnamed_data = unnamed
+        for slot in lost:
+            self.lost_entries.push(slot)
+        # Without its journal, an unfinished replacement cannot be finished.
+        if mounted.is_err() or (self.needs_journal and not fat32_atomic_replace_caps().mount_recovery_complete):
+            self.root_dir_data = []
+            self.changes_blocked = true
+        if self.changes_blocked or self.read_only:
+            return
+        if self.needs_journal:
+            self.needs_journal = false
+            self.journal_finished = true
+        log_raw_println("[fat32] repaired: changes are allowed again")
+
+    fn _read_sector(self, dev: BlockDevice, lba: u64) -> Result<[u8], i32>:
+        """The one place that reads a sector. A short sector is an error too: to
+        read behind its end gives zeros, which look like free entries."""
+        val read = dev.read_sector(lba)
+        if read.is_err() or read.unwrap().len() != self.bytes_per_sector.to_i64():
+            self.device_failed = true
+            return Err(-EIO)
+        Ok(read.unwrap())
 
     fn _mutation_leave(self):
         self.mutation_active = false
 
     me mount(dev: BlockDevice) -> Result<(), i32>:
         """Read sector 0, validate BPB, populate geometry fields."""
-        val read_result = dev.read_sector(0u64)
-        if read_result.is_err() or read_result.unwrap().len() != 512:
-            return Err(EIO)
+        val read_result = self._read_sector(dev, 0u64)
+        if read_result.is_err():
+            return Err(-EIO)
         val buf = read_result.unwrap()
 
         val bpb_result = parse_bpb(buf)
@@ -48,7 +95,7 @@ impl Fat32Filesystem:
         val bpb = bpb_result.unwrap()
         # Later code divides by these sizes and subtracts 2 from clusters.
         if bpb.bytes_per_sector != 512u16 or bpb.sectors_per_cluster == 0u8 or bpb.root_cluster < 2u32:
-            return Err(EIO)
+            return Err(-EIO)
         self.bpb_parsed          = true
         self.fat_start_sector    = bpb.reserved_sectors.to_u32()
         self.data_start_sector   = (bpb.reserved_sectors.to_u32() + bpb.num_fats.to_u32() * bpb.fat_size_32)
@@ -65,7 +112,8 @@ impl Fat32Filesystem:
         # With mirroring disabled ExtFlags selects exactly one active FAT.
         # Reject malformed selectors instead of falling back to copy zero.
         if self.fat_count == 0u32 or (not self.fat_mirroring_enabled and self.active_fat_index >= self.fat_count):
-            return Err(EIO)
+            return Err(-EIO)
+        self.free_from = 2u32
         # Fuel for cluster-chain walk: total data sectors / sectors-per-cluster.
         # A valid chain can never contain more clusters than this.
         if bpb.total_sectors_32 > self.data_start_sector:
@@ -87,19 +135,33 @@ impl Fat32Filesystem:
                 fat32_atomic_replace_publish_caps(false, false, false)
             else:
                 fat32_atomic_replace_publish_caps(false, false, false)
-                return Err(EIO)
+                return Err(-EIO)
         else:
             fat32_atomic_replace_publish_caps(true, true, true)
 
-        # Stash root dir cluster sectors for readdir (wave-4b shortcut)
+        # A probe: a device without flush answers with an error.
+        val flushed = dev.flush()
+        self.flush_works = flushed.is_ok() and flushed.unwrap()
+        self.unnamed_data = []
+        self.fs_info_sector = if bpb.fs_info_sector < bpb.reserved_sectors: bpb.fs_info_sector.to_u32() else: 0u32
+        self.free_count_unknown = false
+        self.lost_entries = []
         self.root_dir_data = []
         self.changes_blocked = false
+        val was_read_only = self.read_only
+        val doubt = self._finish_cut_renames(dev)
+        self.read_only = doubt != ""
+        if self.read_only and not was_read_only:
+            log_raw_println("[fat32] {doubt}: mounted read only")
+
+        # Stash root dir cluster sectors for readdir (wave-4b shortcut)
+        self.root_dir_data = []
         val root_lba = cluster_to_lba(bpb, bpb.root_cluster)
         var sec_idx: u32 = 0
         while sec_idx < bpb.sectors_per_cluster.to_u32():
             val r = self._read_sector(dev, root_lba + sec_idx.to_u64())
             if r.is_err():
-                return Err(EIO)
+                return Err(-EIO)
             val sec_buf = r.unwrap()
             var ci = 0
             while ci < 512:
@@ -111,7 +173,7 @@ impl Fat32Filesystem:
 
     fn unmount(self) -> i32:
         """Flush dirty FAT sectors and release the block device."""
-        ENOSYS
+        return -ENOSYS
 
     fn open(self, path: text) -> Result<FileHandle, i32>:
         """Open a root-dir 8.3 file by path (wave-4c, root-dir only).
@@ -121,8 +183,10 @@ impl Fat32Filesystem:
         not found.
         """
         val off = self._find_root_entry(path)
+        if off == -2:
+            return Err(-EIO)
         if off < 0:
-            return Err(ENOENT)
+            return Err(-ENOENT)
         val cluster_high = (self.root_dir_data[off + 21].to_u32() << 8) | self.root_dir_data[off + 20].to_u32()
         val cluster_low  = (self.root_dir_data[off + 27].to_u32() << 8) | self.root_dir_data[off + 26].to_u32()
         val start = (cluster_high << 16) | cluster_low
@@ -202,10 +266,10 @@ impl Fat32Filesystem:
         val window_result = self._read_cluster_window(
             dev, h.start_cluster, cluster_idx, window_clusters)
         if window_result.is_err():
-            return Err(EIO)
+            return Err(-EIO)
         val chain = window_result.unwrap()
         if chain.len() == 0:
-            return Ok(0u64)
+            return Err(-EIO)     # fewer clusters than the size says
 
         var copied: u64 = 0u64
         var window_idx = 0i32
@@ -220,7 +284,7 @@ impl Fat32Filesystem:
                 val lba = first_sector + sec_off
                 val sec_result = self._read_sector(dev, lba)
                 if sec_result.is_err():
-                    return Err(EIO)
+                    return Err(-EIO)
                 val sec = sec_result.unwrap()
                 while copied < to_read and byte_in_sec < bps:
                     buf[copied.to_i32()] = sec[byte_in_sec.to_i32()]
@@ -288,8 +352,10 @@ impl Fat32Filesystem:
         Returns ENOENT(-2) if not found.
         """
         val off = self._find_root_entry(path)
+        if off == -2:
+            return Err(-EIO)
         if off < 0:
-            return Err(ENOENT)
+            return Err(-ENOENT)
         val fsize = ((self.root_dir_data[off + 31].to_u32() << 24) | (self.root_dir_data[off + 30].to_u32() << 16) |
                      (self.root_dir_data[off + 29].to_u32() << 8)  |  self.root_dir_data[off + 28].to_u32())
         Ok(FileStat(
@@ -301,21 +367,17 @@ impl Fat32Filesystem:
     fn _find_root_entry(self, path: text) -> i32:
         """Walk stashed root_dir_data to find 8.3 entry matching path.
 
-        Returns the byte offset, or -1 if not found.
+        Returns the byte offset, -1 if not found, or -2 when that is unknown:
+        a broken long name hides the rest, or the copy was dropped.
         Path must start with '/' followed by an 8.3 name.
         """
+        if self.root_dir_data.len() == 0:
+            return -2           # the copy was dropped after a disk error
         # Strip leading '/'
         var name = path
         if name.len() > 0 and name.slice(0, 1) == "/":
             name = name.slice(1, name.byte_len())
         fat32_dir_find_entry(self.root_dir_data, name)
-
-    fn _read_sector(self, dev: BlockDevice, lba: u64) -> Result<[u8], i32>:
-        """Read one sector. A short sector is an I/O error."""
-        val result = dev.read_sector(lba)
-        if result.is_err() or result.unwrap().len() != self.bytes_per_sector.to_i64():
-            return Err(EIO)
-        result
 
     fn _read_dir_data(self, dev: BlockDevice, cluster: u32) -> Result<[u8], i32>:
         """Read a whole directory's bytes by walking its cluster chain.
@@ -327,8 +389,10 @@ impl Fat32Filesystem:
         """
         val chain_result = self.read_cluster_chain(dev, cluster)
         if chain_result.is_err():
-            return Err(EIO)
+            return Err(-EIO)
         val chain = chain_result.unwrap()
+        if chain.len().to_u64() * self.cluster_size.to_u64() > FAT32_MAX_DIR_BYTES.to_u64():
+            return Err(-EIO)
         val spc = self.sectors_per_cluster.to_u64()
         val bps = self.bytes_per_sector.to_i32()
         var out: [u8] = []
@@ -339,7 +403,7 @@ impl Fat32Filesystem:
             while s < spc:
                 val r = self._read_sector(dev, first_sector + s)
                 if r.is_err():
-                    return Err(EIO)
+                    return Err(-EIO)
                 val sec = r.unwrap()
                 var bi = 0
                 while bi < bps:
@@ -368,7 +432,7 @@ impl Fat32Filesystem:
         """
         val parts = fat32_split_path(path)
         if parts.len() == 0:
-            return Err(EINVAL)
+            return Err(-EINVAL)
 
         var dir_cluster = self.root_cluster
         var dir_chain: [u32] = [self.root_cluster]
@@ -383,7 +447,7 @@ impl Fat32Filesystem:
             dir_data = d.unwrap()
             val c = self.read_cluster_chain(dev, dir_cluster)
             if c.is_err():
-                return Err(EIO)
+                return Err(-EIO)
             dir_chain = c.unwrap()
 
         val last = parts.len() - 1
@@ -398,15 +462,17 @@ impl Fat32Filesystem:
                 val full = self._read_dir_data(dev, dir_cluster)
                 val full_chain = self.read_cluster_chain(dev, dir_cluster)
                 if full.is_err() or full_chain.is_err():
-                    return Err(EIO)
+                    return Err(-EIO)
                 dir_data = full.unwrap()
                 dir_chain = full_chain.unwrap()
                 off = fat32_dir_find_entry(dir_data, comp)
             cached = false
+            if off == -2:
+                return Err(-EIO)    # a broken long name can hide it
             if off < 0:
-                return Err(ENOENT)
+                return Err(-ENOENT)
             val attr_bits = dir_data[off + 11].to_u32()
-            val is_dir = (attr_bits & FAT32_ATTR_DIRECTORY) != 0u32
+            val is_dir = (attr_bits & FAT32_ATTR_DIR_BYTE.to_u32()) != 0u32
             var start = fat32_entry_start_cluster(dir_data, off)
             if pi == last:
                 # Map the entry's flat offset back to an absolute LBA using the
@@ -431,7 +497,7 @@ impl Fat32Filesystem:
                 ))
             # Non-final component: must be a directory we can descend into.
             if not is_dir:
-                return Err(ENOENT)
+                return Err(-ENOENT)
             if start == 0u32:
                 start = self.root_cluster      # ".." pointing at the root dir
             val nd = self._read_dir_data(dev, start)
@@ -439,12 +505,12 @@ impl Fat32Filesystem:
                 return Err(nd.unwrap_err())
             val nc = self.read_cluster_chain(dev, start)
             if nc.is_err():
-                return Err(EIO)
+                return Err(-EIO)
             dir_data = nd.unwrap()
             dir_chain = nc.unwrap()
             dir_cluster = start
             pi = pi + 1
-        Err(ENOENT)
+        Err(-ENOENT)
 
     fn open_at(self, dev: BlockDevice, path: text) -> Result<FileHandle, i32>:
         """Open a file at a nested path (wave-4f). Directories are rejected
@@ -454,7 +520,7 @@ impl Fat32Filesystem:
             return Err(loc_result.unwrap_err())
         val loc = loc_result.unwrap()
         if loc.is_dir:
-            return Err(ENOENT)
+            return Err(-ENOENT)
         Ok(FileHandle(
             fd: 0u64,
             start_cluster: loc.start_cluster,
@@ -497,8 +563,8 @@ impl Fat32Filesystem:
         """Read a FAT entry, requiring consensus across enabled mirrors.
 
         A mirrored FAT volume must not silently choose copy zero when copies
-        diverge: allocation and chain traversal both fail closed before they
-        can extend or follow a potentially corrupt chain.  Non-mirrored
+        diverge: chain traversal fails closed before it can follow a potentially
+        corrupt chain, and allocation passes over the cluster.  Non-mirrored
         volumes retain the BPB-selected active-copy behavior.
         """
         if self.fat_count == 0u32:
@@ -514,6 +580,23 @@ impl Fat32Filesystem:
                 return Err("fat32: mirrored FAT copies diverge at cluster {cluster}")
             copy = copy + 1u32
         Ok(first)
+
+    fn _cluster_is_free(self, dev: BlockDevice, cluster: u32) -> Result<bool, text>:
+        """True when every copy in use says so. A power cut between the copies
+        leaves a cluster where they differ: it is passed over, not used, so that
+        the volume still takes new files."""
+        if self.fat_count == 0u32:
+            return Err("fat32: volume has no FAT copies")
+        if not self.fat_mirroring_enabled:
+            val active = self._read_fat_entry_copy(dev, self.active_fat_index, cluster)?
+            return Ok(active == 0u32)
+        var copy = 0u32
+        while copy < self.fat_count:
+            val value = self._read_fat_entry_copy(dev, copy, cluster)?
+            if value != 0u32:
+                return Ok(false)
+            copy = copy + 1u32
+        Ok(true)
 
     fn read_cluster_chain(self, dev: BlockDevice, start: u32) -> Result<[u32], text>:
         """Walk FAT chain from start cluster; return ordered cluster list.
