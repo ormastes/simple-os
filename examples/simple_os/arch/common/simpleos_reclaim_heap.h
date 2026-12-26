@@ -39,6 +39,11 @@ typedef struct {
 
 _Static_assert(sizeof(SimpleosHeapBlock) % SIMPLEOS_HEAP_ALIGNMENT == 0,
                "heap header must preserve payload alignment");
+#ifdef SIMPLEOS_HEAP_FRAME_MIN
+_Static_assert((size_t)(SIMPLEOS_HEAP_FRAME_MIN) >= (SIMPLEOS_HEAP_ALIGNMENT << 1) &&
+               (((size_t)(SIMPLEOS_HEAP_FRAME_MIN) & ((size_t)(SIMPLEOS_HEAP_FRAME_MIN) - 1)) == 0),
+               "SIMPLEOS_HEAP_FRAME_MIN must be a power of two >= 32");
+#endif
 
 static inline size_t simpleos_reclaim_span(const SimpleosHeapBlock *block)
 {
@@ -97,16 +102,48 @@ static inline void simpleos_reclaim_mark_object(SimpleosReclaimHeap *heap, void 
     ++heap->objects;
 }
 
+static inline void simpleos_reclaim_poison_bytes(void *ptr, size_t bytes)
+{
+#ifdef SIMPLEOS_HEAP_POISON_FREE
+    unsigned char *p = (unsigned char *)ptr;
+    for (size_t i = 0; i < bytes; ++i)
+        p[i] = (unsigned char)(SIMPLEOS_HEAP_POISON_FREE);
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
+static inline SimpleosHeapBlock *simpleos_reclaim_find_free(
+    SimpleosReclaimHeap *heap, size_t needed, unsigned start_bin, unsigned end_bin)
+{
+    for (unsigned bin = start_bin; bin < end_bin; ++bin) {
+        for (SimpleosHeapBlock *block = heap->bins[bin]; block; block = block->free_next)
+            if (simpleos_reclaim_span(block) >= needed) return block;
+    }
+    return NULL;
+}
+
 static inline void *simpleos_reclaim_alloc(SimpleosReclaimHeap *heap, size_t bytes)
 {
     size_t needed;
     if (!simpleos_reclaim_needed(bytes, &needed)) return NULL;
+    unsigned start_bin = simpleos_reclaim_bin(needed);
     SimpleosHeapBlock *block = NULL;
-    for (unsigned bin = simpleos_reclaim_bin(needed); bin < SIMPLEOS_HEAP_BINS; ++bin) {
-        for (block = heap->bins[bin]; block; block = block->free_next)
-            if (simpleos_reclaim_span(block) >= needed) break;
-        if (block) break;
+#ifdef SIMPLEOS_HEAP_FRAME_MIN
+    /* Keep >= SIMPLEOS_HEAP_FRAME_MIN blocks intact while top space remains so
+     * medium scratch allocations do not split recycled framebuffers. */
+    unsigned frame_bin = simpleos_reclaim_bin((size_t)(SIMPLEOS_HEAP_FRAME_MIN));
+    if (start_bin < frame_bin) {
+        block = simpleos_reclaim_find_free(heap, needed, start_bin, frame_bin);
+        if (!block && (heap->used > heap->capacity || needed > heap->capacity - heap->used))
+            block = simpleos_reclaim_find_free(heap, needed, frame_bin, SIMPLEOS_HEAP_BINS);
+    } else {
+        block = simpleos_reclaim_find_free(heap, needed, start_bin, SIMPLEOS_HEAP_BINS);
     }
+#else
+    block = simpleos_reclaim_find_free(heap, needed, start_bin, SIMPLEOS_HEAP_BINS);
+#endif
     if (block) {
         size_t available = simpleos_reclaim_span(block);
         simpleos_reclaim_unlink(heap, block);
@@ -144,16 +181,20 @@ static inline void simpleos_reclaim_free(SimpleosReclaimHeap *heap, void *pointe
         heap->object_bytes -= simpleos_reclaim_span(block);
         --heap->objects;
     }
+    simpleos_reclaim_poison_bytes(block + 1,
+                                  simpleos_reclaim_span(block) - sizeof(SimpleosHeapBlock));
     block->span_flags &= ~SIMPLEOS_HEAP_FLAGS;
     SimpleosHeapBlock *next = simpleos_reclaim_next(heap, block);
     if (next && !(next->span_flags & SIMPLEOS_HEAP_LIVE)) {
         simpleos_reclaim_unlink(heap, next);
         block->span_flags += simpleos_reclaim_span(next);
+        simpleos_reclaim_poison_bytes(next, sizeof(SimpleosHeapBlock));
     }
     SimpleosHeapBlock *previous = block->previous;
     if (previous && !(previous->span_flags & SIMPLEOS_HEAP_LIVE)) {
         simpleos_reclaim_unlink(heap, previous);
         previous->span_flags += simpleos_reclaim_span(block);
+        simpleos_reclaim_poison_bytes(block, sizeof(SimpleosHeapBlock));
         block = previous;
     }
     next = simpleos_reclaim_next(heap, block);
