@@ -1453,6 +1453,23 @@ int64_t rt_x86_syscall(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2,
     return result;
 }
 
+/* The kernel's own start of a program by path. The recipe says which rights the
+ * program gets. A function of its own, not a call number: no program can reach it. */
+int64_t spl_kernel_start_program(uint64_t recipe, uint64_t path, uint64_t path_len,
+                                 uint64_t priority, uint64_t argv, uint64_t tag) __attribute__((weak));
+int64_t rt_x86_kernel_start(uint64_t recipe, uint64_t path, uint64_t path_len,
+                            uint64_t priority, uint64_t argv, uint64_t tag)
+{
+    uint64_t flags, before = _kernel_syscall_from_kernel;
+    if (!spl_kernel_start_program) return -38;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+    _kernel_syscall_from_kernel = 1;
+    int64_t result = spl_kernel_start_program(recipe, path, path_len, priority, argv, tag);
+    _kernel_syscall_from_kernel = before;
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+    return result;
+}
+
 int64_t rt_x86_syscall_caller_is_kernel(void)
 {
     return _kernel_syscall_from_kernel != 0;
