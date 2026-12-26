@@ -12,17 +12,22 @@ use os.apps.sshd.ssh_auth.{MAX_AUTH_ATTEMPTS, SshUserDb, ssh_user_db_register, s
 use os.apps.sshd.ssh_kex_random.{SshKexRandom}
 use os.apps.sshd.ssh_program.{SshProgramLauncher}
 use os.apps.sshd.ssh_recv_ring.{SSH_RECV_RING_CAPACITY}
-use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshLoginEnd, SSH_SEND_QUEUE_BYTES, SSH_END_TRANSPORT_FAILED, SSH_END_NOT_RECORDED}
+use os.apps.sshd.ssh_session.{SshSession, SshSessionState, SshLoginEnd, SshPasswordOutcome, SSH_SEND_QUEUE_BYTES, SSH_END_TRANSPORT_FAILED, SSH_END_NOT_RECORDED}
 use os.crypto.entropy.{crypto_entropy_bytes}
 use std.common.contracts.execution.simpleos_server_v1.{ServerLifecycleV1}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.net.peer_address.{peer_limit_key}
+use std.common.text_bytes.{bytes_to_text}
 use std.io_runtime.{file_delete, file_exists}
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
 use std.nogc_async_mut.net_service.audit.{SvcAuditEvent, svc_audit}
 use std.nogc_async_mut.net_service.auth_throttle.{AuthThrottle}
 use std.nogc_async_mut.net_service.limits.{SvcLimits, svc_limits_default}
+use std.nogc_async_mut.net_service.password_pool.{PasswordAnswer, PasswordPoolConfig}
 use std.nogc_async_mut.net_service.pump.{ServicePump}
 use std.nogc_async_mut.net_service.pump_core.{PUMP_DENIALS_PER_SECOND}
 use std.nogc_async_mut.net_service.pump_types.{SvcAction, SvcPeer, SvcSession, SvcDeadline, SvcChildEvent}
+use std.nogc_async_mut.service.byte_fifo.{ByteFifo}
 use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_create_v1, secret_file_read_v1}
 
 # Per-session retained buffer budget beyond the pump's send/receive queues:
@@ -36,6 +41,51 @@ pub val SSH_SESSION_RETAINED_BYTES: i64 = 1048576
 val _RECEIVE_BYTES: i64 = 8192
 val _THROTTLE_SECRET_BYTES: i64 = 32
 val _DISCONNECT_BY_APPLICATION: u32 = 11
+
+# Preallocated pending PasswordPool requests so late answers after disconnect
+# still settle throttle/audit without retaining per-login heap objects.
+val _SSH_PENDING_CHECKS_CAP: i64 = 64
+
+class SshPendingPassword:
+    job: i64
+    host: ByteFifo
+    name: ByteFifo
+    peer: ByteFifo
+
+    static fn new() -> SshPendingPassword:
+        SshPendingPassword(job: 0, host: ByteFifo.with_capacity(64),
+            name: ByteFifo.with_capacity(64), peer: ByteFifo.with_capacity(128))
+
+fn _password_outcome_of(answer: PasswordAnswer) -> SshPasswordOutcome:
+    match answer:
+        case PasswordAnswer.Match: SshPasswordOutcome.Match
+        case PasswordAnswer.NoMatch: SshPasswordOutcome.NoMatch
+        case PasswordAnswer.Damaged: SshPasswordOutcome.Damaged
+        case PasswordAnswer.Busy: SshPasswordOutcome.Busy
+        case PasswordAnswer.Unavailable: SshPasswordOutcome.Unavailable
+        case PasswordAnswer.WorkerEnded: SshPasswordOutcome.WorkerEnded
+        case PasswordAnswer.NoResult: SshPasswordOutcome.NoResult
+
+# Detached preallocated pending PasswordPool tables so SshServer holds only an
+# i64 slot handle and event_end_keep never walks all 64 x 3 ByteFifos per packet.
+# Rows are allocated once outside events and mutated strictly in place with
+# fixed-capacity ByteFifos.
+var _ssh_pending_tables: [[SshPendingPassword]] = []
+
+fn _ssh_pending_alloc() -> i64:
+    var pending: [SshPendingPassword] = []
+    var i: i64 = 0
+    while i < _SSH_PENDING_CHECKS_CAP:
+        pending.push(SshPendingPassword.new())
+        i = i + 1
+    val slot = _ssh_pending_tables.len()
+    _ssh_pending_tables.push(pending)
+    slot
+
+fn _ssh_pending_at(slot: i64) -> [SshPendingPassword]:
+    if slot >= 0 and slot < _ssh_pending_tables.len():
+        return _ssh_pending_tables[slot]
+    []
 
 # What all connections of one server share. Complete before the pump starts.
 pub class SshServer:
@@ -56,6 +106,9 @@ pub class SshServer:
     away_second: i64                             # logins turned away in this second
     away: i64
     away_untold: i64
+    use_password_pool: bool
+    next_password_job_id: i64
+    pending_passwords_slot: i64
 
     static fn new(accounts: SshUserDb, host_seed: [u8], host_public: [u8]) -> SshServer:
         SshServer(accounts_slot: ssh_user_db_register(accounts), host_seed: host_seed, host_public: host_public, guard: SshLoginGuard.new(-1),
@@ -63,7 +116,103 @@ pub class SshServer:
             sftp_files: sftp_no_files, send_queue_bytes: SSH_SEND_QUEUE_BYTES,
             login_limit_ms: SSH_PREAUTH_LIMIT_US / 1000, login_requests: MAX_AUTH_ATTEMPTS.to_i64(), opened: 0,
             ended: \_number, _session: (), audit: \event: svc_audit(event, current_time_ms()),
-            save_throttle: \_throttle, _now_ms: true, away_second: 0, away: 0, away_untold: 0)
+            save_throttle: \_throttle, _now_ms: true, away_second: 0, away: 0, away_untold: 0,
+            use_password_pool: false, next_password_job_id: 1, pending_passwords_slot: _ssh_pending_alloc())
+
+    me register_password_check(peer: text, name: text) -> i64:
+        val host = if peer == "": "" else: peer_limit_key(peer)
+        val pending = _ssh_pending_at(self.pending_passwords_slot)
+        var i: i64 = 0
+        while i < pending.len():
+            if pending[i].job == 0:
+                val row = pending[i]
+                row.host.clear()
+                row.name.clear()
+                row.peer.clear()
+                if not row.host.append(host.bytes()) or not row.name.append(name.bytes()) or not row.peer.append(peer.bytes()):
+                    row.host.clear()
+                    row.name.clear()
+                    row.peer.clear()
+                    return 0
+                val job = self.next_password_job_id
+                self.next_password_job_id = job + 1
+                row.job = job
+                return job
+            i = i + 1
+        0
+
+    me take_password_check(job: i64) -> (bool, text, text, text):
+        val pending = _ssh_pending_at(self.pending_passwords_slot)
+        var i: i64 = 0
+        while i < pending.len():
+            if pending[i].job == job:
+                val row = pending[i]
+                val host = bytes_to_text(row.host.peek(row.host.len()))
+                val name = bytes_to_text(row.name.peek(row.name.len()))
+                val peer = bytes_to_text(row.peer.peek(row.peer.len()))
+                row.host.clear()
+                row.name.clear()
+                row.peer.clear()
+                row.job = 0
+                return (true, host, name, peer)
+            i = i + 1
+        (false, "", "", "")
+
+    me settle_password_throttle(host: text, name: text, peer: text, outcome: SshPasswordOutcome, now_ms: i64, session_open: bool):
+        match outcome:
+            case SshPasswordOutcome.Match:
+                self.guard.settle_pool(true)
+                if host != "":
+                    self.guard.peers.record(host, name, true, now_ms)
+                if not session_open:
+                    val save = self.save_throttle
+                    if not save(self.guard.peers, now_ms):
+                        self._entry(peer, "", "auth", "error", "login throttle not saved")
+                    self._entry(peer, name, "auth", "ok", "client left before password answer")
+            case SshPasswordOutcome.NoMatch:
+                self.guard.settle_pool(false)
+                if host != "":
+                    self.guard.peers.record(host, name, false, now_ms)
+                if not session_open:
+                    val save = self.save_throttle
+                    if not save(self.guard.peers, now_ms):
+                        self._entry(peer, "", "auth", "error", "login throttle not saved")
+                    self._entry(peer, name, "auth", "denied", "client left before password answer")
+            case SshPasswordOutcome.Damaged:
+                self.guard.settle_pool(false)
+                if host != "":
+                    self.guard.peers.record(host, name, false, now_ms)
+                self._entry(peer, name, "auth", "error", "stored password verifier cannot be read")
+                if not session_open:
+                    val save = self.save_throttle
+                    if not save(self.guard.peers, now_ms):
+                        self._entry(peer, "", "auth", "error", "login throttle not saved")
+                    self._entry(peer, name, "auth", "denied", "client left before password answer")
+            case SshPasswordOutcome.Busy:
+                self.guard.undo_pool_charge()
+                if host != "":
+                    self.guard.peers.release(host, name, now_ms)
+                if not session_open:
+                    self.record_login(peer, name, SshLoginEnd.TurnedAway, "too many logins", now_ms)
+            case SshPasswordOutcome.Unavailable:
+                self.guard.undo_pool_charge()
+                if host != "":
+                    self.guard.peers.release(host, name, now_ms)
+                if not session_open:
+                    self.record_login(peer, name, SshLoginEnd.TurnedAway, "password checks unavailable", now_ms)
+            case SshPasswordOutcome.WorkerEnded:
+                self.guard.undo_pool_charge()
+                if host != "":
+                    self.guard.peers.record_cancelled(host, now_ms)
+                val save = self.save_throttle
+                if not save(self.guard.peers, now_ms):
+                    self._entry(peer, "", "auth", "error", "login throttle not saved")
+                if not session_open:
+                    self.record_login(peer, name, SshLoginEnd.TurnedAway, "password worker ended", now_ms)
+            case SshPasswordOutcome.NoResult:
+                self.guard.undo_pool_charge()
+                if host != "":
+                    self.guard.peers.release(host, name, now_ms)
 
     pub fn accounts_db() -> SshUserDb:
         ssh_user_db_at(self.accounts_slot)
@@ -123,6 +272,7 @@ class SshConnection:
         session.program_launcher = server.launcher
         val sftp_files = server.sftp_files
         session.sftp.use_files(sftp_files())
+        session.use_password_pool = server.use_password_pool
         session.record_login = \peer, name, end, why, now_ms: server.record_login(peer, name, end, why, now_ms)
         SshConnection(server: server, session: session, number: 0, open: false, login_told: false, paused: false, due_ms: 0)
 
@@ -133,6 +283,7 @@ class SshConnection:
         self.login_told = false
         self.paused = false
         self.due_ms = 0
+        self.session.use_password_pool = self.server.use_password_pool
         self.session.begin(peer.peer_addr, now_ms, self.server.login_limit_ms)
         [SvcAction.ReceiveSize(_RECEIVE_BYTES)] + self.actions()
 
@@ -157,6 +308,19 @@ class SshConnection:
             case _: pass_do_nothing
         self.actions()
 
+    me on_password(job: i64, answer: PasswordAnswer, now_ms: i64) -> [SvcAction]:
+        if not self.server.use_password_pool or job == 0 or job != self.session.pending_password_job:
+            return [SvcAction.Close("password answer not expected")]
+        self.session.now_ms = now_ms
+        val found = self.server.take_password_check(job)
+        if not found.0:
+            self.session.pending_password_job = 0
+            return [SvcAction.Close("password answer not expected")]
+        val outcome = _password_outcome_of(answer)
+        self.server.settle_password_throttle(found.1, found.2, found.3, outcome, now_ms, true)
+        self.session.finish_password_outcome(found.2, outcome)
+        self.actions()
+
     me on_close():
         if self.open:
             self.open = false
@@ -168,6 +332,28 @@ class SshConnection:
     me actions() -> [SvcAction]:
         var out: [SvcAction] = []
         val session = self.session
+        if session.password_check_ready:
+            var pw = session.take_password_check_bytes()
+            val name = bytes_to_text(session.password_name_out.peek(session.password_name_out.len()))
+            session.password_name_out.clear()
+            if session.state == SshSessionState.Closed:
+                if pw.len() > 0u64:
+                    secure_zero_u8_slots(pw)
+                session.pending_password_job = 0
+            else:
+                val peer = bytes_to_text(session.peer.peek(session.peer.len()))
+                val job = self.server.register_password_check(peer, name)
+                if job == 0:
+                    if pw.len() > 0u64:
+                        secure_zero_u8_slots(pw)
+                    self.server.guard.undo_pool_charge()
+                    if peer != "":
+                        self.server.guard.peers.release(peer_limit_key(peer), name, session.now_ms)
+                    session.finish_password_outcome(name, SshPasswordOutcome.Busy)
+                else:
+                    session.pending_password_job = job
+                    val verifier = self.server.accounts_db().verifier_of(name)
+                    out.push(SvcAction.CheckPassword(job, verifier, pw))
         if session.out.len() > 0:
             val bytes = session.out.take(session.out.len())
             session.queued = session.queued + bytes.len()
@@ -205,9 +391,7 @@ pub fn ssh_service_session(server: SshServer) -> SvcSession:
         on_sent: \_bytes, queued, now_ms: connection.on_sent(queued, now_ms),
         on_deadline: \why, now_ms: connection.on_deadline(why, now_ms),
         on_child: \_event, _now_ms: [],
-        # The session checks passwords itself and asks no worker process, so an
-        # answer from one is not expected.
-        on_password: \_job, _answer, _now_ms: [SvcAction.Close("password answer not expected")],
+        on_password: \job, answer, now_ms: connection.on_password(job, answer, now_ms),
         on_close: \_reason, _now_ms: connection.on_close(),
         pending_frame_bytes: \: connection.session.recv_ring.len().to_i64()
     )
@@ -263,6 +447,21 @@ pub fn ssh_service_default_limits() -> SvcLimits:
     out.max_frame_bytes = SSH_RECV_RING_CAPACITY.to_i64()
     out.max_send_queue_bytes = SSH_SEND_QUEUE_BYTES
     out
+
+pub fn ssh_service_late_password(server: SshServer) -> fn(i64, i64, PasswordAnswer, i64) -> ():
+    """Settle answers from PasswordPool workers whose client already closed."""
+    \_conn_id, job, answer, now_ms:
+        val found = server.take_password_check(job)
+        if found.0:
+            server.settle_password_throttle(found.1, found.2, found.3, _password_outcome_of(answer), now_ms, false)
+
+pub fn ssh_service_enable_password_pool(server: SshServer, mut pump: ServicePump, config: PasswordPoolConfig) -> Result<(), text>:
+    """Start jailed PasswordPool workers and switch sessions to non-blocking password checks."""
+    pump.check_passwords_with(config, ssh_service_late_password(server))?
+    server.use_password_pool = true
+    val db = server.accounts_db()
+    db.password_pool_active = true
+    Ok(())
 
 pub fn ssh_service_pump(server: SshServer, limits: SvcLimits, lifecycle: ServerLifecycleV1) -> Result<ServicePump, text>:
     """Err: with these limits nobody could log in."""
