@@ -119,8 +119,11 @@ struct AtomicReplaceRecoveryCaps {
 }
 fat32_atomic_replace_caps() -> AtomicReplaceRecoveryCaps
 fat32_atomic_replace(source_tmp, destination) -> Result<ReplaceReceipt, FsError>
-fat32_atomic_replace_recover() -> Result<RecoveryReceipt, FsError>
 ```
+
+Recovery runs at mount. After an unfinished replacement or rename the volume
+refuses changes. The next change then runs the same recovery (`_repair`) and is
+still refused; the changes after it are allowed if the recovery succeeded.
 
 Receipts contain journal generation, destination directory identity, old/new
 first cluster, terminal state, flush count, and recovered/not-recovered.  They
