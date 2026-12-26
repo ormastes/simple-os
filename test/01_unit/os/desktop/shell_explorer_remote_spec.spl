@@ -1,0 +1,570 @@
+# @covers src/os/desktop/_DesktopShell/shell_input_methods.spl
+# @covers src/os/apps/file_explorer/_FileExplorer/window_form.spl
+# @covers src/os/apps/file_explorer/_FileExplorer/local_place.spl
+# DesktopShell live SftpSteps mount_remote wiring over a same-thread loopback
+# TCP SSH channel (no apps/sshd, no std_files.spl).
+use std.spec
+use std.common.text_bytes.{text_to_bytes, bytes_to_text}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use os.desktop.shell.{DesktopShell}
+use os.desktop.shell_types.{APP_ID_FILE_MANAGER}
+use os.compositor.compositor.{Compositor}
+use os.compositor.browser_compositor_backend.{BrowserCompositorBackend}
+use os.compositor.input_backend.{InputBackend, host_event_from_polled}
+use common.ui.host_input_event.{HostInputEvent}
+use os.drivers.input.ps2_keyboard.{KeyEvent, Key}
+use os.drivers.input.ps2_mouse.{MouseEvent}
+use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry as VfsDirEntry}
+use os.services.vfs.vfs.{Filesystem, SeekWhence}
+use os.services.vfs.vfs_boot_state.{_vfs_ambient_mount_for_test, _vfs_ambient_reset_for_test}
+use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_string}
+use os.apps.ssh_client.ssh_known_hosts.{SshHostTrust, SshKnownHostsDb}
+use os.apps.ssh_client.connection.channel_state.{SshChannel, CHANNEL_OPEN}
+use os.apps.ssh_client.connection.ssh_connection.{SshConnection, ssh_connect_options}
+use os.apps.ssh_client.sftp.client.{SftpClient}
+use os.apps.ssh_client.sftp.remote_fs.{SftpSteps}
+use os.apps.ssh_client.sftp.wire.{
+    SFTP_OPEN, SFTP_CLOSE, SFTP_READ, SFTP_WRITE, SFTP_LSTAT, SFTP_FSTAT,
+    SFTP_OPENDIR, SFTP_READDIR, SFTP_STAT, SFTP_RENAME,
+    SFTP_STATUS, SFTP_HANDLE, SFTP_DATA, SFTP_NAME, SFTP_ATTRS,
+    SFTP_STATUS_OK, SFTP_STATUS_EOF, SFTP_FLAG_WRITE,
+    SftpCursor, sftp_request_seal
+}
+
+class _NoInput:
+    _unused: bool
+
+impl InputBackend for _NoInput:
+    me poll_event() -> HostInputEvent?:
+        host_event_from_polled(nil, nil, "", false, false, false)
+    me poll_key() -> KeyEvent?:
+        nil
+    me poll_mouse() -> MouseEvent?:
+        nil
+    fn alt_held() -> bool:
+        false
+    fn shift_held() -> bool:
+        false
+    fn ctrl_held() -> bool:
+        false
+    fn key_to_char(key: Key) -> text?:
+        nil
+
+val _SSH_OPEN: i64 = 3
+val _ENOENT: i64 = 2
+
+var g_r_dirs: [text] = []
+var g_r_files: [text] = []
+var g_r_bytes: [[u8]] = []
+var g_r_handles_id: [text] = []
+var g_r_handles_path: [text] = []
+var g_r_handles_sent: [bool] = []
+var g_r_hseq: i64 = 0
+var g_srv_rx: [u8] = []
+
+var g_l_dirs: [text] = []
+var g_l_paths: [text] = []
+var g_l_bytes: [[u8]] = []
+var g_l_open_paths: [text] = []
+var g_l_open_at: [i64] = []
+var g_l_next_fd: u64 = 1u64
+
+fn _reset_all():
+    g_r_dirs = ["/", "/docs"]
+    g_r_files = ["/readme.txt", "/docs/note.txt"]
+    g_r_bytes = [text_to_bytes("hello from sftp"), text_to_bytes("inside docs")]
+    g_r_handles_id = []
+    g_r_handles_path = []
+    g_r_handles_sent = []
+    g_r_hseq = 0
+    g_srv_rx = []
+
+    g_l_dirs = ["/", "/home", "/home/user", "/home/user/Downloads"]
+    g_l_paths = ["/local.txt"]
+    g_l_bytes = [text_to_bytes("local body")]
+    g_l_open_paths = []
+    g_l_open_at = []
+    g_l_next_fd = 1u64
+
+fn _idx(items: [text], want: text) -> i64:
+    var i = 0
+    while i < items.len():
+        if items[i] == want:
+            return i
+        i = i + 1
+    -1
+
+fn _parent(path: text) -> text:
+    val idx = path.rfind("/")
+    if idx <= 0: "/" else: path.slice(0, idx)
+
+fn _put_rfile(path: text, data: [u8]):
+    val i = _idx(g_r_files, path)
+    if i >= 0:
+        g_r_bytes[i] = data
+        return
+    g_r_files.push(path)
+    g_r_bytes.push(data)
+
+fn _drop_rfile(path: text):
+    var nf: [text] = []
+    var nb: [[u8]] = []
+    var i = 0
+    while i < g_r_files.len():
+        if g_r_files[i] != path:
+            nf.push(g_r_files[i])
+            nb.push(g_r_bytes[i])
+        i = i + 1
+    g_r_files = nf
+    g_r_bytes = nb
+
+fn _put_lfile(path: text, data: [u8]):
+    val i = _idx(g_l_paths, path)
+    if i >= 0:
+        g_l_bytes[i] = data
+        return
+    g_l_paths.push(path)
+    g_l_bytes.push(data)
+
+fn _drop_lfile(path: text):
+    var np: [text] = []
+    var nb: [[u8]] = []
+    var i = 0
+    while i < g_l_paths.len():
+        if g_l_paths[i] != path:
+            np.push(g_l_paths[i])
+            nb.push(g_l_bytes[i])
+        i = i + 1
+    g_l_paths = np
+    g_l_bytes = nb
+
+fn _node(is_dir: bool, size: i64) -> FsNode:
+    FsNode(id: 1u64, kind: if is_dir: FsNodeKind.Directory else: FsNodeKind.File,
+        size: size.to_u64(), permissions: 0o644u16, owner: 0u32, group: 0u32, created_ns: 0u64, modified_ns: 0u64)
+
+class _LocalFs:
+    _unused: bool
+
+impl Filesystem for _LocalFs:
+    fn stat_no_follow(path: text) -> Result<FsNode, text>: self.stat(path)
+    fn readlink(path: text) -> Result<text, text>: Err("EINVAL")
+    fn fs_name() -> text: "locfs"
+    fn mount(device: text, options: text) -> Result<bool, text>: Ok(true)
+    fn unmount() -> Result<bool, text>: Ok(true)
+    fn open(path: text, flags: FileFlags) -> Result<u64, text>:
+        val fd = g_l_next_fd
+        g_l_next_fd = g_l_next_fd + 1u64
+        if flags.create:
+            _put_lfile(path, [])
+        elif _idx(g_l_paths, path) < 0:
+            return Err("ENOENT")
+        g_l_open_paths.push(path)
+        g_l_open_at.push(0)
+        Ok(fd)
+    fn read(handle: u64, size: u64) -> Result<[u8], text>:
+        val slot = (handle - 1u64).to_i64()
+        val p = g_l_open_paths[slot]
+        val i = _idx(g_l_paths, p)
+        if i < 0: return Err("ENOENT")
+        val at = g_l_open_at[slot]
+        val src = g_l_bytes[i]
+        if at >= src.len():
+            return Ok([])
+        val end = if at + size.to_i64() < src.len(): at + size.to_i64() else: src.len()
+        var out: [u8] = []
+        var j = at
+        while j < end:
+            out.push(src[j])
+            j = j + 1
+        g_l_open_at[slot] = end
+        Ok(out)
+    fn write(handle: u64, data: [u8]) -> Result<u64, text>:
+        val slot = (handle - 1u64).to_i64()
+        val p = g_l_open_paths[slot]
+        val i = _idx(g_l_paths, p)
+        if i < 0: return Err("ENOENT")
+        var cur = g_l_bytes[i]
+        for b in data: cur.push(b)
+        g_l_bytes[i] = cur
+        Ok(data.len().to_u64())
+    fn close(handle: u64) -> Result<bool, text>: Ok(true)
+    fn seek(handle: u64, offset: i64, whence: SeekWhence) -> Result<u64, text>: Ok(0u64)
+    fn stat(path: text) -> Result<FsNode, text>:
+        val norm = if path == "": "/" else: path
+        if _idx(g_l_dirs, norm) >= 0: return Ok(_node(true, 0))
+        val i = _idx(g_l_paths, norm)
+        if i >= 0: return Ok(_node(false, g_l_bytes[i].len()))
+        Err("ENOENT")
+    fn chmod(path: text, mode: u16) -> Result<bool, text>: Ok(true)
+    fn mkdir(path: text) -> Result<bool, text>: Ok(true)
+    fn rmdir(path: text) -> Result<bool, text>: Ok(true)
+    fn readdir(path: text) -> Result<[VfsDirEntry], text>:
+        val norm = if path == "": "/" else: path
+        var out: [VfsDirEntry] = []
+        for d in g_l_dirs:
+            if d != norm and _parent(d) == norm:
+                val parts = d.split("/")
+                out.push(VfsDirEntry(name: parts[parts.len() - 1], node: _node(true, 0)))
+        var i = 0
+        while i < g_l_paths.len():
+            if _parent(g_l_paths[i]) == norm:
+                val parts = g_l_paths[i].split("/")
+                out.push(VfsDirEntry(name: parts[parts.len() - 1], node: _node(false, g_l_bytes[i].len())))
+            i = i + 1
+        Ok(out)
+    fn unlink(path: text) -> Result<bool, text>:
+        _drop_lfile(path)
+        Ok(true)
+    fn rename(old_path: text, new_path: text) -> Result<bool, text>:
+        val i = _idx(g_l_paths, old_path)
+        if i < 0: return Err("ENOENT")
+        _put_lfile(new_path, g_l_bytes[i])
+        _drop_lfile(old_path)
+        Ok(true)
+    fn symlink(target: text, link_path: text) -> Result<bool, text>: Ok(true)
+
+fn _u32_be(data: [u8], at: i64) -> i64:
+    data[at].to_i64() * 16777216 + data[at + 1].to_i64() * 65536 + data[at + 2].to_i64() * 256 + data[at + 3].to_i64()
+
+fn _push_attrs(mut p: [u8], size: i64, perms: i64) -> [u8]:
+    p = ssh_put_u32(p, 5u32)
+    p = ssh_put_u32(p, (size / 4294967296).to_u32())
+    p = ssh_put_u32(p, (size % 4294967296).to_u32())
+    ssh_put_u32(p, perms.to_u32())
+
+fn _send_sftp(sock: TcpStream, sftp_pkt: [u8]):
+    var payload: [u8] = [94u8]
+    payload = ssh_put_u32(payload, 0u32)
+    payload = ssh_put_string(payload, sftp_pkt)
+    var pad = 8 - ((payload.len() + 5) % 8)
+    if pad < 4:
+        pad = pad + 8
+    val pkt_len = 1 + payload.len() + pad
+    var wire: [u8] = []
+    wire = ssh_put_u32(wire, pkt_len.to_u32())
+    wire.push(pad.to_u8())
+    for b in payload: wire.push(b)
+    var i = 0
+    while i < pad:
+        wire.push(0u8)
+        i = i + 1
+    val _ = sock.write_all(wire)
+
+fn _reply_status(id: i64, code: i64) -> [u8]:
+    var p: [u8] = [0u8, 0u8, 0u8, 0u8, SFTP_STATUS.to_u8()]
+    p = ssh_put_u32(p, id.to_u32())
+    p = ssh_put_u32(p, code.to_u32())
+    p = ssh_put_string(p, text_to_bytes(""))
+    p = ssh_put_string(p, text_to_bytes(""))
+    sftp_request_seal(p)
+    p
+
+fn _reply_handle(id: i64, h: text) -> [u8]:
+    var p: [u8] = [0u8, 0u8, 0u8, 0u8, SFTP_HANDLE.to_u8()]
+    p = ssh_put_u32(p, id.to_u32())
+    p = ssh_put_string(p, text_to_bytes(h))
+    sftp_request_seal(p)
+    p
+
+fn _reply_attrs(id: i64, size: i64, perms: i64) -> [u8]:
+    var p: [u8] = [0u8, 0u8, 0u8, 0u8, SFTP_ATTRS.to_u8()]
+    p = ssh_put_u32(p, id.to_u32())
+    p = _push_attrs(p, size, perms)
+    sftp_request_seal(p)
+    p
+
+fn _reply_data(id: i64, data: [u8]) -> [u8]:
+    var p: [u8] = [0u8, 0u8, 0u8, 0u8, SFTP_DATA.to_u8()]
+    p = ssh_put_u32(p, id.to_u32())
+    p = ssh_put_string(p, data)
+    sftp_request_seal(p)
+    p
+
+fn _new_handle(path: text) -> text:
+    g_r_hseq = g_r_hseq + 1
+    val h = "h{g_r_hseq}"
+    g_r_handles_id.push(h)
+    g_r_handles_path.push(path)
+    g_r_handles_sent.push(false)
+    h
+
+fn _handle_sftp_req(sock: TcpStream, pkt: [u8]):
+    val kind = pkt[4].to_i64()
+    var cur = SftpCursor.over(pkt, 5)
+    val id = cur.u32_value()
+    if kind == SFTP_OPENDIR:
+        val path = bytes_to_text(cur.string_value(4096))
+        if _idx(g_r_dirs, path) >= 0:
+            _send_sftp(sock, _reply_handle(id, _new_handle(path)))
+        else:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+    elif kind == SFTP_READDIR:
+        val h = bytes_to_text(cur.string_value(256))
+        val hi = _idx(g_r_handles_id, h)
+        if hi < 0 or g_r_handles_sent[hi]:
+            _send_sftp(sock, _reply_status(id, SFTP_STATUS_EOF))
+            return
+        g_r_handles_sent[hi] = true
+        val dir = g_r_handles_path[hi]
+        val prefix = if dir == "/": "/" else: "{dir}/"
+        var names: [text] = []
+        var is_ds: [bool] = []
+        var sizes: [i64] = []
+        for d in g_r_dirs:
+            if d != dir and d.starts_with(prefix):
+                val rest = d.slice(prefix.len(), d.len())
+                if not rest.contains("/"):
+                    names.push(rest)
+                    is_ds.push(true)
+                    sizes.push(0)
+        var fi = 0
+        while fi < g_r_files.len():
+            val f = g_r_files[fi]
+            if f.starts_with(prefix):
+                val rest = f.slice(prefix.len(), f.len())
+                if not rest.contains("/"):
+                    names.push(rest)
+                    is_ds.push(false)
+                    sizes.push(g_r_bytes[fi].len())
+            fi = fi + 1
+        if names.len() == 0:
+            _send_sftp(sock, _reply_status(id, SFTP_STATUS_EOF))
+            return
+        var p: [u8] = [0u8, 0u8, 0u8, 0u8, SFTP_NAME.to_u8()]
+        p = ssh_put_u32(p, id.to_u32())
+        p = ssh_put_u32(p, names.len().to_u32())
+        var ni = 0
+        while ni < names.len():
+            p = ssh_put_string(p, text_to_bytes(names[ni]))
+            p = ssh_put_string(p, text_to_bytes(names[ni]))
+            p = _push_attrs(p, sizes[ni], if is_ds[ni]: 0o040755 else: 0o100644)
+            ni = ni + 1
+        sftp_request_seal(p)
+        _send_sftp(sock, p)
+    elif kind == SFTP_STAT or kind == SFTP_LSTAT:
+        val path = bytes_to_text(cur.string_value(4096))
+        if _idx(g_r_dirs, path) >= 0:
+            _send_sftp(sock, _reply_attrs(id, 0, 0o040755))
+        else:
+            val fi = _idx(g_r_files, path)
+            if fi >= 0:
+                _send_sftp(sock, _reply_attrs(id, g_r_bytes[fi].len(), 0o100644))
+            else:
+                _send_sftp(sock, _reply_status(id, _ENOENT))
+    elif kind == SFTP_OPEN:
+        val path = bytes_to_text(cur.string_value(4096))
+        val flags = cur.u32_value()
+        if (flags & SFTP_FLAG_WRITE) != 0:
+            _put_rfile(path, [])
+            _send_sftp(sock, _reply_handle(id, _new_handle(path)))
+        elif _idx(g_r_files, path) >= 0:
+            _send_sftp(sock, _reply_handle(id, _new_handle(path)))
+        else:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+    elif kind == SFTP_FSTAT:
+        val h = bytes_to_text(cur.string_value(256))
+        val hi = _idx(g_r_handles_id, h)
+        if hi < 0:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+            return
+        val fi = _idx(g_r_files, g_r_handles_path[hi])
+        if fi >= 0:
+            _send_sftp(sock, _reply_attrs(id, g_r_bytes[fi].len(), 0o100644))
+        else:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+    elif kind == SFTP_READ:
+        val h = bytes_to_text(cur.string_value(256))
+        val off = cur.u64_value()
+        val max_b = cur.u32_value()
+        val hi = _idx(g_r_handles_id, h)
+        if hi < 0:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+            return
+        val fi = _idx(g_r_files, g_r_handles_path[hi])
+        if fi < 0:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+            return
+        val src = g_r_bytes[fi]
+        if off >= src.len():
+            _send_sftp(sock, _reply_status(id, SFTP_STATUS_EOF))
+            return
+        val end = if off + max_b < src.len(): off + max_b else: src.len()
+        _send_sftp(sock, _reply_data(id, src[off:end]))
+    elif kind == SFTP_WRITE:
+        val h = bytes_to_text(cur.string_value(256))
+        val _off = cur.u64_value()
+        val data = cur.string_value(262144)
+        val hi = _idx(g_r_handles_id, h)
+        if hi < 0:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+            return
+        val fi = _idx(g_r_files, g_r_handles_path[hi])
+        var buf = if fi >= 0: g_r_bytes[fi] else: []
+        for b in data: buf.push(b)
+        _put_rfile(g_r_handles_path[hi], buf)
+        _send_sftp(sock, _reply_status(id, SFTP_STATUS_OK))
+    elif kind == SFTP_RENAME:
+        val old_p = bytes_to_text(cur.string_value(4096))
+        val new_p = bytes_to_text(cur.string_value(4096))
+        val fi = _idx(g_r_files, old_p)
+        if fi >= 0:
+            _put_rfile(new_p, g_r_bytes[fi])
+            _drop_rfile(old_p)
+            _send_sftp(sock, _reply_status(id, SFTP_STATUS_OK))
+        else:
+            _send_sftp(sock, _reply_status(id, _ENOENT))
+    else:
+        _send_sftp(sock, _reply_status(id, SFTP_STATUS_OK))
+
+fn _serve_nonblocking(sock: TcpStream):
+    val chunk = sock.read(65536)
+    if chunk.is_ok():
+        for b in chunk.unwrap():
+            g_srv_rx.push(b)
+    while g_srv_rx.len() >= 4:
+        val pkt_len = _u32_be(g_srv_rx, 0)
+        if g_srv_rx.len() < 4 + pkt_len:
+            return
+        val pad_len = g_srv_rx[4].to_i64()
+        val payload_len = pkt_len - 1 - pad_len
+        val payload = g_srv_rx[5:5 + payload_len]
+        val rest = g_srv_rx[4 + pkt_len:g_srv_rx.len()]
+        g_srv_rx = rest
+        if payload.len() > 9 and payload[0].to_i64() == 94:
+            val data_len = _u32_be(payload, 5)
+            _handle_sftp_req(sock, payload[9:9 + data_len])
+
+fn _pair() -> (SshConnection, SftpSteps, TcpStream):
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val port = listener.local_addr().unwrap().split(":")[1].to_int() ?? 0
+    val client_sock = TcpStream.connect("127.0.0.1:{port}").unwrap()
+    val server_sock = listener.accept().unwrap()
+    val _ = listener.close()
+    val _ = client_sock.set_nodelay(true)
+    val _ = server_sock.set_nodelay(true)
+    val _ = client_sock.set_read_timeout(15)
+    val _ = server_sock.set_read_timeout(15)
+    val trust = SshHostTrust(known_hosts: SshKnownHostsDb(entries: []), accept_once: [])
+    var opts = ssh_connect_options("127.0.0.1", port, trust)
+    opts.timeout_ms = 500
+    var conn = SshConnection.over(client_sock, opts)
+    conn.phase = _SSH_OPEN
+    var ch = SshChannel.with_window(131072)
+    ch.start(1, false)
+    ch.state = CHANNEL_OPEN
+    ch.remote_id = 7
+    ch.remote_max = 32768
+    ch.remote_window = 1048576
+    conn.channels.push(ch)
+    var sftp = SftpClient.over_channel(conn, conn.channels[0].handle)
+    sftp.can_replace = false
+    (conn, SftpSteps.new(sftp), server_sock)
+
+fn _make_shell() -> DesktopShell:
+    val backend = BrowserCompositorBackend.new(1024, 768)
+    val compositor = Compositor.with_backends(backend, _NoInput(_unused: false), 1024, 768)
+    var shell = DesktopShell.new(compositor)
+    shell.set_task_reaper_enabled(false)
+    shell
+
+fn _pump(mut shell: DesktopShell, srv: TcpStream):
+    var i = 0
+    while i < 80 and shell.explorer_tool.reading():
+        val _news = shell.pump_explorer()
+        _serve_nonblocking(srv)
+        i = i + 1
+
+fn _pick_name(shell: DesktopShell, wid: i32, name: text) -> bool:
+    val entries = shell.explorer_tool.columns[0].entries
+    var i = 0
+    while i < entries.len():
+        if entries[i].name == name:
+            return shell.handle_gui_content_action(wid, "pick:{i}")
+        i = i + 1
+    false
+
+describe "DesktopShell live SftpSteps mount_remote wiring":
+    it "fails closed with clear status when no SFTP session is configured":
+        _reset_all()
+        _vfs_ambient_reset_for_test()
+        expect(_vfs_ambient_mount_for_test("/", "locfs", _LocalFs(_unused: false))).to_equal(true)
+        var shell = _make_shell()
+        expect(shell.open_builtin_primitive_tool("File Manager")).to_equal(true)
+        val wid = shell.compositor.windows_for_app(APP_ID_FILE_MANAGER)[0].to_i32()
+        var init_i = 0
+        while init_i < 10 and shell.explorer_tool.reading():
+            val _ = shell.pump_explorer()
+            init_i = init_i + 1
+        expect(shell.handle_gui_content_action(wid, "explorer.connect_sftp")).to_equal(false)
+        expect(shell.explorer_tool.window_said()).to_contain("No SFTP connection configured")
+        expect(shell.handle_gui_content_action(wid, "open_remote")).to_equal(false)
+        expect(shell.explorer_tool.window_said()).to_contain("No remote place connected")
+        expect(shell.handle_gui_content_action(wid, "close_remote")).to_equal(false)
+        expect(shell.explorer_tool.window_said()).to_contain("No remote place connected")
+        expect(shell.handle_gui_content_action(wid, "download_picked")).to_equal(false)
+        expect(shell.explorer_tool.window_said()).to_contain("No remote place connected")
+        expect(shell.handle_gui_content_action(wid, "upload_picked")).to_equal(false)
+        expect(shell.explorer_tool.window_said()).to_contain("No remote place connected")
+        _vfs_ambient_reset_for_test()
+
+    it "refuses mounting a disconnected SftpSteps session":
+        _reset_all()
+        _vfs_ambient_reset_for_test()
+        expect(_vfs_ambient_mount_for_test("/", "locfs", _LocalFs(_unused: false))).to_equal(true)
+        val (conn, sftp_steps, srv) = _pair()
+        sftp_steps.close()
+        var shell = _make_shell()
+        expect(shell.open_builtin_primitive_tool("File Manager")).to_equal(true)
+        var init_i = 0
+        while init_i < 10 and shell.explorer_tool.reading():
+            val _ = shell.pump_explorer()
+            init_i = init_i + 1
+        expect(shell.mount_explorer_sftp("loopback", sftp_steps)).to_equal(false)
+        expect(shell.explorer_tool.has_remote()).to_equal(false)
+        expect(shell.explorer_tool.window_said()).to_contain("closed")
+        expect(conn.fault).to_equal(0)
+        val _ = srv.close()
+        _vfs_ambient_reset_for_test()
+
+    it "mounts loopback SftpSteps, switches local/remote, downloads via download_picked, and unmounts cleanly":
+        _reset_all()
+        _vfs_ambient_reset_for_test()
+        expect(_vfs_ambient_mount_for_test("/", "locfs", _LocalFs(_unused: false))).to_equal(true)
+        val (conn, sftp_steps, srv) = _pair()
+        var shell = _make_shell()
+        expect(shell.open_builtin_primitive_tool("File Manager")).to_equal(true)
+        val wid = shell.compositor.windows_for_app(APP_ID_FILE_MANAGER)[0].to_i32()
+
+        expect(shell.mount_explorer_sftp("loopback", sftp_steps)).to_equal(true)
+        _pump(shell, srv)
+        expect(shell.explorer_tool.is_remote_active()).to_equal(true)
+        expect(shell.explorer_tool.columns[0].entries.len()).to_equal(2)
+        expect(shell.explorer_tool.window_ui().current_tree().find_widget("fw_path").unwrap().get_prop("label")).to_contain("sftp://loopback")
+
+        # Download picked remote file into local Downloads via DesktopShell action.
+        expect(_pick_name(shell, wid, "readme.txt")).to_equal(true)
+        expect(shell.handle_gui_content_action(wid, "download_picked")).to_equal(true)
+        _pump(shell, srv)
+        expect(shell.explorer_tool.window_said()).to_contain("Downloaded")
+        val dl_idx = _idx(g_l_paths, "/home/user/Downloads/readme.txt")
+        expect(dl_idx >= 0).to_equal(true)
+        expect(bytes_to_text(g_l_bytes[dl_idx])).to_equal("hello from sftp")
+        expect(_idx(g_r_files, "/readme.txt") >= 0).to_equal(true)
+
+        # Switch back to Local, verify local entry, then switch back to Remote.
+        expect(shell.handle_gui_content_action(wid, "open_local")).to_equal(true)
+        _pump(shell, srv)
+        expect(shell.explorer_tool.is_remote_active()).to_equal(false)
+        expect(shell.handle_gui_content_action(wid, "open_remote")).to_equal(true)
+        _pump(shell, srv)
+        expect(shell.explorer_tool.is_remote_active()).to_equal(true)
+
+        # Unmount closes only SFTP channel; underlying SshConnection stays healthy.
+        expect(shell.handle_gui_content_action(wid, "close_remote")).to_equal(true)
+        expect(shell.explorer_tool.has_remote()).to_equal(false)
+        expect(shell.explorer_tool.is_remote_active()).to_equal(false)
+        expect(sftp_steps.is_connected()).to_equal(false)
+        expect(conn.fault).to_equal(0)
+        expect(shell.explorer_tool.window_ui().current_tree().find_widget("fw_close_remote").is_none()).to_equal(true)
+        val _ = srv.close()
+        _vfs_ambient_reset_for_test()
