@@ -66,6 +66,7 @@ typedef struct {
     char data[];
 } RuntimeString;
 #include "../../common/boot/baremetal_text_letters.h"
+#include "../../common/boot/virtio_early_queue_pool.h"
 _Static_assert(offsetof(RuntimeString, len) == 8, "RuntimeString.len must sit at offset 8");
 _Static_assert(offsetof(RuntimeString, data) == 16, "RuntimeString.data must sit at offset 16");
 

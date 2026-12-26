@@ -29,6 +29,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "../../common/boot/virtio_early_queue_pool.h"
 
 typedef uint64_t RuntimeValue;
 

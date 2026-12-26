@@ -5,6 +5,8 @@ typedef int64_t RuntimeValue; /* 64-bit on every arch (PR #10816) */
 
 #define UART_BASE 0x10000000UL
 #include "../../common/baremetal_16550_serial.h"
+#define SIMPLEOS_VIRTIO_EARLY_QUEUE_SLOTS 0U
+#include "../../common/boot/virtio_early_queue_pool.h"
 #define SIFIVE_TEST_BASE 0x100000UL
 #define VIRTIO_MMIO_BASE 0x10001000UL
 #define VIRTIO_MMIO_STRIDE 0x1000UL

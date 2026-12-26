@@ -284,6 +284,7 @@ static void *_heap_alloc(size_t sz)
 }
 
 #include "../../common/boot/baremetal_text_letters.h"
+#include "../../common/boot/virtio_early_queue_pool.h"
 
 static int arm64_heap_contains(const void *p, size_t min_size)
 {
@@ -292,6 +293,16 @@ static int arm64_heap_contains(const void *p, size_t min_size)
     uintptr_t base = (uintptr_t)_heap;
     uintptr_t used_end = base + _heap_state.used;
     return addr >= base && addr + min_size >= addr && addr + min_size <= used_end;
+}
+
+uint64_t simpleos_arm64_heap_base(void)
+{
+    return (uint64_t)(uintptr_t)_heap;
+}
+
+uint64_t simpleos_arm64_heap_size(void)
+{
+    return (uint64_t)sizeof(_heap);
 }
 
 extern char _start[] __attribute__((weak));
@@ -6025,6 +6036,11 @@ static uint32_t arm64_user_stdout_len = 0;
     (((uintptr_t)_kernel_end + ARM64_UAS_REGION_SIZE - 1) & ~(ARM64_UAS_REGION_SIZE - 1))
 #define ARM64_USER_PAGE_POOL_BASE \
     (ARM64_UAS_REGION_BASE + ARM64_UAS_REGION_SIZE * ARM64_UAS_MAX_SPACES)
+
+uint64_t simpleos_arm64_uas_base(void)
+{
+    return (uint64_t)ARM64_UAS_REGION_BASE;
+}
 
 /* Pages handed to Simple code, from the end of the pool downwards: a launch
  * starts the pool over at its beginning and must not hand these out again. */
