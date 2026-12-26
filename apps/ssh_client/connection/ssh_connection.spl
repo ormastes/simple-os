@@ -1,12 +1,19 @@
 #![allow(unnamed_duplicate_typed_args)]
 # A long-lived SSH client connection: key exchange and rekey, login, several
-# session channels with flow control. One thread, blocking with a bound on
-# every wait; whoever waits for one channel also moves the others.
+# session channels with flow control. One thread; whoever waits for one channel
+# also moves the others.
+#
+# Connect and login are stages with one deadline each: a caller that must not
+# block begins a stage and calls step(), which waits no longer than it is told.
+# connect(), login_password(), login_key(), open_channel() and the requests do
+# the same and wait for the end. Sending never waits: packets that the socket
+# does not take go out with the next steps, and a server that takes nothing for
+# timeout_ms ends the connection.
 #
 # Memory: compiled code frees nothing it drops, so packets, key exchanges and
 # login requests are handled inside scratch scopes. Whatever runs there only
 # changes numbers and fixed buffers of this object; it never stores a value it
-# allocated. A connection itself keeps its buffers, about 180 kB, for the life
+# allocated. A connection itself keeps its buffers, about 225 kB, for the life
 # of the process.
 
 use os.apps.sshd.ssh_packet.{ssh_get_u32, ssh_put_u32, ssh_get_string, ssh_get_text}
@@ -69,6 +76,9 @@ val _PHASE_SERVICE: i64 = 1
 val _PHASE_AUTH: i64 = 2
 val _PHASE_OPEN: i64 = 3
 val _PHASE_CLOSED: i64 = 4
+val _PHASE_GREETING: i64 = 5                  # before the first key exchange: the version lines
+
+val _SEND_RETRY_MS: i64 = 20                  # the longest wait for input while packets wait to be sent
 
 val _KEX_NONE: i64 = 0
 val _KEX_SENT: i64 = 1                        # our KEXINIT is out, the server's is not here
@@ -142,6 +152,7 @@ class SshConnection:
     kex: i64
     due: i64
     kex_deadline: i64
+    stage_deadline: i64                       # of the connect or login that step() works on
     my_kexinit: ByteFifo
     peer_kexinit: ByteFifo
     peer_reply: ByteFifo
@@ -155,6 +166,7 @@ class SshConnection:
     skip_guess: bool
     kex_done: i64                             # finished exchanges
     received: i64                             # packets, for UNIMPLEMENTED and strict order
+    service_asked: bool
     ext_info: i64                             # 1 = the next message may be EXT_INFO, 2 = only success may follow
     auth: i64
     banners: i64
@@ -173,20 +185,29 @@ class SshConnection:
             trust: options.trust, timeout_ms: options.timeout_ms, rekey_bytes: options.rekey_bytes,
             entropy: options.entropy, phase: _PHASE_KEX, fault: SSH_OK,
             said: ByteFifo.with_capacity(512), banner: ByteFifo.with_capacity(4096),
-            kex: _KEX_NONE, due: _DUE_NONE, kex_deadline: 0,
+            kex: _KEX_NONE, due: _DUE_NONE, kex_deadline: 0, stage_deadline: 0,
             my_kexinit: ByteFifo.with_capacity(1024), peer_kexinit: ByteFifo.with_capacity(8192),
             peer_reply: ByteFifo.with_capacity(4096), server_version: ByteFifo.with_capacity(255),
             host_key: ByteFifo.with_capacity(4096), kex_private: ByteFifo.with_capacity(32),
             next_key: ByteFifo.with_capacity(32), next_iv: ByteFifo.with_capacity(12),
             session_id: ByteFifo.with_capacity(32), strict: false, skip_guess: false, kex_done: 0, received: 0,
-            ext_info: 0, auth: _AUTH_NONE, banners: 0, channels: [], last_handle: 0, request_failures: 0,
+            service_asked: false, ext_info: 0, auth: _AUTH_NONE, banners: 0, channels: [], last_handle: 0, request_failures: 0,
             refusals: _numbers(_MAX_QUEUED), refusal_count: 0, unknowns: _numbers(_MAX_QUEUED), unknown_count: 0,
             no_input: ByteFifo.with_capacity(1))
 
-    # Connect, exchange keys and check the server's host key; no secret is sent.
-    # After a failed host key check `fault` tells why and presented_host_key()
-    # returns the key, so that a user can be asked about an unknown one.
+    # Connect, exchange keys, check the server's host key and ask for the login
+    # service; no secret is sent. After a failed host key check `fault` tells
+    # why and presented_host_key() returns the key, so that a user can be asked
+    # about an unknown one.
     static fn connect(options: SshConnectOptions) -> SshConnection:
+        var made = SshConnection.begin_connect(options)
+        made._finish_stage()
+        made
+
+    # The same up to the greeting; step() does the rest.
+    # ponytail: the TCP connect itself still blocks up to timeout_ms; it goes
+    # over to begin_connect of the library's network client when that is there.
+    static fn begin_connect(options: SshConnectOptions) -> SshConnection:
         val stream = match TcpStream.connect_timeout("{options.host}:{options.port}", options.timeout_ms):
             case Ok(opened): opened
             case Err(_): TcpStream.from_accepted_fd(-1)
@@ -195,8 +216,46 @@ class SshConnection:
             made._fail(SSH_FAULT_IO)
             return made
         stream.set_nodelay(true)
-        made._handshake()
+        made.phase = _PHASE_GREETING
+        made._begin_stage()
+        val greeted = made.link.post_raw(ssh_client_version_wire())
+        if greeted < 0:
+            made._fail(greeted)
         made
+
+    me _begin_stage():
+        self.stage_deadline = time_now_monotonic_ms() + self.timeout_ms
+
+    # A key exchange that the server began is part of the stage.
+    fn _stage_done() -> bool:
+        (self.phase == _PHASE_AUTH or self.phase == _PHASE_OPEN) and self.auth != _AUTH_WAIT and self.kex == _KEX_NONE
+
+    # Work once on the connect or login that was begun, waiting for the server
+    # up to wait_ms. SSH_IDLE until it is done, then SSH_OK (login_result() has
+    # the answer to a login), or the fault that ended the connection.
+    me step(wait_ms: i64) -> i64:
+        if self.fault != SSH_OK:
+            return self.fault
+        if self._stage_done():
+            return SSH_OK
+        val until = time_now_monotonic_ms() + wait_ms
+        val limit = if until < self.stage_deadline: until else: self.stage_deadline
+        val moved = if self.phase == _PHASE_GREETING: self._greet(limit) else: self.pump(limit)
+        if moved < 0:
+            return self._fail(moved)
+        if self.phase == _PHASE_SERVICE and self.kex == _KEX_NONE and not self.service_asked:
+            self.service_asked = true
+            if self._ask_service() != SSH_OK:
+                return self.fault
+        if self._stage_done():
+            return SSH_OK
+        if time_now_monotonic_ms() >= self.stage_deadline: self._fail(SSH_FAULT_TIMEOUT) else: SSH_IDLE
+
+    me _finish_stage() -> i64:
+        var done = self.step(self.timeout_ms)
+        while done == SSH_IDLE:
+            done = self.step(self.timeout_ms)
+        done
 
     fn is_open() -> bool:
         self.phase == _PHASE_OPEN
@@ -214,7 +273,8 @@ class SshConnection:
     fn rekey_count() -> i64:
         if self.kex_done > 0: self.kex_done - 1 else: 0
 
-    # Safe to call at any time and more than once.
+    # Safe to call at any time and more than once. Waits for nothing: what the
+    # server has not taken by now is lost.
     me close():
         if self.phase != _PHASE_CLOSED:
             if self.fault == SSH_OK:
@@ -234,7 +294,7 @@ class SshConnection:
 
     me _say_goodbye(reason: u32):
         val scoped = _tables_ready and transient_scope_begin()
-        self.link.send(ssh_build_disconnect(reason, ""), 200)
+        self.link.post(ssh_build_disconnect(reason, ""))
         if scoped:
             transient_scope_end()
 
@@ -257,8 +317,8 @@ class SshConnection:
             return self.fault
         if self.link.tx_encrypted and not ssh_rekey_wire_sequence_allowed_v1(self.link.tx_count.to_u32()):
             return self._fail(SSH_FAULT_PROTOCOL)
-        val sent = self.link.send(payload, self.timeout_ms)
-        if sent == SSH_OK: SSH_OK else: self._fail(sent)
+        val sent = self.link.post(payload)
+        if sent < 0: self._fail(sent) else: SSH_OK
 
     # ---------------------------------------------------------------- receive
 
@@ -272,12 +332,16 @@ class SshConnection:
         var limit = deadline_ms
         if self.kex != _KEX_NONE and self.kex_deadline < limit:
             limit = self.kex_deadline
+        if self.link.tx.len() > 0 and time_now_monotonic_ms() + _SEND_RETRY_MS < limit:
+            limit = time_now_monotonic_ms() + _SEND_RETRY_MS
         val scoped = transient_scope_begin()
         val moved = self._pump_scoped(limit)
         if scoped:
             transient_scope_end()
         if moved < 0:
             return self._fail(moved)
+        if self.link.stuck_ms() >= self.timeout_ms:
+            return self._fail(SSH_FAULT_TIMEOUT)
         if self.kex != _KEX_NONE and time_now_monotonic_ms() >= self.kex_deadline:
             return self._fail(SSH_FAULT_TIMEOUT)
         val advanced = self._advance()
@@ -287,6 +351,12 @@ class SshConnection:
         if served < 0: self._fail(served) else: moved
 
     me _pump_scoped(limit: i64) -> i64:
+        val room = self.link.may_answer()
+        val flushed = self.link.flush(if room: 1 else: limit - time_now_monotonic_ms())
+        if flushed < 0:
+            return flushed
+        if not room:
+            return SSH_IDLE                   # what the server says next waits until it takes our packets
         if not self.link.has_packet():
             val filled = self.link.fill(limit)
             if filled != SSH_OK or not self.link.has_packet():
@@ -520,46 +590,33 @@ class SshConnection:
 
     # ----------------------------------------------------------- key exchange
 
-    me _handshake() -> i64:
-        val deadline = time_now_monotonic_ms() + self.timeout_ms
+    me _greet(limit: i64) -> i64:
         val scoped = _tables_ready and transient_scope_begin()
-        val greeted = self._greet(deadline)
+        val greeted = self._greet_scoped(limit)
         if scoped:
             transient_scope_end()
-        if greeted < 0:
-            return self._fail(greeted)
-        while self.phase == _PHASE_KEX:
-            val moved = self.pump(deadline)
-            if moved < 0:
-                return moved
-            if time_now_monotonic_ms() >= deadline and self.phase == _PHASE_KEX:
-                return self._fail(SSH_FAULT_TIMEOUT)
-        SSH_OK
+        greeted
 
-    me _greet(deadline: i64) -> i64:
-        val sent = self.link.send_raw(ssh_client_version_wire(), self.timeout_ms)
-        if sent != SSH_OK:
-            return sent
-        val read = self._read_banner(deadline)
-        if read != SSH_OK: read else: self._start_kex()
-
-    me _read_banner(deadline: i64) -> i64:
-        while true:
-            val extent = ssh_client_banner_extent(self.link.rx.peek(self.link.rx.len()))
-            if extent < 0:
-                return SSH_FAULT_BANNER
-            if extent > 0:
-                match ssh_client_parse_server_banner(self.link.rx.peek(extent)):
-                    case Err(_): return SSH_FAULT_BANNER
-                    case Ok(parsed):
-                        self.link.rx.discard(extent)
-                        return if self.server_version.append(parsed.raw): SSH_OK else: SSH_FAULT_BANNER
-            if time_now_monotonic_ms() >= deadline:
-                return SSH_FAULT_TIMEOUT
-            val filled = self.link.fill(deadline)
-            if filled < 0:
-                return filled
-        SSH_FAULT_BANNER
+    me _greet_scoped(limit: i64) -> i64:
+        val flushed = self.link.flush(1)
+        if flushed < 0:
+            return flushed
+        val filled = self.link.fill(limit)
+        if filled != SSH_OK:
+            return filled
+        val extent = ssh_client_banner_extent(self.link.rx.peek(self.link.rx.len()))
+        if extent < 0:
+            return SSH_FAULT_BANNER
+        if extent == 0:
+            return SSH_IDLE
+        match ssh_client_parse_server_banner(self.link.rx.peek(extent)):
+            case Err(_): return SSH_FAULT_BANNER
+            case Ok(parsed):
+                self.link.rx.discard(extent)
+                if not self.server_version.append(parsed.raw):
+                    return SSH_FAULT_BANNER
+        self.phase = _PHASE_KEX
+        self._start_kex()
 
     me _start_kex() -> i64:
         val cookie = match self._random(16):
@@ -731,31 +788,54 @@ class SshConnection:
 
     # ------------------------------------------------------------------ login
 
-    # The password is password[0 .. count]. It is only read; wiping it stays
-    # with the caller.
+    # The password is password[0 .. count]. It is only read, and no copy of it
+    # waits here: the request goes into the send queue encrypted. Wiping the
+    # password stays with the caller.
     me login_password(user: text, password: [u8], count: i64) -> Result<(), text>:
+        self._login_end(self.begin_password(user, password, count))
+
+    me login_key(user: text, key: SshUserKey) -> Result<(), text>:
+        self._login_end(self.begin_key(user, key))
+
+    # Send the login; step() waits for the answer. A code < 0: not sent.
+    me begin_password(user: text, password: [u8], count: i64) -> i64:
         if count < 0 or count > password.len():
-            return Err(ssh_fault_text(SSH_FAULT_ARGUMENT))
+            return SSH_FAULT_ARGUMENT
         val ready = self._begin_login()
         if ready != SSH_OK:
-            return Err(self._why(ready))
+            return ready
         val scoped = _tables_ready and transient_scope_begin()
         val sent = self._send_login(ssh_client_build_userauth_password(user, SSH_SERVICE_CONNECTION, password, count))
         if scoped:
             transient_scope_end()
-        self._finish_login(sent)
+        sent
 
-    me login_key(user: text, key: SshUserKey) -> Result<(), text>:
+    me begin_key(user: text, key: SshUserKey) -> i64:
         val ready = self._begin_login()
         if ready != SSH_OK:
-            return Err(self._why(ready))
+            return ready
         val scoped = _signed_once and transient_scope_begin()
         val sent = self._send_signature(user, key)
         if scoped:
             transient_scope_end()
         elif sent == SSH_OK:
             _signed_once = true
-        self._finish_login(sent)
+        sent
+
+    me _login_end(sent: i64) -> Result<(), text>:
+        if sent != SSH_OK:
+            return Err(self._why(sent))
+        self._finish_stage()
+        self.login_result()
+
+    # After the last step of a login. Another attempt may follow a refusal.
+    me login_result() -> Result<(), text>:
+        if self.fault != SSH_OK:
+            return Err(self.last_error())
+        if self.auth == _AUTH_REFUSED:
+            self.auth = _AUTH_NONE
+            return Err(ssh_fault_text(SSH_FAULT_AUTH))
+        if self.phase == _PHASE_OPEN: Ok(()) else: Err(ssh_fault_text(SSH_FAULT_ARGUMENT))
 
     me _send_signature(user: text, key: SshUserKey) -> i64:
         match ssh_client_build_userauth_publickey_ed25519(
@@ -769,23 +849,17 @@ class SshConnection:
     me _begin_login() -> i64:
         if self.fault != SSH_OK:
             return self.fault
-        if self.phase == _PHASE_AUTH:
-            return SSH_OK                     # another attempt
-        if self.phase != _PHASE_SERVICE:
+        if self.phase != _PHASE_AUTH or not self._stage_done():
             return SSH_FAULT_ARGUMENT
+        self._begin_stage()
+        SSH_OK
+
+    me _ask_service() -> i64:
         val scoped = _tables_ready and transient_scope_begin()
         val sent = self._send(ssh_client_build_service_request(SSH_SERVICE_USERAUTH))
         if scoped:
             transient_scope_end()
-        if sent != SSH_OK:
-            return sent
-        val deadline = time_now_monotonic_ms() + self.timeout_ms
-        while self.phase == _PHASE_SERVICE:
-            if self.pump(deadline) < 0:
-                return self.fault
-            if time_now_monotonic_ms() >= deadline and self.phase == _PHASE_SERVICE:
-                return self._fail(SSH_FAULT_TIMEOUT)
-        self._settle(deadline)
+        sent
 
     # Wait for the end of a running key exchange.
     me _settle(deadline: i64) -> i64:
@@ -800,21 +874,6 @@ class SshConnection:
         _erase(request)
         sent
 
-    me _finish_login(sent: i64) -> Result<(), text>:
-        if sent != SSH_OK:
-            return Err(self._why(sent))
-        val deadline = time_now_monotonic_ms() + self.timeout_ms
-        while self.auth == _AUTH_WAIT:
-            if self.pump(deadline) < 0:
-                return Err(self.last_error())
-            if time_now_monotonic_ms() >= deadline and self.auth == _AUTH_WAIT:
-                self._fail(SSH_FAULT_TIMEOUT)
-                return Err(self.last_error())
-        if self.auth == _AUTH_REFUSED:
-            self.auth = _AUTH_NONE
-            return Err(ssh_fault_text(SSH_FAULT_AUTH))
-        Ok(())
-
     # --------------------------------------------------------------- channels
 
     fn _slot(handle: i64) -> i64:
@@ -828,10 +887,28 @@ class SshConnection:
     # Open a session channel; the handle stays unique for this connection.
     # `window` bounds what the server may send ahead and what is buffered here.
     me open_channel(window: i64, keep_stderr: bool) -> Result<i64, text>:
+        val deadline = time_now_monotonic_ms() + self.timeout_ms
+        self._settle(deadline)
+        val handle = self.begin_channel(window, keep_stderr)?
+        while self.fault == SSH_OK and self.channel_is_opening(handle):
+            self.pump(deadline)
+            if time_now_monotonic_ms() >= deadline and self.channel_is_opening(handle):
+                self._fail(SSH_FAULT_TIMEOUT)
+        if self.fault != SSH_OK:
+            return Err(self.last_error())
+        if not self.channel_is_open(handle):
+            self.channel_close(handle)
+            return Err(ssh_fault_text(SSH_FAULT_CHANNEL))
+        Ok(handle)
+
+    # Ask for a channel; pump() brings the answer. Not while keys are exchanged.
+    me begin_channel(window: i64, keep_stderr: bool) -> Result<i64, text>:
         if self.phase != _PHASE_OPEN:
             return Err(self._why(SSH_FAULT_CLOSED))
         if window < 1024 or window > 16777216:
             return Err(ssh_fault_text(SSH_FAULT_ARGUMENT))
+        if self.kex != _KEX_NONE:
+            return Err(ssh_fault_text(SSH_IDLE))
         var slot = 0
         while slot < self.channels.len() and not (self.channels[slot].is_free() and
             self.channels[slot].input.capacity() == window):
@@ -842,39 +919,51 @@ class SshConnection:
             self.channels.push(SshChannel.with_window(window))
         self.last_handle = self.last_handle + 1
         val handle = self.last_handle
-        val deadline = time_now_monotonic_ms() + self.timeout_ms
-        if self._settle(deadline) != SSH_OK:
-            return Err(self.last_error())
         self.channels[slot].start(handle, keep_stderr)
-        self._send(ssh_client_build_channel_open_session(slot.to_u32(), window.to_u32()))
-        while self.fault == SSH_OK and self.channels[slot].state == CHANNEL_OPENING:
-            self.pump(deadline)
-            if time_now_monotonic_ms() >= deadline and self.channels[slot].state == CHANNEL_OPENING:
-                self._fail(SSH_FAULT_TIMEOUT)
-        if self.fault != SSH_OK:
+        if self._send(ssh_client_build_channel_open_session(slot.to_u32(), window.to_u32())) != SSH_OK:
             return Err(self.last_error())
-        if self.channels[slot].state != CHANNEL_OPEN:
-            self.channels[slot].released = true
-            return Err(ssh_fault_text(SSH_FAULT_CHANNEL))
         Ok(handle)
+
+    fn channel_is_opening(handle: i64) -> bool:
+        val slot = self._slot(handle)
+        slot >= 0 and self.channels[slot].state == CHANNEL_OPENING
+
+    fn is_exchanging_keys() -> bool:
+        self.kex != _KEX_NONE
 
     # One request at a time per channel; waits for the answer.
     me _request(handle: i64, make: fn(u32) -> [u8]) -> Result<(), text>:
         val deadline = time_now_monotonic_ms() + self.timeout_ms
         self._settle(deadline)
+        self._begin_request(handle, make)?
+        while self.fault == SSH_OK and self.request_is_waiting(handle):
+            self.pump(deadline)
+            if time_now_monotonic_ms() >= deadline and self.request_is_waiting(handle):
+                self._fail(SSH_FAULT_TIMEOUT)
+        self.request_result(handle)
+
+    # Not while keys are exchanged.
+    me _begin_request(handle: i64, make: fn(u32) -> [u8]) -> Result<(), text>:
         val slot = self._slot(handle)
         if self.fault != SSH_OK or slot < 0 or not self.channels[slot].can_send():
             return Err(self._why(SSH_FAULT_CLOSED))
+        if self.kex != _KEX_NONE:
+            return Err(ssh_fault_text(SSH_IDLE))
         self.channels[slot].reply = REPLY_NONE
-        self._send(make(self.channels[slot].remote_id.to_u32()))
-        while self.fault == SSH_OK and self.channels[slot].reply == REPLY_NONE:
-            if self.channels[slot].close_seen:
-                return Err(ssh_fault_text(SSH_FAULT_CHANNEL))
-            self.pump(deadline)
-            if time_now_monotonic_ms() >= deadline and self.channels[slot].reply == REPLY_NONE:
-                self._fail(SSH_FAULT_TIMEOUT)
+        if self._send(make(self.channels[slot].remote_id.to_u32())) == SSH_OK: Ok(()) else: Err(self.last_error())
+
+    # True until the server answers the request or closes the channel.
+    fn request_is_waiting(handle: i64) -> bool:
+        val slot = self._slot(handle)
+        slot >= 0 and self.channels[slot].reply == REPLY_NONE and not self.channels[slot].close_seen
+
+    # The answer, once request_is_waiting() is false.
+    me request_result(handle: i64) -> Result<(), text>:
         if self.fault != SSH_OK:
             return Err(self.last_error())
+        val slot = self._slot(handle)
+        if slot < 0:
+            return Err(ssh_fault_text(SSH_FAULT_CLOSED))
         val accepted = self.channels[slot].reply == REPLY_SUCCESS
         self.channels[slot].reply = REPLY_NONE
         if accepted: Ok(()) else: Err(ssh_fault_text(SSH_FAULT_CHANNEL))
@@ -893,14 +982,23 @@ class SshConnection:
             return Err(ssh_fault_text(SSH_FAULT_ARGUMENT))
         self._request(handle, \to: ssh_client_build_pty_request(to, term, cols.to_u32(), rows.to_u32()))
 
+    me begin_pty(handle: i64, term: text, cols: i64, rows: i64) -> Result<(), text>:
+        if cols < 1 or rows < 1 or cols > 65535 or rows > 65535:
+            return Err(ssh_fault_text(SSH_FAULT_ARGUMENT))
+        self._begin_request(handle, \to: ssh_client_build_pty_request(to, term, cols.to_u32(), rows.to_u32()))
+
     me channel_shell(handle: i64) -> Result<(), text>:
         self._request(handle, \to: ssh_client_build_shell_request(to))
+
+    me begin_shell(handle: i64) -> Result<(), text>:
+        self._begin_request(handle, \to: ssh_client_build_shell_request(to))
 
     # window-change has no answer.
     me channel_resize(handle: i64, cols: i64, rows: i64) -> Result<(), text>:
         if cols < 1 or rows < 1 or cols > 65535 or rows > 65535:
             return Err(ssh_fault_text(SSH_FAULT_ARGUMENT))
-        self._settle(time_now_monotonic_ms() + self.timeout_ms)
+        if self.kex != _KEX_NONE:
+            return Err(ssh_fault_text(SSH_IDLE))  # again after the key exchange
         val slot = self._slot(handle)
         if self.fault != SSH_OK or slot < 0 or not self.channels[slot].can_send():
             return Err(self._why(SSH_FAULT_CLOSED))
@@ -910,7 +1008,8 @@ class SshConnection:
         Ok(())
 
     # Send data[from .. from + n] as far as the server takes it now: the number
-    # of bytes accepted, 0 when its window is full or keys are being exchanged.
+    # of bytes accepted, 0 when its window is full, keys are being exchanged or
+    # the packet before this one is not out yet.
     me channel_write(handle: i64, data: [u8], from: i64, n: i64) -> Result<i64, text>:
         val slot = self._slot(handle)
         if self.fault != SSH_OK or slot < 0 or not self.channels[slot].can_send():
@@ -924,7 +1023,7 @@ class SshConnection:
             count = self.channels[slot].remote_max
         if count > self.channels[slot].remote_window:
             count = self.channels[slot].remote_window
-        if self.kex != _KEX_NONE or count == 0:
+        if self.kex != _KEX_NONE or self.link.tx.len() > 0 or count == 0:
             return Ok(0)
         self.channels[slot].remote_window = self.channels[slot].remote_window - count
         val scoped = transient_scope_begin()
@@ -959,6 +1058,10 @@ class SshConnection:
                 self._fail(SSH_FAULT_TIMEOUT)
                 return Err(self.last_error())
             elif self.pump(deadline) < 0:
+                return Err(self.last_error())
+        # Handed to the system before the caller goes on, and may be closes.
+        while self.link.tx.len() > 0:
+            if self.pump(time_now_monotonic_ms() + self.timeout_ms) < 0:
                 return Err(self.last_error())
         Ok(())
 
