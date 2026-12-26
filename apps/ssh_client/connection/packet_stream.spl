@@ -16,6 +16,10 @@ use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
 
 val _RX_CAPACITY: i64 = 43000                 # a packet and most of the next
+# Packets the socket did not take yet: the largest one, and in _TX_ROOM the
+# answers and key exchange messages that one packet of the server can cause.
+val _TX_CAPACITY: i64 = 45000
+val _TX_ROOM: i64 = 9000
 val _READ_BYTES: i64 = 65536
 val _GCM_TAG: i64 = 16
 val _KEY_BYTES: i64 = 32
@@ -40,6 +44,8 @@ class SshPacketStream:
     stream: TcpStream
     open: bool
     rx: ByteFifo
+    tx: ByteFifo                              # sealed packets that wait for the socket
+    tx_moved_ms: i64                          # when the first of them began to wait, or the last byte went out
     rx_key: [u8]
     rx_iv: [u8]
     tx_key: [u8]
@@ -55,6 +61,7 @@ class SshPacketStream:
     static fn over(stream: TcpStream) -> SshPacketStream:
         SshPacketStream(
             stream: stream, open: true, rx: ByteFifo.with_capacity(_RX_CAPACITY),
+            tx: ByteFifo.with_capacity(_TX_CAPACITY), tx_moved_ms: 0,
             rx_key: _zeros(_KEY_BYTES), rx_iv: _zeros(_IV_BYTES), tx_key: _zeros(_KEY_BYTES), tx_iv: _zeros(_IV_BYTES),
             rx_encrypted: false, tx_encrypted: false, rx_count: 0, tx_count: 0, rx_bytes: 0, tx_bytes: 0)
 
@@ -76,6 +83,7 @@ class SshPacketStream:
             self.tx_iv[i] = 0u8
             i = i + 1
         self.rx.clear()
+        self.tx.clear()
 
     me set_rx_keys(key: [u8], iv: [u8]) -> bool:
         if key.len() != _KEY_BYTES or iv.len() != _IV_BYTES:
@@ -170,42 +178,81 @@ class SshPacketStream:
             case Err(e): Err(e)
             case Ok(read): Ok(read.packet.payload)
 
-    # Send one packet; the peer has to take all of it within the timeout.
-    me send(payload: [u8], timeout_ms: i64) -> i64:
+    # Queue one packet and give the socket what it takes at once. A queue that is
+    # full means that the peer takes nothing: SSH_FAULT_TIMEOUT, and the
+    # connection is over, because the packet has used up its counter.
+    # SSH_IDLE: some of it waits for flush().
+    me post(payload: [u8]) -> i64:
         if not self.open:
             return SSH_FAULT_CLOSED
-        if self.tx_encrypted:
-            val sealed = ssh_encrypt_packet_aes_gcm(payload, self.tx_count.to_u32(), self.tx_key, self.tx_iv)
-            if sealed.len() == 0:
-                return SSH_FAULT_MAC
-            return self._send_wire(sealed, timeout_ms)
-        self._send_wire(ssh_packet_build(payload, 0u32), timeout_ms)
-
-    me _send_wire(wire: [u8], timeout_ms: i64) -> i64:
+        val wire = self._sealed(payload)
+        if wire.len() == 0:
+            return SSH_FAULT_MAC
         # Counted before the write: a counter is never used twice.
         self.tx_count = self.tx_count + 1
         self.tx_bytes = self.tx_bytes + wire.len()
-        self.send_raw(wire, timeout_ms)
+        self.post_raw(wire)
 
-    me send_raw(wire: [u8], timeout_ms: i64) -> i64:
+    # Empty when the cipher refuses.
+    fn _sealed(payload: [u8]) -> [u8]:
+        if self.tx_encrypted:
+            return ssh_encrypt_packet_aes_gcm(payload, self.tx_count.to_u32(), self.tx_key, self.tx_iv)
+        ssh_packet_build(payload, 0u32)
+
+    me post_raw(wire: [u8]) -> i64:
         if not self.open:
             return SSH_FAULT_CLOSED
-        val deadline = time_now_monotonic_ms() + timeout_ms
-        var at = 0
-        while at < wire.len():
-            val left = deadline - time_now_monotonic_ms()
-            if left <= 0:
-                return SSH_FAULT_TIMEOUT
-            if not self.stream.set_write_timeout_status(left):
+        if self.tx.len() == 0:
+            self.tx_moved_ms = time_now_monotonic_ms()
+        if self.tx.append(wire): self.flush(1) else: SSH_FAULT_TIMEOUT
+
+    # Write queued packets as far as the socket takes them, waiting for it at
+    # most wait_ms. SSH_OK when nothing is left, else SSH_IDLE. A failed write
+    # does not say why; when it is no timeout and is missed here, the next read
+    # finds the connection closed.
+    me flush(wait_ms: i64) -> i64:
+        if not self.open:
+            return SSH_FAULT_CLOSED
+        while self.tx.len() > 0:
+            val n = self.tx.len()
+            val started = time_now_monotonic_ms()
+            if not self.stream.set_write_timeout_status(if wait_ms > 1: wait_ms else: 1):
                 return SSH_FAULT_IO
-            val wrote = if at == 0: self.stream.write(wire) else: self.stream.write(wire[at:wire.len()])
-            match wrote:
+            match self.stream.write(self.tx.peek(n)):
                 case Err(_):
-                    return if time_now_monotonic_ms() + 1 >= deadline: SSH_FAULT_TIMEOUT else: SSH_FAULT_IO
+                    return if time_now_monotonic_ms() > started: SSH_IDLE else: SSH_FAULT_IO
                 case Ok(count):
                     if count <= 0:
                         return SSH_FAULT_IO
-                    at = at + count
+                    self.tx.discard(count)
+                    self.tx_moved_ms = time_now_monotonic_ms()
+                    if count < n:
+                        return SSH_IDLE
         SSH_OK
+
+    # False while so much waits that answers to another packet may not fit.
+    fn may_answer() -> bool:
+        self.tx.len() <= _TX_CAPACITY - _TX_ROOM
+
+    # How long the peer has taken nothing of what waits.
+    fn stuck_ms() -> i64:
+        if self.tx.len() == 0: 0 else: time_now_monotonic_ms() - self.tx_moved_ms
+
+    # The same for a caller that waits: the peer has to take all within the timeout.
+    me send(payload: [u8], timeout_ms: i64) -> i64:
+        self._drain(self.post(payload), timeout_ms)
+
+    me send_raw(wire: [u8], timeout_ms: i64) -> i64:
+        self._drain(self.post_raw(wire), timeout_ms)
+
+    me _drain(begun: i64, timeout_ms: i64) -> i64:
+        val deadline = time_now_monotonic_ms() + timeout_ms
+        var sent = begun
+        while sent == SSH_IDLE:
+            val left = deadline - time_now_monotonic_ms()
+            if left <= 0:
+                return SSH_FAULT_TIMEOUT
+            sent = self.flush(left)
+        sent
 
 export SshPacketStream, SshIncoming
