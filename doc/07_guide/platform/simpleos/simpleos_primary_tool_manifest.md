@@ -49,8 +49,8 @@ SimpleBox program typed as a path, such as `/bin/cat`, end with exit 126 and
 This is only the outer fence: it compares names. Open: the kernel's old,
 unauthenticated form of spawn syscall 13 has no such check, so a caller that does
 not go through the launcher is not stopped. These are `services/init/init_service.spl`
-(`_default_launcher`), `kernel/boot/boot_fs.spl` (init program and
-`boot_fs_spawn_executable`) and `userlib/process.spl` (`spawn_path`,
+(`_default_launcher`), `kernel/boot/boot_fs.spl` (init program) and
+`userlib/process.spl` (`spawn_path`,
 `spawn_binary` and `spawn_binary_with_args`). The check belongs in the kernel, on the file it found and
 not on the text of the path.
 
