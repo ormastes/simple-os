@@ -15203,6 +15203,7 @@ __attribute__((weak)) int64_t spl_handle_sleep(uint64_t, uint64_t, uint64_t, uin
 __attribute__((weak)) int64_t spl_handle_fork(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_exec(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_spawn_wait(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+__attribute__((weak)) int64_t spl_syscall_admit(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_waitpid(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_pipe(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((weak)) int64_t spl_handle_dup2(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -16400,20 +16401,22 @@ void rt_x86_ps2_gates(void)
  * -------------------------------------------------------------------------- */
 int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
-    /* Spawn (2), EnterUserBlocking (14), Reboot (16) and CapGrant (42) are for
-     * kernel code only. A program starts others by path (13) and gets its rights
-     * from its launcher. */
-    if ((num == 2 || num == 14 || num == 16 || num == 42) && !rt_x86_syscall_caller_is_kernel())
-        return -1; /* EPERM */
+    /* A program asks the table of rights (kernel/ipc/syscall_admit.spl) before
+     * anything answers it; the kernel's own calls do not ask. No refusal of a
+     * number belongs here: it is a row of that table. */
+    if (!rt_x86_syscall_caller_is_kernel()) {
+        if (_slice_pid && !_slice_in_call)
+            return _slice_call(num, a0, a1, a2, a3, a4, a5);
+        int64_t refused = spl_syscall_admit(num, a0, a1, a2, a3, a4);
+        if (refused != 0) return refused;
+    }
     /* Bare-exec mode (installed by rt_x86_exec_token_install before a ring-3
-     * handoff): route through the boot-layer handler FIRST. This is what
+     * handoff): route through the boot-layer handler next. This is what
      * wires the exit(2)-resumes-the-kernel path on x86_64 — without it the
      * dispatch went straight to the scheduler shims, which know nothing
      * about the enter_user_first savepoint, and the ring-3 program fell off
      * its stack after exit (2026-09-24 hello-lane L7). Numbers the boot
      * handler does not claim fall through to the shims below. */
-    if (_slice_pid && !_slice_in_call && !rt_x86_syscall_caller_is_kernel())
-        return _slice_call(num, a0, a1, a2, a3, a4, a5);
     if (_bare_exec_mode) {
         int64_t bare_out = 0;
         if (_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &bare_out))
@@ -16436,15 +16439,13 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 103: return spl_handle_sys_mmap(a0, a1, a2, a3, a4, a5);
         case 104: return spl_handle_sys_munmap(a0, a1, a2, a3, a4, a5);
         case 13: return spl_handle_spawn_binary(a0, a1, a2, a3, a4, a5);
-        /* Only kernel code starts a program and waits for it. A program that did
-         * so would lose its own call: both would use the system call stack. */
-        case 14: return rt_x86_syscall_caller_is_kernel() ? spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5) : -1;
+        case 14: return spl_handle_enter_user_blocking(a0, a1, a2, a3, a4, a5);
         case 15: return spl_handle_brk(a0, a1, a2, a3, a4, a5);
         case 16: return spl_handle_system_reboot(a0, a1, a2, a3, a4, a5);
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);
         /* The window service asks who sent a message. A program gets -13 (EACCES),
          * not -1: that says that the port is gone. */
-        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -13;
+        case 19: return spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5);
         case 20: return spl_handle_ipc_send(a0, a1, a2, a3, a4, a5);
         case 21: return spl_handle_ipc_recv(a0, a1, a2, a3, a4, a5);
         case 22: return spl_handle_ipc_create_port(a0, a1, a2, a3, a4, a5);
@@ -16476,28 +16477,15 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 48: return spl_handle_chdir(a0, a1, a2, a3, a4, a5);
         case 50: return spl_handle_clock_gettime(a0, a1, a2, a3, a4, a5);
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
-        case 57:
-            /* Parent and child would share page tables that nothing counts: the
-             * first to end frees them for both. EOPNOTSUPP instead. */
-            if (!rt_x86_syscall_caller_is_kernel()) return -95;
-            return spl_handle_fork(a0, a1, a2, a3, a4, a5);
-        case 59:
-            /* No way yet to enter the new program: exec would free the page
-             * tables in use and return into the old one. EOPNOTSUPP instead. */
-            if (!rt_x86_syscall_caller_is_kernel()) return -95;
-            return spl_handle_exec(a0, a1, a2, a3, a4, a5);
-        /* Lane B3 — SpawnWait, syscall 120 (moved down here with the other
-         * high numbers; 70 is already net_socket). Deliberately NOT 57/59: on the FS-exec ring-3
-         * path those two are unreachable (the process is not a scheduler Task,
-         * so _handle_fork's clone_task/_handle_exec's exec_image have nothing
-         * to act on), and giving 57 posix_spawn semantics here would collide
-         * with the real scheduler fork that the full kernel still serves.
-         * NOT handled in _bare_exec_handle either — it falls through to here so
-         * the whole implementation stays in Simple.
-         * ABI: a0=path ptr, a1=path len, a2=argv blob ptr (NUL-separated),
-         *      a3=argv blob len, a4=argv count. Returns the child's exit
-         *      status (>=0) or a negative errno. */
-        case 120: return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
+        case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
+        case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
+        /* No kernel function serves 120 here; program_attacks uses it to talk to
+         * its programs. */
+        case 120:
+            /* Only the test image of program_attacks has this function. */
+            if (spl_handle_spawn_wait) return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
+            serial_puts("[syscall] 120 refused: spawn_wait does not exist in this kernel\n");
+            return -38;
         case 60:
             /* DebugWrite — implemented natively in the boot layer (matching
              * the riscv boot dispatchers). The Simple-side handler chain
@@ -16882,12 +16870,16 @@ __attribute__((weak)) int64_t spl_handle_exec(uint64_t a0, uint64_t a1, uint64_t
     return -38;
 }
 
-/* Lane B3 SpawnWait (syscall 70). Strong override lives in
- * src/os/kernel/loader/x86_64_fs_exec_spawn.spl; ENOSYS when not linked. */
-__attribute__((weak)) int64_t spl_handle_spawn_wait(uint64_t a0, uint64_t a1, uint64_t a2,
-                                               uint64_t a3, uint64_t a4, uint64_t a5) {
-    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return -38;
+/* An image without kernel/abi/syscall_shim_admit.spl has no table to ask. Its
+ * programs may only end, and the console says which function is missing. */
+__attribute__((weak)) int64_t spl_syscall_admit(uint64_t num, uint64_t a0, uint64_t a1,
+                                                uint64_t a2, uint64_t a3, uint64_t a4) {
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    if (num == 0) return 0;
+    serial_puts("[syscall] refused, this image has no spl_syscall_admit: call ");
+    serial_put_dec((int64_t)num);
+    serial_puts("\r\n");
+    return -1;
 }
 
 __attribute__((weak)) int64_t spl_handle_waitpid(uint64_t a0, uint64_t a1, uint64_t a2,
