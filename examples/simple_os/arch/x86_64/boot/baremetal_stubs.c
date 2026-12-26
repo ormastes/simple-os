@@ -16405,6 +16405,8 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
      * anything answers it; the kernel's own calls do not ask. No refusal of a
      * number belongs here: it is a row of that table. */
     if (!rt_x86_syscall_caller_is_kernel()) {
+        if (_slice_pid && !_slice_in_call)
+            return _slice_call(num, a0, a1, a2, a3, a4, a5);
         int64_t refused = spl_syscall_admit(num, a0, a1, a2, a3, a4);
         if (refused != 0) return refused;
     }
@@ -16415,8 +16417,6 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
      * about the enter_user_first savepoint, and the ring-3 program fell off
      * its stack after exit (2026-09-24 hello-lane L7). Numbers the boot
      * handler does not claim fall through to the shims below. */
-    if (_slice_pid && !_slice_in_call && !rt_x86_syscall_caller_is_kernel())
-        return _slice_call(num, a0, a1, a2, a3, a4, a5);
     if (_bare_exec_mode) {
         int64_t bare_out = 0;
         if (_bare_exec_handle(num, a0, a1, a2, a3, a4, a5, &bare_out))
@@ -16445,7 +16445,7 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 18: return spl_handle_ipc_destroy_port(a0, a1, a2, a3, a4, a5);
         /* The window service asks who sent a message. A program gets -13 (EACCES),
          * not -1: that says that the port is gone. */
-        case 19: return rt_x86_syscall_caller_is_kernel() ? spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5) : -13;
+        case 19: return spl_handle_ipc_port_owner(a0, a1, a2, a3, a4, a5);
         case 20: return spl_handle_ipc_send(a0, a1, a2, a3, a4, a5);
         case 21: return spl_handle_ipc_recv(a0, a1, a2, a3, a4, a5);
         case 22: return spl_handle_ipc_create_port(a0, a1, a2, a3, a4, a5);
