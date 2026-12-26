@@ -1,14 +1,36 @@
-# RemoteFs over the SFTP client.
+# RemoteFs and true non-blocking RemoteSteps over the SFTP client.
 
+use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_string}
 use os.apps.ssh_client.connection.byte_fifo.{ByteFifo}
-use os.apps.ssh_client.sftp.client.{SftpClient}
-use os.apps.ssh_client.sftp.wire.{SFTP_MAX_PATH, SFTP_STATUS_OK, SftpAttrs, sftp_attrs_none, sftp_attrs_is_dir, sftp_attrs_is_file, sftp_attrs_is_link}
+use os.apps.ssh_client.sftp.client.{SftpClient, SftpRawReply, SFTP_BLOCK}
+use os.apps.ssh_client.sftp.wire.{
+    SFTP_OPEN, SFTP_CLOSE, SFTP_READ, SFTP_WRITE, SFTP_LSTAT, SFTP_FSTAT, SFTP_SETSTAT, SFTP_FSETSTAT,
+    SFTP_OPENDIR, SFTP_READDIR, SFTP_REMOVE, SFTP_MKDIR, SFTP_RMDIR, SFTP_REALPATH, SFTP_STAT, SFTP_RENAME,
+    SFTP_EXTENDED, SFTP_MAX_PATH, SFTP_STATUS_OK, SFTP_STATUS_FAILURE,
+    SFTP_FLAG_READ, SFTP_FLAG_WRITE, SFTP_FLAG_CREATE, SFTP_FLAG_TRUNCATE, SFTP_FLAG_EXCLUSIVE,
+    SftpAttrs, sftp_attrs_none, sftp_attrs_is_dir, sftp_attrs_is_file, sftp_attrs_is_link,
+    sftp_request_text, sftp_request_handle, sftp_request_seal, sftp_put_u64, sftp_put_attrs, sftp_status_error
+}
 use std.common.binary_inspect.{bytes_to_hex}
 use std.common.text_bytes.{bytes_to_text, text_to_bytes}
+use std.nogc_async_mut.ftp.client_errors.{ftp_timeout_error}
 use std.nogc_async_mut.remote_fs.remote_fs.{RemoteFs, RemoteListing, remote_path_normalize, remote_stat}
+use std.nogc_async_mut.remote_fs.remote_steps.{RemoteStep, RemoteSteps, remote_fs_over}
 use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
 use std.nogc_sync_mut.fs_driver.error.{FsError, errno_of, ENOENT}
 use std.nogc_sync_mut.fs_driver.types.{DirEntry, FileStat, Inode}
+use std.nogc_sync_mut.time_prim.{time_now_monotonic_ms}
+
+val _OPERATION_TIMEOUTS: i64 = 10
+val _MAX_ENTRIES: i64 = 200000
+val _REPLACE_EXT: text = "posix-rename@openssh.com"
+val _HANDLE_STRIDE: i64 = 4294967296
+var _sftp_conn_seq: i64 = 1
+
+fn _next_base_handle() -> i64:
+    val base = _sftp_conn_seq * _HANDLE_STRIDE
+    _sftp_conn_seq = _sftp_conn_seq + 1
+    base
 
 fn _fs_stat(attrs: SftpAttrs) -> FileStat:
     val mtime_us = if attrs.mtime > 0: attrs.mtime * 1000000 else: 0
@@ -219,4 +241,959 @@ class SftpRemoteFs:
             rename: \from, to: fs.rename(from, to), close: \: fs.close()
         )
 
-export SftpRemoteFs
+enum _SftpOp:
+    Nothing
+    List
+    Stat
+    ReadRange
+    WriteBegin
+    WriteChunk
+    WriteEnd
+    Mkdir
+    Remove
+    Rename
+
+pub class SftpSteps:
+    client: SftpClient
+    operation_ms: i64
+    in_place: bool
+    handle: i64
+    state: RemoteStep
+    op: _SftpOp
+    phase: i64
+    stopping: bool
+    error: FsError
+    detail: text
+    deadline_ms: i64
+    tx_buf: [u8]
+    tx_at: i64
+    wait_id: i64
+    # Operation inputs/outputs.
+    path: text
+    other: text
+    is_dir: bool
+    offset: i64
+    truncate: bool
+    read_max: i64
+    commit: bool
+    # Cached listing/stat/read results.
+    dir_handle: [u8]
+    list_entries: [DirEntry]
+    list_skipped: i64
+    saved_err: FsError?
+    seen: FileStat
+    read_handle: [u8]
+    read_path: text
+    read_at: i64
+    read_size: i64
+    read_bytes: [u8]
+    has_bytes: bool
+    # Open upload state.
+    transfer: i64
+    write_handle: [u8]
+    write_path: text
+    write_target: text
+    write_fresh: bool
+    write_replaces: bool
+    write_whole: bool
+    write_at: i64
+    write_old_mode: i64
+    write_data: [u8]
+    write_data_at: i64
+    write_status_err: FsError?
+
+    static fn new(client: SftpClient) -> SftpSteps:
+        val base = _next_base_handle()
+        val op_ms = if client.timeout_ms > 0: client.timeout_ms * _OPERATION_TIMEOUTS else: 10000
+        SftpSteps(
+            client: client, operation_ms: op_ms, in_place: false,
+            handle: base, state: RemoteStep.Failed, op: _SftpOp.Nothing, phase: 0,
+            stopping: false, error: FsError.StaleHandle, detail: "", deadline_ms: 0,
+            tx_buf: [], tx_at: 0, wait_id: 0,
+            path: "", other: "", is_dir: false, offset: 0, truncate: false, read_max: 0, commit: false,
+            dir_handle: [], list_entries: [], list_skipped: 0, saved_err: None,
+            seen: remote_stat(false, 0, -1, -1),
+            read_handle: [], read_path: "", read_at: 0, read_size: -1, read_bytes: [], has_bytes: false,
+            transfer: -1, write_handle: [], write_path: "", write_target: "",
+            write_fresh: false, write_replaces: false, write_whole: false,
+            write_at: 0, write_old_mode: -1, write_data: [], write_data_at: 0, write_status_err: None)
+
+    fn is_connected() -> bool:
+        self.client.is_connected()
+
+    fn last_error() -> text:
+        if self.detail != "":
+            return self.detail
+        self.client.last_error()
+
+    # ------------------------------------------------------------- beginning
+
+    me _free() -> Result<(), FsError>:
+        match self.state:
+            case RemoteStep.Pending: Err(FsError.Busy)
+            case _: Ok(())
+
+    me _norm(path: text) -> Result<text, FsError>:
+        if path == "":
+            return Err(FsError.InvalidArg)
+        val full = remote_path_normalize("/", path)?
+        if not self.client.nb_path_ok(full):
+            return Err(FsError.InvalidArg)
+        Ok(full)
+
+    me _start(op: _SftpOp, path: text, extra_ms: i64) -> Result<i64, FsError>:
+        self.handle = self.handle + 1
+        self.op = op
+        self.phase = 0
+        self.path = path
+        self.state = RemoteStep.Pending
+        self.stopping = false
+        self.error = FsError.StaleHandle
+        self.detail = ""
+        self.saved_err = None
+        self.tx_buf = []
+        self.tx_at = 0
+        self.wait_id = 0
+        self.has_bytes = false
+        self.read_bytes = []
+        self.deadline_ms = time_now_monotonic_ms() + self.operation_ms + extra_ms
+        Ok(self.handle)
+
+    me begin_list(path: text) -> Result<i64, FsError>:
+        self._free()?
+        val full = self._norm(path)?
+        self.dir_handle = []
+        self.list_entries = []
+        self.list_skipped = 0
+        self._start(_SftpOp.List, full, 0)
+
+    me begin_stat(path: text) -> Result<i64, FsError>:
+        self._free()?
+        val full = self._norm(path)?
+        self._start(_SftpOp.Stat, full, 0)
+
+    me begin_read_range(path: text, offset: i64, max_bytes: i64) -> Result<i64, FsError>:
+        self._free()?
+        val full = self._norm(path)?
+        if offset < 0 or max_bytes <= 0:
+            return Err(FsError.InvalidArg)
+        self.offset = offset
+        self.read_max = if max_bytes < SFTP_BLOCK: max_bytes else: SFTP_BLOCK
+        val h = self._start(_SftpOp.ReadRange, full, 0)?
+        if self.read_handle.len() > 0 and self.read_path == full and self.read_at == offset:
+            self.phase = 3
+        h
+
+    me begin_write_begin(path: text, offset: i64, truncate: bool) -> Result<i64, FsError>:
+        self._free()?
+        if self.transfer >= 0:
+            return Err(FsError.Busy)
+        val full = self._norm(path)?
+        if offset < 0:
+            return Err(FsError.InvalidArg)
+        self.offset = offset
+        self.truncate = truncate
+        self.write_target = ""
+        self.write_path = ""
+        self.write_old_mode = -1
+        self.write_replaces = false
+        self.write_fresh = false
+        self.write_whole = false
+        self.write_status_err = None
+        self._start(_SftpOp.WriteBegin, full, 0)
+
+    me _check_transfer(transfer: i64) -> Result<(), FsError>:
+        self._free()?
+        if transfer <= 0 or transfer != self.transfer:
+            return Err(FsError.StaleHandle)
+        Ok(())
+
+    me begin_write_chunk(transfer: i64, data: [u8]) -> Result<i64, FsError>:
+        self._check_transfer(transfer)?
+        self.write_data = data
+        self.write_data_at = 0
+        self._start(_SftpOp.WriteChunk, self.write_path, data.len())
+
+    me begin_write_end(transfer: i64, commit: bool) -> Result<i64, FsError>:
+        self._check_transfer(transfer)?
+        self.transfer = -1
+        self.commit = commit
+        self._start(_SftpOp.WriteEnd, self.write_path, 0)
+
+    me begin_mkdir(path: text) -> Result<i64, FsError>:
+        self._free()?
+        val full = self._norm(path)?
+        self._start(_SftpOp.Mkdir, full, 0)
+
+    me begin_remove(path: text, is_dir: bool) -> Result<i64, FsError>:
+        self._free()?
+        val full = self._norm(path)?
+        self.is_dir = is_dir
+        self._start(_SftpOp.Remove, full, 0)
+
+    me begin_rename(from: text, to: text) -> Result<i64, FsError>:
+        self._free()?
+        val source = self._norm(from)?
+        val target = self._norm(to)?
+        self.other = target
+        self._start(_SftpOp.Rename, source, 0)
+
+    # ------------------------------------------------------------ execution
+
+    me _finish_ok():
+        self.state = RemoteStep.Done
+        self.error = FsError.StaleHandle
+        self.tx_buf = []
+        self.tx_at = 0
+        self.wait_id = 0
+
+    me _finish_err(err: FsError, why: text):
+        self.state = RemoteStep.Failed
+        self.error = err
+        self.detail = if why != "": why else: self.client.last_error()
+        self.tx_buf = []
+        self.tx_at = 0
+        self.wait_id = 0
+
+    me _queue(id: i64, mut packet: [u8]):
+        sftp_request_seal(packet)
+        self.tx_buf = packet
+        self.tx_at = 0
+        self.wait_id = id
+
+    me _send_close_read(next_phase: i64) -> bool:
+        if self.read_handle.len() == 0:
+            self.phase = next_phase
+            return false
+        val id = self.client.nb_new_id()
+        val rh = self.read_handle
+        self.read_handle = []
+        self.read_path = ""
+        self.read_at = 0
+        self.read_size = -1
+        self._queue(id, sftp_request_handle(SFTP_CLOSE, id, rh))
+        self.phase = next_phase
+        true
+
+    me _start_phase():
+        match self.op:
+            case _SftpOp.List:
+                if self.phase == 0:
+                    if not self._send_close_read(1):
+                        self._start_list_open()
+                elif self.phase == 1:
+                    self._start_list_open()
+                elif self.phase == 2:
+                    val id = self.client.nb_new_id()
+                    self._queue(id, sftp_request_handle(SFTP_READDIR, id, self.dir_handle))
+                elif self.phase == 3:
+                    val id = self.client.nb_new_id()
+                    val dh = self.dir_handle
+                    self.dir_handle = []
+                    self._queue(id, sftp_request_handle(SFTP_CLOSE, id, dh))
+            case _SftpOp.Stat:
+                if self.phase == 0:
+                    if not self._send_close_read(1):
+                        val id = self.client.nb_new_id()
+                        self._queue(id, sftp_request_text(SFTP_STAT, id, self.path))
+                elif self.phase == 1:
+                    val id = self.client.nb_new_id()
+                    self._queue(id, sftp_request_text(SFTP_STAT, id, self.path))
+            case _SftpOp.ReadRange:
+                if self.phase == 0:
+                    if not self._send_close_read(1):
+                        self._start_read_open()
+                elif self.phase == 1:
+                    self._start_read_open()
+                elif self.phase == 2:
+                    val id = self.client.nb_new_id()
+                    self._queue(id, sftp_request_handle(SFTP_FSTAT, id, self.read_handle))
+                elif self.phase == 3:
+                    val id = self.client.nb_new_id()
+                    var pkt = sftp_request_handle(SFTP_READ, id, self.read_handle)
+                    pkt = sftp_put_u64(pkt, self.read_at)
+                    pkt = ssh_put_u32(pkt, self.read_max.to_u32())
+                    self._queue(id, pkt)
+                elif self.phase == 4:
+                    val id = self.client.nb_new_id()
+                    val rh = self.read_handle
+                    self.read_handle = []
+                    self.read_path = ""
+                    self.read_at = 0
+                    self.read_size = -1
+                    self._queue(id, sftp_request_handle(SFTP_CLOSE, id, rh))
+            case _SftpOp.WriteBegin:
+                self._start_write_begin()
+            case _SftpOp.WriteChunk:
+                self._start_write_chunk()
+            case _SftpOp.WriteEnd:
+                self._start_write_end()
+            case _SftpOp.Mkdir:
+                if self.phase == 0:
+                    if not self._send_close_read(1):
+                        self._send_mkdir()
+                elif self.phase == 1:
+                    self._send_mkdir()
+                elif self.phase == 2:
+                    val id = self.client.nb_new_id()
+                    self._queue(id, sftp_request_text(SFTP_LSTAT, id, self.path))
+            case _SftpOp.Remove:
+                if self.phase == 0:
+                    if not self._send_close_read(1):
+                        self._send_remove()
+                elif self.phase == 1:
+                    self._send_remove()
+                elif self.phase == 2:
+                    val id = self.client.nb_new_id()
+                    self._queue(id, sftp_request_text(SFTP_LSTAT, id, self.path))
+            case _SftpOp.Rename:
+                if self.phase == 0:
+                    if not self._send_close_read(1):
+                        self._send_rename()
+                elif self.phase == 1:
+                    self._send_rename()
+                elif self.phase == 2:
+                    val id = self.client.nb_new_id()
+                    self._queue(id, sftp_request_text(SFTP_LSTAT, id, self.other))
+            case _:
+                self._finish_err(FsError.StaleHandle, "no active operation")
+
+    me _start_list_open():
+        val id = self.client.nb_new_id()
+        self._queue(id, sftp_request_text(SFTP_OPENDIR, id, self.path))
+
+    me _start_read_open():
+        val id = self.client.nb_new_id()
+        val req = ssh_put_u32(sftp_request_text(SFTP_OPEN, id, self.path), SFTP_FLAG_READ.to_u32())
+        self._queue(id, sftp_put_attrs(req, sftp_attrs_none()))
+
+    me _send_mkdir():
+        val id = self.client.nb_new_id()
+        self._queue(id, sftp_put_attrs(sftp_request_text(SFTP_MKDIR, id, self.path), sftp_attrs_none()))
+
+    me _send_remove():
+        val id = self.client.nb_new_id()
+        val kind = if self.is_dir: SFTP_RMDIR else: SFTP_REMOVE
+        self._queue(id, sftp_request_text(kind, id, self.path))
+
+    me _send_rename():
+        val id = self.client.nb_new_id()
+        self._queue(id, ssh_put_string(sftp_request_text(SFTP_RENAME, id, self.path), text_to_bytes(self.other)))
+
+    me _start_write_begin():
+        if self.phase == 0:
+            if self._send_close_read(1):
+                return
+        if self.offset != 0 or not self.truncate:
+            if self.phase == 1:
+                val id = self.client.nb_new_id()
+                val req = ssh_put_u32(sftp_request_text(SFTP_OPEN, id, self.path), SFTP_FLAG_WRITE.to_u32())
+                self._queue(id, sftp_put_attrs(req, sftp_attrs_none()))
+            elif self.phase == 2:
+                val id = self.client.nb_new_id()
+                val flags = SFTP_FLAG_WRITE | SFTP_FLAG_CREATE | SFTP_FLAG_EXCLUSIVE
+                val req = ssh_put_u32(sftp_request_text(SFTP_OPEN, id, self.path), flags.to_u32())
+                self._queue(id, sftp_put_attrs(req, sftp_attrs_none()))
+            elif self.phase == 3:
+                val id = self.client.nb_new_id()
+                self._queue(id, sftp_request_handle(SFTP_FSTAT, id, self.write_handle))
+            elif self.phase == 4:
+                val id = self.client.nb_new_id()
+                var cut = sftp_attrs_none()
+                cut.size = self.offset
+                self._queue(id, sftp_put_attrs(sftp_request_handle(SFTP_FSETSTAT, id, self.write_handle), cut))
+            elif self.phase == 5:
+                val id = self.client.nb_new_id()
+                val wh = self.write_handle
+                self.write_handle = []
+                self._queue(id, sftp_request_handle(SFTP_CLOSE, id, wh))
+            return
+        if self.phase == 1:
+            val id = self.client.nb_new_id()
+            self._queue(id, sftp_request_text(SFTP_STAT, id, self.path))
+        elif self.phase == 2:
+            if self.in_place:
+                val id = self.client.nb_new_id()
+                val flags = SFTP_FLAG_WRITE | SFTP_FLAG_CREATE | SFTP_FLAG_TRUNCATE
+                val req = ssh_put_u32(sftp_request_text(SFTP_OPEN, id, self.path), flags.to_u32())
+                self._queue(id, sftp_put_attrs(req, sftp_attrs_none()))
+            else:
+                val id = self.client.nb_new_id()
+                self._queue(id, sftp_request_text(SFTP_REALPATH, id, self.path))
+        elif self.phase == 3:
+            val tag = match entropy_platform_bytes(8u64):
+                case Ok(bytes): bytes_to_hex(bytes)
+                case Err(_):
+                    self._finish_err(FsError.IoError(code: 5u32), "entropy unavailable")
+                    return
+            val target = if self.write_target != "": self.write_target else: self.path
+            val slash = target.last_index_of("/")
+            val dir = if slash > 0: target.substring(0, slash) else: ""
+            val aside = "{dir}/.sftp-part-{tag}"
+            self.write_target = target
+            self.write_path = aside
+            self.write_fresh = true
+            self.write_whole = true
+            val id = self.client.nb_new_id()
+            val flags = SFTP_FLAG_WRITE | SFTP_FLAG_CREATE | SFTP_FLAG_EXCLUSIVE
+            val req = ssh_put_u32(sftp_request_text(SFTP_OPEN, id, aside), flags.to_u32())
+            self._queue(id, sftp_put_attrs(req, sftp_attrs_none()))
+        elif self.phase == 4:
+            val id = self.client.nb_new_id()
+            var mode = sftp_attrs_none()
+            mode.permissions = self.write_old_mode
+            self._queue(id, sftp_put_attrs(sftp_request_text(SFTP_SETSTAT, id, self.write_path), mode))
+        elif self.phase == 5:
+            val id = self.client.nb_new_id()
+            val wh = self.write_handle
+            self.write_handle = []
+            self._queue(id, sftp_request_handle(SFTP_CLOSE, id, wh))
+        elif self.phase == 6:
+            val id = self.client.nb_new_id()
+            self._queue(id, sftp_request_text(SFTP_REMOVE, id, self.write_path))
+
+    me _start_write_chunk():
+        if self.write_data_at >= self.write_data.len():
+            self._finish_ok()
+            return
+        val rem = self.write_data.len() - self.write_data_at
+        val count = if rem < SFTP_BLOCK: rem else: SFTP_BLOCK
+        val id = self.client.nb_new_id()
+        var pkt = sftp_request_handle(SFTP_WRITE, id, self.write_handle)
+        pkt = sftp_put_u64(pkt, self.write_at)
+        pkt = ssh_put_u32(pkt, count.to_u32())
+        pkt = pkt + self.write_data[self.write_data_at:self.write_data_at + count]
+        self.write_data_at = self.write_data_at + count
+        self.write_at = self.write_at + count
+        self._queue(id, pkt)
+
+    me _start_write_end():
+        if self.phase == 0:
+            self.phase = if self.commit: 1 else: 4
+        if self.phase == 1:
+            val id = self.client.nb_new_id()
+            self._queue(id, sftp_request_handle(SFTP_FSTAT, id, self.write_handle))
+        elif self.phase == 2:
+            val id = self.client.nb_new_id()
+            val wh = self.write_handle
+            self.write_handle = []
+            self._queue(id, sftp_request_handle(SFTP_CLOSE, id, wh))
+        elif self.phase == 3:
+            val id = self.client.nb_new_id()
+            if self.write_replaces:
+                val req = ssh_put_string(sftp_request_text(SFTP_EXTENDED, id, _REPLACE_EXT), text_to_bytes(self.write_path))
+                self._queue(id, ssh_put_string(req, text_to_bytes(self.write_target)))
+            else:
+                self._queue(id, ssh_put_string(sftp_request_text(SFTP_RENAME, id, self.write_path), text_to_bytes(self.write_target)))
+        elif self.phase == 4:
+            if self.write_handle.len() == 0:
+                if self.write_fresh and self.write_path != "":
+                    self.phase = 5
+                    val id = self.client.nb_new_id()
+                    self._queue(id, sftp_request_text(SFTP_REMOVE, id, self.write_path))
+                else:
+                    match self.saved_err:
+                        case Some(err): self._finish_err(err, "")
+                        case None: self._finish_ok()
+            else:
+                val id = self.client.nb_new_id()
+                val wh = self.write_handle
+                self.write_handle = []
+                self._queue(id, sftp_request_handle(SFTP_CLOSE, id, wh))
+        elif self.phase == 5:
+            val id = self.client.nb_new_id()
+            self._queue(id, sftp_request_text(SFTP_REMOVE, id, self.write_path))
+
+    # ------------------------------------------------------------ replies
+
+    me _on_reply(reply: SftpRawReply):
+        match self.op:
+            case _SftpOp.List: self._on_list_reply(reply)
+            case _SftpOp.Stat: self._on_stat_reply(reply)
+            case _SftpOp.ReadRange: self._on_read_reply(reply)
+            case _SftpOp.WriteBegin: self._on_write_begin_reply(reply)
+            case _SftpOp.WriteChunk: self._on_write_chunk_reply(reply)
+            case _SftpOp.WriteEnd: self._on_write_end_reply(reply)
+            case _SftpOp.Mkdir: self._on_mkdir_reply(reply)
+            case _SftpOp.Remove: self._on_remove_reply(reply)
+            case _SftpOp.Rename: self._on_rename_reply(reply)
+            case _: self._finish_err(FsError.StaleHandle, "unexpected reply")
+
+    me _on_list_reply(reply: SftpRawReply):
+        if self.phase == 1:
+            match self.client.nb_parse_handle(reply):
+                case Ok(h):
+                    self.dir_handle = h
+                    self.phase = 2
+                case Err(err): self._finish_err(err, "")
+        elif self.phase == 2:
+            match self.client.nb_parse_readdir(reply):
+                case Ok(Some(part)):
+                    self.list_skipped = self.list_skipped + part.skipped
+                    for entry in part.entries:
+                        val size = if entry.attrs.size > 0: entry.attrs.size else: 0
+                        self.list_entries.push(DirEntry(name: entry.name, inode: Inode(id: 0), is_dir: sftp_attrs_is_dir(entry.attrs), size: size))
+                    if self.list_entries.len() + self.list_skipped > _MAX_ENTRIES:
+                        self.saved_err = Some(FsError.TooLarge)
+                        self.phase = 3
+                case Ok(None):
+                    self.phase = 3
+                case Err(err):
+                    self.saved_err = Some(err)
+                    self.phase = 3
+        elif self.phase == 3:
+            val closed = self.client.nb_parse_status(reply)
+            match self.saved_err:
+                case Some(err): self._finish_err(err, "")
+                case None:
+                    match closed:
+                        case Ok(status):
+                            if status == SFTP_STATUS_OK: self._finish_ok()
+                            else: self._finish_err(sftp_status_error(status), "")
+                        case Err(err): self._finish_err(err, "")
+
+    me _on_stat_reply(reply: SftpRawReply):
+        match self.client.nb_parse_attrs(reply):
+            case Ok(attrs):
+                self.seen = _fs_stat(attrs)
+                self._finish_ok()
+            case Err(err): self._finish_err(err, "")
+
+    me _on_read_reply(reply: SftpRawReply):
+        if self.phase == 1:
+            match self.client.nb_parse_handle(reply):
+                case Ok(h):
+                    self.read_handle = h
+                    self.phase = 2
+                case Err(err): self._finish_err(err, "")
+        elif self.phase == 2:
+            match self.client.nb_parse_attrs(reply):
+                case Ok(attrs):
+                    if sftp_attrs_is_dir(attrs):
+                        self.saved_err = Some(FsError.InvalidArg)
+                        self.phase = 4
+                    else:
+                        self.read_size = attrs.size
+                        self.read_path = self.path
+                        self.read_at = self.offset
+                        self.phase = 3
+                case Err(err):
+                    self.saved_err = Some(err)
+                    self.phase = 4
+        elif self.phase == 3:
+            match self.client.nb_parse_data(reply, self.read_max):
+                case Ok(bytes):
+                    if bytes.len() == 0:
+                        self.read_bytes = []
+                        self.has_bytes = true
+                        self.phase = 4
+                    else:
+                        self.read_bytes = bytes
+                        self.read_at = self.read_at + bytes.len()
+                        self.has_bytes = true
+                        self._finish_ok()
+                case Err(err):
+                    self.saved_err = Some(err)
+                    self.phase = 4
+        elif self.phase == 4:
+            val _ = self.client.nb_parse_status(reply)
+            match self.saved_err:
+                case Some(err): self._finish_err(err, "")
+                case None: self._finish_ok()
+
+    me _on_write_begin_reply(reply: SftpRawReply):
+        if self.offset != 0 or not self.truncate:
+            if self.phase == 1 or self.phase == 2:
+                match self.client.nb_parse_handle(reply):
+                    case Ok(h):
+                        self.write_handle = h
+                        self.write_path = self.path
+                        self.write_fresh = self.phase == 2
+                        self.write_whole = self.phase == 2
+                        self.write_at = self.offset
+                        if self.phase == 2:
+                            self.transfer = self.handle
+                            self._finish_ok()
+                        else:
+                            self.phase = 3
+                    case Err(err):
+                        if self.phase == 1 and self.offset == 0 and errno_of(err) == ENOENT:
+                            self.phase = 2
+                        else:
+                            self._finish_err(err, "")
+            elif self.phase == 3:
+                match self.client.nb_parse_attrs(reply):
+                    case Ok(attrs):
+                        if attrs.size < 0:
+                            self.saved_err = Some(FsError.Unsupported)
+                            self.phase = 5
+                        elif self.offset > attrs.size:
+                            self.saved_err = Some(FsError.InvalidArg)
+                            self.phase = 5
+                        elif not self.truncate or self.offset == attrs.size:
+                            self.transfer = self.handle
+                            self._finish_ok()
+                        else:
+                            self.phase = 4
+                    case Err(err):
+                        self.saved_err = Some(err)
+                        self.phase = 5
+            elif self.phase == 4:
+                match self.client.nb_parse_status(reply):
+                    case Ok(status):
+                        if status == SFTP_STATUS_OK:
+                            self.transfer = self.handle
+                            self._finish_ok()
+                        else:
+                            self.saved_err = Some(sftp_status_error(status))
+                            self.phase = 5
+                    case Err(err):
+                        self.saved_err = Some(err)
+                        self.phase = 5
+            elif self.phase == 5:
+                val _ = self.client.nb_parse_status(reply)
+                self._finish_err(self.saved_err ?? FsError.IoError(code: 5u32), "")
+            return
+        if self.phase == 1:
+            match self.client.nb_parse_attrs(reply):
+                case Ok(attrs):
+                    if not sftp_attrs_is_file(attrs):
+                        self._finish_err(FsError.InvalidArg, "target is not a file")
+                        return
+                    self.write_replaces = true
+                    self.write_old_mode = attrs.permissions & 0o777
+                    self.phase = 2
+                case Err(err):
+                    if errno_of(err) == ENOENT:
+                        self.write_replaces = false
+                        self.phase = if self.in_place: 2 else: 3
+                    else:
+                        self._finish_err(err, "")
+        elif self.phase == 2:
+            if self.in_place:
+                match self.client.nb_parse_handle(reply):
+                    case Ok(h):
+                        self.write_handle = h
+                        self.write_path = self.path
+                        self.write_fresh = not self.write_replaces
+                        self.write_whole = true
+                        self.write_at = 0
+                        self.transfer = self.handle
+                        self._finish_ok()
+                    case Err(err): self._finish_err(err, "")
+            else:
+                match self.client.nb_parse_one_name(reply):
+                    case Ok(real):
+                        if not self.client.can_replace:
+                            self._finish_err(FsError.Unsupported, "the server cannot replace a file in one step; the old file is unchanged")
+                            return
+                        self.write_target = real
+                        self.phase = 3
+                    case Err(err): self._finish_err(err, "")
+        elif self.phase == 3:
+            match self.client.nb_parse_handle(reply):
+                case Ok(h):
+                    self.write_handle = h
+                    self.write_at = 0
+                    if self.write_old_mode >= 0:
+                        self.phase = 4
+                    else:
+                        self.transfer = self.handle
+                        self._finish_ok()
+                case Err(err): self._finish_err(err, "")
+        elif self.phase == 4:
+            match self.client.nb_parse_status(reply):
+                case Ok(status):
+                    if status == SFTP_STATUS_OK:
+                        self.transfer = self.handle
+                        self._finish_ok()
+                    else:
+                        self.saved_err = Some(sftp_status_error(status))
+                        self.phase = 5
+                case Err(err):
+                    self.saved_err = Some(err)
+                    self.phase = 5
+        elif self.phase == 5:
+            val _ = self.client.nb_parse_status(reply)
+            self.phase = 6
+        elif self.phase == 6:
+            val _ = self.client.nb_parse_status(reply)
+            self._finish_err(self.saved_err ?? FsError.IoError(code: 5u32), "")
+
+    me _on_write_chunk_reply(reply: SftpRawReply):
+        match self.client.nb_parse_status(reply):
+            case Ok(status):
+                if status != SFTP_STATUS_OK:
+                    val err = sftp_status_error(status)
+                    self.write_status_err = Some(err)
+                    self._finish_err(err, "")
+                elif self.write_data_at >= self.write_data.len():
+                    self.write_data = []
+                    self._finish_ok()
+            case Err(err):
+                self.write_status_err = Some(err)
+                self._finish_err(err, "")
+
+    me _on_write_end_reply(reply: SftpRawReply):
+        if self.phase == 1:
+            match self.client.nb_parse_attrs(reply):
+                case Ok(attrs):
+                    val ok_size = attrs.size == self.write_at or (attrs.size > self.write_at and not self.write_whole)
+                    if not ok_size:
+                        self.saved_err = Some(FsError.Corrupt)
+                case Err(_):
+                    self.saved_err = Some(FsError.Corrupt)
+            self.phase = 2
+        elif self.phase == 2:
+            val closed = self.client.nb_parse_status(reply)
+            match closed:
+                case Ok(status):
+                    if status != SFTP_STATUS_OK and self.saved_err.is_none():
+                        self.saved_err = Some(sftp_status_error(status))
+                case Err(err):
+                    if self.saved_err.is_none():
+                        self.saved_err = Some(err)
+            if self.saved_err.is_some() or self.write_status_err.is_some():
+                if self.write_fresh and self.write_path != "":
+                    self.phase = 5
+                else:
+                    self._finish_err(self.write_status_err ?? self.saved_err ?? FsError.IoError(code: 5u32), "")
+            elif self.write_target != "":
+                self.phase = 3
+            else:
+                self._finish_ok()
+        elif self.phase == 3:
+            match self.client.nb_parse_status(reply):
+                case Ok(status):
+                    if status == SFTP_STATUS_OK:
+                        self._finish_ok()
+                    else:
+                        self.saved_err = Some(sftp_status_error(status))
+                        if self.write_fresh and self.write_path != "":
+                            self.phase = 5
+                        else:
+                            self._finish_err(sftp_status_error(status), "")
+                case Err(err):
+                    self._finish_err(err, "")
+        elif self.phase == 4:
+            val _ = self.client.nb_parse_status(reply)
+            if self.write_fresh and self.write_path != "":
+                self.phase = 5
+            else:
+                self._finish_ok()
+        elif self.phase == 5:
+            val _ = self.client.nb_parse_status(reply)
+            match self.write_status_err:
+                case Some(err): self._finish_err(err, "")
+                case None:
+                    match self.saved_err:
+                        case Some(err): self._finish_err(err, "")
+                        case None: self._finish_ok()
+
+    me _on_mkdir_reply(reply: SftpRawReply):
+        if self.phase == 1:
+            match self.client.nb_parse_status(reply):
+                case Ok(status):
+                    if status == SFTP_STATUS_OK:
+                        self._finish_ok()
+                    elif status == SFTP_STATUS_FAILURE:
+                        self.saved_err = Some(sftp_status_error(status))
+                        self.phase = 2
+                    else:
+                        self._finish_err(sftp_status_error(status), "")
+                case Err(err): self._finish_err(err, "")
+        elif self.phase == 2:
+            if self.client.nb_parse_attrs(reply).is_ok():
+                self._finish_err(FsError.AlreadyExists, "")
+            else:
+                self._finish_err(self.saved_err ?? FsError.IoError(code: 5u32), "")
+
+    me _on_remove_reply(reply: SftpRawReply):
+        if self.phase == 1:
+            match self.client.nb_parse_status(reply):
+                case Ok(status):
+                    if status == SFTP_STATUS_OK:
+                        self._finish_ok()
+                    elif self.is_dir and status == SFTP_STATUS_FAILURE:
+                        self.saved_err = Some(sftp_status_error(status))
+                        self.phase = 2
+                    else:
+                        self._finish_err(sftp_status_error(status), "")
+                case Err(err): self._finish_err(err, "")
+        elif self.phase == 2:
+            if self.client.nb_parse_attrs(reply).is_ok():
+                self._finish_err(FsError.Busy, "")
+            else:
+                self._finish_err(self.saved_err ?? FsError.IoError(code: 5u32), "")
+
+    me _on_rename_reply(reply: SftpRawReply):
+        if self.phase == 1:
+            match self.client.nb_parse_status(reply):
+                case Ok(status):
+                    if status == SFTP_STATUS_OK:
+                        self._finish_ok()
+                    elif status == SFTP_STATUS_FAILURE:
+                        self.saved_err = Some(sftp_status_error(status))
+                        self.phase = 2
+                    else:
+                        self._finish_err(sftp_status_error(status), "")
+                case Err(err): self._finish_err(err, "")
+        elif self.phase == 2:
+            if self.client.nb_parse_attrs(reply).is_ok():
+                self._finish_err(FsError.AlreadyExists, "")
+            else:
+                self._finish_err(self.saved_err ?? FsError.IoError(code: 5u32), "")
+
+    # ------------------------------------------------------------ stepping
+
+    me _is_pending(handle: i64) -> bool:
+        match self.state:
+            case RemoteStep.Pending: handle == self.handle
+            case _: false
+
+    me _drive_once(step_end: i64) -> bool:
+        if self.tx_at < self.tx_buf.len():
+            match self.client.nb_write(self.tx_buf, self.tx_at):
+                case Ok(sent):
+                    if sent <= 0:
+                        return false
+                    self.tx_at = self.tx_at + sent
+                    if self.tx_at >= self.tx_buf.len():
+                        self.tx_buf = []
+                        self.tx_at = 0
+                    return true
+                case Err(err):
+                    self._finish_err(err, "")
+                    return true
+        if self.wait_id != 0:
+            match self.client.nb_poll_reply(step_end):
+                case Ok(None):
+                    return false
+                case Ok(Some(reply)):
+                    if reply.id != self.wait_id:
+                        self._finish_err(self.client.nb_broken(), "unexpected SFTP reply id")
+                        return true
+                    self.wait_id = 0
+                    self._on_reply(reply)
+                    return true
+                case Err(err):
+                    self._finish_err(err, "")
+                    return true
+        self._start_phase()
+        # Try one non-blocking write immediately so budget_ms=0 doesn't waste an extra frame.
+        if self.tx_at < self.tx_buf.len() and self._is_pending(self.handle):
+            match self.client.nb_write(self.tx_buf, self.tx_at):
+                case Ok(sent):
+                    if sent > 0:
+                        self.tx_at = self.tx_at + sent
+                        if self.tx_at >= self.tx_buf.len():
+                            self.tx_buf = []
+                            self.tx_at = 0
+                case Err(err):
+                    self._finish_err(err, "")
+        true
+
+    me step(handle: i64, budget_ms: i64) -> RemoteStep:
+        if handle != self.handle:
+            return RemoteStep.Failed
+        val safe_budget = if budget_ms < 0: 0 else: budget_ms
+        val step_end = time_now_monotonic_ms() + safe_budget
+        while self._is_pending(handle):
+            if self.stopping:
+                if self.wait_id != 0:
+                    self.client.close()
+                self._finish_err(FsError.Interrupted, "cancelled")
+                return self.state
+            if time_now_monotonic_ms() >= self.deadline_ms:
+                self.client.close()
+                self._finish_err(ftp_timeout_error(), "SFTP operation timed out")
+                return self.state
+            val progressed = self._drive_once(step_end)
+            if not progressed or time_now_monotonic_ms() >= step_end:
+                break
+        self.state
+
+    me cancel(handle: i64):
+        if handle == self.handle and self._is_pending(handle):
+            self.stopping = true
+
+    # ------------------------------------------------------------ results
+
+    fn result(handle: i64) -> Result<(), FsError>:
+        if handle != self.handle:
+            return Err(FsError.StaleHandle)
+        match self.state:
+            case RemoteStep.Pending: Err(FsError.Busy)
+            case RemoteStep.Done: Ok(())
+            case RemoteStep.Failed: Err(self.error)
+
+    fn result_list(handle: i64) -> Result<RemoteListing, FsError>:
+        self.result(handle)?
+        match self.op:
+            case _SftpOp.List: Ok(RemoteListing(entries: self.list_entries, skipped: self.list_skipped))
+            case _: Err(FsError.InvalidArg)
+
+    fn result_stat(handle: i64) -> Result<FileStat, FsError>:
+        self.result(handle)?
+        match self.op:
+            case _SftpOp.Stat: Ok(self.seen)
+            case _: Err(FsError.InvalidArg)
+
+    me result_read_range(handle: i64) -> Result<[u8], FsError>:
+        self.result(handle)?
+        match self.op:
+            case _SftpOp.ReadRange: pass_dn
+            case _: return Err(FsError.InvalidArg)
+        if not self.has_bytes:
+            return Err(FsError.StaleHandle)
+        self.has_bytes = false
+        val out = self.read_bytes
+        self.read_bytes = []
+        Ok(out)
+
+    fn result_write_begin(handle: i64) -> Result<i64, FsError>:
+        self.result(handle)?
+        match self.op:
+            case _SftpOp.WriteBegin: Ok(handle)
+            case _: Err(FsError.InvalidArg)
+
+    # Ends the SFTP channel only; the shared SSH connection stays owned by caller.
+    me close():
+        self.read_handle = []
+        self.read_path = ""
+        self.write_handle = []
+        self.transfer = -1
+        if self._is_pending(self.handle):
+            self._finish_err(FsError.Interrupted, "closed")
+        self.client.close()
+
+    # ------------------------------------------------------------ interfaces
+
+    me steps() -> RemoteSteps:
+        val fs = self
+        RemoteSteps(
+            begin_list: \path: fs.begin_list(path),
+            begin_stat: \path: fs.begin_stat(path),
+            begin_read_range: \path, offset, max_bytes: fs.begin_read_range(path, offset, max_bytes),
+            begin_write_begin: \path, offset, truncate: fs.begin_write_begin(path, offset, truncate),
+            begin_write_chunk: \transfer, data: fs.begin_write_chunk(transfer, data),
+            begin_write_end: \transfer, commit: fs.begin_write_end(transfer, commit),
+            begin_mkdir: \path: fs.begin_mkdir(path),
+            begin_remove: \path, folder: fs.begin_remove(path, folder),
+            begin_rename: \from, to: fs.begin_rename(from, to),
+            step: \handle, budget_ms: fs.step(handle, budget_ms),
+            cancel: \handle: fs.cancel(handle),
+            result: \handle: fs.result(handle),
+            result_list: \handle: fs.result_list(handle),
+            result_stat: \handle: fs.result_stat(handle),
+            result_read_range: \handle: fs.result_read_range(handle),
+            result_write_begin: \handle: fs.result_write_begin(handle),
+            is_connected: \: fs.is_connected(),
+            last_error: \: fs.last_error(),
+            close: \: fs.close()
+        )
+
+    me remote() -> RemoteFs:
+        remote_fs_over("sftp", self.steps())
+
+export SftpRemoteFs, SftpSteps
