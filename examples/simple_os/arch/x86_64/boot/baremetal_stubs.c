@@ -386,6 +386,7 @@ static inline RuntimeValue *runtime_array_items(RuntimeArray *a)
 }
 
 #include "../../common/boot/baremetal_text_letters.h"
+#include "../../common/boot/virtio_early_queue_pool.h"
 
 void *malloc(size_t sz);
 

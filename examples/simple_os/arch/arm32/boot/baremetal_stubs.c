@@ -128,6 +128,7 @@ typedef struct {
 
 #define HEAP_STRING 1
 #include "../../common/boot/baremetal_text_letters.h"
+#include "../../common/boot/virtio_early_queue_pool.h"
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
 #define HEAP_OBJECT 4
