@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include "../../common/boot/freestanding_bool_abi.h"
 #include <stddef.h>
+#define SIMPLEOS_HEAP_FRAME_MIN (4u * 1024u * 1024u)
+#include "../../common/simpleos_reclaim_heap.h"
 #include "virtio_input_mmio_contract.h"
 #include "arm64_nonce_slot_contract.h"
 #include "arm_fs_path_classifier.h"
@@ -209,7 +211,7 @@ void *calloc(size_t n, size_t sz);
  * spl_start finished (run-20260925_130440: "[PANIC] heap exhausted
  * requested=131088 used=167709904 total=167772160"). */
 static char   _heap[768 * 1024 * 1024] __attribute__((aligned(16)));
-static size_t _heap_off = 0;
+static SimpleosReclaimHeap _heap_state = {(unsigned char *)_heap, sizeof(_heap), 0, NULL, {NULL}};
 
 /* Boot-time heap allocation profile (bring-up instrumentation): one line per
  * allocation >= 64 KiB (size + wrapper-level return address) and one sampled
@@ -251,22 +253,7 @@ static void _heap_alloc_profile(size_t sz, size_t used_after, uintptr_t lr)
     }
 }
 
-typedef struct LargeAllocHdr {
-    size_t size;
-    uint64_t magic;
-} LargeAllocHdr;
-typedef struct LargeFreeNode {
-    size_t size;
-    struct LargeFreeNode *next;
-} LargeFreeNode;
-#define LARGE_ALLOC_MAGIC 0x4C41524745424C4BULL
-#define LARGE_FREE_MAGIC  0x46524545424C4F43ULL
-#define LARGE_ALLOC_MIN   4096u
-#define FRAME_ALLOC_MIN   (4u * 1024u * 1024u)
-static LargeFreeNode *g_large_free_head = (LargeFreeNode *)0;
-static LargeFreeNode *g_frame_free_head = (LargeFreeNode *)0;
-static size_t g_heap_reused_bytes = 0;
-static size_t g_heap_freed_bytes = 0;
+#define LARGE_ALLOC_MIN 4096u
 
 /* The one place where this kernel ends for want of memory; never NULL. */
 __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
@@ -274,7 +261,7 @@ __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
     serial_puts("[PANIC] heap exhausted requested=");
     serial_put_dec((int64_t)bytes);
     serial_puts(" used=");
-    serial_put_dec((int64_t)_heap_off);
+    serial_put_dec((int64_t)_heap_state.used);
     serial_puts(" total=");
     serial_put_dec((int64_t)sizeof(_heap));
     serial_puts(" init_lr=0x");
@@ -285,61 +272,9 @@ __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
 
 static void *_heap_alloc_lr(size_t sz, uintptr_t lr)
 {
-    if (sz > sizeof(_heap)) rt_heap_exhausted(sz);
-    sz = (sz + 15) & ~(size_t)15;
-    if (sz == 0) sz = 16;
-    if (sz >= LARGE_ALLOC_MIN) {
-        /* Separate >= 4 MiB framebuffer-class free list from general large
-         * blocks so medium 512 KiB..2 MiB scratch allocations never split
-         * recycled 6.3 MiB full-frame buffers into unusable fragments. */
-        LargeFreeNode **list_head = (sz >= FRAME_ALLOC_MIN) ? &g_frame_free_head : &g_large_free_head;
-        LargeFreeNode **best_pp = (LargeFreeNode **)0;
-        LargeFreeNode *best = (LargeFreeNode *)0;
-        for (LargeFreeNode **pp = list_head; *pp; pp = &(*pp)->next) {
-            LargeFreeNode *cur = *pp;
-            if (cur->size >= sz) {
-                if (!best || cur->size < best->size) {
-                    best = cur;
-                    best_pp = pp;
-                    if (cur->size == sz) break;
-                }
-            }
-        }
-        if (best) {
-            *best_pp = best->next;
-            LargeAllocHdr *hdr = ((LargeAllocHdr *)(void *)best) - 1;
-            size_t avail = best->size;
-            if (sz < FRAME_ALLOC_MIN && avail >= sz + sizeof(LargeAllocHdr) + LARGE_ALLOC_MIN) {
-                uint8_t *rem_base = (uint8_t *)(void *)best + sz;
-                LargeAllocHdr *rem_hdr = (LargeAllocHdr *)(void *)rem_base;
-                size_t rem_sz = avail - sz - sizeof(LargeAllocHdr);
-                rem_hdr->size = rem_sz;
-                rem_hdr->magic = LARGE_FREE_MAGIC;
-                LargeFreeNode *rem_node = (LargeFreeNode *)(void *)(rem_hdr + 1);
-                rem_node->size = rem_sz;
-                rem_node->next = g_large_free_head;
-                g_large_free_head = rem_node;
-                hdr->size = sz;
-            } else {
-                hdr->size = avail;
-            }
-            hdr->magic = LARGE_ALLOC_MAGIC;
-            g_heap_reused_bytes += hdr->size;
-            return (void *)best;
-        }
-        size_t total_need = sizeof(LargeAllocHdr) + sz;
-        if (total_need > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
-        LargeAllocHdr *hdr = (LargeAllocHdr *)(void *)&_heap[_heap_off];
-        _heap_off += total_need;
-        hdr->size = sz;
-        hdr->magic = LARGE_ALLOC_MAGIC;
-        _heap_alloc_profile(sz, _heap_off, lr);
-        return (void *)(hdr + 1);
-    }
-    if (sz > sizeof(_heap) - _heap_off) rt_heap_exhausted(sz);
-    void *p = &_heap[_heap_off];
-    _heap_off += sz;
-    _heap_alloc_profile(sz, _heap_off, lr);
+    void *p = simpleos_reclaim_alloc(&_heap_state, sz);
+    if (!p) rt_heap_exhausted(sz);
+    _heap_alloc_profile(sz, _heap_state.used, lr);
     return p;
 }
 
@@ -355,7 +290,7 @@ static int arm64_heap_contains(const void *p, size_t min_size)
     if (is_text_letter(p)) return min_size <= sizeof(TextLetter);
     uintptr_t addr = (uintptr_t)p;
     uintptr_t base = (uintptr_t)_heap;
-    uintptr_t used_end = base + _heap_off;
+    uintptr_t used_end = base + _heap_state.used;
     return addr >= base && addr + min_size >= addr && addr + min_size <= used_end;
 }
 
@@ -386,50 +321,19 @@ void *malloc(size_t sz)
 
 void free(void *p)
 {
-    if (!p) return;
-    uintptr_t addr = (uintptr_t)p;
-    uintptr_t base = (uintptr_t)_heap;
-    uintptr_t end = base + _heap_off;
-    if ((addr & 15u) != 0 || addr < base + sizeof(LargeAllocHdr) || addr >= end) return;
-    LargeAllocHdr *hdr = ((LargeAllocHdr *)p) - 1;
-    if (hdr->magic != LARGE_ALLOC_MAGIC) return;
-    if (hdr->size < LARGE_ALLOC_MIN || addr + hdr->size > end) return;
-    hdr->magic = LARGE_FREE_MAGIC;
-    LargeFreeNode *node = (LargeFreeNode *)p;
-    node->size = hdr->size;
-    if (hdr->size >= FRAME_ALLOC_MIN) {
-        node->next = g_frame_free_head;
-        g_frame_free_head = node;
-    } else {
-        node->next = g_large_free_head;
-        g_large_free_head = node;
-    }
-    g_heap_freed_bytes += hdr->size;
+    if (!p || !simpleos_reclaim_block(&_heap_state, p)) return;
+    simpleos_reclaim_free(&_heap_state, p);
 }
 
 void *realloc(void *p, size_t sz)
 {
-    size_t old_sz = 0;
-    if (p) {
-        uintptr_t addr = (uintptr_t)p;
-        uintptr_t base = (uintptr_t)_heap;
-        uintptr_t end = base + _heap_off;
-        if ((addr & 15u) == 0 && addr >= base + sizeof(LargeAllocHdr) && addr < end) {
-            LargeAllocHdr *hdr = ((LargeAllocHdr *)p) - 1;
-            if (hdr->magic == LARGE_ALLOC_MAGIC && hdr->size >= LARGE_ALLOC_MIN && addr + hdr->size <= end) {
-                if (hdr->size >= sz) return p;
-                old_sz = hdr->size;
-            }
-        }
-        if (old_sz == 0 && addr >= base && addr < end) {
-            size_t rem = (size_t)(end - addr);
-            size_t cap_small = rem < LARGE_ALLOC_MIN ? rem : LARGE_ALLOC_MIN;
-            old_sz = sz < cap_small ? sz : cap_small;
-        }
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+    if (p && !simpleos_reclaim_block(&_heap_state, p)) {
+        return _heap_alloc_lr(sz, lr);
     }
-    void *n = _heap_alloc_lr(sz, (uintptr_t)__builtin_return_address(0));
-    if (p && n && old_sz > 0) __builtin_memcpy(n, p, old_sz < sz ? old_sz : sz);
-    if (p) free(p);
+    void *n = simpleos_reclaim_realloc(&_heap_state, p, sz);
+    if (!n && sz != 0) rt_heap_exhausted(sz);
+    if (!p && n) _heap_alloc_profile(sz, _heap_state.used, lr);
     return n;
 }
 
@@ -3666,10 +3570,7 @@ RuntimeValue rt_arm64_cpu_yield(void)
 
 RuntimeValue rt_arm64_heap_used_bytes(void)
 {
-    size_t net_freed = g_heap_freed_bytes > g_heap_reused_bytes
-        ? (g_heap_freed_bytes - g_heap_reused_bytes) : 0;
-    size_t live = _heap_off > net_freed ? (_heap_off - net_freed) : 0;
-    return (RuntimeValue)live;
+    return (RuntimeValue)_heap_state.live_bytes;
 }
 
 RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val);
@@ -5915,7 +5816,7 @@ int32_t rt_arm_array_len_i32_raw(RuntimeValue arr)
 RuntimeValue rt_arm_fs_classify_path(RuntimeValue path_value)
 {
     uintptr_t heap_base = (uintptr_t)_heap;
-    uintptr_t heap_used_end = heap_base + _heap_off;
+    uintptr_t heap_used_end = heap_base + _heap_state.used;
     return (RuntimeValue)arm_fs_classify_runtime_string(
         (uint64_t)path_value, heap_base, heap_used_end, HEAP_STRING);
 }
@@ -7032,8 +6933,7 @@ static int64_t arm64_svc_file_read(uint64_t fd_v, uint64_t buf_va, uint64_t coun
     if (!g_svc_fds[fd].bounce) {
         if (g_svc_fds[fd].size == 0 || g_svc_fds[fd].size > SVC_FAT_BOUNCE_MAX)
             return -27; /* EFBIG — not a file this lane reads */
-        /* free takes back only blocks of at least this size. */
-        g_svc_fds[fd].bounce = (uint8_t *)malloc(size < LARGE_ALLOC_MIN ? LARGE_ALLOC_MIN : size);
+        g_svc_fds[fd].bounce = (uint8_t *)malloc(size);
         if (!g_svc_fds[fd].bounce) return -12;
         uint32_t got = _simpleos_read_chain(g_svc_fds[fd].cluster,
                                             g_svc_fds[fd].size,
