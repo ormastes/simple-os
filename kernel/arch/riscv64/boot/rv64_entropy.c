@@ -61,7 +61,8 @@ static int zkr_half(uint16_t *out)
  * SHA-256 over 40 samples (80 bytes) takes in 320 bits for the 256 it gives. */
 static int zkr_block(uint8_t out[32])
 {
-    uint8_t block[128] = {0};
+    uint8_t block[128];
+    for (int i = 0; i < 128; i++) ((volatile uint8_t *)block)[i] = 0;
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
