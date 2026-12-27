@@ -1210,6 +1210,7 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 static int _is_valid_raw_cstr_val(RuntimeValue v);
 
 static RuntimeString *decode_string(RuntimeValue v);
+static int _decode_str_view(RuntimeValue v, const char **out_ptr, uint32_t *out_len);
 
 RuntimeValue rt_string_len(RuntimeValue str)
 {
@@ -1222,14 +1223,19 @@ RuntimeValue rt_string_len(RuntimeValue str)
     return (RuntimeValue)s->len;
 }
 
+int64_t rt_strlen(RuntimeValue str)
+{
+    return (int64_t)rt_string_len(str);
+}
+
 RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
 {
-    if (!HAS_HEADER(str)) return NIL_VALUE;
-    RuntimeString *s = decode_string(str);
-    if (!s) return NIL_VALUE;
+    const char *p = (const char *)0;
+    uint32_t len = 0;
+    if (!_decode_str_view(str, &p, &len)) return NIL_VALUE;
     int64_t i = (int64_t)idx;
-    if (i < 0 || (uint64_t)i >= s->len) return NIL_VALUE;
-    return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
+    if (i < 0 || (uint64_t)i >= len) return NIL_VALUE;
+    return rt_string_new((RuntimeValue)(uintptr_t)(p + i), 1);
 }
 
 RuntimeValue rt_for_iterable(RuntimeValue collection)
@@ -1243,10 +1249,10 @@ RuntimeValue rt_for_iterable(RuntimeValue collection)
  * from TAG_INT here, so it is never dereferenced). */
 RuntimeValue rt_string_char_code_at(RuntimeValue str, RuntimeValue idx)
 {
-    if (!HAS_HEADER(str)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s || s->hdr.object_type != HEAP_STRING) return 0;
-    return (RuntimeValue)x64_text_code_at((const unsigned char *)s->data, s->len, (int64_t)idx);
+    const char *p = (const char *)0;
+    uint32_t len = 0;
+    if (!_decode_str_view(str, &p, &len)) return 0;
+    return (RuntimeValue)x64_text_code_at((const unsigned char *)p, len, (int64_t)idx);
 }
 
 RuntimeValue __simple_rt_string_char_code_at(RuntimeValue str, RuntimeValue idx)
@@ -1257,10 +1263,10 @@ RuntimeValue __simple_rt_string_char_code_at(RuntimeValue str, RuntimeValue idx)
 /* BYTE-indexed raw byte read (text.byte_at); see x86_64_text_codepoint.h. */
 RuntimeValue rt_string_byte_at(RuntimeValue str, RuntimeValue idx)
 {
-    if (!HAS_HEADER(str)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s || s->hdr.object_type != HEAP_STRING) return 0;
-    return (RuntimeValue)x64_text_byte_at((const unsigned char *)s->data, s->len, (int64_t)idx);
+    const char *p = (const char *)0;
+    uint32_t len = 0;
+    if (!_decode_str_view(str, &p, &len)) return 0;
+    return (RuntimeValue)x64_text_byte_at((const unsigned char *)p, len, (int64_t)idx);
 }
 
 RuntimeValue __simple_rt_string_byte_at(RuntimeValue str, RuntimeValue idx)
@@ -1283,11 +1289,14 @@ RuntimeValue char_code_at(RuntimeValue str, RuntimeValue idx)
  * other values goes through rt_any_add, which writes them as text first. */
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
 {
-    RuntimeString *sa = decode_string(a), *sb = decode_string(b);
-    if (!sa && !sb) return NIL_VALUE;
+    const char *pa = (const char *)0;
+    const char *pb = (const char *)0;
+    uint32_t la = 0;
+    uint32_t lb = 0;
+    int ha = _decode_str_view(a, &pa, &la);
+    int hb = _decode_str_view(b, &pb, &lb);
+    if (!ha && !hb) return NIL_VALUE;
 
-    uint32_t la = sa ? sa->len : 0;
-    uint32_t lb = sb ? sb->len : 0;
     uint32_t total = la + lb;
 
     RuntimeString *r = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + total + 1);
@@ -1295,8 +1304,8 @@ RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
     r->hdr.type = HEAP_STRING;
     r->hdr.size = (uint32_t)(sizeof(RuntimeString) + total + 1);
     r->len = total;
-    if (sa) __builtin_memcpy(r->data, sa->data, la);
-    if (sb) __builtin_memcpy(r->data + la, sb->data, lb);
+    if (ha && la > 0) __builtin_memcpy(r->data, pa, la);
+    if (hb && lb > 0) __builtin_memcpy(r->data + la, pb, lb);
     r->data[total] = '\0';
     return ENCODE_PTR(r);
 }
@@ -1304,33 +1313,37 @@ RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
 RuntimeValue rt_string_eq(RuntimeValue a, RuntimeValue b)
 {
     /* Return raw 0/1 (Cranelift uses raw convention) */
-    RuntimeString *sa = decode_string(a);
-    RuntimeString *sb = decode_string(b);
-    if (!sa || !sb) return a == b;
-    if (sa->len != sb->len) return 0;
-    for (uint32_t i = 0; i < sa->len; i++) {
-        if (sa->data[i] != sb->data[i]) return 0;
+    const char *pa = (const char *)0;
+    const char *pb = (const char *)0;
+    uint32_t la = 0;
+    uint32_t lb = 0;
+    int ha = _decode_str_view(a, &pa, &la);
+    int hb = _decode_str_view(b, &pb, &lb);
+    if (!ha || !hb) return a == b;
+    if (la != lb) return 0;
+    for (uint32_t i = 0; i < la; i++) {
+        if (pa[i] != pb[i]) return 0;
     }
     return 1;
 }
 
 RuntimeValue rt_string_data(RuntimeValue str)
 {
-    if (!HAS_HEADER(str)) return 0;
-    RuntimeString *s = decode_string(str);
-    if (!s) return 0;
-    return (RuntimeValue)(uintptr_t)s->data;
+    const char *p = (const char *)0;
+    uint32_t len = 0;
+    if (!_decode_str_view(str, &p, &len)) return 0;
+    return (RuntimeValue)(uintptr_t)p;
 }
 
 RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue end)
 {
-    if (!HAS_HEADER(str)) return NIL_VALUE;
-    RuntimeString *s = decode_string(str);
-    if (!s) return NIL_VALUE;
+    const char *p = (const char *)0;
+    uint32_t slen = 0;
+    if (!_decode_str_view(str, &p, &slen)) return NIL_VALUE;
     int64_t a = (int64_t)start;
     int64_t b = (int64_t)end;
     if (a < 0) a = 0;
-    if (b > (int64_t)s->len) b = (int64_t)s->len;
+    if (b > (int64_t)slen) b = (int64_t)slen;
     if (a >= b) {
         /* empty string */
         RuntimeString *r = (RuntimeString *)rt_object_alloc(sizeof(RuntimeString) + 1);
@@ -1347,7 +1360,7 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     r->hdr.type = HEAP_STRING;
     r->hdr.size = (uint32_t)(sizeof(RuntimeString) + len + 1);
     r->len = len;
-    __builtin_memcpy(r->data, s->data + a, len);
+    __builtin_memcpy(r->data, p + a, len);
     r->data[len] = '\0';
     return ENCODE_PTR(r);
 }
@@ -9624,6 +9637,28 @@ static int _decode_str_view(RuntimeValue v, const char **out_ptr, uint32_t *out_
     return 0;
 }
 
+int simpleos_decode_str_view(RuntimeValue v, const char **out_ptr, uint32_t *out_len)
+{
+    return _decode_str_view(v, out_ptr, out_len);
+}
+
+int64_t rt_string_char_count(RuntimeValue value)
+{
+    const char *p = (const char *)0;
+    uint32_t len = 0;
+    if (!_decode_str_view(value, &p, &len)) return -1;
+    int64_t count = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        if (((uint8_t)p[i] & 0xC0u) != 0x80u) count++;
+    }
+    return count;
+}
+
+int64_t rt_string_unscoped(RuntimeValue value)
+{
+    return decode_string(value) != (RuntimeString *)0 ? 1 : 0;
+}
+
 RuntimeValue rt_string_contains(RuntimeValue str, RuntimeValue needle)
 {
     const char *s = (const char *)0;
@@ -13354,6 +13389,14 @@ S2(rt_array_some)
 RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
 {
     return text_join(arr, sep);
+}
+
+RuntimeValue rt_array_join_any(RuntimeValue arr, RuntimeValue sep)
+{
+    if (!decode_string(sep) && _is_valid_raw_cstr_val(sep)) {
+        sep = rt_string_from_cstr((const char *)(uintptr_t)sep);
+    }
+    return rt_array_join(arr, sep);
 }
 
 /* The result is packed only when both inputs are. */
@@ -18207,6 +18250,23 @@ RuntimeValue rt_typed_words_u32_at(RuntimeValue array, RuntimeValue idx)
     uint64_t word;
     if (!_array_word(a, (uint64_t)i, &word)) word = (uint64_t)rt_value_as_u64(items[i]);
     return (RuntimeValue)(word & 0xFFFFFFFFULL);
+}
+
+RuntimeValue rt_typed_words_u64_at(RuntimeValue array, RuntimeValue idx)
+{
+    if (!HAS_HEADER(array)) return 0;
+    RuntimeArray *a = runtime_array_from_abi(array);
+    if (!a) return 0;
+    if (a->hdr.gc_flags & BYTE_PACKED) return 0;
+    RuntimeValue *items = runtime_array_items(a);
+    if (!items) return 0;
+    int64_t len = (int64_t)a->len;
+    int64_t i = (int64_t)idx;
+    if (i < 0) i = len + i;
+    if (i < 0 || i >= len) return 0;
+    uint64_t word;
+    if (!_array_word(a, (uint64_t)i, &word)) word = (uint64_t)rt_value_as_u64(items[i]);
+    return (RuntimeValue)word;
 }
 
 /* Audio wire adapter with a non-intrinsic symbol name. The compiler has a
