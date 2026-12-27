@@ -1127,7 +1127,7 @@ extern int simpleos_entropy_read(uint8_t *out, uint64_t count);
 RuntimeValue rt_random_hex(RuntimeValue len_rv) {
     static const char hex[] = "0123456789abcdef";
     int64_t len = (int64_t)len_rv;
-    if (len < 0 || len > (1 << 20)) return NIL_VALUE;
+    if (len <= 0 || len > (1 << 20)) return NIL_VALUE;
     uint8_t *raw = (uint8_t *)malloc((size_t)len + 1);
     char *text = (char *)malloc((size_t)len * 2 + 1);
     RuntimeValue result = NIL_VALUE;
@@ -1135,10 +1135,18 @@ RuntimeValue rt_random_hex(RuntimeValue len_rv) {
         for (int64_t i = 0; i < len; i++) {
             text[i * 2] = hex[raw[i] >> 4];
             text[i * 2 + 1] = hex[raw[i] & 0xF];
-            raw[i] = 0;
+            ((volatile uint8_t *)raw)[i] = 0;
         }
         text[len * 2] = 0;
         result = rt_string_from_cstr(text);
+    }
+    if (raw) {
+        volatile uint8_t *rp = (volatile uint8_t *)raw;
+        for (int64_t i = 0; i <= len; i++) rp[i] = 0;
+    }
+    if (text) {
+        volatile uint8_t *tp = (volatile uint8_t *)text;
+        for (int64_t i = 0; i <= len * 2; i++) tp[i] = 0;
     }
     free(raw);
     free(text);
