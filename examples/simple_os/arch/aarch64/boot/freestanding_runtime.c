@@ -758,21 +758,29 @@ spl_i64 rt_array_push(spl_i64 array_value, spl_i64 value) {
     return array_value;
 }
 
+static void rt_copy_slots(spl_i64 *dst, const spl_i64 *src, spl_u64 count) {
+    for (spl_u64 i = 0; i < count; i = i + 1) {
+        dst[i] = src[i];
+    }
+}
+
 spl_i64 rt_array_concat(spl_i64 left_value, spl_i64 right_value) {
     RtArray *left = rt_as_array(left_value);
     RtArray *right = rt_as_array(right_value);
     spl_u64 left_len = left ? left->len : 0ULL;
     spl_u64 right_len = right ? right->len : 0ULL;
-    spl_i64 out = rt_array_new((spl_i64)(left_len + right_len));
-    if (!rt_as_array(out)) {
+    if (right_len > (spl_u64)0xFFFFFFFFULL - left_len) {
+        rt_heap_exhausted(right_len);
+    }
+    spl_u64 total = left_len + right_len;
+    spl_i64 out = rt_array_new((spl_i64)total);
+    RtArray *dst = rt_as_array(out);
+    if (!dst) {
         return rt_nil();
     }
-    for (spl_u64 i = 0; i < left_len; i = i + 1) {
-        out = rt_array_push(out, left->data[i]);
-    }
-    for (spl_u64 i = 0; i < right_len; i = i + 1) {
-        out = rt_array_push(out, right->data[i]);
-    }
+    if (left_len > 0) rt_copy_slots(dst->data, left->data, left_len);
+    if (right_len > 0) rt_copy_slots(dst->data + left_len, right->data, right_len);
+    dst->len = (spl_u32)total;
     return out;
 }
 
@@ -948,15 +956,55 @@ spl_i64 rt_array_set_text(spl_i64 collection, spl_i64 index_value, spl_i64 value
  * (and why PR #173's .len() u32/i64 fix changed the serial output not at all).
  */
 spl_i64 rt_slice(spl_i64 value, spl_i64 start_value, spl_i64 end_value, spl_i64 step_value) {
-    RtString *string = rt_as_string(value);
+    RtArray *array = rt_as_array(value);
+    RtString *string;
     spl_i64 start = start_value;
     spl_i64 end = end_value;
     spl_i64 step = step_value;
-    if (!string) {
-        return rt_nil();
-    }
     if (step == 0) {
         step = 1;
+    }
+    if (array) {
+        spl_i64 n = (spl_i64)array->len;
+        if (start < 0) start = n + start;
+        if (end < 0) end = n + end;
+        if (start < 0) start = 0;
+        if (end > n) end = n;
+        if (step == 1) {
+            spl_i64 count = end > start ? end - start : 0;
+            spl_i64 out = rt_array_new(count);
+            RtArray *dst = rt_as_array(out);
+            if (!dst) return rt_nil();
+            if (count > 0) rt_copy_slots(dst->data, array->data + start, (spl_u64)count);
+            dst->len = (spl_u32)count;
+            return out;
+        }
+        spl_i64 count = 0;
+        if (step > 0) {
+            for (spl_i64 i = start; i < end; i = i + step) count = count + 1;
+        } else {
+            for (spl_i64 i = start; i > end; i = i + step) {
+                if (i >= 0 && i < n) count = count + 1;
+            }
+        }
+        spl_i64 out = rt_array_new(count);
+        RtArray *dst = rt_as_array(out);
+        if (!dst) return rt_nil();
+        spl_u32 w = 0;
+        if (step > 0) {
+            for (spl_i64 i = start; i < end; i = i + step) dst->data[w++] = array->data[i];
+        } else {
+            for (spl_i64 i = start; i > end; i = i + step) {
+                if (i < 0 || i >= n) continue;
+                dst->data[w++] = array->data[i];
+            }
+        }
+        dst->len = w;
+        return out;
+    }
+    string = rt_as_string(value);
+    if (!string) {
+        return rt_nil();
     }
     if (start < 0) {
         start = (spl_i64)string->len + start;
@@ -1515,13 +1563,16 @@ spl_i64 rt_bytes_slice(spl_i64 array_value, spl_i64 start_value, spl_i64 len_val
     if ((spl_u64)start >= array->len) {
         return rt_array_new(0);
     }
-    if ((spl_u64)(start + len) > array->len) {
-        len = (spl_i64)array->len - start;
+    if ((spl_u64)len > (spl_u64)array->len - (spl_u64)start) {
+        len = (spl_i64)((spl_u64)array->len - (spl_u64)start);
     }
     out = rt_array_new(len);
-    for (spl_i64 i = 0; i < len; i = i + 1) {
-        out = rt_array_push(out, array->data[start + i]);
+    RtArray *dst = rt_as_array(out);
+    if (!dst) {
+        return rt_nil();
     }
+    rt_copy_slots(dst->data, array->data + start, (spl_u64)len);
+    dst->len = (spl_u32)len;
     return out;
 }
 
