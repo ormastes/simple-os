@@ -1035,15 +1035,41 @@ RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start_v, RuntimeValue end
     }
 
     RuntimeArray *a = (RuntimeArray *)h;
-    RuntimeValue out = rt_array_new(ENCODE_INT(16));
     RuntimeValue *items = runtime_array_items(a);
+    if (step == 1) {
+        int64_t count = end > start ? end - start : 0;
+        RuntimeValue out = rt_array_new(ENCODE_INT(count > 0 ? count : 1));
+        if (out == NIL_VALUE) return NIL_VALUE;
+        if (count > 0) {
+            RuntimeArray *dst = (RuntimeArray *)DECODE_PTR(out);
+            memcpy(runtime_array_items(dst), items + start, (size_t)count * sizeof(RuntimeValue));
+            dst->len = (uint64_t)count;
+        }
+        return out;
+    }
+    int64_t count = 0;
     if (step > 0) {
-        for (int64_t i = start; i < end; i += step) out = rt_array_push_handle(out, items[i]);
+        for (int64_t i = start; i < end; i += step) count++;
     } else {
         for (int64_t i = start; i > end; i += step) {
-            if (i < 0 || i >= n) continue;
-            out = rt_array_push_handle(out, items[i]);
+            if (i >= 0 && i < n) count++;
         }
+    }
+    RuntimeValue out = rt_array_new(ENCODE_INT(count > 0 ? count : 1));
+    if (out == NIL_VALUE) return NIL_VALUE;
+    if (count > 0) {
+        RuntimeArray *dst = (RuntimeArray *)DECODE_PTR(out);
+        RuntimeValue *dst_items = runtime_array_items(dst);
+        int64_t w = 0;
+        if (step > 0) {
+            for (int64_t i = start; i < end; i += step) dst_items[w++] = items[i];
+        } else {
+            for (int64_t i = start; i > end; i += step) {
+                if (i < 0 || i >= n) continue;
+                dst_items[w++] = items[i];
+            }
+        }
+        dst->len = (uint64_t)w;
     }
     return out;
 }
@@ -1563,16 +1589,18 @@ RuntimeValue rt_array_concat(RuntimeValue left, RuntimeValue right)
     if (b && b->hdr.type != HEAP_ARRAY) b = 0;
     uint64_t la = a ? a->len : 0;
     uint64_t lb = b ? b->len : 0;
-    RuntimeValue out = rt_array_new(ENCODE_INT((int64_t)(la + lb)));
+    size_t max_elems = RV_HEAP_SIZE / sizeof(RuntimeValue);
+    if (la > (uint64_t)max_elems || lb > (uint64_t)max_elems - la) {
+        rt_heap_exhausted((size_t)-1);
+    }
+    uint64_t total = la + lb;
+    RuntimeValue out = rt_array_new(ENCODE_INT((int64_t)(total > 0 ? total : 1)));
     if (out == NIL_VALUE) return NIL_VALUE;
-    if (a) {
-        RuntimeValue *ia = runtime_array_items(a);
-        for (uint64_t i = 0; i < la; i++) out = rt_array_push_handle(out, ia[i]);
-    }
-    if (b) {
-        RuntimeValue *ib = runtime_array_items(b);
-        for (uint64_t i = 0; i < lb; i++) out = rt_array_push_handle(out, ib[i]);
-    }
+    RuntimeArray *dst = (RuntimeArray *)DECODE_PTR(out);
+    RuntimeValue *dst_items = runtime_array_items(dst);
+    if (la > 0) memcpy(dst_items, runtime_array_items(a), (size_t)la * sizeof(RuntimeValue));
+    if (lb > 0) memcpy(dst_items + la, runtime_array_items(b), (size_t)lb * sizeof(RuntimeValue));
+    dst->len = total;
     return out;
 }
 

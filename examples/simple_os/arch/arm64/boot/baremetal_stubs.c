@@ -2441,9 +2441,16 @@ RuntimeValue rt_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeValue e
     int64_t s = (int64_t)start; int64_t e = (int64_t)end;
     if (s < 0) s = 0; if (e > (int64_t)a->len) e = (int64_t)a->len;
     if (s >= e) return rt_array_new((RuntimeValue)1);
-    RuntimeValue result = rt_array_new((RuntimeValue)(e - s));
-    for (int64_t i = s; i < e; i++) result = rt_array_push(result, a->items[i]);
-    return result;
+    size_t count = (size_t)(e - s);
+    RuntimeArray *dst = _arm64_array_alloc(count);
+    if (!dst) return NIL_VALUE;
+    memcpy(dst->items, a->items + (size_t)s, count * sizeof(RuntimeValue));
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    dst->len = (uint64_t)count;
+#else
+    dst->len = (uint32_t)count;
+#endif
+    return ENCODE_PTR(dst);
 }
 
 RuntimeValue rt_array_contains(RuntimeValue arr, RuntimeValue val) {
@@ -2483,12 +2490,24 @@ RuntimeValue rt_array_join(RuntimeValue arr, RuntimeValue sep)
 RuntimeValue rt_array_concat(RuntimeValue arr_a, RuntimeValue arr_b) {
     RuntimeArray *a = IS_HEAP(arr_a) ? (RuntimeArray *)DECODE_PTR(arr_a) : (RuntimeArray *)0;
     RuntimeArray *b = IS_HEAP(arr_b) ? (RuntimeArray *)DECODE_PTR(arr_b) : (RuntimeArray *)0;
-    uint32_t la = (a && a->hdr.type == HEAP_ARRAY) ? a->len : 0;
-    uint32_t lb = (b && b->hdr.type == HEAP_ARRAY) ? b->len : 0;
-    RuntimeValue result = rt_array_new((RuntimeValue)(la + lb > 0 ? la + lb : 1));
-    for (uint32_t i = 0; i < la; i++) result = rt_array_push(result, a->items[i]);
-    for (uint32_t i = 0; i < lb; i++) result = rt_array_push(result, b->items[i]);
-    return result;
+    uint64_t la = (a && a->hdr.type == HEAP_ARRAY && _arm64_arr_has_items(a)) ? (uint64_t)a->len : 0ULL;
+    uint64_t lb = (b && b->hdr.type == HEAP_ARRAY && _arm64_arr_has_items(b)) ? (uint64_t)b->len : 0ULL;
+    size_t max_elems = sizeof(_heap) / sizeof(RuntimeValue);
+    if (la > (uint64_t)max_elems || lb > (uint64_t)max_elems - la) {
+        rt_heap_exhausted((size_t)-1);
+    }
+    uint64_t total = la + lb;
+    if (total == 0ULL) return rt_array_new((RuntimeValue)1);
+    RuntimeArray *dst = _arm64_array_alloc((size_t)total);
+    if (!dst) return NIL_VALUE;
+    if (la > 0ULL) memcpy(dst->items, a->items, (size_t)la * sizeof(RuntimeValue));
+    if (lb > 0ULL) memcpy(dst->items + (size_t)la, b->items, (size_t)lb * sizeof(RuntimeValue));
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    dst->len = total;
+#else
+    dst->len = (uint32_t)total;
+#endif
+    return ENCODE_PTR(dst);
 }
 
 RuntimeValue rt_array_clear(RuntimeValue arr) {
@@ -2499,10 +2518,20 @@ RuntimeValue rt_array_clear(RuntimeValue arr) {
 
 RuntimeValue rt_array_clone(RuntimeValue arr) {
     if (!IS_HEAP(arr)) return NIL_VALUE; RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
-    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    RuntimeValue result = rt_array_new((RuntimeValue)a->cap);
-    for (uint64_t i = 0; i < (uint64_t)a->len; i++) result = rt_array_push(result, a->items[i]);
-    return result;
+    if (!arm64_heap_contains(a, sizeof(RuntimeArray)) || a->hdr.type != HEAP_ARRAY ||
+        !_arm64_arr_has_items(a) || a->len > a->cap) return NIL_VALUE;
+    size_t cap = (size_t)(a->cap ? a->cap : 1);
+    RuntimeArray *dst = _arm64_array_alloc(cap);
+    if (!dst) return NIL_VALUE;
+    size_t len = (size_t)a->len;
+    if (len > 0) memcpy(dst->items, a->items, len * sizeof(RuntimeValue));
+    for (size_t i = len; i < cap; i++) dst->items[i] = NIL_VALUE;
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+    dst->len = (uint64_t)len;
+#else
+    dst->len = (uint32_t)len;
+#endif
+    return ENCODE_PTR(dst);
 }
 
 RuntimeValue rt_array_copy(RuntimeValue arr)
@@ -8230,9 +8259,17 @@ RuntimeValue rt_slice(RuntimeValue value, RuntimeValue start, RuntimeValue end, 
             if (s < 0) s = 0;
             if (e > (int64_t)a->len) e = (int64_t)a->len;
             if (s >= e) return rt_array_new((RuntimeValue)1);
-            RuntimeValue out = rt_array_new((RuntimeValue)((e - s + st - 1) / st));
-            for (int64_t i = s; i < e; i += st) out = rt_array_push(out, a->items[i]);
-            return out;
+            size_t count = (size_t)((e - s + st - 1) / st);
+            RuntimeArray *dst = _arm64_array_alloc(count);
+            if (!dst) return NIL_VALUE;
+            size_t w = 0;
+            for (int64_t i = s; i < e; i += st) dst->items[w++] = a->items[i];
+#ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI
+            dst->len = (uint64_t)w;
+#else
+            dst->len = (uint32_t)w;
+#endif
+            return ENCODE_PTR(dst);
         }
         if (arm64_heap_contains(h, sizeof(RuntimeString)) && h->type == HEAP_STRING) {
             return rt_string_slice(value, ENCODE_INT((int64_t)start), ENCODE_INT((int64_t)end));
