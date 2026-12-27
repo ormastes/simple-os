@@ -6046,6 +6046,10 @@ typedef struct {
     uint64_t root;
     uint64_t next_table;
     uint64_t table_end;
+    uint32_t pop_l0;
+    uint32_t pop_l1;
+    uint32_t pop_l2;
+    uint32_t pop_l3;
 } Arm64UserAsArena;
 
 typedef struct {
@@ -6085,16 +6089,31 @@ uint64_t simpleos_arm64_uas_base(void)
 }
 
 /* Pages handed to Simple code, from the end of the pool downwards: a launch
- * starts the pool over at its beginning and must not hand these out again. */
+ * starts the pool over at its beginning and must not hand these out again.
+ * Freed frames enter an intrusive singly-linked free-list and shrink the
+ * high-water mark whenever contiguous frames at the lower edge are free. */
+#define ARM64_USER_FRAME_FREE_MAGIC 0x4652454555465231ULL /* "FREEUFR1" */
 static uint64_t arm64_user_frame_bytes = 0;
+static uint64_t arm64_user_frame_free_head = 0;
+static uint64_t arm64_user_frame_free_count = 0;
 
-static uint64_t arm64_user_pool_capacity(void)
+static void arm64_zero_page(uint64_t phys);
+static void arm64_close_user_files(uint64_t root);
+
+static uint64_t arm64_user_pool_total_bytes(void)
 {
     uint64_t base = ARM64_USER_PAGE_POOL_BASE;
     uint64_t limit = (uintptr_t)__arm64_ram_end;
     if (base >= limit) return 0;
     uint64_t available = (limit - base) & ~4095ULL;
     if (available > ARM64_USER_PAGE_POOL_BYTES) available = ARM64_USER_PAGE_POOL_BYTES;
+    return available;
+}
+
+static uint64_t arm64_user_pool_capacity(void)
+{
+    uint64_t available = arm64_user_pool_total_bytes();
+    if (available <= arm64_user_frame_bytes) return 0;
     return available - arm64_user_frame_bytes;
 }
 
@@ -6114,13 +6133,102 @@ static uint64_t arm64_user_page_alloc(void)
     return page;
 }
 
-/* A page for a program's stack, or 0. The caller clears it. Never given back. */
+static int arm64_user_frame_on_freelist(uint64_t phys)
+{
+    uint64_t cur = arm64_user_frame_free_head;
+    uint64_t limit = arm64_user_frame_free_count + 1ULL;
+    while (cur != 0ULL && limit-- > 0ULL) {
+        if (cur == phys) return 1;
+        cur = ((volatile uint64_t *)(uintptr_t)cur)[1];
+    }
+    return 0;
+}
+
+static void arm64_user_frame_try_shrink(void)
+{
+    uint64_t top = ARM64_USER_PAGE_POOL_BASE + arm64_user_pool_total_bytes();
+    while (arm64_user_frame_bytes >= 4096ULL) {
+        uint64_t edge = top - arm64_user_frame_bytes;
+        volatile uint64_t *edge_slot = (volatile uint64_t *)(uintptr_t)edge;
+        if (edge_slot[0] != ARM64_USER_FRAME_FREE_MAGIC) break;
+        uint64_t cur = arm64_user_frame_free_head;
+        volatile uint64_t *prev = NULL;
+        uint64_t limit = arm64_user_frame_free_count + 1ULL;
+        int found = 0;
+        while (cur != 0ULL && limit-- > 0ULL) {
+            volatile uint64_t *cur_slot = (volatile uint64_t *)(uintptr_t)cur;
+            if (cur == edge) {
+                if (prev) prev[1] = cur_slot[1];
+                else arm64_user_frame_free_head = cur_slot[1];
+                cur_slot[0] = 0ULL;
+                cur_slot[1] = 0ULL;
+                if (arm64_user_frame_free_count > 0ULL) arm64_user_frame_free_count--;
+                arm64_user_frame_bytes -= 4096ULL;
+                found = 1;
+                break;
+            }
+            prev = cur_slot;
+            cur = cur_slot[1];
+        }
+        if (!found) break;
+    }
+}
+
+/* A zeroed page for a program, or 0. Reuses freed boot-pool frames first. */
 uint64_t rt_arm64_user_frame_alloc(void)
 {
+    if (arm64_user_frame_free_head != 0ULL) {
+        uint64_t phys = arm64_user_frame_free_head;
+        arm64_user_frame_free_head = ((volatile uint64_t *)(uintptr_t)phys)[1];
+        if (arm64_user_frame_free_count > 0ULL) arm64_user_frame_free_count--;
+        arm64_zero_page(phys);
+        return phys;
+    }
     uint64_t capacity = arm64_user_pool_capacity();
     if (capacity < 4096ULL || arm64_user_page_pool_off > capacity - 4096ULL) return 0;
     arm64_user_frame_bytes += 4096ULL;
     return ARM64_USER_PAGE_POOL_BASE + capacity - 4096ULL;
+}
+
+/* Reclaim a frame carved by rt_arm64_user_frame_alloc().
+ * Returns:
+ *   0 = outside the ARM64 UAS/boot-pool reserved window (or 0/unaligned); caller may pass to PMM
+ *   1 = live downward-carved frame reclaimed (and high-water shrunk if contiguous)
+ *   2 = inside the reserved window but not a live downward-carved frame (arena/bump/double-free);
+ *       caller MUST NOT pass to PMM. */
+int32_t rt_arm64_user_frame_free(uint64_t phys)
+{
+    if (!phys || (phys & 4095ULL) != 0ULL) return 0;
+    uint64_t pool_base = ARM64_USER_PAGE_POOL_BASE;
+    uint64_t total = arm64_user_pool_total_bytes();
+    uint64_t top = pool_base + total;
+    if (phys < ARM64_UAS_REGION_BASE || phys >= top) return 0;
+    if (arm64_user_frame_bytes == 0ULL || phys < top - arm64_user_frame_bytes) return 2;
+    volatile uint64_t *slot = (volatile uint64_t *)(uintptr_t)phys;
+    if (slot[0] == ARM64_USER_FRAME_FREE_MAGIC && arm64_user_frame_on_freelist(phys))
+        return 2;
+    slot[0] = ARM64_USER_FRAME_FREE_MAGIC;
+    slot[1] = arm64_user_frame_free_head;
+    arm64_user_frame_free_head = phys;
+    arm64_user_frame_free_count++;
+    arm64_user_frame_try_shrink();
+    return 1;
+}
+
+uint64_t rt_arm64_user_frame_in_use_count(void)
+{
+    uint64_t carved = arm64_user_frame_bytes / 4096ULL;
+    return carved >= arm64_user_frame_free_count ? carved - arm64_user_frame_free_count : 0ULL;
+}
+
+uint64_t rt_arm64_user_pool_free_bytes(void)
+{
+    return arm64_user_pool_capacity();
+}
+
+uint64_t rt_arm64_user_as_active_count(void)
+{
+    return (uint64_t)arm64_user_as_count;
 }
 
 
@@ -6156,10 +6264,24 @@ RuntimeValue rt_arm64_set_user_stdout_nonce(RuntimeValue bytes)
 
 static Arm64UserAsArena *arm64_user_as_find(uint64_t root)
 {
-    for (uint32_t i = 0; i < arm64_user_as_count; i++) {
+    if (!root) return NULL;
+    for (uint32_t i = 0; i < ARM64_UAS_MAX_SPACES; i++) {
         if (arm64_user_as_arenas[i].root == root) return &arm64_user_as_arenas[i];
     }
     return NULL;
+}
+
+static int arm64_user_as_is_loaded(uint64_t root)
+{
+    if (!root) return 0;
+    uint64_t ttbr0 = 0;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
+    return (ttbr0 & ARM64_PTE_OUTPUT_MASK) == root;
+}
+
+static int arm64_user_as_table_valid(const Arm64UserAsArena *arena, uint64_t addr)
+{
+    return addr >= arena->root + 4096ULL && addr < arena->next_table && (addr & 4095ULL) == 0ULL;
 }
 
 static void arm64_zero_page(uint64_t phys)
@@ -6301,14 +6423,155 @@ RuntimeValue rt_arm64_user_as_create(void)
         serial_puts("[user-as] the kernel leaves no memory for programs\r\n");
         return 0;
     }
-    if (arm64_user_as_count >= ARM64_UAS_MAX_SPACES) return 0;
-    uint64_t root = ARM64_UAS_REGION_BASE + ((uint64_t)arm64_user_as_count * ARM64_UAS_REGION_SIZE);
-    Arm64UserAsArena *arena = &arm64_user_as_arenas[arm64_user_as_count++];
-    arena->root = root;
-    arena->next_table = root + 4096ULL;
-    arena->table_end = root + ARM64_UAS_TABLE_BYTES;
-    arm64_zero_page(root);
-    return (RuntimeValue)root;
+    for (uint32_t i = 0; i < ARM64_UAS_MAX_SPACES; i++) {
+        if (arm64_user_as_arenas[i].root != 0ULL) continue;
+        uint64_t root = ARM64_UAS_REGION_BASE + ((uint64_t)i * ARM64_UAS_REGION_SIZE);
+        Arm64UserAsArena *arena = &arm64_user_as_arenas[i];
+        arena->root = root;
+        arena->next_table = root + 4096ULL;
+        arena->table_end = root + ARM64_UAS_TABLE_BYTES;
+        arena->pop_l0 = 0;
+        arena->pop_l1 = 0;
+        arena->pop_l2 = 0;
+        arena->pop_l3 = 0;
+        arm64_user_as_count++;
+        arm64_zero_page(root);
+        return (RuntimeValue)root;
+    }
+    return 0;
+}
+
+uint64_t rt_arm64_user_as_pop_user_frame(uint64_t root)
+{
+    Arm64UserAsArena *arena = arm64_user_as_find(root);
+    if (!arena || arm64_user_as_is_loaded(root)) return 0;
+    for (uint32_t l0 = arena->pop_l0; l0 < 512U; l0++) {
+        uint64_t e0 = ((volatile uint64_t *)(uintptr_t)root)[l0];
+        if ((e0 & (ARM64_PTE_VALID | ARM64_PTE_TABLE)) != (ARM64_PTE_VALID | ARM64_PTE_TABLE)) {
+            arena->pop_l1 = 0;
+            arena->pop_l2 = 0;
+            arena->pop_l3 = 0;
+            continue;
+        }
+        uint64_t l1_table = e0 & ARM64_PTE_OUTPUT_MASK;
+        if (!arm64_user_as_table_valid(arena, l1_table)) {
+            arena->pop_l1 = 0;
+            arena->pop_l2 = 0;
+            arena->pop_l3 = 0;
+            continue;
+        }
+        for (uint32_t l1 = arena->pop_l1; l1 < 512U; l1++) {
+            uint64_t e1 = ((volatile uint64_t *)(uintptr_t)l1_table)[l1];
+            if ((e1 & (ARM64_PTE_VALID | ARM64_PTE_TABLE)) != (ARM64_PTE_VALID | ARM64_PTE_TABLE)) {
+                arena->pop_l2 = 0;
+                arena->pop_l3 = 0;
+                continue;
+            }
+            uint64_t l2_table = e1 & ARM64_PTE_OUTPUT_MASK;
+            if (!arm64_user_as_table_valid(arena, l2_table)) {
+                arena->pop_l2 = 0;
+                arena->pop_l3 = 0;
+                continue;
+            }
+            for (uint32_t l2 = arena->pop_l2; l2 < 512U; l2++) {
+                uint64_t e2 = ((volatile uint64_t *)(uintptr_t)l2_table)[l2];
+                if ((e2 & (ARM64_PTE_VALID | ARM64_PTE_TABLE)) != (ARM64_PTE_VALID | ARM64_PTE_TABLE)) {
+                    arena->pop_l3 = 0;
+                    continue;
+                }
+                uint64_t l3_table = e2 & ARM64_PTE_OUTPUT_MASK;
+                if (!arm64_user_as_table_valid(arena, l3_table)) {
+                    arena->pop_l3 = 0;
+                    continue;
+                }
+                volatile uint64_t *l3_entries = (volatile uint64_t *)(uintptr_t)l3_table;
+                for (uint32_t l3 = arena->pop_l3; l3 < 512U; l3++) {
+                    uint64_t leaf = l3_entries[l3];
+                    if ((leaf & (ARM64_PTE_VALID | ARM64_PTE_TABLE | (1ULL << 6))) !=
+                        (ARM64_PTE_VALID | ARM64_PTE_TABLE | (1ULL << 6))) {
+                        continue;
+                    }
+                    l3_entries[l3] = 0ULL;
+                    if (l3 + 1U < 512U) {
+                        arena->pop_l0 = l0;
+                        arena->pop_l1 = l1;
+                        arena->pop_l2 = l2;
+                        arena->pop_l3 = l3 + 1U;
+                    } else if (l2 + 1U < 512U) {
+                        arena->pop_l0 = l0;
+                        arena->pop_l1 = l1;
+                        arena->pop_l2 = l2 + 1U;
+                        arena->pop_l3 = 0;
+                    } else if (l1 + 1U < 512U) {
+                        arena->pop_l0 = l0;
+                        arena->pop_l1 = l1 + 1U;
+                        arena->pop_l2 = 0;
+                        arena->pop_l3 = 0;
+                    } else {
+                        arena->pop_l0 = l0 + 1U;
+                        arena->pop_l1 = 0;
+                        arena->pop_l2 = 0;
+                        arena->pop_l3 = 0;
+                    }
+                    return leaf & ARM64_PTE_OUTPUT_MASK;
+                }
+                arena->pop_l3 = 0;
+            }
+            arena->pop_l2 = 0;
+            arena->pop_l3 = 0;
+        }
+        arena->pop_l1 = 0;
+        arena->pop_l2 = 0;
+        arena->pop_l3 = 0;
+    }
+    arena->pop_l0 = 512U;
+    arena->pop_l1 = 0;
+    arena->pop_l2 = 0;
+    arena->pop_l3 = 0;
+    return 0;
+}
+
+int32_t rt_arm64_user_as_destroy(uint64_t root)
+{
+    Arm64UserAsArena *arena = arm64_user_as_find(root);
+    if (!arena) return 0;
+    if (arm64_user_as_is_loaded(root)) {
+        serial_puts("[user-as] active address space not destroyed\r\n");
+        return 0;
+    }
+    arm64_close_user_files(root);
+    for (;;) {
+        uint64_t phys = rt_arm64_user_as_pop_user_frame(root);
+        if (!phys) break;
+        (void)rt_arm64_user_frame_free(phys);
+    }
+    for (uint64_t page = arena->root; page < arena->next_table; page += 4096ULL) {
+        arm64_zero_page(page);
+    }
+    for (uint32_t i = 0; i < ARM64_MAX_RECORDED_HANDOFFS; i++) {
+        if (arm64_recorded_handoffs[i].valid && arm64_recorded_handoffs[i].root == root) {
+            arm64_recorded_handoffs[i].pid = 0;
+            arm64_recorded_handoffs[i].entry = 0;
+            arm64_recorded_handoffs[i].sp = 0;
+            arm64_recorded_handoffs[i].root = 0;
+            arm64_recorded_handoffs[i].valid = 0;
+        }
+    }
+    if (arm64_recorded_user_root == root) {
+        arm64_recorded_user_root = 0;
+        arm64_recorded_user_entry = 0;
+        arm64_recorded_user_sp = 0;
+    }
+    __asm__ volatile("dsb sy\ntlbi vmalle1\ndsb sy\nisb" : : : "memory");
+    arena->root = 0;
+    arena->next_table = 0;
+    arena->table_end = 0;
+    arena->pop_l0 = 0;
+    arena->pop_l1 = 0;
+    arena->pop_l2 = 0;
+    arena->pop_l3 = 0;
+    if (arm64_user_as_count > 0U) arm64_user_as_count--;
+    return 1;
 }
 
 RuntimeValue rt_arm64_user_as_map_page(RuntimeValue root_val, RuntimeValue virt_val, RuntimeValue phys_val, RuntimeValue flags_val)
@@ -6333,6 +6596,10 @@ RuntimeValue rt_arm64_user_as_map_page(RuntimeValue root_val, RuntimeValue virt_
 
     volatile uint64_t *entries = (volatile uint64_t *)(uintptr_t)l3_table;
     entries[l3] = (phys & ARM64_PTE_OUTPUT_MASK) | arm64_user_as_pte_bits(flags);
+    arena->pop_l0 = 0;
+    arena->pop_l1 = 0;
+    arena->pop_l2 = 0;
+    arena->pop_l3 = 0;
     return 1;
 }
 
@@ -7597,7 +7864,11 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
 
     for (uint64_t va = lo_page; va < hi_page; va += 4096ULL) {
         uint64_t phys = arm64_user_page_alloc();
-        if (!phys) { serial_puts("[payload] FAIL pool exhausted\r\n"); return -4; }
+        if (!phys) {
+            serial_puts("[payload] FAIL pool exhausted\r\n");
+            (void)rt_arm64_user_as_destroy(root);
+            return -4;
+        }
         arm64_zero_page(phys);
         uint32_t vm_flags = ARM64_VM_USER | ARM64_VM_NO_EXECUTE;
         for (uint64_t j = 0; j < phnum; j++) {
@@ -7615,6 +7886,7 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
         if (!(uint64_t)rt_arm64_user_as_map_page((RuntimeValue)root, (RuntimeValue)va,
                 (RuntimeValue)phys, (RuntimeValue)vm_flags)) {
             serial_puts("[payload] FAIL map\r\n");
+            (void)rt_arm64_user_as_destroy(root);
             return -4;
         }
         for (uint64_t k = 0; k < phnum; k++) {
@@ -7641,12 +7913,17 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
     for (uint64_t i = 0; i < ARM64_PAYLOAD_STACK_PAGES; i++) {
         uint64_t sva = ARM64_PAYLOAD_STACK_TOP - ((i + 1ULL) * 4096ULL);
         uint64_t sph = arm64_user_page_alloc();
-        if (!sph) { serial_puts("[payload] FAIL stack pool\r\n"); return -4; }
+        if (!sph) {
+            serial_puts("[payload] FAIL stack pool\r\n");
+            (void)rt_arm64_user_as_destroy(root);
+            return -4;
+        }
         arm64_zero_page(sph);
         if (!(uint64_t)rt_arm64_user_as_map_page((RuntimeValue)root, (RuntimeValue)sva,
                 (RuntimeValue)sph,
                 (RuntimeValue)(ARM64_VM_USER | ARM64_VM_WRITABLE | ARM64_VM_NO_EXECUTE))) {
             serial_puts("[payload] FAIL stack map\r\n");
+            (void)rt_arm64_user_as_destroy(root);
             return -4;
         }
         if (i == 0) top_phys = sph;
@@ -7654,6 +7931,7 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
     uint64_t user_sp = 0;
     if (!arm64_payload_frame_write((uint8_t *)(uintptr_t)top_phys, argv_arr, &user_sp)) {
         serial_puts("[payload] FAIL argv frame\r\n");
+        (void)rt_arm64_user_as_destroy(root);
         return -4;
     }
     serial_puts("[payload] stack mapped, sp=");
@@ -7663,11 +7941,13 @@ RuntimeValue rt_arm_payload_elf64_ring3_enter(RuntimeValue size_val, RuntimeValu
     rt_arm64_record_user_handoff((RuntimeValue)entry, (RuntimeValue)user_sp, (RuntimeValue)root);
     if ((uint64_t)rt_arm64_probe_recorded_user_handoff() != 1ULL) {
         serial_puts("[payload] FAIL handoff preflight\r\n");
+        (void)rt_arm64_user_as_destroy(root);
         return -5;
     }
     serial_puts("[payload] eret to EL0\r\n");
     uint64_t code = arm64_enter_user_virtual(root, entry, user_sp,
         ARM64_MAIR_VALUE, ARM64_TCR_VALUE);
+    (void)rt_arm64_user_as_destroy(root);
     serial_puts("[payload] payload exited code=");
     serial_put_dec((int64_t)code);
     serial_puts("\r\n");

@@ -86,7 +86,7 @@ static uint64_t program_new(void)
 /* One segment of code at 0x10001000 and 6 MiB of zero-filled data after it. */
 static RuntimeValue big_program(void)
 {
-    static uint8_t file[512];
+    _Alignas(16) static uint8_t file[512];
     uint64_t *head = (uint64_t *)file;
     __builtin_memcpy(file, "\177ELF\2\1\1", 7);
     head[2] = 2 | 183 << 16 | 1ULL << 32;
