@@ -14,6 +14,16 @@
  * Built and judged by scripts/check/check-arm64-kernel-pages.shs. */
 #include STUBS_FILE
 
+#ifdef PROBE_PROTECT
+/* PROBE_PROTECT tests that mprotect(12) itself answers -95 (EOPNOTSUPP)
+ * rather than succeeding; admit only call 12 past the rights gate here. */
+int64_t spl_syscall_admit(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    return id == 12 ? 0 : -1;
+}
+#endif
+
 extern char _kernel_end[];
 
 /* Reached by a program only if it may run kernel code. */
