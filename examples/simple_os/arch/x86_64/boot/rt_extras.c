@@ -1316,12 +1316,15 @@ RuntimeValue rt_text_byte_len(RuntimeValue str) {
     return s ? ENCODE_INT((int64_t)s->len) : ENCODE_INT(0);
 }
 
+extern int simpleos_decode_str_view(RuntimeValue v, const char **out_ptr, uint32_t *out_len);
+
 RuntimeValue rt_text_to_bytes(RuntimeValue str) {
-    RuntimeString *s = _decode_str(str);
-    if (!s) return rt_array_new(ENCODE_INT(0));
-    RuntimeValue arr = rt_array_new(ENCODE_INT(s->len));
-    for (uint32_t i = 0; i < s->len; i++) {
-        rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)s->data[i]));
+    const char *p = (const char *)0;
+    uint32_t len = 0;
+    if (!simpleos_decode_str_view(str, &p, &len)) return rt_array_new(ENCODE_INT(0));
+    RuntimeValue arr = rt_array_new(ENCODE_INT(len));
+    for (uint32_t i = 0; i < len; i++) {
+        rt_array_push(arr, ENCODE_INT((int64_t)(unsigned char)p[i]));
     }
     return arr;
 }
@@ -1639,6 +1642,12 @@ static int8_t _typed_set(RuntimeValue array, int64_t index, uint64_t value) {
 }
 int64_t rt_bytes_u32_le_at(RuntimeValue a, int64_t i) { int ok; return (int64_t)_typed_le(a, i, 4, &ok); }
 int64_t rt_bytes_u64_le_at(RuntimeValue a, int64_t i) { int ok; return (int64_t)_typed_le(a, i, 8, &ok); }
+int64_t rt_typed_bytes_u32_le_at(RuntimeValue a, int64_t i) { return rt_bytes_u32_le_at(a, i); }
+int64_t rt_typed_bytes_u64_le_at(RuntimeValue a, int64_t i) { return rt_bytes_u64_le_at(a, i); }
+extern int64_t rt_string_free(RuntimeValue value);
+int64_t rt_string_release_fresh(RuntimeValue value, int64_t unscoped) {
+    return unscoped == 1 ? rt_string_free(value) : 0;
+}
 int8_t rt_bytes_u8_set(RuntimeValue a, int64_t i, int64_t v) { return _typed_set(a, i, (uint64_t)v & 0xFF); }
 int64_t rt_typed_bytes_u64_le_unchecked(RuntimeValue a, int64_t i) { return rt_bytes_u64_le_at(a, i); }
 int64_t rt_typed_bytes_u8_unchecked(RuntimeValue a, int64_t i) { int ok; return (int64_t)_typed_le(a, i, 1, &ok); }
