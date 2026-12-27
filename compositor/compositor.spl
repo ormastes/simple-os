@@ -59,13 +59,16 @@ use os.drivers.framebuffer.fb_driver.{FbColor}
 use os.kernel.boot.cpu.{port_inb, port_outb}
 use os.compositor.ps2_byte_queue.{ps2_by_interrupt, ps2_byte_queue_count, ps2_byte_queue_dropped, ps2_byte_queue_fill, ps2_byte_queue_next_is_mouse, ps2_byte_queue_take}
 use common.window_protocol.geometry.{WindowId, Rect, Point, Size}
-use common.ui.window_scene.{SharedWmScene}
+use common.ui.window_scene.{SharedWmScene, WmContentFrame}
+use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use common.ui.widget.{UITree, UIEvent}
 use common.io.window_event.{window_generation_handle}
 use common.ui.wm_window_state.{
     WM_WINDOW_STATE_NORMAL,
     WM_WINDOW_STATE_MINIMIZED,
     WM_WINDOW_STATE_MAXIMIZED,
+    WM_WINDOW_STATE_CLOSING,
+    WM_WINDOW_STATE_CLOSED,
     wm_window_state_accepts_input,
     wm_window_state_before_minimize,
     wm_window_state_minimize,
@@ -74,9 +77,14 @@ use common.ui.wm_window_state.{
     wm_window_state_begin_close,
     wm_window_state_finish_close
 }
+use os.userlib.ipc_protocol.{
+    ChildGpuFrameImportContract,
+    child_gpu_frame_import_bounds_valid
+}
 use os.compositor.wm_action_lifecycle.{
     wm_lifecycle_bounded_window_width,
     wm_lifecycle_bounded_window_height,
+    wm_lifecycle_owner_allows_source,
     wm_lifecycle_resize_grip_hit
 }
 use nogc_sync_mut.ui.session.{UISession}
@@ -396,6 +404,7 @@ class WindowSurface:
     restore_y: i32 = 0
     restore_width: i32 = 0
     restore_height: i32 = 0
+    generation: i64 = 1
 
 class Compositor:
     surfaces: [WindowSurface]
@@ -504,6 +513,13 @@ class Compositor:
     skipped_frame_count: i64 = 0
     pending_wm_pointer_drag_released_window_id: i32 = 0
     pending_wm_pointer_drag_committed: bool = false
+    next_generation: i64 = 1
+    stale_generation_reject_count: i64 = 0
+    close_veto_count: i64 = 0
+    last_close_veto_reason: text = ""
+    child_gpu_cpu_fallback_count: i64 = 0
+    child_gpu_import_count: i64 = 0
+    nested_child_frames: [WmContentFrame] = []
 
     static fn with_backends(backend: CompositorBackend, input: InputBackend?, width: i32, height: i32) -> Compositor:
         Compositor.with_backends_and_scale(backend, input, width, height, 1000)
@@ -592,7 +608,14 @@ class Compositor:
             has_rendered_frame: false,
             skipped_frame_count: 0,
             pending_wm_pointer_drag_released_window_id: 0,
-            pending_wm_pointer_drag_committed: false
+            pending_wm_pointer_drag_committed: false,
+            next_generation: 1,
+            stale_generation_reject_count: 0,
+            close_veto_count: 0,
+            last_close_veto_reason: "",
+            child_gpu_cpu_fallback_count: 0,
+            child_gpu_import_count: 0,
+            nested_child_frames: []
         )
 
     fn _effective_scale_milli() -> i32:
@@ -705,6 +728,8 @@ class Compositor:
         self.input_queue.drop_key_events()
         val id = self.next_id
         self.next_id = self.next_id + 1
+        val surface_generation = self.next_generation
+        self.next_generation = self.next_generation + 1
         # Filesystem launch metadata, remote clients, and local applications
         # all enter through this owner.  Admit only display-contained geometry
         # here: waiting for a later move/resize leaves an oversized or wholly
@@ -755,7 +780,8 @@ class Compositor:
             restore_x: 0,
             restore_y: 0,
             restore_width: 0,
-            restore_height: 0
+            restore_height: 0,
+            generation: surface_generation
         ))
         self.focused_idx = self.surfaces.len() - 1
         self._mark_surface_dirty_rect(bounded_x, bounded_y, bounded_width, bounded_height, title.len().to_i32())
@@ -933,6 +959,7 @@ class Compositor:
             elif removed.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                 self._release_pixel_content(removed.content_handle)
         gui_content_frame_invalidate(removed.id.to_text())
+        self._drop_nested_child_frames_for_parent(removed.id.to_text())
         if removed.process_id > 0 and self.owned_surface_scalar_count > 0:
             self.owned_surface_scalar_count = self.owned_surface_scalar_count - 1
         removed.state = wm_window_state_finish_close(removed.state)
@@ -947,6 +974,166 @@ class Compositor:
             self._focus_top_visible()
         self._mark_surface_dirty_rect(removed.x, removed.y, removed.width, removed.height, removed.title.len().to_i32())
         self._mark_taskbar_dirty()
+
+    me _drop_nested_child_frames_for_parent(parent_id: text):
+        var removed_parent_ids: [text] = [parent_id]
+        var scan_parent = 0
+        while scan_parent < removed_parent_ids.len():
+            val removed_parent = removed_parent_ids[scan_parent]
+            var kept: [WmContentFrame] = []
+            var i = 0
+            while i < self.nested_child_frames.len():
+                val child = self.nested_child_frames[i]
+                if child.parent_window_id == removed_parent:
+                    removed_parent_ids.push(child.window_id)
+                else:
+                    kept.push(child)
+                i = i + 1
+            self.nested_child_frames = kept
+            scan_parent = scan_parent + 1
+
+    fn window_generation(id: u64) -> i64:
+        val i = self.surface_index(id)
+        if i < 0:
+            return 0
+        self.surfaces[i].generation
+
+    fn window_generation_token(id: u64) -> i64:
+        val gen = self.window_generation(id)
+        if gen <= 0 or id == 0u64:
+            return 0
+        window_generation_handle(id.to_i64() - 1, gen)
+
+    fn is_window_closing(id: u64) -> bool:
+        val i = self.surface_index(id)
+        i >= 0 and self.surfaces[i].state == WM_WINDOW_STATE_CLOSING
+
+    me request_close(id: u64, expected_generation: i64) -> bool:
+        val i = self.surface_index(id)
+        if i < 0:
+            if expected_generation > 0:
+                self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        if expected_generation > 0 and self.surfaces[i].generation != expected_generation:
+            self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        var surface = self.surfaces[i]
+        surface.state = wm_window_state_begin_close(surface.state)
+        self.surfaces[i] = surface
+        true
+
+    me veto_close(id: u64, expected_generation: i64, reason: text) -> bool:
+        val i = self.surface_index(id)
+        if i < 0:
+            if expected_generation > 0:
+                self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        if expected_generation > 0 and self.surfaces[i].generation != expected_generation:
+            self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        if self.surfaces[i].state != WM_WINDOW_STATE_CLOSING:
+            return false
+        var surface = self.surfaces[i]
+        surface.state = if not surface.visible:
+            WM_WINDOW_STATE_MINIMIZED
+        elif surface.maximized:
+            WM_WINDOW_STATE_MAXIMIZED
+        else:
+            WM_WINDOW_STATE_NORMAL
+        self.surfaces[i] = surface
+        self.close_veto_count = self.close_veto_count + 1
+        self.last_close_veto_reason = reason
+        true
+
+    me confirm_close(id: u64, expected_generation: i64) -> bool:
+        val i = self.surface_index(id)
+        if i < 0:
+            if expected_generation > 0:
+                self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        if expected_generation > 0 and self.surfaces[i].generation != expected_generation:
+            self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        self.destroy_window(id.to_i32())
+        true
+
+    me disconnect_client_surfaces(owner_port: i64, process_id: i64) -> i32:
+        if owner_port <= 0 and process_id <= 0:
+            return 0
+        var doomed_ids: [i32] = []
+        var i = 0
+        while i < self.surfaces.len():
+            val s = self.surfaces[i]
+            val port_match = owner_port > 0 and s.owner_port == owner_port
+            val pid_match = process_id > 0 and s.process_id == process_id
+            if port_match or pid_match:
+                doomed_ids.push(s.id)
+            i = i + 1
+        var di = 0
+        while di < doomed_ids.len():
+            self.destroy_window(doomed_ids[di])
+            di = di + 1
+        doomed_ids.len().to_i32()
+
+    me validate_surface_generation(id: u64, expected_generation: i64, src_port: u64) -> bool:
+        val i = self.surface_index(id)
+        if i < 0 or expected_generation <= 0 or self.surfaces[i].generation != expected_generation:
+            self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        if not wm_lifecycle_owner_allows_source(self.surfaces[i].owner_port, src_port):
+            self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        true
+
+    me import_child_gpu_frame(
+        contract: ChildGpuFrameImportContract,
+        fallback_pixels: [u32]
+    ) -> bool:
+        val parent_idx = self.surface_index(contract.parent_window_id)
+        if parent_idx < 0 or contract.parent_generation <= 0 or self.surfaces[parent_idx].generation != contract.parent_generation:
+            self.stale_generation_reject_count = self.stale_generation_reject_count + 1
+            return false
+        var parent = self.surfaces[parent_idx]
+        val title_band = wm_window_title_band(self.screen_width)
+        val parent_cw = parent.width - 8
+        val parent_ch = parent.height - (title_band + 8)
+        if not child_gpu_frame_import_bounds_valid(
+            contract, parent_cw, parent_ch, 33554432
+        ):
+            return false
+        self.child_gpu_cpu_fallback_count = self.child_gpu_cpu_fallback_count + 1
+        if fallback_pixels.len().to_i64() != contract.width.to_i64() * contract.height.to_i64():
+            return false
+        val child_frame = wm_gui_content_frame_from_pixels(
+            contract.child_window_id,
+            parent.id.to_text(),
+            contract.offset_x,
+            contract.offset_y,
+            contract.width,
+            contract.height,
+            fallback_pixels,
+            1,
+            contract.resource_generation,
+            ""
+        )
+        if child_frame.checksum == 0u64:
+            return false
+        var replaced = false
+        var ci = 0
+        while ci < self.nested_child_frames.len():
+            if self.nested_child_frames[ci].window_id == contract.child_window_id:
+                self.nested_child_frames[ci] = child_frame
+                replaced = true
+            ci = ci + 1
+        if not replaced:
+            if self.nested_child_frames.len() >= 32:
+                return false
+            self.nested_child_frames.push(child_frame)
+        parent.content_revision = parent.content_revision + 1
+        parent.dirty = true
+        self.surfaces[parent_idx] = parent
+        self._mark_surface_dirty_rect(parent.x, parent.y, parent.width, parent.height, parent.title.len().to_i32())
+        true
 
     me close_focused_window() -> bool:
         """Close the compositor-owned focused surface and select its fallback.
@@ -2960,6 +3147,24 @@ class Compositor:
                                     pixel = pixel + 1
                                     px = px + 1
                                 py = py + 1
+                    var nci = 0
+                    val parent_id_str = s.id.to_text()
+                    while nci < self.nested_child_frames.len():
+                        val child = self.nested_child_frames[nci]
+                        if (child.parent_window_id == parent_id_str and
+                            child.width > 0 and child.height > 0 and
+                            child.offset_x >= 0 and child.offset_y >= 0 and
+                            child.offset_x <= content_w - child.width and
+                            child.offset_y <= content_h - child.height and
+                            child.pixels.len() == child.width * child.height):
+                            self.backend.blit_pixels(
+                                s.x + 4 + child.offset_x,
+                                s.y + 32 + child.offset_y,
+                                child.width,
+                                child.height,
+                                child.pixels
+                            )
+                        nci = nci + 1
             if s.dirty:
                 s.dirty = false
                 self.surfaces[i] = s
