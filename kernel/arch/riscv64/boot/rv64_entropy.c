@@ -251,3 +251,52 @@ uint64_t rt_riscv_seed(void)
         entropy_panic("[PANIC] no entropy source: this CPU has no Zkr seed and there is no virtio-rng\r\n");
     return value;
 }
+
+extern int64_t rt_string_new(int64_t data, int64_t len);
+
+int64_t rt_random_bytes(int64_t count_rv)
+{
+    const int64_t nil = 3;
+    if ((count_rv & 7) != 0) return nil;
+    int64_t count = (count_rv < 0)
+        ? (int64_t)(~((~(uint64_t)count_rv) >> 3))
+        : (int64_t)((uint64_t)count_rv >> 3);
+    return count < 0 ? nil : rt_entropy_fill((uint64_t)count);
+}
+
+int64_t rt_random_bytes_c(int64_t count)
+{
+    uint64_t probe = 0;
+    if (!simpleos_entropy_read((uint8_t *)&probe, sizeof probe))
+        entropy_panic("[PANIC] no entropy source: this CPU has no Zkr seed and there is no virtio-rng\r\n");
+    *(volatile uint64_t *)&probe = 0;
+    int64_t result = count < 0 ? 3 : rt_entropy_fill((uint64_t)count);
+    return result == 3 ? rt_array_new_with_cap_u64(0) : result;
+}
+
+int64_t rt_random_i64(void)
+{
+    return (int64_t)rt_riscv_seed();
+}
+
+int64_t rt_random_hex(int64_t len_rv)
+{
+    const int64_t nil = 3;
+    static const char hex[] = "0123456789abcdef";
+    if (len_rv <= 0 || len_rv > 2048) return nil;
+    uint8_t raw[2048];
+    char text[4097];
+    int64_t result = nil;
+    if (simpleos_entropy_read(raw, (uint64_t)len_rv)) {
+        for (int64_t i = 0; i < len_rv; i++) {
+            text[i * 2] = hex[raw[i] >> 4];
+            text[i * 2 + 1] = hex[raw[i] & 0xF];
+            ((volatile uint8_t *)raw)[i] = 0;
+        }
+        text[len_rv * 2] = 0;
+        result = rt_string_new((int64_t)(uintptr_t)text, len_rv * 2);
+    }
+    for (int64_t i = 0; i < len_rv; i++) ((volatile uint8_t *)raw)[i] = 0;
+    for (int64_t i = 0; i <= len_rv * 2; i++) ((volatile uint8_t *)text)[i] = 0;
+    return result;
+}

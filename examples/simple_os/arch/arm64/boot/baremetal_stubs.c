@@ -3431,7 +3431,7 @@ S2(rt_async_select)
 S1(rt_base64_encode) S1(rt_base64_decode) S1(rt_hex_encode) S1(rt_hex_decode)
 S1(rt_utf8_encode) S1(rt_utf8_decode) S1(rt_url_encode) S1(rt_url_decode)
 
-S1(rt_sha256) S1(rt_sha512) S1(rt_md5) S2(rt_hmac_sha256) S1(rt_random_bytes)
+S1(rt_sha256) S1(rt_sha512) S1(rt_md5) S2(rt_hmac_sha256)
 
 S1(rt_object_new) S2(rt_object_get) S3(rt_object_set) S2(rt_object_has) S2(rt_object_delete)
 S1(rt_object_keys) S1(rt_object_values) S1(rt_object_freeze) S1(rt_object_clone)
@@ -9816,25 +9816,105 @@ uint64_t rt_rndr(void)
     for (;;) __asm__ volatile("wfe");
 }
 
+/* Fill `out` with `count` bytes from RNDR. Returns 0 and volatile-wipes `out`
+ * when no source works or the source repeats itself. */
+int simpleos_entropy_read(uint8_t *out, uint64_t count)
+{
+    uint64_t word = 0, previous = 0;
+    int ok = _rndr_word(&previous);
+    for (uint64_t i = 0; ok && i < count; i += 8) {
+        ok = _rndr_word(&word) && word != previous;
+        previous = word;
+        for (uint64_t k = 0; ok && k < 8 && i + k < count; k++)
+            out[i + k] = (uint8_t)(word >> (k * 8));
+    }
+    *(volatile uint64_t *)&word = 0;
+    *(volatile uint64_t *)&previous = 0;
+    if (!ok) {
+        volatile uint8_t *wipe = (volatile uint8_t *)out;
+        for (uint64_t i = 0; i < count; i++) wipe[i] = 0;
+    }
+    return ok;
+}
+
 /* `count` fresh bytes as [u8], or NIL when there is no source or it is stuck on
  * one value. At most 1 MiB, as in the hosted runtime. */
 RuntimeValue rt_entropy_fill(uint64_t count)
 {
     if (count > (1u << 20)) return NIL_VALUE;
-    uint64_t word = 0, previous = 0;
-    if (!_rndr_word(&previous)) return NIL_VALUE;
     RuntimeValue result = rt_byte_array_new_len((RuntimeValue)count);
     if (result == NIL_VALUE) return NIL_VALUE;
     RuntimeArray *array = (RuntimeArray *)DECODE_PTR(result);
-    for (uint64_t i = 0; i < count; i++) {
-        if (i % 8 == 0) {
-            if (!_rndr_word(&word) || word == previous) {
-                for (uint64_t k = 0; k < i; k++) array->items[k] = ENCODE_INT(0);
-                return NIL_VALUE;
-            }
-            previous = word;
-        }
-        array->items[i] = ENCODE_INT((word >> (8 * (i % 8))) & 0xFF);
+    uint8_t block[64];
+    int ok = 1;
+    for (uint64_t i = 0; ok && i < count; i += 64) {
+        uint64_t size = count - i < 64 ? count - i : 64;
+        ok = simpleos_entropy_read(block, size);
+        for (uint64_t k = 0; ok && k < size; k++)
+            array->items[i + k] = ENCODE_INT(block[k]);
+        for (uint64_t k = 0; k < 64; k++) ((volatile uint8_t *)block)[k] = 0;
     }
+    if (!ok) {
+        for (uint64_t k = 0; k < count; k++)
+            ((volatile RuntimeValue *)array->items)[k] = 0;
+        free(array);
+        return NIL_VALUE;
+    }
+    return result;
+}
+
+RuntimeValue rt_random_bytes(RuntimeValue count_rv)
+{
+    if (!IS_INT(count_rv)) return NIL_VALUE;
+    int64_t count = (count_rv < 0)
+        ? (int64_t)(~((~(uint64_t)count_rv) >> 3))
+        : (int64_t)((uint64_t)count_rv >> 3);
+    return count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
+}
+
+RuntimeValue rt_random_bytes_c(int64_t count)
+{
+    uint64_t probe = 0;
+    if (!simpleos_entropy_read((uint8_t *)&probe, sizeof(probe))) {
+        serial_puts("FATAL: no hardware random numbers\r\n");
+        for (;;) __asm__ volatile("wfe");
+    }
+    *(volatile uint64_t *)&probe = 0;
+    RuntimeValue result = count < 0 ? NIL_VALUE : rt_entropy_fill((uint64_t)count);
+    return result == NIL_VALUE ? rt_byte_array_new_len(0) : result;
+}
+
+int64_t rt_random_i64(void)
+{
+    return (int64_t)rt_rndr();
+}
+
+RuntimeValue rt_random_hex(RuntimeValue len_rv)
+{
+    static const char hex[] = "0123456789abcdef";
+    int64_t len = (int64_t)len_rv;
+    if (len <= 0 || len > (1 << 20)) return NIL_VALUE;
+    uint8_t *raw = (uint8_t *)malloc((size_t)len + 1);
+    char *text = (char *)malloc((size_t)len * 2 + 1);
+    RuntimeValue result = NIL_VALUE;
+    if (raw && text && simpleos_entropy_read(raw, (uint64_t)len)) {
+        for (int64_t i = 0; i < len; i++) {
+            text[i * 2] = hex[raw[i] >> 4];
+            text[i * 2 + 1] = hex[raw[i] & 0xF];
+            ((volatile uint8_t *)raw)[i] = 0;
+        }
+        text[len * 2] = 0;
+        result = rt_string_from_cstr(text);
+    }
+    if (raw) {
+        volatile uint8_t *rp = (volatile uint8_t *)raw;
+        for (int64_t i = 0; i <= len; i++) rp[i] = 0;
+    }
+    if (text) {
+        volatile uint8_t *tp = (volatile uint8_t *)text;
+        for (int64_t i = 0; i <= len * 2; i++) tp[i] = 0;
+    }
+    free(raw);
+    free(text);
     return result;
 }
