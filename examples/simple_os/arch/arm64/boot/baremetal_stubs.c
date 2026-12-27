@@ -1630,6 +1630,7 @@ extern int64_t spl_arm64_net_send_direct(uint64_t, uint64_t, uint64_t, uint64_t,
 extern int64_t spl_arm64_net_recv_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_arm64_net_close_direct(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t spl_shim_net_capability_check(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
+extern int64_t spl_syscall_admit(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __attribute__((weak));
 extern int64_t rt_arm64_virtio_net_ready(void);
 
 static int64_t arm64_dispatch_optional_shim(arm64_syscall_shim_fn shim,
@@ -5697,6 +5698,18 @@ int64_t rt_bytes_u8_at(RuntimeValue arr, int64_t idx)
     return (int64_t)(uint64_t)rt_arm_array_get_byte_u32(arr, (RuntimeValue)(uint64_t)idx);
 }
 
+int64_t rt_typed_bytes_u64_le_at(RuntimeValue arr, int64_t idx)
+{
+    int64_t len = (int64_t)rt_arm_array_len_u32(arr);
+    if (idx < 0 || idx + 8 > len) return 0;
+    uint64_t out = 0;
+    for (int64_t k = 0; k < 8; k++) {
+        uint64_t b = (uint64_t)rt_bytes_u8_at(arr, idx + k) & 0xFFULL;
+        out |= b << (uint64_t)(k * 8);
+    }
+    return (int64_t)out;
+}
+
 static uint64_t arm64_array_byte_at_raw_index(RuntimeValue arr, uint64_t idx);
 
 RuntimeValue rt_array_get_byte_raw(RuntimeValue arr, RuntimeValue idx_val)
@@ -7338,6 +7351,19 @@ uint64_t rt_arm64_handle_user_svc(uint64_t id, uint64_t a0, uint64_t a1,
         serial_puts("\r\n");
         return a0;
     }
+    /* A program asks the table of rights (kernel/ipc/syscall_admit.spl) before
+     * anything answers it. An image without spl_syscall_admit refuses every
+     * call except exit. */
+    if (!spl_syscall_admit) {
+        serial_puts("[syscall] refused, this image has no spl_syscall_admit: call ");
+        serial_put_dec((int64_t)id);
+        serial_puts("\r\n");
+        return (uint64_t)-1;
+    }
+    {
+        int64_t refused = spl_syscall_admit(id, a0, a1, a2, a3, a4);
+        if (refused != 0) return (uint64_t)refused;
+    }
     /* TEMP DIAG (lane-C1 bring-up): trace non-exit/non-DebugWrite user
      * syscalls (id, a0..a2, result) to pinpoint ENOSYS return paths.
      * [svc-in] prints at handler ENTRY so a missing [svc] ret line
@@ -8948,6 +8974,27 @@ int64_t rt_text_eq_any(int64_t left, int64_t right)
 
 __attribute__((weak))
 void rt_string_free(int64_t s) { (void)s; }
+
+int64_t rt_string_unscoped(RuntimeValue value)
+{
+    return decode_string(value) != (RuntimeString *)0 ? 1 : 0;
+}
+
+int64_t rt_string_release_fresh(RuntimeValue value, int64_t unscoped)
+{
+    if (unscoped == 1) rt_string_free(value);
+    return 0;
+}
+
+uint8_t mmio_read8(uint64_t addr)
+{
+    return *(volatile uint8_t *)(uintptr_t)addr;
+}
+
+void mmio_write8(uint64_t addr, uint8_t val)
+{
+    *(volatile uint8_t *)(uintptr_t)addr = val;
+}
 
 int64_t rt_strlen(int64_t s)
 {

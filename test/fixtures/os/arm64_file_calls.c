@@ -20,6 +20,11 @@ int64_t spl_shim_file_capability_check(uint64_t id, uint64_t a0, uint64_t a1, ui
     (void)id; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
     return 0;
 }
+int64_t spl_syscall_admit(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+{
+    (void)id; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    return 0;
+}
 int64_t spl_handle_file_sync(uint64_t fd, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
     (void)fd; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
@@ -197,7 +202,7 @@ static void files(void)
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) unlink_(names[i]);
     run("every file can be deleted");
 
-    size_t before = _heap_off;
+    size_t before = _heap_state.live_bytes;
     fine = no_file_left();
     for (int round = 0; round < 40; round++) {
         begin();
@@ -206,7 +211,7 @@ static void files(void)
         open_("/c", CREAT | RDWR, 4); open_("/d", CREAT | RDWR, 5); rename_("/c", "/d"); unlink_("/d");
         fine &= run(0);
     }
-    fine &= no_file_left() && _heap_off == before;
+    fine &= no_file_left() && _heap_state.live_bytes == before;
     say(fine, "deleted files give their memory back");
 }
 
@@ -262,9 +267,9 @@ static void slow_disk(void)
         g_svc_fds[9].size = 100;
         call(31, 9, ROOM_VA, 8, -5); call(31, 9, ROOM_VA, 8, -5);
         fine &= run(0);
-        if (!round) kept = _heap_off;
+        if (!round) kept = _heap_state.live_bytes;
     }
-    say(fine && _heap_off == kept, "a file that could not be loaded has no contents and keeps no memory");
+    say(fine && _heap_state.live_bytes == kept, "a file that could not be loaded has no contents and keeps no memory");
     g_arm_virtio_blk_mmio_base = base;
 }
 
