@@ -291,6 +291,24 @@ long_mode_entry:
     orq  $((1 << 9) | (1 << 10)), %rax  /* set CR4.OSFXSR | CR4.OSXMMEXCPT */
     movq %rax, %cr4
 
+    /* Enable CR4.SMEP (bit 20) when supported (CPUID.(EAX=07H,ECX=0H):EBX[7]).
+     * Prevents supervisor-mode execution of user-mapped pages.
+     * SMAP (CR4 bit 21) is deliberately NOT enabled here until kernel user_copy
+     * paths bracket ring-3 memory accesses with STAC/CLAC. */
+    xorl %eax, %eax
+    cpuid
+    cmpl $7, %eax
+    jb .no_smep
+    movl $7, %eax
+    xorl %ecx, %ecx
+    cpuid
+    testl $(1 << 7), %ebx
+    jz .no_smep
+    movq %cr4, %rax
+    orq  $(1 << 20), %rax          /* set CR4.SMEP */
+    movq %rax, %cr4
+.no_smep:
+
     /* Set up 64-bit stack */
     movq $_stack_top, %rsp
 
