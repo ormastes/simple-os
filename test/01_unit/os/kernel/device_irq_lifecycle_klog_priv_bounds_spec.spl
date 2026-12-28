@@ -1,0 +1,381 @@
+"""
+# Kernel device, interrupts, lifecycle, klog, and privilege bounds specification
+
+Regression and boundary coverage for Wave 189A:
+- `kernel/device/*`: BAR index, offset+len overflow, alignment, non-zero base,
+  and fail-closed live/window resolution.
+- `kernel/interrupts/*`: APIC register bounds & timer divide-by-zero/overflow,
+  GDT ring/IST/selector validation & stack alignment, IDT vector/IST bounds,
+  IOAPIC vector masking & register bounds, IRQ routing vector underflow and
+  zero-notification guards, PIC remap bounds.
+- `kernel/lifecycle/*`: device mapping commit overflow/bounds & non-zero page,
+  task cleanup task_id/res_type/vector validation and idempotent owner clearing.
+- `kernel/log/*`: ring capacity cap, entry/line byte caps, NUL/control
+  sanitization, wire framing reserved bytes, NUL rejection, record cap, and
+  overflow-safe encoding.
+- `kernel/privilege/privilege_bridge.spl`: segment-boundary prefix matching,
+  malformed path/NUL rejection, authority bounds, task_id 0 denial, and
+  cache capacity cap.
+"""
+
+use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read32, mmio_write32}
+use os.kernel.device.device_bar_syscall_policy.{
+    DEVICE_BAR_MAX_WINDOW,
+    decode_device_bar_map_syscall,
+    decode_device_bar_unmap_syscall,
+}
+use os.kernel.device.pci_bar_live_resolver.{probe_pci_bar_window}
+use os.kernel.device.pci_bar_window_resolver.{
+    KernelPciBarWindow, KernelPciFunctionWindows, PciBarWindowRequest,
+    resolve_pci_bar_window,
+}
+use os.kernel.interrupts.apic.{
+    APIC_BASE, APIC_REG_TIMER_INIT, APIC_REG_ID,
+    apic_read, apic_write, apic_send_ipi, apic_send_init, apic_send_sipi,
+    apic_set_timer,
+}
+use os.kernel.interrupts.gdt.{
+    GDT_KERNEL_CS, GDT_USER_CS,
+    gdt_is_valid_ring, gdt_is_valid_ist, gdt_is_valid_selector,
+    gdt_set_kernel_stack, gdt_set_ist, tss,
+}
+use os.kernel.interrupts.idt.{
+    idt_set_handler, idt_set_user_handler, idt_register_handler, idt_dispatch,
+}
+use os.kernel.interrupts.ioapic.{
+    IOAPIC_BASE, ioapic_intx_low_value, ioapic_route_intx, ioapic_mask_intx,
+}
+use os.kernel.interrupts.irq_routing.{
+    irq_routing_init, irq_route_register, irq_route_unregister,
+    irq_route_is_active, irq_route_notification, irq_dispatch_routed,
+}
+use os.kernel.lifecycle.device_mapping_resources.{
+    device_mapping_resources_reset_for_test,
+    device_mapping_resource_reserve,
+    device_mapping_resource_commit,
+    device_mapping_resource_find,
+    device_mapping_resource_retire,
+}
+use os.kernel.lifecycle.task_cleanup.{
+    RES_NOTIFICATION, RES_IRQ_ROUTE, RES_DMA_BUFFER, RES_BAR_MAPPING,
+    task_register_resource, task_unregister_resource,
+    task_cleanup, task_resource_count,
+}
+use os.kernel.ipc.notif_global.{g_notification_table}
+use os.kernel.ipc.notification.{notification_create}
+use os.kernel.log.klog.{
+    KLOG_MAX_CAPACITY, KLOG_MAX_ENTRY_BYTES, KernelLog, klog_write, klog_write_user,
+}
+use os.kernel.log.klog_api.{
+    LOG_TRACE, LOG_INFO, LOG_OFF, TARGET_DEVICE,
+    LOG_DEV_KIND_COM1, log_init, log_set_level, log_set_targets, log_set_device,
+    log_raw, log_info, log_level_name,
+}
+use os.kernel.log.klog_wire.{
+    KLOG_WIRE_HEADER_BYTES, KLOG_MAX_MESSAGE_BYTES,
+    klog_wire_encode_entries, klog_wire_decode_entries,
+}
+use os.kernel.privilege.privilege_bridge.{
+    PrivilegeTokenMirror, PRIV_MAX_CACHED_MIRRORS,
+    mirror_encode, bridge_set_mirror, bridge_lookup, bridge_has_mirror,
+    two_gate_check, two_gate_for_task,
+}
+use os.kernel.types.capability_types.{CapabilityKind}
+use os.kernel.types.syscall_types.{KLogEntry}
+use os.kernel.types.task_types.{TaskContext}
+
+fn _noop_isr(ctx: TaskContext):
+    pass
+
+fn _make_ctx() -> TaskContext:
+    TaskContext(
+        rax: 0u64, rbx: 0u64, rcx: 0u64, rdx: 0u64,
+        rsi: 0u64, rdi: 0u64, rbp: 0u64, rsp: 0u64,
+        r8: 0u64, r9: 0u64, r10: 0u64, r11: 0u64,
+        r12: 0u64, r13: 0u64, r14: 0u64, r15: 0u64,
+        rip: 0u64, cs: 0u64, rflags: 0u64, ss: 0u64
+    )
+
+fn _make_mirror(path: text, authority: u8) -> PrivilegeTokenMirror:
+    PrivilegeTokenMirror(
+        id_path_bytes: path.bytes(),
+        authority: authority,
+        principal_bytes: "tester".bytes(),
+        sig: [1u8, 2u8]
+    )
+
+fn _repeat_a(count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + "a"
+        i = i + 1
+    out
+
+describe "kernel/device bounds hardening":
+    it "rejects byte_offset + byte_len and hint_page overflows in map policy":
+        val u64_max: u64 = 0xFFFFFFFFFFFFFFFFu64
+        val off_ovf = decode_device_bar_map_syscall(
+            0x000100u64, 0u64, u64_max - 0x100u64, 0x200u64, 0u64, 0u64)
+        expect(off_ovf.ok).to_be(false)
+        expect(off_ovf.reason).to_equal("blocked:window-offset-overflow")
+
+        val hint_ovf = decode_device_bar_map_syscall(
+            0x000100u64, 0u64, 0x100u64, 0x1000u64, 0xFFFFFFFFFFFFF000u64, 0u64)
+        expect(hint_ovf.ok).to_be(false)
+        expect(hint_ovf.reason).to_equal("blocked:map-hint-invalid")
+
+    it "rejects user_addr + requested_len overflow in unmap policy":
+        val res = decode_device_bar_unmap_syscall(
+            0xFFFFFFFFFFFFF800u64, 0x1000u64, 0u64, 0u64, 0u64, 0u64)
+        expect(res.ok).to_be(false)
+        expect(res.reason).to_equal("blocked:unmap-extent-invalid")
+
+    it "rejects malformed BDF, unaligned BAR base, and end-of-window physical overflow":
+        val bad_bdf = KernelPciFunctionWindows(bdf: 0x002000u64, present: true, bars: [])
+        expect(resolve_pci_bar_window([bad_bdf], PciBarWindowRequest(
+            bdf: 0x002000u64, bar_index: 0u8, byte_offset: 0u64, byte_len: 1u64
+        )).reason).to_equal("blocked:bdf-not-present")
+
+        val unaligned_fn = KernelPciFunctionWindows(
+            bdf: 0x000102u64,
+            present: true,
+            bars: [KernelPciBarWindow(index: 0u8, physical_base: 0x1004u64,
+                byte_len: 0x1000u64, memory: true, upper_half: false)]
+        )
+        expect(resolve_pci_bar_window([unaligned_fn], PciBarWindowRequest(
+            bdf: 0x000102u64, bar_index: 0u8, byte_offset: 0u64, byte_len: 16u64
+        )).reason).to_equal("blocked:bar-unaligned")
+
+        val top_fn = KernelPciFunctionWindows(
+            bdf: 0x000102u64,
+            present: true,
+            bars: [KernelPciBarWindow(index: 0u8, physical_base: 0xFFFFFFFFFFFFFFF0u64,
+                byte_len: 0x20u64, memory: true, upper_half: false)]
+        )
+        # Exact final byte at 0xFFFFFFFFFFFFFFFF succeeds (len 0x10).
+        expect(resolve_pci_bar_window([top_fn], PciBarWindowRequest(
+            bdf: 0x000102u64, bar_index: 0u8, byte_offset: 0u64, byte_len: 0x10u64
+        )).ok).to_be(true)
+        # One byte past u64::MAX wraps and must be blocked.
+        expect(resolve_pci_bar_window([top_fn], PciBarWindowRequest(
+            bdf: 0x000102u64, bar_index: 0u8, byte_offset: 0u64, byte_len: 0x11u64
+        )).reason).to_equal("blocked:physical-range-overflow")
+
+    it "fails closed in probe_pci_bar_window before touching config space":
+        expect(probe_pci_bar_window(0x1000000u64, 0u8, 0u64, 16u64).ok).to_be(false)
+        expect(probe_pci_bar_window(0x000100u64, 6u8, 0u64, 16u64).ok).to_be(false)
+        expect(probe_pci_bar_window(0x000100u64, 0u8, 0u64, 0u64).ok).to_be(false)
+        expect(probe_pci_bar_window(0x000100u64, 0u8, 0xFFFFFFFFFFFFFFF8u64, 16u64).ok).to_be(false)
+
+describe "kernel/interrupts bounds hardening":
+    it "guards APIC register bounds, APIC IDs, and timer hz=0":
+        mmio_reset_for_test()
+        # Out-of-bounds and unaligned offsets do not read or write MMIO.
+        apic_write(0x400u32, 0xDEADBEEFu32)
+        apic_write(0x024u32, 0xDEADBEEFu32)
+        expect(apic_read(0x400u32)).to_equal(0u32)
+        expect(apic_read(0x024u32)).to_equal(0u32)
+
+        # Oversized APIC IDs are ignored instead of aliasing low 8 bits.
+        apic_send_ipi(0x100u32, 0x41u8)
+        apic_send_init(0x101u32)
+        apic_send_sipi(0x1FFu32, 0x08u8)
+        expect(mmio_read32(APIC_BASE + 0x310u64)).to_equal(0u32)
+
+        # hz=0 returns safely without dividing by zero.
+        apic_set_timer(0u32)
+        expect(mmio_read32(APIC_BASE + (APIC_REG_TIMER_INIT as u64))).to_equal(0u32)
+
+        # Valid read/write succeeds.
+        apic_write(APIC_REG_ID, 0x03000000u32)
+        expect(apic_read(APIC_REG_ID)).to_equal(0x03000000u32)
+
+    it "validates GDT ring, IST, selector, and stack alignment":
+        expect(gdt_is_valid_ring(0u8)).to_be(true)
+        expect(gdt_is_valid_ring(3u8)).to_be(true)
+        expect(gdt_is_valid_ring(4u8)).to_be(false)
+        expect(gdt_is_valid_ist(0u8)).to_be(false)
+        expect(gdt_is_valid_ist(1u8)).to_be(true)
+        expect(gdt_is_valid_ist(7u8)).to_be(true)
+        expect(gdt_is_valid_ist(8u8)).to_be(false)
+        expect(gdt_is_valid_selector(GDT_KERNEL_CS)).to_be(true)
+        expect(gdt_is_valid_selector(GDT_USER_CS | 3u16)).to_be(true)
+        expect(gdt_is_valid_selector(0x04u16)).to_be(false)   # LDT bit set
+        expect(gdt_is_valid_selector(0x40u16)).to_be(false)   # slot 8 out of bounds
+
+        gdt_set_kernel_stack(0x10000u64)
+        expect(tss.rsp0).to_equal(0x10000u64)
+        gdt_set_kernel_stack(0x10008u64)  # unaligned ignored
+        expect(tss.rsp0).to_equal(0x10000u64)
+        gdt_set_ist(1u8, 0x20000u64)
+        expect(tss.ist1).to_equal(0x20000u64)
+        gdt_set_ist(1u8, 0x20004u64)      # unaligned ignored
+        expect(tss.ist1).to_equal(0x20000u64)
+        gdt_set_ist(8u8, 0x30000u64)      # out-of-range IST ignored
+        expect(tss.ist7).to_equal(0u64)
+
+    it "guards IDT vector and IST bounds without crashing":
+        idt_set_handler(256u32, 0x1000u64, 0u8)
+        idt_set_handler(40u32, 0x1000u64, 8u8)
+        idt_set_user_handler(300u32, 0x1000u64)
+        idt_register_handler(256u32, _noop_isr)
+        idt_dispatch(256u32, _make_ctx())
+        expect(true).to_be(true)
+
+    it "masks IOAPIC vectors and rejects out-of-range IRQs/vectors":
+        mmio_reset_for_test()
+        # High bits in vector cannot flip mask/polarity/trigger bits.
+        expect(ioapic_intx_low_value(0x1002Bu64 as i64, false)).to_equal(0xA02Bu32)
+        expect(ioapic_route_intx(11, 31)).to_be(false)
+        expect(ioapic_route_intx(11, 256)).to_be(false)
+        expect(ioapic_route_intx(24, 43)).to_be(false)
+        expect(ioapic_mask_intx(-1)).to_be(false)
+        expect(ioapic_mask_intx(24)).to_be(false)
+        expect(ioapic_route_intx(11, 43)).to_be(true)
+        expect(ioapic_mask_intx(11)).to_be(true)
+
+    it "guards IRQ routing against vector underflow and zero notification id":
+        irq_routing_init()
+        expect(irq_route_register(31u32, 1u64, 1u64)).to_be(false)
+        expect(irq_route_register(80u32, 1u64, 1u64)).to_be(false)
+        expect(irq_route_register(40u32, 0u64, 1u64)).to_be(false)
+        expect(irq_route_is_active(0u32)).to_be(false)
+        expect(irq_route_is_active(31u32)).to_be(false)
+        expect(irq_route_notification(0u32)).to_equal(0u64)
+        irq_route_unregister(5u32)
+        irq_dispatch_routed(5u32)
+        expect(irq_route_register(40u32, 7u64, 2u64)).to_be(true)
+        expect(irq_route_is_active(40u32)).to_be(true)
+        irq_route_unregister(40u32)
+        expect(irq_route_is_active(40u32)).to_be(false)
+
+describe "kernel/lifecycle bounds hardening":
+    it "rejects overflowing commits, zero physical pages, and out-of-range user addresses":
+        device_mapping_resources_reset_for_test()
+        val slot = device_mapping_resource_reserve(12u64, 0x000100u64, 0u8, 4096u64).to_u64()
+        # Zero physical page rejected.
+        expect(device_mapping_resource_commit(slot, 12u64, 0x800000u64, 0x800000u64, 4096u64, 0u64)).to_be(false)
+        # map_start + map_len overflow rejected.
+        expect(device_mapping_resource_commit(slot, 12u64, 0xFFFFFFFFFFFFF000u64, 0xFFFFFFFFFFFFF000u64, 0x2000u64, 0x90000000u64)).to_be(false)
+        # user_addr outside [map_start, map_start + map_len) rejected.
+        expect(device_mapping_resource_commit(slot, 12u64, 0x7FFFFFu64, 0x800000u64, 4096u64, 0x90000000u64)).to_be(false)
+        expect(device_mapping_resource_commit(slot, 12u64, 0x801000u64, 0x800000u64, 4096u64, 0x90000000u64)).to_be(false)
+        # Valid commit then idempotent double-retire.
+        expect(device_mapping_resource_commit(slot, 12u64, 0x800100u64, 0x800000u64, 4096u64, 0x90000000u64)).to_be(true)
+        expect(device_mapping_resource_find(12u64, 0u64, 4096u64) == nil).to_be(true)
+        expect(device_mapping_resource_retire(slot, 12u64)).to_be(true)
+        expect(device_mapping_resource_retire(slot, 12u64)).to_be(false)
+
+    it "rejects task_id 0, invalid resource types/vectors, and cleans up idempotently":
+        irq_routing_init()
+        expect(task_register_resource(0u64, RES_DMA_BUFFER, 0x1000u64, 4096u64)).to_be(false)
+        expect(task_register_resource(55u64, 0u8, 1u64, 0u64)).to_be(false)
+        expect(task_register_resource(55u64, 9u8, 1u64, 0u64)).to_be(false)
+        expect(task_register_resource(55u64, RES_NOTIFICATION, 0u64, 0u64)).to_be(false)
+        expect(task_register_resource(55u64, RES_IRQ_ROUTE, 10u64, 0u64)).to_be(false)
+        expect(task_register_resource(55u64, RES_IRQ_ROUTE, 80u64, 0u64)).to_be(false)
+        expect(task_unregister_resource(0u64, RES_DMA_BUFFER, 0x1000u64)).to_be(false)
+        expect(task_resource_count(0u64)).to_equal(0u64)
+
+        val nid = notification_create(g_notification_table)
+        expect(task_register_resource(55u64, RES_NOTIFICATION, nid, 0u64)).to_be(true)
+        expect(task_register_resource(55u64, RES_IRQ_ROUTE, 45u64, 0u64)).to_be(true)
+        expect(task_resource_count(55u64)).to_equal(2u64)
+        task_cleanup(55u64)
+        expect(task_resource_count(55u64)).to_equal(0u64)
+        # Second cleanup is a safe no-op.
+        task_cleanup(55u64)
+        expect(task_resource_count(55u64)).to_equal(0u64)
+
+describe "kernel/log bounds and sanitization hardening":
+    it "caps ring capacity, clamps levels, and sanitizes control bytes and long messages":
+        val huge = KernelLog.new(100000u64)
+        expect(huge.capacity).to_equal(KLOG_MAX_CAPACITY)
+
+        var log = KernelLog.new(4u64)
+        val dirty = "hi\u{0000}\u{001B}[31m!"
+        klog_write(log, 99u8, 1u16, 7u64, dirty)
+        val long_msg = _repeat_a(300)
+        klog_write_user(log, 200u8, 2u16, 8u64, long_msg)
+
+        val entries = log.read(7u8, 0u64, 4u64)
+        expect(entries.len()).to_equal(2)
+        expect(entries[0].level).to_equal(7u8)
+        expect(entries[0].message).to_equal("hi  [31m!")
+        expect(entries[1].level).to_equal(7u8)
+        expect(entries[1].message.len() as u64).to_equal(KLOG_MAX_ENTRY_BYTES)
+
+    it "rejects reserved wire fields, embedded NUL, and clamps encoded levels":
+        val entry = KLogEntry(timestamp_ns: 1u64, level: 99u8, facility: 2u16, pid: 3u64, message: "ok")
+        var wire = klog_wire_encode_entries([entry], 256u64)
+        expect(wire.len()).to_equal(34)
+        expect(wire[24]).to_equal(7u8)
+        expect(klog_wire_decode_entries(wire).is_ok()).to_be(true)
+
+        # Non-zero reserved byte [25] rejected.
+        var bad_res = wire
+        bad_res[25] = 1u8
+        expect(klog_wire_decode_entries(bad_res).is_err()).to_be(true)
+
+        # Non-zero reserved halfword [30..32] rejected.
+        var bad_res16 = wire
+        bad_res16[30] = 1u8
+        expect(klog_wire_decode_entries(bad_res16).is_err()).to_be(true)
+
+        # Embedded NUL rejected.
+        var bad_nul = wire
+        bad_nul[32] = 0u8
+        expect(klog_wire_decode_entries(bad_nul).is_err()).to_be(true)
+
+    it "clamps klog_api levels/targets and rejects invalid devices safely":
+        log_init(99, 0xFF)
+        expect(log_level_name(99)).to_equal("OFF")
+        log_set_level(-5)
+        log_set_targets(TARGET_DEVICE)
+        log_set_device(LOG_DEV_KIND_COM1, 0x3F8u64)
+        log_set_device(99, 0u64)
+        expect(true).to_be(true)
+
+describe "kernel/privilege_bridge fail-closed hardening":
+    it "enforces segment-boundary prefix matching and rejects malformed paths":
+        expect(two_gate_check(_make_mirror("id", 3u8), "id.system".bytes())).to_be(true)
+        expect(two_gate_check(_make_mirror("id.system", 1u8), "id.system".bytes())).to_be(true)
+        expect(two_gate_check(_make_mirror("id.system", 1u8), "id.system.spm.claim".bytes())).to_be(true)
+        # Prefix boundary confusion must fail closed!
+        expect(two_gate_check(_make_mirror("id.sys", 3u8), "id.system".bytes())).to_be(false)
+        expect(two_gate_check(_make_mirror("id.user", 3u8), "id.user_admin".bytes())).to_be(false)
+        expect(two_gate_check(_make_mirror("i", 3u8), "id.system".bytes())).to_be(false)
+        # Authority > 3 and malformed/NUL paths fail closed.
+        expect(two_gate_check(_make_mirror("id.system", 4u8), "id.system".bytes())).to_be(false)
+        expect(two_gate_check(_make_mirror(".id", 3u8), ".id.system".bytes())).to_be(false)
+        expect(two_gate_check(_make_mirror("id.", 3u8), "id.system".bytes())).to_be(false)
+        expect(two_gate_check(_make_mirror("id..sys", 3u8), "id..sys.a".bytes())).to_be(false)
+        val nul_mirror = PrivilegeTokenMirror(
+            id_path_bytes: [105u8, 100u8, 0u8],
+            authority: 1u8,
+            principal_bytes: "t".bytes(),
+            sig: []
+        )
+        expect(two_gate_check(nul_mirror, [105u8, 100u8, 0u8])).to_be(false)
+
+    it "denies task_id 0 and rejects invalid mirrors and oversized encode":
+        expect(bridge_has_mirror(0u64)).to_be(false)
+        expect(two_gate_for_task(0u64, CapabilityKind.SystemPrivilege)).to_be(false)
+        bridge_set_mirror(0u64, _make_mirror("id", 3u8))
+        expect(bridge_has_mirror(0u64)).to_be(false)
+        bridge_set_mirror(8801u64, _make_mirror("id.system", 4u8))
+        expect(bridge_has_mirror(8801u64)).to_be(false)
+        bridge_set_mirror(8802u64, _make_mirror("id..bad", 1u8))
+        expect(bridge_has_mirror(8802u64)).to_be(false)
+        expect(mirror_encode(_make_mirror("id", 4u8)).len()).to_equal(0)
+
+        # Verify bounded mirror cache does not exceed PRIV_MAX_CACHED_MIRRORS.
+        var tid: u64 = 10000u64
+        while tid < 10000u64 + (PRIV_MAX_CACHED_MIRRORS as u64) + 10u64:
+            bridge_set_mirror(tid, _make_mirror("id.user", 1u8))
+            tid = tid + 1u64
+        # Earlier task 10000 accepted, tail task beyond cap denied.
+        expect(bridge_has_mirror(10000u64)).to_be(true)
+        expect(bridge_has_mirror(10000u64 + (PRIV_MAX_CACHED_MIRRORS as u64) + 9u64)).to_be(false)
