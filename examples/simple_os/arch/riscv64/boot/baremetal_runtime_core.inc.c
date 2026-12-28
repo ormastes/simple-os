@@ -3211,3 +3211,78 @@ long long rt_black_box(long long value)
     __asm__ volatile("" : "+r"(value) : : "memory");
     return value;
 }
+
+/* --- network stack runtime symbols (object/bool/enum/virtq/dma) ----------- */
+
+int64_t rt_object_unscoped(RuntimeValue value)
+{
+    return IS_HEAP(value) ? 1 : 0;
+}
+
+int64_t rt_object_release_ok(int64_t token)
+{
+    return token == 1 ? 1 : 0;
+}
+
+RuntimeValue rt_value_bool(RuntimeValue value)
+{
+    return value ? TRUE_VALUE : FALSE_VALUE;
+}
+
+/* Bump heap cannot free enum boxes; fail closed (0 = not freed), matching the
+ * hosted runtime contract for non-freeable values. */
+int64_t rt_enum_release_fresh(RuntimeValue value)
+{
+    (void)value;
+    return 0;
+}
+
+static void rv64_write_le16_volatile(volatile uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+}
+
+static void rv64_write_le32_volatile(volatile uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+RuntimeValue rt_virtq_desc_write(RuntimeValue base, RuntimeValue index,
+                                 RuntimeValue addr_lo, RuntimeValue addr_hi,
+                                 RuntimeValue len, RuntimeValue flags,
+                                 RuntimeValue next)
+{
+    uint64_t b = (uint64_t)base;
+    uint64_t idx = (uint64_t)index;
+    if (b == 0 || idx > (UINT64_MAX - b) / 16ULL) return 0;
+    volatile uint8_t *desc = (volatile uint8_t *)(uintptr_t)(b + (idx * 16ULL));
+    rv64_write_le32_volatile(desc + 0, (uint32_t)(uint64_t)addr_lo);
+    rv64_write_le32_volatile(desc + 4, (uint32_t)(uint64_t)addr_hi);
+    rv64_write_le32_volatile(desc + 8, (uint32_t)(uint64_t)len);
+    rv64_write_le16_volatile(desc + 12, (uint16_t)(uint64_t)flags);
+    rv64_write_le16_volatile(desc + 14, (uint16_t)(uint64_t)next);
+    return 0;
+}
+
+/* Copy a contiguous DMA byte buffer into a RuntimeArray whose elements are
+ * 8-byte tagged integer slots (matching riscv64's non-byte-packed array ABI). */
+RuntimeValue rt_dma_bytes_to_array(RuntimeValue addr, RuntimeValue len_val)
+{
+    uint64_t len = (uint64_t)len_val;
+    if (addr == 0 || len == 0 || len > 0x100000ULL) return rt_array_new(ENCODE_INT(0));
+    RuntimeValue arr = rt_array_new(ENCODE_INT((int64_t)len));
+    if (arr == NIL_VALUE) return NIL_VALUE;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!a || a->hdr.type != HEAP_ARRAY || a->cap < len) return NIL_VALUE;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)(uint64_t)addr;
+    RuntimeValue *items = runtime_array_items(a);
+    for (uint64_t i = 0; i < len; i++) {
+        items[i] = ENCODE_INT((int64_t)src[i]);
+    }
+    a->len = len;
+    return arr;
+}
