@@ -76,6 +76,23 @@ simpleos_ap_trampoline_lm64:
     orq     $((1 << 9) | (1 << 10)), %rax
     movq    %rax, %cr4
 
+    /* Enable CR4.SMEP (bit 20) when CPUID leaf 7 subleaf 0 reports EBX[7].
+     * CR4.SMAP (bit 21) is deliberately deferred until user_copy wraps
+     * user-memory accesses in STAC/CLAC. */
+    xorl    %eax, %eax
+    cpuid
+    cmpl    $7, %eax
+    jb      .ap_no_smep
+    movl    $7, %eax
+    xorl    %ecx, %ecx
+    cpuid
+    testl   $(1 << 7), %ebx
+    jz      .ap_no_smep
+    movq    %cr4, %rax
+    orq     $(1 << 20), %rax
+    movq    %rax, %cr4
+.ap_no_smep:
+
     movabsq $simpleos_ap_boot_stack_top, %rax
     movq    (%rax), %rsp
     movabsq $simpleos_ap_entry64, %rax
