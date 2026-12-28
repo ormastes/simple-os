@@ -482,6 +482,36 @@ fn http1_host_authority_is_valid(authority: text) -> bool:
         return false
     colon < 0 or _host_port_is_valid(authority, colon + 1)
 
+val _HTTP1_MAX_TAIL_QUANTUM: u64 = 8192u64
+val _HTTP1_SAFE_MAX_RETAINED: i64 = 9223372036854767615
+
+fn _compute_maximum_retained(policy: SecureServerPolicy) -> i64:
+    # Guard policy arithmetic against i64 overflow when Http1RequestFrameOwner
+    # is constructed directly without secure_server_policy_error(). Cap below
+    # i64::MAX - 8192 so chunked transient read-ahead addition cannot wrap.
+    if (policy.max_request_line <= 0 or policy.max_header_count <= 0 or
+        policy.max_header_line <= 0 or policy.max_body < 0):
+        return 0
+    val header_line_span = policy.max_header_line as i64 + 2
+    val header_count = policy.max_header_count as i64
+    if header_count > _HTTP1_SAFE_MAX_RETAINED / header_line_span:
+        return _HTTP1_SAFE_MAX_RETAINED
+    val header_budget = header_count * header_line_span
+    val request_budget = policy.max_request_line as i64 + 2
+    if request_budget > _HTTP1_SAFE_MAX_RETAINED - header_budget:
+        return _HTTP1_SAFE_MAX_RETAINED
+    var total = request_budget + header_budget
+    if total > _HTTP1_SAFE_MAX_RETAINED - 7:
+        return _HTTP1_SAFE_MAX_RETAINED
+    total = total + 7
+    # One-byte chunks can carry five framing bytes (`1\r\nX\r\n`) per decoded
+    # byte. Keep the encoded cap finite while allowing every body admitted by
+    # the decoded-size policy.
+    val max_body = policy.max_body as i64
+    if max_body > (_HTTP1_SAFE_MAX_RETAINED - total) / 6:
+        return _HTTP1_SAFE_MAX_RETAINED
+    total + max_body * 6
+
 pub(package) class Http1RequestFrameOwner:
     policy: SecureServerPolicy
     retained: [u8]
@@ -538,13 +568,7 @@ pub(package) class Http1RequestFrameOwner:
             expected_total: -1,
             terminal_error: "",
             scanned_bytes: 0,
-            maximum_retained: policy.max_request_line as i64 + 2 +
-                policy.max_header_count as i64 *
-                    (policy.max_header_line as i64 + 2) + 2 +
-                # One-byte chunks can carry five framing bytes (`1\r\nX\r\n`)
-                # per decoded byte. Keep the encoded cap finite while allowing
-                # every body admitted by the decoded-size policy.
-                policy.max_body as i64 * 6 + 5,
+            maximum_retained: _compute_maximum_retained(policy),
             websocket_upgrade_candidate: false,
             upgrade_tail: [],
             body_start: -1,
@@ -579,6 +603,9 @@ pub(package) class Http1RequestFrameOwner:
     me _fail(message: text):
         if self.terminal_error == "":
             self.terminal_error = message
+            self.retained = []
+            self.headers = []
+            self.upgrade_tail = []
 
     me _finish_line(line_end: i64):
         val line_bytes = self.retained.slice(self.line_start as u64, line_end as u64)
@@ -641,12 +668,17 @@ pub(package) class Http1RequestFrameOwner:
             # A WebSocket candidate has no HTTP request body. Any bytes after
             # the header are owned frame tail and are validated only after the
             # complete handshake is accepted.
-            self.expected_total = if self.websocket_upgrade_candidate:
-                self.retained.len() as i64
+            if self.websocket_upgrade_candidate:
+                self.expected_total = self.retained.len() as i64
             elif self.chunked:
-                -1
+                self.expected_total = -1
             else:
-                self.retained.len() as i64 + decision.1 as i64
+                val retained_len = self.retained.len() as i64
+                if (decision.1 < 0 or retained_len > self.maximum_retained or
+                    decision.1 as i64 > self.maximum_retained - retained_len):
+                    self._fail("413 Request exceeds retained-byte policy")
+                    return
+                self.expected_total = retained_len + decision.1 as i64
             if self.expected_total > self.maximum_retained:
                 self._fail("413 Request exceeds retained-byte policy")
             return
@@ -724,18 +756,22 @@ pub(package) class Http1RequestFrameOwner:
 
     me _validate_chunk_trailer(line_start: i64, line_end: i64) -> bool:
         val line_bytes = self.retained.slice(line_start as u64, line_end as u64)
-        val line = bytes_to_string(line_bytes)
-        if line.starts_with(" ") or line.starts_with("\t"):
+        if line_bytes.len() == 0u64 or line_bytes[0u64] == 32u8 or line_bytes[0u64] == 9u8:
             return false
-        val colon = line.index_of(":")
-        if colon <= 0:
-            return false
+        var colon: i64 = -1
         var index: i64 = 0
-        while index < colon:
-            if not _http_field_token_byte(line_bytes[index as u64]):
+        while index < line_bytes.len() as i64 and colon < 0:
+            val byte = line_bytes[index as u64]
+            if byte == 58u8:
+                colon = index
+            elif not _http_field_token_byte(byte):
                 return false
             index = index + 1
-        val name = line.slice(0, colon).lower()
+        if colon <= 0:
+            return false
+        if not _http_field_value_bytes_valid(line_bytes, colon):
+            return false
+        val name = bytes_to_string(line_bytes.slice(0u64, colon as u64)).lower()
         # RFC 9110 forbids trailer fields that affect framing, routing,
         # authentication, request processing, response control, or payload
         # interpretation.  The route owner has already made all of those
@@ -823,13 +859,15 @@ pub(package) class Http1RequestFrameOwner:
                     available
                 else:
                     self.chunk_remaining
-                self.chunk_cursor = self.chunk_cursor + take
-                self.chunk_remaining = self.chunk_remaining - take
-                self.chunk_decoded = self.chunk_decoded + take
-                if self.chunk_decoded > self.policy.max_body as i64:
+                val max_body = self.policy.max_body as i64
+                if self.chunk_decoded > max_body or take > max_body - self.chunk_decoded:
                     self._fail("413 Chunked body exceeds decoded-size policy")
-                elif self.chunk_remaining == 0:
-                    self.chunk_phase = CHUNK_DATA_CR
+                else:
+                    self.chunk_cursor = self.chunk_cursor + take
+                    self.chunk_remaining = self.chunk_remaining - take
+                    self.chunk_decoded = self.chunk_decoded + take
+                    if self.chunk_remaining == 0:
+                        self.chunk_phase = CHUNK_DATA_CR
                 continue
 
             val byte = self.retained[self.chunk_cursor as u64]
@@ -871,8 +909,9 @@ pub(package) class Http1RequestFrameOwner:
                     self.chunk_line_start = self.chunk_cursor
                     self.chunk_line_length = 0
                 else:
-                    if self.chunk_decoded + self.chunk_size_value >
-                        self.policy.max_body as i64:
+                    val max_body = self.policy.max_body as i64
+                    if (self.chunk_decoded > max_body or
+                        self.chunk_size_value > max_body - self.chunk_decoded):
                         self._fail("413 Chunked body exceeds decoded-size policy")
                     else:
                         self.chunk_remaining = self.chunk_size_value
@@ -941,26 +980,30 @@ pub(package) class Http1RequestFrameOwner:
                     # socket_recv is capped at 8192 bytes. Preserve only the
                     # read-ahead from the exact fragment that completed the
                     # header; later reads belong to the RFC6455 owner.
-                    if self.upgrade_tail.len() + remaining > 8192u64:
+                    if (self.upgrade_tail.len() > _HTTP1_MAX_TAIL_QUANTUM or
+                        remaining > _HTTP1_MAX_TAIL_QUANTUM - self.upgrade_tail.len()):
                         self._fail("413 WebSocket upgrade tail exceeds read quantum")
                         return
-                    self.upgrade_tail.extend(fragment.slice(index, fragment.len()))
+                    var tail_index = index
+                    while tail_index < fragment.len():
+                        self.upgrade_tail.push(fragment[tail_index])
+                        tail_index = tail_index + 1u64
                     self.scanned_bytes = self.scanned_bytes + remaining as i64
                     return
-                val incoming = if index == 0u64:
-                    fragment
-                else:
-                    fragment.slice(index, fragment.len())
                 if self.chunked:
                     # One recv quantum may contain the terminal chunk plus the
                     # next pipelined request. Permit that transient read-ahead,
                     # split it at the canonical boundary, then apply the cap to
                     # this request alone.
-                    if self.retained.len() as i64 + remaining as i64 >
-                        self.maximum_retained + 8192:
+                    val max_with_quantum = (self.maximum_retained + _HTTP1_MAX_TAIL_QUANTUM as i64) as u64
+                    if (self.retained.len() > max_with_quantum or
+                        remaining > max_with_quantum - self.retained.len()):
                         self._fail("413 Request exceeds retained-byte policy")
                         return
-                    self.retained.extend(incoming)
+                    var copy_index = index
+                    while copy_index < fragment.len():
+                        self.retained.push(fragment[copy_index])
+                        copy_index = copy_index + 1u64
                     self.scanned_bytes = self.scanned_bytes + remaining as i64
                     self._scan_chunked_body()
                     if self.terminal_error != "":
@@ -975,6 +1018,9 @@ pub(package) class Http1RequestFrameOwner:
                             self._fail("413 Request exceeds retained-byte policy")
                             return
                         if self.retained.len() as i64 > self.expected_total:
+                            if self.retained.len() as i64 - self.expected_total > _HTTP1_MAX_TAIL_QUANTUM as i64:
+                                self._fail("413 Request tail exceeds read quantum")
+                                return
                             self.upgrade_tail = self.retained.slice(
                                 self.expected_total as u64, self.retained.len())
                             self.retained = self.retained.slice(0u64, self.expected_total as u64)
@@ -984,10 +1030,20 @@ pub(package) class Http1RequestFrameOwner:
                     remaining
                 else:
                     allowed as u64
-                if accepted > 0u64:
-                    self.retained.extend(incoming.slice(0u64, accepted))
+                if remaining - accepted > _HTTP1_MAX_TAIL_QUANTUM:
+                    self._fail("413 Request tail exceeds read quantum")
+                    return
+                val body_end = index + accepted
+                var body_index = index
+                while body_index < body_end:
+                    self.retained.push(fragment[body_index])
+                    body_index = body_index + 1u64
                 if remaining > accepted:
-                    self.upgrade_tail = incoming.slice(accepted, incoming.len())
+                    self.upgrade_tail = []
+                    var tail_index = body_end
+                    while tail_index < fragment.len():
+                        self.upgrade_tail.push(fragment[tail_index])
+                        tail_index = tail_index + 1u64
                 self.scanned_bytes = self.scanned_bytes + remaining as i64
                 return
             if self.retained.len() as i64 >= self.maximum_retained:
