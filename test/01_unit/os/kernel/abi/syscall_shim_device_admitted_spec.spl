@@ -1,0 +1,323 @@
+"""Admitted and ended-task enforcement tests for the device C-ABI shims (80-89).
+
+Verifies that:
+1. A task with an empty capability set is refused on device syscalls 80..88.
+2. Each device capability kind admits the matching C-ABI shim past its gate
+   (including DeviceEnumerate minted from ROOT_SERVICE_PCIMGR through PID1)
+   while refusing mismatched BDF, BAR, or DMA byte bounds.
+3. A task holding those device capabilities is still refused on 80..88 once
+   it enters PreparingExit or Zombie state.
+4. Syscall 89 routes through its shim to the owner-checked handler (-22 on
+   an empty mapping ledger).
+
+Hosted interpreter note: no hardware PCI bus or registered user page tables
+exist in this environment, so admitted calls are recognized by handler-level
+outcomes (e.g. >= 0 for dev_enumerate, -14 EFAULT for dev_get_info /
+device_grant / map_device_bar / alloc_dma, -22 EINVAL for free_dma /
+dma_sync_* / unmap_device_bar) rather than gate refusals (-13 EACCES / -1 EPERM).
+"""
+
+use std.spec.{describe, it, expect, step}
+use os.kernel.abi.syscall_shim.{shim_init}
+use os.kernel.abi.syscall_shim_device.{
+    spl_handle_dev_enumerate,
+    spl_handle_dev_get_info,
+    spl_handle_device_grant,
+    spl_handle_map_bar,
+    spl_handle_alloc_dma,
+    spl_handle_free_dma,
+    spl_handle_dma_sync_for_device,
+    spl_handle_dma_sync_for_cpu,
+    spl_handle_map_device_bar,
+    spl_handle_unmap_device_bar
+}
+use os.kernel.abi.syscall_shim_state.{g_shim_scheduler, g_shim_ipc, g_shim_klog}
+use os.kernel.boot.pid1_launch.{pid1_prepare_into_scheduler_from_bytes}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.loader.root_service_catalog.{
+    ROOT_SERVICE_PCIMGR,
+    root_service_catalog_lookup,
+    root_service_catalog_launch_from_bytes
+}
+use os.kernel.lifecycle.device_mapping_resources.{device_mapping_resources_reset_for_test}
+use os.kernel.memory.user_copy.{set_kernel_caller_for_test}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.scheduler_task_mgmt.{sched_prepare_exit_task_by_id_impl}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet, CapabilityToken}
+use os.kernel.types.task_types.{TaskId, TaskPriority}
+use os.kernel.arch.mod.{get_arch}
+use test.helpers.host_arch_elf_fixture.{host_elf_machine}
+use test.helpers.syscall_fixture.{syscall_machine_begin}
+
+val OWN_BUS: u8 = 0u8
+val OWN_DEV: u8 = 3u8
+val OWN_FUNC: u8 = 0u8
+val OWN_BAR: u8 = 4u8
+val OWN_BDF: u64 = 0x000300u64
+val OTHER_BDF: u64 = 0x000400u64
+val DMA_MAX_BYTES: u64 = 4096u64
+val VALID_USER_PTR: u64 = 0x100000u64
+
+fn _push_u16(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out
+
+fn _push_u32(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out
+
+fn _push_u64(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out = _push_u32(out, value & 0xFFFFFFFF)
+    out = _push_u32(out, (value >> 32) & 0xFFFFFFFF)
+    out
+
+fn _minimal_elf() -> [u8]:
+    var bytes: [u8] = []
+    bytes.push(0x7F.to_u8())
+    bytes.push(0x45.to_u8())
+    bytes.push(0x4C.to_u8())
+    bytes.push(0x46.to_u8())
+    bytes.push(2.to_u8())
+    bytes.push(1.to_u8())
+    bytes.push(1.to_u8())
+    bytes.push(0.to_u8())
+    bytes.push(0.to_u8())
+    while bytes.len() < 16:
+        bytes.push(0.to_u8())
+    bytes = _push_u16(bytes, 2)
+    bytes = _push_u16(bytes, host_elf_machine())
+    bytes = _push_u32(bytes, 1)
+    bytes = _push_u64(bytes, 0x400000)
+    bytes = _push_u64(bytes, 64)
+    bytes = _push_u64(bytes, 0)
+    bytes = _push_u32(bytes, 0)
+    bytes = _push_u16(bytes, 64)
+    bytes = _push_u16(bytes, 56)
+    bytes = _push_u16(bytes, 1)
+    bytes = _push_u16(bytes, 0)
+    bytes = _push_u16(bytes, 0)
+    bytes = _push_u16(bytes, 0)
+    bytes = _push_u32(bytes, 1)
+    bytes = _push_u32(bytes, 5)
+    bytes = _push_u64(bytes, 0x1000)
+    bytes = _push_u64(bytes, 0x400000)
+    bytes = _push_u64(bytes, 0x400000)
+    bytes = _push_u64(bytes, 4)
+    bytes = _push_u64(bytes, 4)
+    bytes = _push_u64(bytes, 0x1000)
+    while bytes.len() < 0x1000:
+        bytes.push(0.to_u8())
+    bytes.push(0xC3.to_u8())
+    bytes.push(0x90.to_u8())
+    bytes.push(0x90.to_u8())
+    bytes.push(0x90.to_u8())
+    bytes
+
+fn _cap_set(owner: TaskId, kinds: [CapabilityKind]) -> CapabilitySet:
+    var caps: [CapabilityToken] = []
+    var token_id: u64 = 1u64
+    for kind in kinds:
+        caps.push(CapabilityToken(
+            kind: kind, generation: 1u64, owner: owner.id,
+            token_id: token_id, parent_token_id: 0u64, depth: 0
+        ))
+        token_id = token_id + 1u64
+    CapabilitySet(caps: caps, is_pledged: true)
+
+fn _all_device_caps(owner: TaskId) -> CapabilitySet:
+    _cap_set(owner, [
+        CapabilityKind.DeviceEnumerate(class_code: 0u8, subclass: 0u8),
+        CapabilityKind.DeviceGrant(bdf_bus: OWN_BUS, bdf_device: OWN_DEV, bdf_func: OWN_FUNC),
+        CapabilityKind.DeviceBarMap(bdf_bus: OWN_BUS, bdf_device: OWN_DEV, bdf_func: OWN_FUNC, bar_index: OWN_BAR),
+        CapabilityKind.DeviceDma(bdf_bus: OWN_BUS, bdf_device: OWN_DEV, bdf_func: OWN_FUNC, max_bytes: DMA_MAX_BYTES)
+    ])
+
+fn _make_user_sched() -> Scheduler:
+    val bytes = _minimal_elf()
+    val pid1 = pid1_prepare_into_scheduler_from_bytes(bytes, Scheduler.new())
+    var sched = pid1.scheduler
+    sched.schedule()
+    sched
+
+fn _install_user_task(sched: Scheduler, caps: CapabilitySet):
+    var ipc = IpcManager.new()
+    ipc.cap_manager.init_task(sched.get_current(), caps)
+    set_kernel_caller_for_test(false)
+    shim_init(sched, ipc, g_shim_klog)
+
+describe "device C-ABI shims (80-89) admitted and refusal enforcement":
+    it "refuses device syscalls 80..88 for a task with empty capabilities":
+        val saved_sched = g_shim_scheduler
+        val saved_ipc = g_shim_ipc
+        val sched = _make_user_sched()
+        _install_user_task(sched, CapabilitySet.empty())
+
+        expect(spl_handle_dev_enumerate(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_dev_get_info(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_device_grant(OWN_BDF, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_map_bar(0xFE000000u64, 4096u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_alloc_dma(4096u64, 0u64, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_free_dma(VALID_USER_PTR, 4096u64, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_dma_sync_for_device(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_dma_sync_for_cpu(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_map_device_bar(OWN_BDF, OWN_BAR.to_u64(), 0u64, 4096u64, 0u64, 0u64)).to_equal(-1)
+
+        device_mapping_resources_reset_for_test()
+        expect(spl_handle_unmap_device_bar(0x40000000u64, 4096u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-22)
+        device_mapping_resources_reset_for_test()
+
+        set_kernel_caller_for_test(false)
+        shim_init(saved_sched, saved_ipc, g_shim_klog)
+
+    it "admits 80 and 81 using DeviceEnumerate minted from ROOT_SERVICE_PCIMGR":
+        expect(syscall_machine_begin()).to_equal(true)
+        val saved_sched = g_shim_scheduler
+        val saved_ipc = g_shim_ipc
+
+        val pcimgr_entry = root_service_catalog_lookup(ROOT_SERVICE_PCIMGR)
+        expect(pcimgr_entry.?).to_equal(true)
+        val entry = pcimgr_entry.unwrap()
+        expect(entry.executable_path).to_equal("/system/services/pcimgr.smf")
+        expect(entry.syscall_filter).to_contain(80u64)
+        expect(entry.syscall_filter).to_contain(81u64)
+
+        val bytes = _minimal_elf()
+        val pid1 = pid1_prepare_into_scheduler_from_bytes(bytes, Scheduler.new())
+        expect(pid1.pid).to_be_greater_than(0)
+        var sched = pid1.scheduler
+        sched.schedule()
+        val launched = root_service_catalog_launch_from_bytes(
+            ROOT_SERVICE_PCIMGR, bytes, get_arch(), TaskPriority.High, sched)
+        expect(launched.pid).to_be_greater_than(0)
+
+        val child_id = TaskId(id: launched.pid as u64)
+        val child_opt = launched.scheduler.get_task(child_id)
+        expect(child_opt.?).to_equal(true)
+        val child = child_opt.unwrap()
+        var child_sched = launched.scheduler
+        child_sched.current = child_id
+        child_sched.current_by_cpu[0] = child_id
+        _install_user_task(child_sched, child.capabilities)
+
+        step("Verify DeviceEnumerate minted from ROOT_SERVICE_PCIMGR admits 80 and 81")
+        val enum_ret = spl_handle_dev_enumerate(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        expect(enum_ret != -13).to_equal(true)
+        expect(enum_ret != -1).to_equal(true)
+        val info_ret = spl_handle_dev_get_info(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        expect(info_ret != -13).to_equal(true)
+        expect(info_ret != -1).to_equal(true)
+
+        set_kernel_caller_for_test(false)
+        shim_init(saved_sched, saved_ipc, g_shim_klog)
+
+    it "admits DeviceGrant (82) for the exact BDF and refuses another BDF":
+        val saved_sched = g_shim_scheduler
+        val saved_ipc = g_shim_ipc
+        val sched = _make_user_sched()
+        val caller = sched.get_current()
+        _install_user_task(sched, _cap_set(caller, [
+            CapabilityKind.DeviceGrant(bdf_bus: OWN_BUS, bdf_device: OWN_DEV, bdf_func: OWN_FUNC)
+        ]))
+
+        val ok_ret = spl_handle_device_grant(OWN_BDF, 0u64, 0u64, 0u64, 0u64, 0u64)
+        expect(ok_ret != -13).to_equal(true)
+        expect(ok_ret != -1).to_equal(true)
+        expect(spl_handle_device_grant(OTHER_BDF, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+
+        set_kernel_caller_for_test(false)
+        shim_init(saved_sched, saved_ipc, g_shim_klog)
+
+    it "admits DeviceBarMap (88) for exact BDF/BAR and refuses another BDF or BAR":
+        val saved_sched = g_shim_scheduler
+        val saved_ipc = g_shim_ipc
+        val sched = _make_user_sched()
+        val caller = sched.get_current()
+        _install_user_task(sched, _cap_set(caller, [
+            CapabilityKind.DeviceBarMap(bdf_bus: OWN_BUS, bdf_device: OWN_DEV, bdf_func: OWN_FUNC, bar_index: OWN_BAR)
+        ]))
+
+        val ok_ret = spl_handle_map_device_bar(OWN_BDF, OWN_BAR.to_u64(), 0u64, 4096u64, 0u64, 0u64)
+        expect(ok_ret != -1).to_equal(true)
+        expect(ok_ret != -13).to_equal(true)
+        expect(spl_handle_map_device_bar(OTHER_BDF, OWN_BAR.to_u64(), 0u64, 4096u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_map_device_bar(OWN_BDF, 0u64, 0u64, 4096u64, 0u64, 0u64)).to_equal(-1)
+
+        set_kernel_caller_for_test(false)
+        shim_init(saved_sched, saved_ipc, g_shim_klog)
+
+    it "admits DeviceDma (84..87) within bounds and refuses oversized or foreign BDF requests":
+        val saved_sched = g_shim_scheduler
+        val saved_ipc = g_shim_ipc
+        val sched = _make_user_sched()
+        val caller = sched.get_current()
+        _install_user_task(sched, _cap_set(caller, [
+            CapabilityKind.DeviceDma(bdf_bus: OWN_BUS, bdf_device: OWN_DEV, bdf_func: OWN_FUNC, max_bytes: DMA_MAX_BYTES)
+        ]))
+
+        val alloc_ok = spl_handle_alloc_dma(DMA_MAX_BYTES, 0u64, OWN_BDF, 0u64, 0u64, 0u64)
+        expect(alloc_ok != -13).to_equal(true)
+        expect(alloc_ok != -1).to_equal(true)
+        expect(spl_handle_alloc_dma(DMA_MAX_BYTES + 4096u64, 0u64, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_alloc_dma(DMA_MAX_BYTES, 0u64, OTHER_BDF, 0u64, 0u64, 0u64)).to_equal(-13)
+
+        val free_ok = spl_handle_free_dma(VALID_USER_PTR, DMA_MAX_BYTES, OWN_BDF, 0u64, 0u64, 0u64)
+        expect(free_ok != -13).to_equal(true)
+        expect(free_ok != -1).to_equal(true)
+        expect(spl_handle_free_dma(VALID_USER_PTR, DMA_MAX_BYTES + 4096u64, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-1)
+
+        val sync_dev_ok = spl_handle_dma_sync_for_device(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)
+        expect(sync_dev_ok != -13).to_equal(true)
+        expect(sync_dev_ok != -1).to_equal(true)
+        expect(spl_handle_dma_sync_for_device(99999u64, OTHER_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+
+        val sync_cpu_ok = spl_handle_dma_sync_for_cpu(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)
+        expect(sync_cpu_ok != -13).to_equal(true)
+        expect(sync_cpu_ok != -1).to_equal(true)
+        expect(spl_handle_dma_sync_for_cpu(99999u64, OTHER_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+
+        set_kernel_caller_for_test(false)
+        shim_init(saved_sched, saved_ipc, g_shim_klog)
+
+    it "refuses device syscalls 80..88 when a capable task is PreparingExit or Zombie":
+        val saved_sched = g_shim_scheduler
+        val saved_ipc = g_shim_ipc
+
+        var preparing = _make_user_sched()
+        val p_caller = preparing.get_current()
+        preparing.tasks = sched_prepare_exit_task_by_id_impl(preparing.tasks, p_caller)
+        _install_user_task(preparing, _all_device_caps(p_caller))
+
+        expect(spl_handle_dev_enumerate(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_dev_get_info(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_device_grant(OWN_BDF, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_map_bar(0xFE000000u64, 4096u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_alloc_dma(DMA_MAX_BYTES, 0u64, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_free_dma(VALID_USER_PTR, DMA_MAX_BYTES, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_dma_sync_for_device(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_dma_sync_for_cpu(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_map_device_bar(OWN_BDF, OWN_BAR.to_u64(), 0u64, 4096u64, 0u64, 0u64)).to_equal(-1)
+
+        var zombie = _make_user_sched()
+        val z_caller = zombie.get_current()
+        zombie.exit_task_by_id(z_caller, 0)
+        _install_user_task(zombie, _all_device_caps(z_caller))
+
+        expect(spl_handle_dev_enumerate(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_dev_get_info(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_device_grant(OWN_BDF, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_map_bar(0xFE000000u64, 4096u64, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_alloc_dma(DMA_MAX_BYTES, 0u64, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-13)
+        expect(spl_handle_free_dma(VALID_USER_PTR, DMA_MAX_BYTES, OWN_BDF, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_dma_sync_for_device(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_dma_sync_for_cpu(99999u64, OWN_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(-1)
+        expect(spl_handle_map_device_bar(OWN_BDF, OWN_BAR.to_u64(), 0u64, 4096u64, 0u64, 0u64)).to_equal(-1)
+
+        set_kernel_caller_for_test(false)
+        shim_init(saved_sched, saved_ipc, g_shim_klog)
