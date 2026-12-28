@@ -47,6 +47,24 @@ extern void serial_puthex(uint8_t v);
 extern int64_t rt_tls13_ring_ed25519_verify_raw(const uint8_t *msg, uint32_t msg_len,
                                                 const uint8_t pk[32], const uint8_t sig[64]);
 
+static RuntimeArray *_ed_array_alloc(uint32_t cap)
+{
+    if ((size_t)cap > (SIZE_MAX - sizeof(RuntimeArray)) / sizeof(RuntimeValue))
+        return NULL;
+    size_t bytes = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
+    RuntimeArray *arr = (RuntimeArray *)malloc(bytes);
+    if (!arr) return NULL;
+    arr->hdr.type = HEAP_ARRAY;
+    arr->hdr.gc_flags = 0;
+    arr->hdr.reserved = 0;
+    arr->hdr.size = (uint32_t)bytes;
+    arr->len = 0;
+    arr->cap = (uint64_t)cap;
+    arr->items = (RuntimeValue *)((uint8_t *)arr + sizeof(RuntimeArray));
+    return arr;
+}
+#define CRYPTO_ARRAY_NEW(cap) _ed_array_alloc((uint32_t)(cap))
+
 /*
  * Import the shared portable Ed25519 implementation under helper-local names
  * so x86_64 baremetal can expose a known-good TLS CertificateVerify verifier

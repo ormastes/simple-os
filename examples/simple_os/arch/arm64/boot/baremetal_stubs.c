@@ -9178,6 +9178,7 @@ int64_t src__lib__nogc_sync_mut__fs_driver__block_device__BlockDevice_dot_flush(
 #define RV_INT int64_t
 #define CRYPTO_HAS_SERIAL_PUTHEX
 #define CRYPTO_ARRAY_HDR_TYPE(arr) ((arr)->type)
+#define CRYPTO_ARRAY_NEW(cap) _arm64_array_alloc((size_t)(cap))
 #include "../../shared/crypto_common.h"
 
 /* In-guest clang-bringup lane (2026-09-25): the current seed compiler emits

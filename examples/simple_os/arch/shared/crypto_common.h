@@ -20,7 +20,15 @@
 #ifndef CRYPTO_COMMON_H
 #define CRYPTO_COMMON_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+static void _crypto_wipe(void *p, size_t n)
+{
+    if (!p) return;
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n--) *v++ = 0;
+}
 
 /* ===================================================================
  * Crypto constant tables
@@ -245,6 +253,7 @@ RV_INT rt_sha512_hash(RV_INT data_rv, RV_INT unused)
     if (!hdr || CRYPTO_ARRAY_HDR_TYPE(hdr) != HEAP_ARRAY) return -1;
     RuntimeArray *arr = (RuntimeArray *)hdr;
     uint32_t data_len = arr->len;
+    if (data_len > 0 && !CRYPTO_ARRAY_ITEMS(arr)) return -1;
 
     uint8_t *data = (uint8_t *)malloc(data_len + 1);
     if (!data) return -1;
@@ -273,7 +282,8 @@ static uint8_t *_crypto_rv_to_bytes(RuntimeValue rv, uint32_t *out_len)
     if (!hdr || CRYPTO_ARRAY_HDR_TYPE(hdr) != HEAP_ARRAY) return (void*)0;
     RuntimeArray *arr = (RuntimeArray *)hdr;
     uint32_t len = arr->len;
-    uint8_t *buf = (uint8_t *)malloc(len);
+    if (len > 0 && !CRYPTO_ARRAY_ITEMS(arr)) return (void*)0;
+    uint8_t *buf = (uint8_t *)malloc(len > 0 ? len : 1);
     if (!buf) return (void*)0;
     for (uint32_t i = 0; i < len; i++)
         buf[i] = (uint8_t)(DECODE_INT(CRYPTO_ARRAY_ITEMS(arr)[i]) & 0xFF);
@@ -288,6 +298,7 @@ static int _crypto_bytes_to_rv(const uint8_t *src, uint32_t src_len, RuntimeValu
     if (!hdr || CRYPTO_ARRAY_HDR_TYPE(hdr) != HEAP_ARRAY) return -1;
     RuntimeArray *arr = (RuntimeArray *)hdr;
     if (arr->len < src_len) return -1;
+    if (src_len > 0 && !CRYPTO_ARRAY_ITEMS(arr)) return -1;
     for (uint32_t i = 0; i < src_len; i++)
         CRYPTO_ARRAY_ITEMS(arr)[i] = ENCODE_INT(src[i]);
     return 0;
@@ -295,8 +306,12 @@ static int _crypto_bytes_to_rv(const uint8_t *src, uint32_t src_len, RuntimeValu
 
 static RuntimeValue _crypto_make_byte_array(const uint8_t *src, uint32_t src_len)
 {
-#ifdef SIMPLEOS_BAREMETAL_ARRAYS_H
+#ifdef CRYPTO_ARRAY_NEW
+    RuntimeArray *arr = CRYPTO_ARRAY_NEW(src_len);
+    if (!arr) return NIL_VALUE;
+#elif defined(SIMPLEOS_BAREMETAL_ARRAYS_H)
     RuntimeArray *arr = array_new(src_len);
+    if (!arr) return NIL_VALUE;
 #else
     RuntimeArray *arr = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + (sizeof(RuntimeValue) * src_len));
     if (!arr) return NIL_VALUE;
@@ -304,6 +319,7 @@ static RuntimeValue _crypto_make_byte_array(const uint8_t *src, uint32_t src_len
     arr->hdr.size = sizeof(RuntimeArray) + (sizeof(RuntimeValue) * src_len);
     arr->cap = src_len;
 #endif
+    if (src_len > 0 && !CRYPTO_ARRAY_ITEMS(arr)) return NIL_VALUE;
     arr->len = src_len;
     for (uint32_t i = 0; i < src_len; i++)
         CRYPTO_ARRAY_ITEMS(arr)[i] = ENCODE_INT((RV_INT)src[i]);
@@ -1496,10 +1512,15 @@ RV_INT rt_ed25519_keypair_pk(RV_INT seed_rv)
 {
     uint32_t seed_len = 0;
     uint8_t *seed = _crypto_rv_to_bytes((RuntimeValue)seed_rv, &seed_len);
-    if (!seed || seed_len != 32) { if (seed) free(seed); return NIL_VALUE; }
+    if (!seed || seed_len != 32) {
+        if (seed) { _crypto_wipe(seed, seed_len); free(seed); }
+        return NIL_VALUE;
+    }
     uint8_t pk[32], sk[64];
     _ed25519_create_keypair(seed, pk, sk);
+    _crypto_wipe(seed, seed_len);
     free(seed);
+    _crypto_wipe(sk, sizeof(sk));
     return _crypto_make_byte_array(pk, 32);
 }
 
@@ -1509,15 +1530,17 @@ RV_INT rt_ed25519_sign_seed(RV_INT seed_rv, RV_INT msg_rv)
     uint8_t *seed = _crypto_rv_to_bytes((RuntimeValue)seed_rv, &seed_len);
     uint8_t *msg = _crypto_rv_to_bytes((RuntimeValue)msg_rv, &msg_len);
     if (!seed || seed_len != 32) {
-        if (seed) free(seed);
+        if (seed) { _crypto_wipe(seed, seed_len); free(seed); }
         if (msg) free(msg);
         return NIL_VALUE;
     }
     uint8_t pk[32], sk[64], sig[64];
     _ed25519_create_keypair(seed, pk, sk);
     _ed25519_sign(msg ? msg : (const uint8_t*)"", msg_len, sk, sig);
+    _crypto_wipe(seed, seed_len);
     free(seed);
     if (msg) free(msg);
+    _crypto_wipe(sk, sizeof(sk));
     return _crypto_make_byte_array(sig, 64);
 }
 
