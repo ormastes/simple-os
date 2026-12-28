@@ -1,0 +1,292 @@
+# Focused bounds, monotonicity, exhaustion, and fail-closed spec for
+# kernel IPC, capability, CSpace, queue, wire, message buffer, notification,
+# reply object, shared dataset, and syscall admission hardening.
+
+use std.spec.{describe, it, expect}
+use os.kernel.errno.{EBADF, EFAULT, EINVAL}
+use os.kernel.types.task_types.{TaskId, TaskPriority}
+use os.kernel.types.capability_types.{
+    CapabilityKind, CapabilityToken, CapabilitySet,
+    CAP_RIGHT_READ, CAP_RIGHT_WRITE, GRANT_R, GRANT_W, GRANT_RW
+}
+use os.kernel.types.vmspace_types.{ProcessVmSpace, VmArea, VMA_READ, VMA_WRITE}
+use os.kernel.types.syscall_types.{SyscallArgs}
+use os.kernel.ipc.capability.{CapabilityManager, GrantTable, register_task_vmspace, forget_task_vmspace}
+use os.kernel.ipc.capability_mint
+use os.kernel.ipc.cspace_spawn.{
+    AttenuationSpec, CapGrant, SpawnSpec, SingleUseLedger,
+    spawn_with_cspace, spawn_with_cspace_tracked, fork_cspace,
+    atten_identity, atten_rights
+}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.ipc.ipc_queue.{MessageQueue, QueuedIpcMessage, QueuedIpcDeliveryKind, MAX_OWNED_QUEUE_BYTES}
+use os.kernel.ipc.ipc_wire.{
+    ipc_wire_read_u32, ipc_wire_read_u64, ipc_user_range_check, IPC_USER_VA_MIN, IPC_USER_VA_LIMIT
+}
+use os.kernel.ipc.message_buffer.{
+    MAX_BUFFERS, BUFFER_PAGE_SIZE, MAX_INLINE_PAYLOAD, InlineMessage, InlineChannel,
+    msg_buffer_init, msg_buffer_alloc, msg_buffer_set_sending, msg_buffer_set_received,
+    msg_buffer_get_len, msg_buffer_free, msg_endpoint_init,
+    ipc_send_inline, ipc_send_buffer, ipc_recv_buffer
+}
+use os.kernel.ipc.notification.{
+    NotificationTable, notification_create, notification_signal, notification_wait,
+    notification_wait_any, notification_register_multi_waiter,
+    notification_drain_signaled_waiters
+}
+use os.kernel.ipc.process_queue.{
+    PROCESS_QUEUE_NO_HANDLE, PROCESS_QUEUE_CLOSE_SEND, PROCESS_QUEUE_CLOSE_RECV,
+    process_queue_init, process_queue_create, process_queue_send, process_queue_recv,
+    process_queue_close
+}
+use os.kernel.ipc.reply_object.{
+    ReplyTable, REPLY_OK, REPLY_ERR_ALREADY_REPLIED, REPLY_ERR_BAD_TRANSFER,
+    REPLY_ERR_RIGHTS_ESCALATION, reply_no_handles, reply_with_handle
+}
+use os.kernel.ipc.shared_dataset.{
+    shared_dataset_init, shared_dataset_create, shared_dataset_close
+}
+use os.kernel.ipc.syscall_admit.{syscall_admit}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.types.ipc_types.{IpcMessage, IPC_FLAG_ASYNC}
+
+val U64_MAX: u64 = 0xFFFFFFFFFFFFFFFFu64
+val I64_MAX: i64 = 0x7FFFFFFFFFFFFFFF
+
+describe "CapabilityManager revocation and counter bounds":
+    it "rejects revoke_transitive with sentinel token_id 0 without wiping roots":
+        var mgr = CapabilityManager.new()
+        val t1 = TaskId(id: 1u64)
+        mgr.init_task_record(t1, true)
+        expect(mgr.check(t1, CapabilityKind.FileRead(path_prefix: ""))).to_equal(true)
+        expect(mgr.revoke_transitive(0u64)).to_equal(0)
+        expect(mgr.check(t1, CapabilityKind.FileRead(path_prefix: ""))).to_equal(true)
+
+    it "revoke returns false when token is absent and does not pledge ambient record":
+        var mgr = CapabilityManager.new()
+        val t1 = TaskId(id: 2u64)
+        val present = CapabilityToken(kind: CapabilityKind.VmMap, generation: 1u64, owner: 2u64, token_id: 1u64, parent_token_id: 0u64, depth: 2)
+        val absent = CapabilityToken(kind: CapabilityKind.NetRaw, generation: 99u64, owner: 2u64, token_id: 2u64, parent_token_id: 0u64, depth: 2)
+        mgr.init_task(t1, CapabilitySet(caps: [present], is_pledged: true))
+        expect(mgr.revoke(absent)).to_equal(false)
+        expect(mgr.check(t1, CapabilityKind.VmMap)).to_equal(true)
+        expect(mgr.revoke(present)).to_equal(true)
+        expect(mgr.revoke(present)).to_equal(false)
+        expect(mgr.check(t1, CapabilityKind.VmMap)).to_equal(false)
+
+    it "refuses grant when token_id or generation counter is exhausted":
+        var mgr = CapabilityManager.new()
+        val t1 = TaskId(id: 3u64)
+        val t2 = TaskId(id: 4u64)
+        val tok = CapabilityToken(kind: CapabilityKind.VmMap, generation: 1u64, owner: 3u64, token_id: 1u64, parent_token_id: 0u64, depth: 2)
+        mgr.init_task(t1, CapabilitySet(caps: [tok], is_pledged: true))
+        mgr.next_token_id = U64_MAX
+        expect(mgr.grant(t1, t2, tok)).to_equal(false)
+        expect(mgr.check(t2, CapabilityKind.VmMap)).to_equal(false)
+
+    it "refuses GrantTable.cap_grant with invalid flags, wraparound, or exhausted id":
+        val task: u32 = 501u32
+        val space = ProcessVmSpace(
+            pml4: 0u64, id: 1u64, vma_count: 1u64,
+            areas: [VmArea(start: 0x4000u64, len: 0x2000u64, kind: 0u32, flags: VMA_READ | VMA_WRITE, backing: 0u64, backing_offset: 0u64)]
+        )
+        register_task_vmspace(task, space)
+        var tbl = GrantTable.new()
+        expect(tbl.cap_grant(task, 502u32, 0x4000u64, 64u64, 0u32)).to_equal(0u32)
+        expect(tbl.cap_grant(task, 502u32, 0x4000u64, 64u64, 0x10u32)).to_equal(0u32)
+        expect(tbl.cap_grant(task, 502u32, U64_MAX - 8u64, 32u64, GRANT_R)).to_equal(0u32)
+        tbl.next_id = 0xFFFFFFFFu32
+        expect(tbl.cap_grant(task, 502u32, 0x4000u64, 64u64, GRANT_RW)).to_equal(0u32)
+        tbl.next_id = 1u32
+        val gid = tbl.cap_grant(task, 502u32, 0x4000u64, 64u64, GRANT_R)
+        expect(gid).to_be_greater_than(0u32)
+        expect(tbl.safecopy_from(502u32, gid, U64_MAX, 0u64, 1u64)).to_equal(-1)
+        forget_task_vmspace(task)
+
+    it "rejects add_own_object for non-object caps and invalid handles":
+        var mgr = CapabilityManager.new()
+        val t = TaskId(id: 5u64)
+        mgr.init_task(t, CapabilitySet.empty())
+        expect(mgr.add_own_object(t, CapabilityKind.SystemPrivilege)).to_equal(false)
+        expect(mgr.add_own_object(t, CapabilityKind.SharedDataset(object_id: U64_MAX, generation: 0u64, rights: CAP_RIGHT_READ))).to_equal(false)
+        expect(mgr.add_own_object(t, CapabilityKind.ProcessQueue(queue_id: U64_MAX, generation: 0u64, rights: CAP_RIGHT_READ))).to_equal(false)
+        expect(mgr.add_own_object(t, CapabilityKind.SharedDataset(object_id: 7u64, generation: 0u64, rights: CAP_RIGHT_READ))).to_equal(true)
+        expect(mgr.check(t, CapabilityKind.SharedDataset(object_id: 7u64, generation: 0u64, rights: CAP_RIGHT_READ))).to_equal(true)
+
+describe "CSpace spawn attenuation and counter bounds":
+    it "rejects reserved SecretTree grants in spawn_with_cspace":
+        val secret = CapabilityKind.SecretTree(service: "SVC", rights: CAP_RIGHT_READ)
+        val parent = CapabilitySet(
+            caps: [CapabilityToken(kind: secret, generation: 1u64, owner: 1u64, token_id: 1u64, parent_token_id: 0u64, depth: 2)],
+            is_pledged: true
+        )
+        val spec = SpawnSpec(
+            image_hash: "img",
+            grants: [CapGrant(label: "sec", requested: secret, atten: atten_identity())],
+            isolation: "sandbox",
+            budget: 0u64
+        )
+        val minted = spawn_with_cspace(parent, spec, 2u64, 10u64, 100u64)
+        expect(minted.rejected).to_equal(1)
+        expect(minted.caps.caps.len()).to_equal(0)
+
+    it "applies rights mask attenuation to BlockDevice and rejects exhausted counters":
+        val dev = CapabilityKind.BlockDevice(path: "/dev/disk0", rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE)
+        val parent = CapabilitySet(
+            caps: [CapabilityToken(kind: dev, generation: 1u64, owner: 1u64, token_id: 1u64, parent_token_id: 0u64, depth: 2)],
+            is_pledged: true
+        )
+        val spec = SpawnSpec(
+            image_hash: "img",
+            grants: [CapGrant(label: "disk", requested: dev, atten: atten_rights(CAP_RIGHT_READ))],
+            isolation: "sandbox",
+            budget: 0u64
+        )
+        val minted = spawn_with_cspace(parent, spec, 2u64, 10u64, 100u64)
+        expect(minted.rejected).to_equal(0)
+        expect(minted.caps.has(CapabilityKind.BlockDevice(path: "/dev/disk0", rights: CAP_RIGHT_READ))).to_equal(true)
+        expect(minted.caps.has(CapabilityKind.BlockDevice(path: "/dev/disk0", rights: CAP_RIGHT_WRITE))).to_equal(false)
+
+        val exhausted = spawn_with_cspace(parent, spec, 2u64, U64_MAX, 100u64)
+        expect(exhausted.rejected).to_equal(1)
+        expect(exhausted.caps.caps.len()).to_equal(0)
+
+        var ledger = SingleUseLedger.new()
+        expect(ledger.arm(0u64)).to_equal(false)
+        expect(ledger.arm(42u64)).to_equal(true)
+        expect(ledger.arm(42u64)).to_equal(false)
+        expect(ledger.consume(42u64)).to_equal(true)
+        expect(ledger.consume(42u64)).to_equal(false)
+
+    it "stops fork_cspace when generation or token counter reaches U64_MAX":
+        val parent = CapabilitySet(
+            caps: [CapabilityToken(kind: CapabilityKind.VmMap, generation: 1u64, owner: 1u64, token_id: 1u64, parent_token_id: 0u64, depth: 2)],
+            is_pledged: true
+        )
+        val forked = fork_cspace(parent, 2u64, 10u64, U64_MAX)
+        expect(forked.caps.caps.len()).to_equal(0)
+        expect(forked.rejected).to_equal(1)
+
+describe "IPC wire, queue, port, message buffer, and notification bounds":
+    it "guards ipc_wire_read_u32 and ipc_wire_read_u64 against signed offset overflow":
+        val bytes: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        expect(ipc_wire_read_u32(bytes, I64_MAX)).to_equal(0u32)
+        expect(ipc_wire_read_u64(bytes, I64_MAX)).to_equal(0u64)
+        expect(ipc_wire_read_u32(bytes, I64_MAX - 2)).to_equal(0u32)
+        expect(ipc_wire_read_u64(bytes, I64_MAX - 4)).to_equal(0u64)
+        expect(ipc_wire_read_u32(bytes, 0)).to_equal(0x04030201u32)
+        expect(ipc_user_range_check(IPC_USER_VA_LIMIT - 8u64, 16u64, 1u64, 64u64)).to_equal(0 - EFAULT)
+        expect(ipc_user_range_check(U64_MAX - 4u64, 16u64, 1u64, 64u64)).to_equal(0 - EFAULT)
+        expect(ipc_user_range_check(IPC_USER_VA_MIN, 8u64, 1u64, 64u64)).to_equal(0)
+
+    it "handles negative MessageQueue and InlineChannel capacities without crashing":
+        var q = MessageQueue.new(-3)
+        val msg = QueuedIpcMessage(
+            header: IpcMessage(src_port: 1u64, dst_port: 2u64, method: 1u32, flags: IPC_FLAG_ASYNC, payload_len: 0u32, cap_count: 0u32),
+            payload: [],
+            delivery_kind: QueuedIpcDeliveryKind.CopiedPayload,
+            authenticated_sender: nil
+        )
+        expect(q.push(msg)).to_equal(false)
+        expect(q.pop() == nil).to_equal(true)
+        q.clear()
+        var ch = InlineChannel.new(-2)
+        val im = InlineMessage(method_id: 1u32, cap_count: 0u16, flags: 0u16, payload_len: 0u32, badge: 0u32, r0: 0u64, r1: 0u64, r2: 0u64, r3: 0u64, r4: 0u64, r5: 0u64, r6: 0u64, r7: 0u64)
+        expect(ch.send(im)).to_equal(3u64)
+        expect(ch.recv() == nil).to_equal(true)
+
+    it "deduplicates IPC port waiters and refuses exhausted next_port_id":
+        var ipc = IpcManager.new()
+        val owner = TaskId(id: 10u64)
+        val p = ipc.create_port(owner, "")
+        expect(p.id).to_be_greater_than(0u64)
+        ipc.add_waiter(p, TaskId(id: 20u64))
+        ipc.add_waiter(p, TaskId(id: 20u64))
+        expect(ipc.get_first_waiter(p.id).unwrap().id).to_equal(20u64)
+        expect(ipc.get_first_waiter(p.id) == nil).to_equal(true)
+        expect(ipc.destroy_port_owned(owner, 0u64)).to_equal(false)
+        ipc.next_port_id = U64_MAX
+        expect(ipc.create_port(owner, "").id).to_equal(0u64)
+
+    it "enforces message_buffer state, length, thread 0, and double-send guards":
+        msg_buffer_init(U64_MAX - 10u64, 4u64)
+        expect(msg_buffer_alloc(1u64)).to_equal(MAX_BUFFERS)
+        msg_buffer_init(0x100000u64, 4u64)
+        msg_endpoint_init()
+        expect(msg_buffer_alloc(0u64)).to_equal(MAX_BUFFERS)
+        val b = msg_buffer_alloc(7u64)
+        expect(b).to_equal(0u64)
+        msg_buffer_set_sending(b, BUFFER_PAGE_SIZE + 1u64)
+        expect(ipc_send_buffer(1u64, b)).to_equal(2u64)
+        msg_buffer_set_sending(b, 64u64)
+        expect(msg_buffer_get_len(b)).to_equal(64u64)
+        expect(ipc_send_buffer(1u64, b)).to_equal(0u64)
+        expect(ipc_send_buffer(1u64, b)).to_equal(2u64)
+        expect(ipc_recv_buffer(1u64, 0u64)).to_equal(MAX_BUFFERS)
+        val got = ipc_recv_buffer(1u64, 8u64)
+        expect(got).to_equal(b)
+        val bad_inline = InlineMessage(method_id: 1u32, cap_count: 0u16, flags: 0u16, payload_len: (MAX_INLINE_PAYLOAD + 1u64).to_u32(), badge: 0u32, r0: 0u64, r1: 0u64, r2: 0u64, r3: 0u64, r4: 0u64, r5: 0u64, r6: 0u64, r7: 0u64)
+        expect(ipc_send_inline(1u64, bad_inline)).to_equal(4u64)
+        msg_buffer_free(b)
+
+    it "clamps notification_wait_any count, preserves staged waiters, and skips tid 0":
+        var tbl = NotificationTable.new()
+        val id = notification_create(tbl)
+        expect(notification_wait(tbl, id, 0u64)).to_equal(0u64)
+        expect(notification_wait(tbl, id, 11u64)).to_equal(0u64)
+        expect(notification_signal(tbl, id, 1u64)).to_equal(11u64)
+        expect(notification_wait(tbl, id, 12u64)).to_equal(0u64)
+        expect(notification_signal(tbl, id, 2u64)).to_equal(12u64)
+        val woken = notification_drain_signaled_waiters(tbl, id)
+        expect(woken.len()).to_equal(2)
+        notification_register_multi_waiter(tbl, [id], U64_MAX, 0u64)
+        expect(notification_wait_any(tbl, [id], U64_MAX, 15u64)).to_equal(0u64)
+
+    it "rejects invalid process_queue close mode and cleans unread bytes on close":
+        process_queue_init()
+        val q = process_queue_create(2u64, 16u64, 0u32)
+        expect(q).to_equal(0)
+        expect(process_queue_send(q as u64, [9u8, 8u8], PROCESS_QUEUE_NO_HANDLE)).to_equal(2)
+        expect(process_queue_close(q as u64, 0xF0u32)).to_equal(0 - EINVAL as i64)
+        expect(process_queue_close(q as u64, 0u32)).to_equal(0)
+        expect(process_queue_recv(q as u64).status).to_equal(0 - EBADF as i64)
+
+describe "ReplyTable, SharedDataset, and SyscallAdmit fail-closed bounds":
+    it "rejects zero task IDs and exhausted counters in ReplyTable":
+        var rt = ReplyTable.new()
+        expect(rt.call(0u64, 2u64).status).to_equal(REPLY_ERR_BAD_TRANSFER)
+        expect(rt.call(1u64, 0u64).status).to_equal(REPLY_ERR_BAD_TRANSFER)
+        expect(rt.notify(0u64, 2u64).status).to_equal(REPLY_ERR_BAD_TRANSFER)
+        val ch = rt.call(1u64, 2u64)
+        expect(ch.status).to_equal(REPLY_OK)
+        val empty = CapabilitySet.empty()
+        val first = rt.reply(ch.reply_id, 2u64, empty, empty, reply_no_handles())
+        expect(first.status).to_equal(REPLY_OK)
+        val second = rt.reply(ch.reply_id, 2u64, empty, empty, reply_no_handles())
+        expect(second.status).to_equal(REPLY_ERR_ALREADY_REPLIED)
+        val ch2 = rt.call(1u64, 2u64)
+        rt.next_token_id = U64_MAX
+        val transfer = reply_with_handle(CapabilityKind.VmMap, atten_identity())
+        val sender = CapabilitySet(caps: [CapabilityToken(kind: CapabilityKind.VmMap, generation: 1u64, owner: 2u64, token_id: 1u64, parent_token_id: 0u64, depth: 2)], is_pledged: true)
+        expect(rt.reply(ch2.reply_id, 2u64, sender, empty, transfer).status).to_equal(REPLY_ERR_BAD_TRANSFER)
+
+    it "denies torn-down session port rights in syscall_admit":
+        var sched = Scheduler.new()
+        val task = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.empty())
+        var ipc = IpcManager.new()
+        val cap = CapabilityToken(kind: CapabilityKind.IpcListen(port_name: "svc"), generation: 1u64, owner: task.id, token_id: 1u64, parent_token_id: 0u64, depth: 2)
+        val set = CapabilitySet(caps: [cap], is_pledged: true)
+        val sess = ipc.cap_manager.login("user", set)
+        ipc.cap_manager.init_task(task, set)
+        ipc.cap_manager.bind_task_to_session(task, sess.id)
+        val notif_call = SyscallArgs(id: 24u64, arg0: 0u64, arg1: 0u64, arg2: 0u64, arg3: 0u64, arg4: 0u64, arg5: 0u64)
+        expect(syscall_admit(notif_call, task, sched, ipc)).to_equal(0)
+        ipc.cap_manager.session_teardown(sess)
+        expect(syscall_admit(notif_call, task, sched, ipc)).to_equal(-1)
+
+    it "preserves shared dataset creation and close bounds":
+        shared_dataset_init()
+        val ds = shared_dataset_create(8u64, 0u32)
+        expect(ds).to_equal(0)
+        expect(shared_dataset_close(ds as u64)).to_equal(0)
+        expect(shared_dataset_close(ds as u64)).to_equal(0 - EBADF as i64)
