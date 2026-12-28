@@ -1,0 +1,466 @@
+"""Bounds, overflow, and lifecycle hardening specification for audio offload, driver runtime, GPU bridge, and baremetal libs."""
+
+use std.spec.{describe, it, expect, step}
+use common.gpu.simpleos_host_gpu_protocol.{
+    SIMPLEOS_HOST_GPU_PROTOCOL_VERSION,
+    SIMPLEOS_HOST_GPU_MAX_PAYLOAD_BYTES,
+    SIMPLEOS_HOST_GPU_STATUS_PASS,
+    SIMPLEOS_HOST_GPU_STATUS_FALLBACK,
+    SIMPLEOS_HOST_GPU_REASON_INVALID_REQUEST,
+    SIMPLEOS_HOST_GPU_REASON_BACKEND_SUBMIT_FAILED,
+    SIMPLEOS_HOST_GPU_BACKEND_CUDA,
+    SIMPLEOS_HOST_GPU_BACKEND_VULKAN,
+    SIMPLEOS_HOST_GPU_BACKEND_MASK_CUDA,
+    SIMPLEOS_HOST_GPU_BACKEND_MASK_VULKAN,
+    SIMPLEOS_HOST_GPU_READBACK_DEVICE,
+    SIMPLEOS_HOST_GPU_READBACK_CPU,
+    simpleos_host_gpu_max_readback_bytes
+}
+use os.lib.audio_offload.ivshmem_protocol.{
+    SimpleAudioIvshmemHeader,
+    SimpleAudioIvshmemCompletion,
+    SIMPLE_AUDIO_IVSHMEM_MAGIC,
+    SIMPLE_AUDIO_IVSHMEM_VERSION,
+    SIMPLE_AUDIO_IVSHMEM_SLOT_BYTES,
+    SIMPLE_AUDIO_IVSHMEM_MAX_SLOTS,
+    SIMPLE_AUDIO_IVSHMEM_MAX_INPUT_SAMPLES,
+    SIMPLE_AUDIO_IVSHMEM_MAX_KERNEL_SAMPLES,
+    SIMPLE_AUDIO_WIRE_STATE_COMPLETED,
+    SIMPLE_AUDIO_WIRE_PROVIDER_REMOTE_HOST_CUDA,
+    SIMPLE_AUDIO_WIRE_READBACK_DEVICE,
+    simple_audio_ivshmem_header_status,
+    simple_audio_ivshmem_payload_status,
+    simple_audio_ivshmem_completion_status,
+    simple_audio_ivshmem_read_header,
+    simple_audio_ivshmem_initialize,
+    simple_audio_ivshmem_poll,
+    simple_audio_ivshmem_state,
+    simple_audio_ivshmem_release
+}
+use os.lib.driver_runtime.lifecycle.{
+    DriverLifecycle,
+    STATE_CREATED,
+    STATE_PROBING,
+    STATE_CLAIMED,
+    STATE_INITIALIZING,
+    STATE_PUBLISHING,
+    STATE_SERVING,
+    STATE_FAILED
+}
+use os.lib.driver_runtime.event_loop.{DriverEventLoop, EVENT_SHUTDOWN}
+use os.lib.driver_runtime.ipc_service.{ServiceEndpoint}
+use os.lib.gpu_bridge.cuda_host_offload_adapter.{CudaHostOffloadAdapter}
+use os.lib.gpu_bridge.vulkan_host_offload_adapter.{VulkanHostOffloadAdapter}
+use os.lib.gpu_bridge.host_gpu_ivshmem.{
+    HostGpuIvshmemReceipt,
+    HostGpuIvshmemHelloReceipt,
+    host_gpu_ivshmem_device_receipt_valid,
+    host_gpu_ivshmem_fallback_receipt_valid,
+    host_gpu_ivshmem_next_generation,
+    host_gpu_ivshmem_fill_u32
+}
+use os.lib.gpu_bridge.host_gpu_slot_lifecycle.{
+    HostGpuSlotRing,
+    H1NegotiationCaps,
+    H1StageTimingsUs,
+    H1CompletionAck,
+    H1_SLOT_FREE,
+    H1_SLOT_SUBMITTED,
+    H1_SLOT_COMPLETED,
+    H1_SLOT_PRESENTED,
+    H1_SLOT_RETIRED,
+    H1_MAX_SLOTS,
+    H1_MAX_EPOCH
+}
+use os.drivers.virtio.virtio_gpu.{VirtioGpuDriver}
+use os.lib.gpu_bridge.scene_to_gpu.{GpuBridge, GPU_BRIDGE_MAX_CLIP_DEPTH}
+use os.lib.baremetal.allocator.{
+    BumpAllocator,
+    BlockHeader,
+    is_power_of_two_u32,
+    align_up
+}
+use os.lib.baremetal.interrupt.{
+    register_interrupt_handler,
+    unregister_interrupt_handler,
+    interrupt_handlers,
+    MAX_INTERRUPT_HANDLERS
+}
+use os.lib.baremetal.semihost_transport.{
+    TRANSPORT_WRITEC,
+    TRANSPORT_RAW_BINARY,
+    MAX_SEMIHOST_BUF_CAPACITY,
+    next_power_of_2,
+    semihost_set_transport,
+    semihost_get_transport,
+    semihost_buffer_init,
+    semihost_buffer_enqueue,
+    semihost_buffer_flush,
+    semihost_buf_capacity,
+    semihost_buf_count,
+    semihost_send_bytes
+}
+use os.lib.baremetal.string_intern.{
+    StringInternTable,
+    FormatType,
+    count_placeholders,
+    validate_format_string,
+    STRING_INTERN_MAX_HANDLE
+}
+use os.lib.baremetal.syscall.{
+    semi_close,
+    semi_write,
+    semi_read,
+    uart_init,
+    uart_read_available,
+    uart_write_ready,
+    timer_init,
+    timer_read,
+    mem_test_bit
+}
+
+fn _valid_audio_completion() -> SimpleAudioIvshmemCompletion:
+    SimpleAudioIvshmemCompletion(
+        state: SIMPLE_AUDIO_WIRE_STATE_COMPLETED,
+        generation: 3u64,
+        correlation_id: 42u64,
+        provider: SIMPLE_AUDIO_WIRE_PROVIDER_REMOTE_HOST_CUDA,
+        native_handle: 7,
+        device_identity: 9,
+        readback_checksum: 12345,
+        completed_ns: 100u64,
+        normalized_error_millionths: 0,
+        readback_source: SIMPLE_AUDIO_WIRE_READBACK_DEVICE
+    )
+
+fn _hello_receipt(generation: i64, mask: i64, max_payload: i64, max_readback: i64) -> HostGpuIvshmemHelloReceipt:
+    HostGpuIvshmemHelloReceipt(
+        published: true,
+        completed: true,
+        status: SIMPLEOS_HOST_GPU_STATUS_PASS,
+        reason: 0,
+        generation: generation,
+        render_mask: 1,
+        processing_mask: mask,
+        max_payload_bytes: max_payload,
+        max_readback_bytes: max_readback,
+        version: SIMPLEOS_HOST_GPU_PROTOCOL_VERSION,
+        elapsed_us: 1,
+        capability_mask: 0
+    )
+
+fn _device_receipt(generation: i64, backend: i64, output_bytes: i64) -> HostGpuIvshmemReceipt:
+    HostGpuIvshmemReceipt(
+        completed: true,
+        status: SIMPLEOS_HOST_GPU_STATUS_PASS,
+        reason: 0,
+        generation: generation,
+        native_handle: 5,
+        output_addr: 0x1000u64,
+        output_bytes: output_bytes,
+        output_checksum: 99,
+        elapsed_us: 12,
+        readback_source: SIMPLEOS_HOST_GPU_READBACK_DEVICE,
+        device_identity: 17,
+        run_id_hash: 31,
+        frame_id: 9,
+        backend_code: backend,
+        submit_id: generation,
+        fence_id: generation,
+        fence_signaled: true,
+        device_frame_id: 9
+    )
+
+fn _fallback_receipt(generation: i64, output_bytes: i64) -> HostGpuIvshmemReceipt:
+    HostGpuIvshmemReceipt(
+        completed: true,
+        status: SIMPLEOS_HOST_GPU_STATUS_FALLBACK,
+        reason: SIMPLEOS_HOST_GPU_REASON_BACKEND_SUBMIT_FAILED,
+        generation: generation,
+        native_handle: 0,
+        output_addr: 0x1000u64,
+        output_bytes: output_bytes,
+        output_checksum: 99,
+        elapsed_us: 12,
+        readback_source: SIMPLEOS_HOST_GPU_READBACK_CPU,
+        device_identity: 0,
+        run_id_hash: 31,
+        frame_id: 9,
+        backend_code: SIMPLEOS_HOST_GPU_BACKEND_CUDA,
+        submit_id: 0,
+        fence_id: 0,
+        fence_signaled: false,
+        device_frame_id: 0
+    )
+
+fn _zero_timings() -> H1StageTimingsUs:
+    H1StageTimingsUs(serialize_us: 0, upload_us: 0, execute_us: 0, readback_us: 0, present_us: 0)
+
+describe "Audio offload, driver runtime, GPU bridge, and baremetal bounds":
+    it "validates audio ivshmem headers, payloads, completions, capacity, and address overflow":
+        step("Header and payload bounds")
+        val good_hdr = SimpleAudioIvshmemHeader(
+            magic: SIMPLE_AUDIO_IVSHMEM_MAGIC,
+            version: SIMPLE_AUDIO_IVSHMEM_VERSION,
+            capacity: 4,
+            slot_bytes: SIMPLE_AUDIO_IVSHMEM_SLOT_BYTES
+        )
+        expect(simple_audio_ivshmem_header_status(good_hdr)).to_equal("ready")
+        expect(simple_audio_ivshmem_payload_status(4, 3, 6)).to_equal("ready")
+        expect(simple_audio_ivshmem_payload_status(0, 3, 2)).to_equal("invalid-work")
+        expect(simple_audio_ivshmem_payload_status(SIMPLE_AUDIO_IVSHMEM_MAX_INPUT_SAMPLES + 1, 1, SIMPLE_AUDIO_IVSHMEM_MAX_INPUT_SAMPLES + 1)).to_equal("payload-too-large")
+        expect(simple_audio_ivshmem_payload_status(1, SIMPLE_AUDIO_IVSHMEM_MAX_KERNEL_SAMPLES + 1, SIMPLE_AUDIO_IVSHMEM_MAX_KERNEL_SAMPLES + 1)).to_equal("payload-too-large")
+
+        step("Completion rejects zero generation, correlation, and deadline")
+        val comp = _valid_audio_completion()
+        expect(simple_audio_ivshmem_completion_status(comp, 3u64, 42u64, 50u64, 100u64)).to_equal("accepted-device-result")
+        expect(simple_audio_ivshmem_completion_status(comp, 0u64, 42u64, 50u64, 100u64)).to_equal("stale-generation")
+        expect(simple_audio_ivshmem_completion_status(comp, 3u64, 0u64, 50u64, 100u64)).to_equal("correlation-mismatch")
+        expect(simple_audio_ivshmem_completion_status(comp, 3u64, 42u64, 0u64, 0u64)).to_equal("late")
+
+        step("MMIO entry points fail closed on null base, overflow base, bad capacity, and max generation")
+        val bad_base = 0xFFFFFFFFFFFFFFF0u64
+        expect(simple_audio_ivshmem_read_header(0u64).magic).to_equal(0)
+        expect(simple_audio_ivshmem_read_header(bad_base).magic).to_equal(0)
+        expect(simple_audio_ivshmem_initialize(bad_base, 2)).to_equal("invalid-region")
+        expect(simple_audio_ivshmem_poll(0x10000u64, 0, SIMPLE_AUDIO_IVSHMEM_MAX_SLOTS + 1).state).to_equal(-1)
+        expect(simple_audio_ivshmem_poll(bad_base, 0, 2).state).to_equal(-1)
+        expect(simple_audio_ivshmem_state(0x10000u64, 0, 1)).to_equal(-1)
+        expect(simple_audio_ivshmem_state(bad_base, 0, 2)).to_equal(-1)
+        expect(simple_audio_ivshmem_release(0x10000u64, 0, SIMPLE_AUDIO_IVSHMEM_MAX_SLOTS + 1, 1u64)).to_equal("invalid-slot")
+        expect(simple_audio_ivshmem_release(0x10000u64, 0, 2, 0u64)).to_equal("stale-generation")
+        expect(simple_audio_ivshmem_release(0x10000u64, 0, 2, 0xFFFFFFFFFFFFFFFFu64)).to_equal("generation-exhausted")
+
+    it "enforces driver lifecycle state machine and restart limits":
+        step("Walk happy path and reject invalid states and self-fail")
+        var lc = DriverLifecycle.new("test-drv")
+        lc.set_max_restarts(1)
+        expect(lc.transition(STATE_PROBING)).to_equal(true)
+        expect(lc.transition(STATE_CLAIMED)).to_equal(true)
+        expect(lc.transition(STATE_INITIALIZING)).to_equal(true)
+        expect(lc.transition(STATE_PUBLISHING)).to_equal(true)
+        expect(lc.transition(STATE_SERVING)).to_equal(true)
+        expect(lc.is_serving()).to_equal(true)
+        expect(lc.transition(99u8)).to_equal(false)
+
+        step("Refuse restart() when not failed")
+        lc.restart()
+        expect(lc.is_serving()).to_equal(true)
+        expect(lc.restart_count).to_equal(0)
+
+        step("Fail, enforce single restart via transition, and block exhausted restart")
+        lc.fail("boom")
+        expect(lc.is_failed()).to_equal(true)
+        expect(lc.transition(STATE_FAILED)).to_equal(false)
+        expect(lc.transition(STATE_CREATED)).to_equal(true)
+        expect(lc.restart_count).to_equal(1)
+        expect(lc.last_error).to_equal("")
+
+        lc.fail("boom-2")
+        expect(lc.transition(STATE_CREATED)).to_equal(false)
+        expect(lc.is_failed()).to_equal(true)
+        expect(lc.restart_count).to_equal(1)
+
+        step("EventLoop wait returns EVENT_SHUTDOWN after stop and invalid ServiceEndpoint fails closed")
+        var ev_loop = DriverEventLoop.new(10u64, 20u64)
+        ev_loop.stop()
+        val ev = ev_loop.wait()
+        expect(ev.kind).to_equal(EVENT_SHUTDOWN)
+
+        var ep = ServiceEndpoint(port_handle: 0u64, service_name: "invalid", request_count: 0u64)
+        expect(ep.recv_blocking()).to_equal(-1)
+        expect(ep.recv_poll()).to_equal(-1)
+        expect(ep.send_reply(5u64, 0u32, 1u64)).to_equal(false)
+        var ep_ok = ServiceEndpoint(port_handle: 1u64, service_name: "ok", request_count: 0u64)
+        expect(ep_ok.send_reply(0u64, 0u32, 1u64)).to_equal(false)
+
+    it "hardens CUDA/Vulkan adapters and host_gpu_ivshmem bounds":
+        step("Reject bad hello generation and oversized limits")
+        val max_readback = simpleos_host_gpu_max_readback_bytes()
+        val cuda = CudaHostOffloadAdapter.create(0x10000u64, 100)
+        val vulkan = VulkanHostOffloadAdapter.create(0x10000u64, 100)
+
+        expect(cuda.negotiated(_hello_receipt(0, SIMPLEOS_HOST_GPU_BACKEND_MASK_CUDA, 1024, 1024))).to_equal(false)
+        expect(cuda.negotiated(_hello_receipt(1, SIMPLEOS_HOST_GPU_BACKEND_MASK_CUDA, SIMPLEOS_HOST_GPU_MAX_PAYLOAD_BYTES + 1, 1024))).to_equal(false)
+        expect(cuda.negotiated(_hello_receipt(1, SIMPLEOS_HOST_GPU_BACKEND_MASK_CUDA, 1024, max_readback + 1))).to_equal(false)
+        expect(vulkan.negotiated(_hello_receipt(0, SIMPLEOS_HOST_GPU_BACKEND_MASK_VULKAN, 1024, 1024))).to_equal(false)
+        expect(vulkan.negotiated(_hello_receipt(1, SIMPLEOS_HOST_GPU_BACKEND_MASK_VULKAN, SIMPLEOS_HOST_GPU_MAX_PAYLOAD_BYTES + 1, 1024))).to_equal(false)
+        expect(vulkan.negotiated(_hello_receipt(1, SIMPLEOS_HOST_GPU_BACKEND_MASK_VULKAN, 1024, max_readback + 1))).to_equal(false)
+
+        step("Reject element_count overflow in fill_u32")
+        val too_many = (max_readback / 4) + 1
+        expect(cuda.submit_fill_u32(1, 31, 9, too_many, 1u32).completed).to_equal(false)
+        expect(vulkan.submit_fill_u32(1, 31, 9, too_many, 1u32).completed).to_equal(false)
+        expect(host_gpu_ivshmem_fill_u32(0x10000u64, 1, 31, 9, "cuda", too_many, 1u32, 100).reason).to_equal(SIMPLEOS_HOST_GPU_REASON_INVALID_REQUEST)
+        expect(host_gpu_ivshmem_next_generation(0xFFFFFFFFFFFFFFF0u64)).to_equal(0)
+
+        step("Receipt validators reject zero/negative generation and out-of-range expected_bytes")
+        expect(host_gpu_ivshmem_device_receipt_valid(_device_receipt(0, SIMPLEOS_HOST_GPU_BACKEND_CUDA, 16), 0, 31, 9, SIMPLEOS_HOST_GPU_BACKEND_CUDA, 16)).to_equal(false)
+        expect(host_gpu_ivshmem_device_receipt_valid(_device_receipt(7, SIMPLEOS_HOST_GPU_BACKEND_CUDA, 0), 7, 31, 9, SIMPLEOS_HOST_GPU_BACKEND_CUDA, 0)).to_equal(false)
+        expect(host_gpu_ivshmem_device_receipt_valid(_device_receipt(7, SIMPLEOS_HOST_GPU_BACKEND_CUDA, max_readback + 1), 7, 31, 9, SIMPLEOS_HOST_GPU_BACKEND_CUDA, max_readback + 1)).to_equal(false)
+        expect(host_gpu_ivshmem_fallback_receipt_valid(_fallback_receipt(0, 64), 0, 31, 9, SIMPLEOS_HOST_GPU_BACKEND_CUDA, 64)).to_equal(false)
+        expect(host_gpu_ivshmem_fallback_receipt_valid(_fallback_receipt(9, 0), 9, 31, 9, SIMPLEOS_HOST_GPU_BACKEND_CUDA, 0)).to_equal(false)
+        expect(host_gpu_ivshmem_fallback_receipt_valid(_fallback_receipt(9, max_readback + 1), 9, 31, 9, SIMPLEOS_HOST_GPU_BACKEND_CUDA, max_readback + 1)).to_equal(false)
+
+    it "hardens HostGpuSlotRing state machine, limits, and epoch overflow":
+        step("Clamp slot_count to 0..H1_MAX_SLOTS")
+        val empty_ring = HostGpuSlotRing.new(-5, true)
+        expect(empty_ring.slots.len()).to_equal(0)
+        val capped_ring = HostGpuSlotRing.new(H1_MAX_SLOTS + 50, true)
+        expect(capped_ring.slots.len()).to_equal(H1_MAX_SLOTS)
+
+        step("Failed re-negotiation drops daemon_alive and rejects invalid dimensions")
+        var ring = HostGpuSlotRing.new(2, true)
+        val good_caps = H1NegotiationCaps(protocol_version: 1, device_name: "hw-gpu", is_software_driver: false, format_name: "argb8", max_width: 1920, max_height: 1080, venus_active: false)
+        expect(ring.negotiate(good_caps, true)).to_start_with("ok:")
+        expect(ring.daemon_alive).to_equal(true)
+        val bad_dims = H1NegotiationCaps(protocol_version: 1, device_name: "hw-gpu", is_software_driver: false, format_name: "argb8", max_width: 0, max_height: 1080, venus_active: false)
+        expect(ring.negotiate(bad_dims, true)).to_equal("rejected:invalid-dimensions")
+        expect(ring.daemon_alive).to_equal(false)
+
+        step("Reject zero correlation IDs, premature polls/releases, and bad timings")
+        expect(ring.negotiate(good_caps, true)).to_start_with("ok:")
+        expect(ring.acquire_and_submit(0, 0u64, 1u64, 1u64, "k1")).to_equal("rejected:invalid-correlation")
+        expect(ring.release_consumer(0)).to_equal(false)
+        expect(ring.slots[0].state).to_equal(H1_SLOT_FREE)
+        val early_ack = H1CompletionAck(epoch: 1, frame_id: 1u64, submit_id: 1u64, fence_id: 1u64, changed_pixels: 10, device_name: "hw-gpu", timings: _zero_timings())
+        expect(ring.poll_fence_nonblocking(0, early_ack)).to_equal("rejected:slot-not-submitted")
+
+        expect(ring.acquire_and_submit(0, 1u64, 2u64, 3u64, "k1")).to_equal("ok")
+        expect(ring.slots[0].state).to_equal(H1_SLOT_SUBMITTED)
+        val neg_timings = H1StageTimingsUs(serialize_us: -1, upload_us: 0, execute_us: 0, readback_us: 0, present_us: 0)
+        val bad_time_ack = H1CompletionAck(epoch: 1, frame_id: 1u64, submit_id: 2u64, fence_id: 3u64, changed_pixels: 10, device_name: "hw-gpu", timings: neg_timings)
+        expect(ring.poll_fence_nonblocking(0, bad_time_ack)).to_equal("rejected:invalid-timings")
+
+        val ok_ack = H1CompletionAck(epoch: 1, frame_id: 1u64, submit_id: 2u64, fence_id: 3u64, changed_pixels: 10, device_name: "hw-gpu", timings: _zero_timings())
+        expect(ring.poll_fence_nonblocking(0, ok_ack)).to_equal("ok")
+        expect(ring.slots[0].state).to_equal(H1_SLOT_COMPLETED)
+        expect(ring.mark_presented(0)).to_equal(true)
+        expect(ring.slots[0].state).to_equal(H1_SLOT_PRESENTED)
+        expect(ring.release_consumer(0)).to_equal(true)
+        expect(ring.slots[0].state).to_equal(H1_SLOT_RETIRED)
+        expect(ring.release_consumer(0)).to_equal(false)
+
+        step("Guard epoch overflow on daemon restart")
+        ring.epoch = H1_MAX_EPOCH
+        ring.handle_daemon_crash_and_restart()
+        expect(ring.daemon_alive).to_equal(false)
+        expect(ring.last_error).to_equal("rejected:epoch-exhausted")
+
+    it "bounds GpuBridge clip stack depth and handles empty/overflow clip_rect":
+        var bridge = GpuBridge(gpu: VirtioGpuDriver.new(), width: 1280u32, height: 720u32, initialized: false, clip_stack: [])
+        var i: i32 = 0
+        while i < GPU_BRIDGE_MAX_CLIP_DEPTH + 10:
+            bridge.push_clip(0, 0, 100, 100)
+            i = i + 1
+        expect(bridge.clip_stack.len()).to_equal(GPU_BRIDGE_MAX_CLIP_DEPTH)
+        val clipped = bridge.clip_rect(-20, -10, 50, 50)
+        expect(clipped.x).to_equal(0)
+        expect(clipped.y).to_equal(0)
+        expect(clipped.w).to_equal(30)
+        expect(clipped.h).to_equal(40)
+        val empty = bridge.clip_rect(500, 500, 50, 50)
+        expect(empty.w).to_equal(0)
+        expect(empty.h).to_equal(0)
+        val bad_size = bridge.clip_rect(10, 10, -5, 20)
+        expect(bad_size.w).to_equal(0)
+        expect(bad_size.h).to_equal(0)
+
+    it "hardens baremetal allocator alignment and overflow checks":
+        expect(BlockHeader.header_size()).to_equal(16u32)
+        expect(is_power_of_two_u32(0u32)).to_equal(false)
+        expect(is_power_of_two_u32(3u32)).to_equal(false)
+        expect(is_power_of_two_u32(16u32)).to_equal(true)
+        expect(align_up(10u32, 0u32)).to_equal(0u32)
+        expect(align_up(10u32, 3u32)).to_equal(0u32)
+        expect(align_up(0xFFFFFFFCu32, 16u32)).to_equal(0u32)
+        expect(align_up(17u32, 16u32)).to_equal(32u32)
+
+        var bad_base = BumpAllocator(base: 0u32, size: 1024u32, offset: 0u32, allocated: 0u32)
+        expect(bad_base.alloc(16u32)).to_equal(0u32)
+
+        var ovf = BumpAllocator(base: 0xFFFFFF00u32, size: 0x200u32, offset: 0u32, allocated: 0u32)
+        expect(ovf.alloc(16u32)).to_equal(0u32)
+
+        var bump = BumpAllocator(base: 0x20000004u32, size: 256u32, offset: 0u32, allocated: 0u32)
+        expect(bump.alloc(0u32)).to_equal(0u32)
+        expect(bump.alloc_aligned(16u32, 3u32)).to_equal(0u32)
+        val p1 = bump.alloc_aligned(16u32, 16u32)
+        expect(p1).to_equal(0x20000010u32)
+        expect(p1 % 16u32).to_equal(0u32)
+        expect(bump.alloc(0xFFFFFFFCu32)).to_equal(0u32)
+
+        bump.offset = 300u32
+        expect(bump.remaining()).to_equal(0u32)
+
+    it "bounds interrupt registration, semihost buffer/send, string intern, and syscall guards":
+        step("Interrupt handler table validation and deduplication")
+        val initial_len = interrupt_handlers.len()
+        register_interrupt_handler(-1, 0x1000u32, 1u8)
+        register_interrupt_handler(2000, 0x1000u32, 1u8)
+        register_interrupt_handler(5, 0u32, 1u8)
+        expect(interrupt_handlers.len()).to_equal(initial_len)
+        register_interrupt_handler(5, 0x1000u32, 1u8)
+        val after_one = interrupt_handlers.len()
+        expect(after_one).to_equal(initial_len + 1)
+        register_interrupt_handler(5, 0x2000u32, 2u8)
+        expect(interrupt_handlers.len()).to_equal(after_one)
+        unregister_interrupt_handler(-1)
+        unregister_interrupt_handler(5)
+        expect(interrupt_handlers.len()).to_equal(initial_len)
+
+        step("Semihost transport bounds")
+        expect(next_power_of_2(0x70000000)).to_equal(MAX_SEMIHOST_BUF_CAPACITY)
+        semihost_set_transport(TRANSPORT_WRITEC)
+        semihost_set_transport(99)
+        expect(semihost_get_transport()).to_equal(TRANSPORT_WRITEC)
+        semihost_buffer_enqueue(65)
+        semihost_buffer_flush()
+        semihost_buffer_init(0)
+        expect(semihost_buf_capacity).to_equal(1)
+        semihost_buffer_init(0x70000000)
+        expect(semihost_buf_capacity).to_equal(MAX_SEMIHOST_BUF_CAPACITY)
+        expect(semihost_buf_count).to_equal(0)
+        expect(semihost_send_bytes(0, -1)).to_equal(-1)
+        expect(semihost_send_bytes(0, 0)).to_equal(0)
+        semihost_set_transport(TRANSPORT_RAW_BINARY)
+        expect(semihost_send_bytes(0, 70000)).to_equal(-1)
+        semihost_set_transport(TRANSPORT_WRITEC)
+
+        step("StringInternTable bounds and balanced brace validator")
+        var tbl = StringInternTable.create()
+        expect(tbl.add("bad", -1)).to_equal(-1)
+        tbl.add_reserved(0, "zero", [])
+        tbl.add_reserved(-5, "neg", [])
+        expect(tbl.count()).to_equal(0)
+        tbl.add_reserved(STRING_INTERN_MAX_HANDLE, "max", [FormatType.Int32])
+        tbl.add_reserved(STRING_INTERN_MAX_HANDLE, "dup", [])
+        expect(tbl.count()).to_equal(1)
+        expect(tbl.next_handle).to_be_greater_than(0)
+        expect(tbl.get(0) == nil).to_equal(true)
+        expect(count_placeholders("a")).to_equal(0)
+        expect(count_placeholders(r"a {} b {}")).to_equal(2)
+        expect(validate_format_string(r"ok {{esc}} {}")).to_equal(true)
+        expect(validate_format_string(r"unclosed {")).to_equal(false)
+        expect(validate_format_string(r"extra }")).to_equal(false)
+        expect(validate_format_string(r"} {")).to_equal(false)
+
+        step("Syscall wrappers fail closed on invalid args and zero/overflow bases")
+        expect(semi_close(-1)).to_equal(false)
+        expect(semi_write(-1, [1u8, 2u8], 1u32)).to_equal(-1)
+        expect(semi_write(1, [1u8, 2u8], 5u32)).to_equal(-1)
+        expect(semi_write(1, [1u8, 2u8], 2u32)).to_equal(2)
+        expect(semi_read(1, [0u8, 0u8], 2u32)).to_equal(-1)
+        uart_init(0u32, 0u32)
+        uart_init(0x40011000u32, 0u32)
+        uart_init(0x40011000u32, 200000u32)
+        uart_init(0xFFFFFFF0u32, 115200u32)
+        expect(uart_read_available(0u32)).to_equal(false)
+        expect(uart_write_ready(0xFFFFFFF0u32)).to_equal(false)
+        timer_init(0u32, 0u32)
+        timer_init(0x40000000u32, 0u32)
+        timer_init(0x40000000u32, 2000000u32)
+        timer_init(0xFFFFFFF0u32, 1000000u32)
+        expect(timer_read(0u32)).to_equal(0u32)
+        expect(mem_test_bit(0x40000000u32, 32u8)).to_equal(false)
+        expect(mem_test_bit(0u32, 0u8)).to_equal(false)
