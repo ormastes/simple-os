@@ -20,19 +20,31 @@ typedef int64_t RuntimeValue; /* 64-bit on every arch (PR #10816) */
 #define VIRTIO_STATUS_DRIVER_OK 4U
 #define VIRTIO_STATUS_FEATURES_OK 8U
 
-#define TAG_MASK    ((uintptr_t)0x7)
-#define TAG_HEAP    ((uintptr_t)0x1)
-#define TAG_SPECIAL ((uintptr_t)0x3)
+#define TAG_MASK    ((uint64_t)0x7ULL)
+#define TAG_INT     ((uint64_t)0x0ULL)
+#define TAG_HEAP    ((uint64_t)0x1ULL)
+#define TAG_SPECIAL ((uint64_t)0x3ULL)
 #define NIL_VALUE   ((RuntimeValue)TAG_SPECIAL)
+#define TRUE_VALUE  ((RuntimeValue)11)
+#define FALSE_VALUE ((RuntimeValue)19)
+_Static_assert(TRUE_VALUE == 11, "TRUE_VALUE must match codegen tagged true (11)");
+_Static_assert(FALSE_VALUE == 19, "FALSE_VALUE must match codegen tagged false (19)");
+_Static_assert(sizeof(RuntimeValue) == 8, "RuntimeValue is 64-bit on every arch (PR #10816)");
 
-#define ENCODE_PTR(p) ((RuntimeValue)((uintptr_t)(p) | TAG_HEAP))
-#define DECODE_PTR(v) ((void *)((uintptr_t)(v) & ~TAG_MASK))
-#define IS_HEAP(v)    (((uintptr_t)(v) & TAG_MASK) == TAG_HEAP)
+#define ENCODE_INT(v) ((RuntimeValue)(((uint64_t)(int64_t)(v) << 3) | TAG_INT))
+#define DECODE_INT(v) ((int64_t)(v) >> 3)
+#define ENCODE_PTR(p) ((RuntimeValue)((uint64_t)(uintptr_t)(p) | TAG_HEAP))
+#define DECODE_PTR(v) ((void *)(uintptr_t)((uint64_t)(v) & ~TAG_MASK))
+#define IS_INT(v)     (((uint64_t)(v) & TAG_MASK) == TAG_INT)
+#define IS_HEAP(v)    (((uint64_t)(v) & TAG_MASK) == TAG_HEAP)
 #define IS_NIL(v)     ((v) == NIL_VALUE)
-#define FALSE_VALUE   ((RuntimeValue)19)
 
-#define HEAP_STRING 1U
-#define HEAP_ARRAY  2U
+#define HEAP_STRING    1U
+#define HEAP_ARRAY     2U
+#define HEAP_ENUM      7U
+#define HEAP_CLOSURE   9U
+#define HEAP_WIDE_INT  20U
+#define HEAP_WIDE_UINT 21U
 
 typedef struct {
     uint32_t type;
@@ -44,6 +56,31 @@ typedef struct {
     uint32_t len;
     char data[];
 } RuntimeString;
+
+typedef struct {
+    HeapHeader   hdr;
+    uint32_t     enum_id;
+    uint32_t     discriminant;
+    RuntimeValue payload;
+} RuntimeEnum;
+
+typedef struct {
+    HeapHeader   hdr;
+    uint64_t     func_ptr;
+    uint32_t     capture_count;
+    uint32_t     _pad;
+    RuntimeValue captures[];
+} RuntimeClosure;
+
+typedef struct {
+    HeapHeader hdr;
+    int64_t    value;
+} RuntimeWideInt;
+
+typedef struct {
+    HeapHeader hdr;
+    uint64_t   value;
+} RuntimeWideUInt;
 
 static unsigned char g_heap[64 * 1024] __attribute__((aligned(16)));
 static unsigned char g_virtq[8192] __attribute__((aligned(4096)));
@@ -250,6 +287,162 @@ RuntimeValue rt_riscv32_harden_print_canary(void)
     uart_put_u32((uint32_t)rt_riscv32_harden_canary_value());
     uart_puts("\r\n");
     return NIL_VALUE;
+}
+
+/* Both compilers call rt_enum_new as (i32, i32, i64) on 32-bit targets. */
+RuntimeValue rt_enum_new(int32_t enum_id_rv, int32_t disc_rv, RuntimeValue payload)
+{
+    RuntimeEnum *e = (RuntimeEnum *)rv_alloc(sizeof(RuntimeEnum));
+    if (!e) return NIL_VALUE;
+    e->hdr.type = HEAP_ENUM;
+    e->hdr.size = (uint32_t)sizeof(RuntimeEnum);
+    e->enum_id = (uint32_t)enum_id_rv;
+    e->discriminant = (uint32_t)disc_rv;
+    e->payload = payload;
+    return ENCODE_PTR(e);
+}
+
+RuntimeValue rt_enum_id(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return -1;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return -1;
+    return (RuntimeValue)(int64_t)e->enum_id;
+}
+
+RuntimeValue rt_enum_discriminant(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return -1;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return -1;
+    return (RuntimeValue)(int64_t)e->discriminant;
+}
+
+RuntimeValue rt_enum_payload(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return value;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return value;
+    return e->payload;
+}
+
+RuntimeValue rt_enum_check_discriminant(RuntimeValue value, RuntimeValue expected)
+{
+    if (!IS_HEAP(value)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    return (e->discriminant == (uint32_t)(int32_t)expected) ? 1 : 0;
+}
+
+/* Hosted/codegen ABI: (i64 value, i64 expected_enum_id, i64 expected_discriminant) -> i8.
+ * ID zero is the legacy untyped enum lane (including Result). */
+int8_t rt_enum_check_variant(int64_t value, int64_t expected_enum_id, int64_t expected_discriminant)
+{
+    RuntimeValue rv = (RuntimeValue)value;
+    if (!IS_HEAP(rv)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(rv);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if ((int64_t)e->discriminant != expected_discriminant) return 0;
+    return (expected_enum_id == 0 || e->enum_id == 0 ||
+            (int64_t)e->enum_id == expected_enum_id) ? 1 : 0;
+}
+
+static RuntimeClosure *rv32_as_closure(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return (RuntimeClosure *)0;
+    RuntimeClosure *c = (RuntimeClosure *)DECODE_PTR(value);
+    if (!c || c->hdr.type != HEAP_CLOSURE) return (RuntimeClosure *)0;
+    return c;
+}
+
+/* Codegen ABI (runtime_sffi.rs):
+ *   rt_closure_new         (I64, I32)      -> I64
+ *   rt_closure_set_capture (I64, I32, I64) -> I8
+ *   rt_closure_get_capture (I64, I32)      -> I64
+ *   rt_closure_func_ptr    (I64)           -> I64 */
+RuntimeValue rt_closure_new(RuntimeValue func_ptr, uint32_t capture_count)
+{
+    if (!func_ptr || capture_count > 4096U) return NIL_VALUE;
+    size_t sz = sizeof(RuntimeClosure) + (size_t)capture_count * sizeof(RuntimeValue);
+    RuntimeClosure *c = (RuntimeClosure *)rv_alloc(sz);
+    if (!c) return NIL_VALUE;
+    c->hdr.type = HEAP_CLOSURE;
+    c->hdr.size = (uint32_t)sz;
+    c->func_ptr = (uint64_t)func_ptr;
+    c->capture_count = capture_count;
+    c->_pad = 0U;
+    for (uint32_t i = 0; i < capture_count; i++) c->captures[i] = NIL_VALUE;
+    return ENCODE_PTR(c);
+}
+
+int8_t rt_closure_set_capture(RuntimeValue closure, uint32_t index, RuntimeValue value)
+{
+    RuntimeClosure *c = rv32_as_closure(closure);
+    if (!c || index >= c->capture_count) return 0;
+    c->captures[index] = value;
+    return 1;
+}
+
+RuntimeValue rt_closure_get_capture(RuntimeValue closure, uint32_t index)
+{
+    RuntimeClosure *c = rv32_as_closure(closure);
+    if (!c || index >= c->capture_count) return NIL_VALUE;
+    return c->captures[index];
+}
+
+RuntimeValue rt_closure_func_ptr(RuntimeValue closure)
+{
+    RuntimeClosure *c = rv32_as_closure(closure);
+    return c ? (RuntimeValue)c->func_ptr : 0;
+}
+
+RuntimeValue rt_closure_call(RuntimeValue closure, RuntimeValue arg)
+{
+    RuntimeClosure *c = rv32_as_closure(closure);
+    if (!c || !c->func_ptr) return NIL_VALUE;
+    typedef RuntimeValue (*Rv32ClosureFn)(RuntimeValue, RuntimeValue);
+    Rv32ClosureFn fn = (Rv32ClosureFn)(uintptr_t)c->func_ptr;
+    return fn(closure, arg);
+}
+
+RuntimeValue rt_closure_bind(RuntimeValue func_ptr)
+{
+    return rt_closure_new(func_ptr, 0U);
+}
+
+static int rv32_int_fits_tagged(int64_t v)
+{
+    return v >= -((int64_t)1 << 60) && v < ((int64_t)1 << 60);
+}
+
+/* Boxed wide integers for values outside the signed 61-bit inline payload. */
+int64_t rt_value_int_wide(int64_t value)
+{
+    if (rv32_int_fits_tagged(value)) {
+        return (int64_t)ENCODE_INT(value);
+    }
+    RuntimeWideInt *n = (RuntimeWideInt *)rv_alloc(sizeof(RuntimeWideInt));
+    if (!n) return (int64_t)ENCODE_INT(value);
+    n->hdr.type = HEAP_WIDE_INT;
+    n->hdr.size = (uint32_t)sizeof(RuntimeWideInt);
+    n->value = value;
+    return (int64_t)ENCODE_PTR(n);
+}
+
+int64_t rt_value_as_int_wide(int64_t value)
+{
+    RuntimeValue rv = (RuntimeValue)value;
+    if (IS_HEAP(rv)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR(rv);
+        if (h && h->type == HEAP_WIDE_INT) return ((RuntimeWideInt *)h)->value;
+        if (h && h->type == HEAP_WIDE_UINT) return (int64_t)((RuntimeWideUInt *)h)->value;
+        return value;
+    }
+    if (IS_INT(rv)) return DECODE_INT(rv);
+    if (IS_NIL(rv)) return 0;
+    if (rv == TRUE_VALUE) return 1;
+    if (rv == FALSE_VALUE) return 0;
+    return value;
 }
 
 RuntimeValue rt_string_new(uintptr_t data, RuntimeValue len_val)
@@ -480,6 +673,46 @@ void *memcpy(void *dst, const void *src, size_t n)
     }
     while (n > 0U) {
         *d++ = *s++;
+        n--;
+    }
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n)
+{
+    if (n == 0U || dst == src) return dst;
+    uintptr_t du = (uintptr_t)dst;
+    uintptr_t su = (uintptr_t)src;
+    if (du < su || du - su >= n) {
+        return memcpy(dst, src, n);
+    }
+    volatile unsigned char *d = (volatile unsigned char *)dst + n;
+    const unsigned char *s = (const unsigned char *)src + n;
+    if (n >= 4U && (((uintptr_t)d ^ (uintptr_t)s) & 3U) == 0U) {
+        while (((uintptr_t)d & 3U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        while (n >= 16U) {
+            d -= 16;
+            s -= 16;
+            const uint32_t *ws = (const uint32_t *)s;
+            volatile uint32_t *wd = (volatile uint32_t *)d;
+            wd[3] = ws[3];
+            wd[2] = ws[2];
+            wd[1] = ws[1];
+            wd[0] = ws[0];
+            n -= 16U;
+        }
+        while (n >= 4U) {
+            d -= 4;
+            s -= 4;
+            *(volatile uint32_t *)d = *(const uint32_t *)s;
+            n -= 4U;
+        }
+    }
+    while (n > 0U) {
+        *--d = *--s;
         n--;
     }
     return dst;
