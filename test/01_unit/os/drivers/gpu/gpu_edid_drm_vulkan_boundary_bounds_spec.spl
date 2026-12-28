@@ -1,0 +1,267 @@
+# @tag: unit, simpleos, drivers, gpu, edid, drm, vulkan, bounds
+"""
+Bounds, overflow, and fail-closed hardening tests for GPU display,
+EDID/DRM connector ingress, SPIR-V canonicalizer/binary checks,
+command-stream adapters/encoders, and Vulkan readback gate.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io.dma.{SharedDmaBuffer, DmaCachePolicy, DmaOwner}
+use std.common.processing.processing_ir.{processing_ir_fill_u32}
+use std.common.spec.evidence.counterpart.model.{
+    ExecutionMode, ExecutionReceipt, ProviderStatus
+}
+use os.drivers.gpu.adreno_turnip_adapter.{
+    AdrenoTurnipAdapter, adreno_turnip_provenance_valid, adreno_turnip_resume_gate
+}
+use os.drivers.gpu.display_boundary.{virtio_gpu_transfer_buffer_valid}
+use os.drivers.gpu.gpu_accel.{GpuAccelerator, set_gpu_accel_supported_from_driver, gpu_accel_supported}
+use os.drivers.gpu.gpu_vendor_probe.{CudaGpuProbe, GpuProbeState}
+use os.drivers.gpu.virtio_gpu_entry.{draw_test_pattern, gpu_capset_probe_main}
+use os.drivers.virtio.virtio_gpu.{VirtioGpuDriver}
+use os.drivers.gpu.linux_drm_connector_snapshot.{
+    LinuxDrmConnectorSnapshotError, linux_drm_connector_snapshot, linux_drm_connector_acquire
+}
+use os.drivers.gpu.linux_drm_sysfs_connector.{linux_drm_sysfs_read_connector}
+use os.drivers.gpu.board_vulkan.boundary_cmdstream_canonicalize.{
+    cmd_packet, cmd_packet_is_valid, cmd_stream_first_divergence, cmd_stream_structural_equal
+}
+use os.drivers.gpu.board_vulkan.boundary_readback_gate.{
+    ReadbackAttemptStatus, ReadbackCandidate,
+    board_vulkan_readback_attempt_status, readback_boundary_accepted, readback_boundary_rejections
+}
+use os.drivers.gpu.board_vulkan.boundary_spirv_canonicalize.{
+    SPIRV_BINARY_MAGIC, spirv_line_tokens, spirv_drop_debug, spirv_validate_binary_words
+}
+use os.drivers.gpu.board_vulkan.cmdstream_adapter_gen12.{
+    decode_dword_stream_to_packets, decode_dword_stream_to_packets_named
+}
+use os.drivers.gpu.board_vulkan.encoder_adreno.{
+    PKT4_REGADDR_MASK, CP_NOP, pkt4_header_checked, encode_pkt4, encode_pkt7
+}
+use os.drivers.gpu.board_vulkan.encoder_img_bxe.{
+    img_bxe_check_alignment, img_bxe_uapi_job_desc, img_bxe_sync_op, img_bxe_job_validate, img_bxe_job_is_valid
+}
+use os.drivers.gpu.board_vulkan.encoder_intel_gen12.{
+    encode_gfxpipe_state_packet_checked, encode_gfxpipe_state_packet, batch_ends_with_mi_batch_buffer_end
+}
+
+fn _valid_receipt() -> ExecutionReceipt:
+    ExecutionReceipt(
+        provider_id: "board-driver",
+        execution_mode: ExecutionMode.vulkan,
+        device_identity: "gpu-0",
+        queue_identity: "q0",
+        submission_count: 1,
+        fence_completed: true,
+        device_origin_readback: true,
+        fallback_used: false,
+        dropped_events: 0,
+        completed: true
+    )
+
+fn _status_ok(_connector: text) -> Result<text, text>:
+    Ok("connected\n")
+
+fn _edid_none(_connector: text, _limit: i64) -> Result<Option<[u8]>, text>:
+    Ok(None)
+
+describe "Adreno/Turnip adapter fail-closed guards":
+    it "rejects whitespace-only provenance and negative generations/submission IDs":
+        val ws = AdrenoTurnipAdapter.linux_board_oracle("   ", "rev", "MIT", 7)
+        expect(adreno_turnip_provenance_valid(ws)).to_be(false)
+        expect(adreno_turnip_resume_gate(ws)).to_equal("blocked:turnip-provenance-missing")
+
+        val adapter = AdrenoTurnipAdapter.linux_board_oracle("uno-q", "rev", "MIT", -5)
+        val bad_gen = adapter.probe_environment(-1)
+        expect(bad_gen.available).to_be(false)
+        expect(bad_gen.device_identity).to_equal(0)
+        expect(bad_gen.reason).to_equal("blocked:invalid-generation")
+        expect(adapter.probe_count).to_equal(0)
+
+        val ir = processing_ir_fill_u32(4, 1u32)
+        expect(adapter.submit_processing_ir(ir, -1, 1).reason).to_equal("blocked:invalid-generation")
+        expect(adapter.submit_processing_ir(ir, 1, 0).reason).to_equal("blocked:invalid-submission-id")
+
+describe "Display boundary DMA overflow checks":
+    it "rejects SharedDmaBuffer descriptors whose address+byte_len overflows u64":
+        val owner = DmaOwner(task_id: 1u64, bdf_bus: 0u8, bdf_device: 1u8, bdf_function: 0u8)
+        val valid = SharedDmaBuffer(
+            cpu_virt_addr: 0x1000u64, host_phys_addr: 0x2000u64, device_addr: 0x3000u64,
+            byte_len: 4096u64, cache_policy: DmaCachePolicy.Coherent, owner: owner, allocation_id: 1u64
+        )
+        expect(virtio_gpu_transfer_buffer_valid(valid)).to_be(true)
+
+        val wrap_dev = SharedDmaBuffer(
+            cpu_virt_addr: 0x1000u64, host_phys_addr: 0x2000u64, device_addr: 0xFFFFFFFFFFFFF000u64,
+            byte_len: 8192u64, cache_policy: DmaCachePolicy.Coherent, owner: owner, allocation_id: 2u64
+        )
+        expect(virtio_gpu_transfer_buffer_valid(wrap_dev)).to_be(false)
+
+        val wrap_cpu = SharedDmaBuffer(
+            cpu_virt_addr: 0xFFFFFFFFFFFFF800u64, host_phys_addr: 0x2000u64, device_addr: 0x3000u64,
+            byte_len: 4096u64, cache_policy: DmaCachePolicy.Coherent, owner: owner, allocation_id: 3u64
+        )
+        expect(virtio_gpu_transfer_buffer_valid(wrap_cpu)).to_be(false)
+
+describe "GPU accel and VirtIO-GPU entry bounds":
+    it "avoids u32 overflow in GpuAccelerator.new and stays unavailable when uninitialized":
+        var drv = VirtioGpuDriver.new()
+        drv.width = 65536u32
+        drv.height = 16384u32
+        val accel = GpuAccelerator.new(drv)
+        expect(accel.primary_surface.backing_size).to_equal(0u64)
+        expect(accel.is_available()).to_be(false)
+
+        set_gpu_accel_supported_from_driver(drv)
+        expect(gpu_accel_supported()).to_be(false)
+
+    it "no-ops draw_test_pattern on null/oversized framebuffer and rejects zero capset budget":
+        var drv = VirtioGpuDriver.new()
+        drv.width = 64u32
+        drv.height = 64u32
+        draw_test_pattern(drv)
+        expect(drv.get_fb_virt()).to_equal(0u64)
+        expect(gpu_capset_probe_main(0u32)).to_be(false)
+
+describe "GPU vendor probe consistency":
+    it "rejects negative or mismatched DevicePresent ids":
+        val neg = CudaGpuProbe(
+            device_id: -1, state: GpuProbeState.DevicePresent(id: -1),
+            compute_capability_major: 0, compute_capability_minor: 0,
+            vram_mb: 0, cuda_cores: 0, driver_version: "", has_unified_memory: false
+        )
+        expect(neg.is_available()).to_be(false)
+
+        val mismatch = CudaGpuProbe(
+            device_id: 2, state: GpuProbeState.DevicePresent(id: 3),
+            compute_capability_major: 0, compute_capability_minor: 0,
+            vram_mb: 0, cuda_cores: 0, driver_version: "", has_unified_memory: false
+        )
+        expect(mismatch.is_available()).to_be(false)
+
+describe "DRM connector snapshot and sysfs parsing bounds":
+    it "rejects oversized status strings and path-unsafe or padded connector names":
+        var long_status = "connected"
+        for _i in 0..80:
+            long_status = long_status + " "
+        val bad_status = linux_drm_connector_snapshot("card1-DP-1", long_status, None, "connected")
+        expect(bad_status.is_err()).to_be(true)
+        if val Err(err) = bad_status:
+            expect(err == LinuxDrmConnectorSnapshotError.InvalidStatus).to_be(true)
+
+        for bad_name in ["card1-DP-1 ", "../card1-DP-1", "card1/DP-1", "card1-DP-1\0x"]:
+            val snap = linux_drm_connector_snapshot(bad_name, "connected", None, "connected")
+            expect(snap.is_err()).to_be(true)
+            val acq = linux_drm_connector_acquire(bad_name, _status_ok, _edid_none)
+            expect(acq.is_err()).to_be(true)
+
+    it "rejects degenerate DRM sysfs connector names":
+        for bad in ["card-", "card0-", "cardABC-1", "card0-DP--1", "card0-DP-1-"]:
+            val res = linux_drm_sysfs_read_connector(bad)
+            expect(res.is_err()).to_be(true)
+
+describe "Command-stream canonicalizer bounds":
+    it "rejects invalid empty-opcode or non-positive-length packets even when identical":
+        val bad_empty = cmd_packet("", 2, [])
+        val bad_len = cmd_packet("MI_NOOP", 0, [])
+        expect(cmd_packet_is_valid(bad_empty)).to_be(false)
+        expect(cmd_packet_is_valid(bad_len)).to_be(false)
+        expect(cmd_stream_first_divergence([bad_empty], [bad_empty])).to_equal(0)
+        expect(cmd_stream_structural_equal([bad_len], [bad_len])).to_be(false)
+
+describe "Readback boundary gate fail-closed checks":
+    it "fails closed for unrecognized, error, or whitespace compositor statuses":
+        expect(board_vulkan_readback_attempt_status("executed")).to_equal(ReadbackAttemptStatus.executed)
+        for bad in ["", "   ", "error:init-failed", "blocked:no-device", "not-implemented", "vulkan_venus_session_not_implemented:qemu_only:board_gap_open"]:
+            expect(board_vulkan_readback_attempt_status(bad)).to_equal(ReadbackAttemptStatus.unavailable)
+
+    it "rejects empty, malformed, oversized, and mismatched u32 readback images":
+        val empty_cand = ReadbackCandidate(
+            receipt: _valid_receipt(),
+            candidate_image_bytes: "",
+            reference_image_bytes: "",
+            reference_status: ProviderStatus.executed
+        )
+        expect(readback_boundary_accepted(empty_cand)).to_be(false)
+
+        val oversized = ReadbackCandidate(
+            receipt: _valid_receipt(),
+            candidate_image_bytes: "u32:20000x20000:0",
+            reference_image_bytes: "u32:20000x20000:0",
+            reference_status: ProviderStatus.executed
+        )
+        expect(readback_boundary_accepted(oversized)).to_be(false)
+
+        val wrong_count = ReadbackCandidate(
+            receipt: _valid_receipt(),
+            candidate_image_bytes: "u32:2x2:0,1",
+            reference_image_bytes: "u32:2x2:0,1",
+            reference_status: ProviderStatus.executed
+        )
+        expect(readback_boundary_accepted(wrong_count)).to_be(false)
+        expect(readback_boundary_rejections(wrong_count).len() > 0).to_be(true)
+
+describe "SPIR-V canonicalizer and binary word validation":
+    it "normalizes tabs and CR when tokenizing and dropping debug opcodes":
+        val toks = spirv_line_tokens("OpName\t%1\t\"foo\"\r")
+        expect(toks.len()).to_equal(3)
+        expect(toks[0]).to_equal("OpName")
+        val kept = spirv_drop_debug(["OpName\t%1\t\"foo\"\r", "%2\t=\tOpLabel\r"])
+        expect(kept.len()).to_equal(1)
+
+    it "validates SPIR-V header magic, bound, schema, word range, and instruction length":
+        val valid_words = [SPIRV_BINARY_MAGIC, 0x00010000, 0, 2, 0, (1 << 16) | 54]
+        expect(spirv_validate_binary_words(valid_words).is_ok()).to_be(true)
+        expect(spirv_validate_binary_words([SPIRV_BINARY_MAGIC, 0, 0, 1]).is_err()).to_be(true)
+        expect(spirv_validate_binary_words([0x12345678, 0, 0, 1, 0]).is_err()).to_be(true)
+        expect(spirv_validate_binary_words([SPIRV_BINARY_MAGIC, 0, 0, 0, 0]).is_err()).to_be(true)
+        expect(spirv_validate_binary_words([SPIRV_BINARY_MAGIC, 0, 0, 2, 1]).is_err()).to_be(true)
+        expect(spirv_validate_binary_words([SPIRV_BINARY_MAGIC, 0, 0, 2, 0, (3 << 16) | 54]).is_err()).to_be(true)
+        expect(spirv_validate_binary_words([SPIRV_BINARY_MAGIC, 0, 0, 2, 0, 0x00000036]).is_err()).to_be(true)
+        expect(spirv_validate_binary_words([SPIRV_BINARY_MAGIC, 0, 0, 2, 0, 0x100000000]).is_err()).to_be(true)
+
+describe "Command-stream adapter and encoders u32/range bounds":
+    it "rejects out-of-u32 dwords, operands, and blank named opcode mappings in Gen12 adapter":
+        val neg_dw = decode_dword_stream_to_packets([-1])
+        expect(neg_dw.is_err()).to_be(true)
+        expect(neg_dw.unwrap_err().field_name).to_equal("dword")
+
+        val wide_dw = decode_dword_stream_to_packets([0x100000000])
+        expect(wide_dw.is_err()).to_be(true)
+        expect(wide_dw.unwrap_err().field_name).to_equal("dword")
+
+        val bad_op_stream = encode_gfxpipe_state_packet(0, [0x100000000, 0])
+        val bad_op = decode_dword_stream_to_packets(bad_op_stream)
+        expect(bad_op.is_err()).to_be(true)
+        expect(bad_op.unwrap_err().field_name).to_equal("operand")
+
+        var blank_map: Dict<i64, text> = {}
+        blank_map[0] = "   "
+        val blank_named = decode_dword_stream_to_packets_named(encode_gfxpipe_state_packet(0, [1, 2]), blank_map)
+        expect(blank_named.is_err()).to_be(true)
+        expect(blank_named.unwrap_err().field_name).to_equal("pipeline_opcode")
+
+    it "rejects Adreno PKT4 register wraparound and out-of-u32 payload values":
+        val wrap = pkt4_header_checked(PKT4_REGADDR_MASK, 2)
+        expect(wrap.is_err()).to_be(true)
+        expect(wrap.unwrap_err().field_name).to_equal("regaddr")
+        expect(pkt4_header_checked(PKT4_REGADDR_MASK, 0).is_ok()).to_be(true)
+        expect(encode_pkt4(0x10, [-1]).is_err()).to_be(true)
+        expect(encode_pkt7(CP_NOP, [0x100000000]).is_err()).to_be(true)
+
+    it "rejects negative IMG BXE alignment and overflowing pointer ranges":
+        expect(img_bxe_check_alignment(-4).is_err()).to_be(true)
+        val cmd_wrap = img_bxe_uapi_job_desc("transfer", 1, 0, 16, 0x7FFFFFFFFFFFFFF8, 0, [], 0, 0)
+        expect(img_bxe_job_validate(cmd_wrap).is_err()).to_be(true)
+        expect(img_bxe_job_is_valid(cmd_wrap)).to_be(false)
+        val sync_wrap = img_bxe_uapi_job_desc("transfer", 1, 0, 0, 0, 0x7FFFFFFFFFFFFFF8, [img_bxe_sync_op(1, 0, 0)], 0, 0)
+        expect(img_bxe_job_validate(sync_wrap).is_err()).to_be(true)
+        expect(img_bxe_job_is_valid(sync_wrap)).to_be(false)
+
+    it "rejects out-of-u32 Gen12 checked operands and terminator upper bits":
+        val bad_operand = encode_gfxpipe_state_packet_checked(0, [0x100000000, 0])
+        expect(bad_operand.is_err()).to_be(true)
+        expect(bad_operand.unwrap_err().field_name).to_equal("operand_dwords")
+        expect(batch_ends_with_mi_batch_buffer_end([0x105000000])).to_be(false)
+        expect(batch_ends_with_mi_batch_buffer_end([-1])).to_be(false)
