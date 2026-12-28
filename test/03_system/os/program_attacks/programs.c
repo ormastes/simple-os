@@ -1,8 +1,8 @@
 /* Ring-3 programs of program_attacks_probe_entry.spl. Each tries one way to run
  * in ring 0, to stop the kernel or to read what the kernel left in registers. */
 typedef unsigned long u64;
-#define EXIT(n) "movl $" #n ", %esi; xorl %edi, %edi; movl $120, %eax; syscall; ud2\n"
-#define CALL(n) "movl $" #n ", %edi; movl $120, %eax; syscall\n"
+#define EXIT(n) "movl $" #n ", %esi; xorl %edi, %edi; movl $254, %eax; syscall; ud2\n"
+#define CALL(n) "movl $" #n ", %edi; movl $254, %eax; syscall\n"
 #define UNMASK "pushq $0x340; fldcw (%rsp); movl $0, (%rsp); ldmxcsr (%rsp)\n"
 __asm__(".pushsection .data\n.globl attack_start\nattack_start: .ascii \"ATTACK-START:00\"\n"
  ".weak _kernel_syscall_return\n"
@@ -93,7 +93,7 @@ long rt_x86_ring3_exit_rc(void);
 long rt_x86_syscall_caller_is_kernel(void);
 static u64 nest[3];
 long attack_nest_set(u64 rip, u64 rsp, u64 cr3) { nest[0] = rip; nest[1] = rsp; nest[2] = cr3; return 0; }
-long attack_nest(void) { return rt_x86_syscall(120, 3, 0, 0, 0, 0); }
+long attack_nest(void) { return rt_x86_syscall(254, 3, 0, 0, 0, 0); }
 /* The kernel itself may name a port with bytes of the kernel: anything but -14. */
 long attack_kernel_name(void) { return rt_x86_syscall(22, (u64)attack_name, 4, 0, 0, 0); }
 /* The last page of the lower half, which no mapper gives: a system call at its end
@@ -104,7 +104,7 @@ long attack_last_page(u64 root, u64 phys) {
     ((u64 *)root)[255] = (u64)t[0] | 7; return 0;
 }
 long attack_launch(void); /* program_attacks_probe_entry.spl */
-/* Call 120 has no handler in this image: programs and the kernel talk to the test. */
+/* Call 254 is the test-only probe hook in this image: programs and the kernel talk to the test. */
 long spl_handle_spawn_wait(u64 op, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     if (op == 0) rt_x86_ring3_resume((long)a1);
     if (op == 1) in_call = attack_flags();

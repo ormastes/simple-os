@@ -16719,13 +16719,6 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 51: return spl_handle_sleep(a0, a1, a2, a3, a4, a5);
         case 57: return spl_handle_fork(a0, a1, a2, a3, a4, a5);
         case 59: return spl_handle_exec(a0, a1, a2, a3, a4, a5);
-        /* No kernel function serves 120 here; program_attacks uses it to talk to
-         * its programs. */
-        case 120:
-            /* Only the test image of program_attacks has this function. */
-            if (spl_handle_spawn_wait) return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
-            serial_puts("[syscall] 120 refused: spawn_wait does not exist in this kernel\n");
-            return -38;
         case 60:
             /* DebugWrite — implemented natively in the boot layer (matching
              * the riscv boot dispatchers). The Simple-side handler chain
@@ -16776,6 +16769,11 @@ int64_t rt_syscall_dispatch(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
         case 135: return spl_handle_fs_pwrite_registered_v1(a0, a1, a2, a3, a4, a5);
         case 136: return spl_handle_root_service_spawn(a0, a1, a2, a3, a4, a5);
         case 137: return spl_handle_root_service_stop(a0, a1, a2, a3, a4, a5);
+        /* Test-only probe hook (program_attacks / desktop_slices); unlinked returns ENOSYS. */
+        case 254:
+            if (spl_handle_spawn_wait) return spl_handle_spawn_wait(a0, a1, a2, a3, a4, a5);
+            serial_puts("[syscall] 254 refused: test probe hook is not linked in this kernel\n");
+            return -38;
         default: return -38; /* ENOSYS */
     }
 }

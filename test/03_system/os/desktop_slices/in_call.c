@@ -4,7 +4,7 @@ typedef unsigned long u64;
 extern long rt_x86_exec_token_install(u64 task, u64 generation, u64 cr3);
 extern long rt_x86_slice_run(u64 pid, u64 rip, u64 rsp, u64 cr3);
 
-/* Call 120, free in this kernel: 7 when the older mode is refused now, else 8. */
+/* Call 254, test-only probe hook in this kernel: 7 when the older mode is refused now, else 8. */
 long spl_handle_spawn_wait(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     return rt_x86_exec_token_install(99, 1, 0x5000) == 0 ? 7 : 8;
