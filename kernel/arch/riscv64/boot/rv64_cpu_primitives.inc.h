@@ -21,6 +21,63 @@ spl_i64 rt_riscv64_syscall(spl_u64 id, spl_u64 arg0, spl_u64 arg1,
 
 void rt_riscv64_fence_i(void) { __asm__ volatile("fence.i" ::: "memory"); }
 
+#ifndef RV64_DCACHE_LINE_SIZE
+#define RV64_DCACHE_LINE_SIZE 64ULL
+#endif
+
+#if defined(RV64_DCACHE_TEST_HOOK)
+extern void rv64_dcache_test_on_clean(spl_u64 line);
+extern void rv64_dcache_test_on_fence(void);
+#define RV64_DCACHE_EMIT_CLEAN(line) rv64_dcache_test_on_clean(line)
+#define RV64_DCACHE_EMIT_FENCE() rv64_dcache_test_on_fence()
+#elif defined(__riscv) && (__riscv_xlen == 64)
+/* Raw Zicbom cbo.clean 0(rs1): opcode=0x0f (MISC-MEM), funct3=2, rd=x0, imm=1.
+ * Encodes directly under -march=rv64gc without requiring +zicbom. */
+#define RV64_DCACHE_EMIT_CLEAN(line) \
+    __asm__ volatile(".insn i 0x0f, 2, x0, %0, 1" :: "r"(line) : "memory")
+#define RV64_DCACHE_EMIT_FENCE() \
+    __asm__ volatile("fence rw, rw" ::: "memory")
+#elif defined(__riscv)
+#define RV64_DCACHE_EMIT_CLEAN(line) ((void)(line))
+#define RV64_DCACHE_EMIT_FENCE() \
+    __asm__ volatile("fence rw, rw" ::: "memory")
+#else
+#define RV64_DCACHE_EMIT_CLEAN(line) ((void)(line))
+#define RV64_DCACHE_EMIT_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
+
+/* Default 0 so non-Zicbom QEMU virt / hardware never traps on illegal cbo.clean. */
+static volatile int g_rt_riscv64_zicbom_enabled = 0;
+
+void rt_riscv64_dcache_set_zicbom(spl_i64 enabled) {
+    g_rt_riscv64_zicbom_enabled = (enabled != 0) ? 1 : 0;
+}
+
+spl_i64 rt_riscv64_dcache_has_zicbom(void) {
+    return g_rt_riscv64_zicbom_enabled ? 1LL : 0LL;
+}
+
+void rt_riscv64_dcache_clean_range(spl_u64 addr, spl_u64 size) {
+    if (g_rt_riscv64_zicbom_enabled && size > 0ULL) {
+        spl_u64 line_mask = RV64_DCACHE_LINE_SIZE - 1ULL;
+        spl_u64 cur = addr & ~line_mask;
+        spl_u64 offset = addr - cur;
+        spl_u64 rem = (size > (~0ULL - offset)) ? ~0ULL : (size + offset);
+        for (;;) {
+            RV64_DCACHE_EMIT_CLEAN(cur);
+            if (rem <= RV64_DCACHE_LINE_SIZE) {
+                break;
+            }
+            if ((~0ULL - cur) < RV64_DCACHE_LINE_SIZE) {
+                break;
+            }
+            rem -= RV64_DCACHE_LINE_SIZE;
+            cur += RV64_DCACHE_LINE_SIZE;
+        }
+    }
+    RV64_DCACHE_EMIT_FENCE();
+}
+
 typedef struct RtRiscv64SbiRet {
     spl_i64 error;
     spl_i64 value;
