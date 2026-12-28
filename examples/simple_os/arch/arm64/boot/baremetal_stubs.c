@@ -400,10 +400,14 @@ void *memcpy(void *dst, const void *src, size_t n)
         while (n >= 32U) {
             const uint64_t *ws = (const uint64_t *)s;
             volatile uint64_t *wd = (volatile uint64_t *)d;
-            wd[0] = ws[0];
-            wd[1] = ws[1];
-            wd[2] = ws[2];
-            wd[3] = ws[3];
+            uint64_t w0 = ws[0];
+            uint64_t w1 = ws[1];
+            uint64_t w2 = ws[2];
+            uint64_t w3 = ws[3];
+            wd[0] = w0;
+            wd[1] = w1;
+            wd[2] = w2;
+            wd[3] = w3;
             d += 32;
             s += 32;
             n -= 32U;
@@ -413,6 +417,52 @@ void *memcpy(void *dst, const void *src, size_t n)
             d += 8;
             s += 8;
             n -= 8U;
+        }
+    } else if (n >= 16U) {
+        /* Strictly 8-byte-aligned shifted-word loop (safe with SCTLR_EL1.M == 0):
+         * assemble the initial partial word from bytes s[0..head-1] so we never
+         * read before src or past src + n. Pre-loading w0..w3 before writing
+         * wd[0..3] also preserves forward overlap correctness for memmove. */
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        unsigned shift = (unsigned)((uintptr_t)s & 7U);
+        unsigned head = 8U - shift;
+        if (n >= (size_t)head + 8U) {
+            unsigned rsh = head * 8U;
+            unsigned lsh = shift * 8U;
+            uint64_t carry = 0U;
+            for (unsigned i = 0; i < head; i++) {
+                carry |= (uint64_t)s[i] << (i * 8U);
+            }
+            const uint64_t *ws = (const uint64_t *)(s + head);
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            size_t rem = n - head;
+            while (rem >= 32U) {
+                uint64_t w0 = ws[0];
+                uint64_t w1 = ws[1];
+                uint64_t w2 = ws[2];
+                uint64_t w3 = ws[3];
+                wd[0] = carry | (w0 << rsh);
+                wd[1] = (w0 >> lsh) | (w1 << rsh);
+                wd[2] = (w1 >> lsh) | (w2 << rsh);
+                wd[3] = (w2 >> lsh) | (w3 << rsh);
+                carry = w3 >> lsh;
+                ws += 4;
+                wd += 4;
+                rem -= 32U;
+                n -= 32U;
+            }
+            while (rem >= 8U) {
+                uint64_t w = *ws++;
+                *wd++ = carry | (w << rsh);
+                carry = w >> lsh;
+                rem -= 8U;
+                n -= 8U;
+            }
+            d = (volatile uint8_t *)wd;
+            s = (const uint8_t *)ws - head;
         }
     }
     while (n > 0U) {
@@ -456,12 +506,89 @@ void *memset(void *dst, int c, size_t n)
 
 void *memmove(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    if ((uintptr_t)dst == (uintptr_t)src || n == 0U) return dst;
+    if ((uintptr_t)dst < (uintptr_t)src) return memcpy(dst, src, n);
+
+    volatile uint8_t *d = (volatile uint8_t *)dst + n;
+    const uint8_t    *s = (const uint8_t *)src + n;
+    if (n >= 8U && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        while (n >= 32U) {
+            d -= 32;
+            s -= 32;
+            const uint64_t *ws = (const uint64_t *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            uint64_t w3 = ws[3];
+            uint64_t w2 = ws[2];
+            uint64_t w1 = ws[1];
+            uint64_t w0 = ws[0];
+            wd[3] = w3;
+            wd[2] = w2;
+            wd[1] = w1;
+            wd[0] = w0;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            d -= 8;
+            s -= 8;
+            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            n -= 8U;
+        }
+    } else if (n >= 16U) {
+        /* Strictly 8-byte-aligned backward shifted-word loop (MMU-off safe):
+         * seed carry from the trailing tail bytes below s so we never read
+         * before src or past src + n. */
+        while (((uintptr_t)d & 7U) != 0U) {
+            *--d = *--s;
+            n--;
+        }
+        unsigned tail = (unsigned)((uintptr_t)s & 7U);
+        unsigned rem_shift = 8U - tail;
+        if (n >= (size_t)tail + 8U) {
+            unsigned lsh = tail * 8U;
+            unsigned rsh = rem_shift * 8U;
+            const uint8_t *tail_p = s - tail;
+            uint64_t carry = 0U;
+            for (unsigned i = 0; i < tail; i++) {
+                carry |= (uint64_t)tail_p[i] << (i * 8U);
+            }
+            const uint64_t *ws = (const uint64_t *)tail_p;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            size_t rem = n - tail;
+            while (rem >= 32U) {
+                ws -= 4;
+                wd -= 4;
+                uint64_t w3 = ws[3];
+                uint64_t w2 = ws[2];
+                uint64_t w1 = ws[1];
+                uint64_t w0 = ws[0];
+                wd[3] = (carry << rsh) | (w3 >> lsh);
+                wd[2] = (w3 << rsh) | (w2 >> lsh);
+                wd[1] = (w2 << rsh) | (w1 >> lsh);
+                wd[0] = (w1 << rsh) | (w0 >> lsh);
+                carry = w0;
+                rem -= 32U;
+                n -= 32U;
+            }
+            while (rem >= 8U) {
+                ws -= 1;
+                wd -= 1;
+                uint64_t w = ws[0];
+                wd[0] = (carry << rsh) | (w >> lsh);
+                carry = w;
+                rem -= 8U;
+                n -= 8U;
+            }
+            d = (volatile uint8_t *)wd;
+            s = (const uint8_t *)ws + tail;
+        }
+    }
+    while (n > 0U) {
+        *--d = *--s;
+        n--;
     }
     return dst;
 }
