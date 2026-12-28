@@ -1,0 +1,349 @@
+"""Focused bounds, cycle, overflow, and ECS-liveness tests for Wave 154A.
+
+Covers hardened paths in:
+- services/init/init_service.spl
+- services/pcimgr/pcimgr.spl
+- services/pcimgr/driver_match.spl
+- services/clock_service.spl
+- services/sched_service.spl
+- services/workload/workload_manifest.spl
+"""
+
+use std.spec.{describe, it, expect}
+use os.services.init.init_service.{
+    InitService, ServiceDef, ServiceInstance, ServiceState, RestartPolicy,
+    INIT_MAX_SERVICES, INIT_MAX_SERVICE_NAME_LEN, INIT_MAX_DEPS_PER_SERVICE
+}
+use os.crash_policy.{AppExitDisposition, CrashReason}
+use os.services.pcimgr.pcimgr.{
+    pcimgr_valid_bdf, pcimgr_valid_bar_index, pcimgr_bar_range_valid,
+    pcimgr_device_count, pcimgr_get_device_state, pcimgr_grant_device,
+    pcimgr_release_device, pcimgr_get_bar, pcimgr_bar_size,
+    pcimgr_route_interrupt, pcimgr_irq_vector,
+    DEV_STATE_FREE, MAX_TRACKED_DEVICES
+}
+use os.services.pcimgr.driver_match.{match_driver_name, PCI_CLASS_STORAGE, PCI_SUBCLASS_NVME, PCI_CLASS_NETWORK}
+use os.services.clock_service.{
+    ClockService, CLOCK_MAX_ALARMS, clock_saturating_add_u64, clock_next_deadline
+}
+use os.services.sched_service.{
+    SchedService, SCHED_MAX_TASKS, SCHED_NORMAL, SCHED_DRIVER, SCHED_IDLE,
+    PRIO_NORMAL, PRIO_HIGH, PRIO_LOW,
+    sched_saturating_add_u64, sched_is_valid_priority, sched_is_valid_class
+}
+use os.services.workload.workload_manifest.{
+    WorkloadIdentitySpec, ImageSpec, AuthorityRequest, IsolationSpec,
+    ResourceBudget, LifecyclePolicy, ObservabilityPolicy, WorkloadManifest,
+    compile_workload_manifest,
+    WORKLOAD_MAX_MEMORY_PAGES, WORKLOAD_MAX_PROCESS_LIMIT,
+    WORKLOAD_MAX_GRANTS, WORKLOAD_MAX_SYSCALLS, WORKLOAD_MAX_RESTARTS,
+    WORKLOAD_MAX_IO_WEIGHT
+}
+use os.kernel.ipc.cspace_spawn.{CapGrant, atten_identity}
+use os.kernel.types.capability_types.{CapabilityKind}
+use std.ecs.entity.{Entity}
+
+fn _svc(name: text, binary: text, deps: [text]) -> ServiceDef:
+    ServiceDef(
+        name: name,
+        binary: binary,
+        args: [],
+        dependencies: deps,
+        capabilities: [],
+        restart: RestartPolicy.OnFailure,
+        priority: "normal"
+    )
+
+fn _launcher_ok(binary: text, args: [text], priority: u8) -> Result<u64, text>:
+    val _b = binary
+    val _a = args
+    val _p = priority
+    Ok(101u64)
+
+fn _valid_hash() -> text:
+    "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn _base_manifest() -> WorkloadManifest:
+    WorkloadManifest(
+        identity: WorkloadIdentitySpec(
+            principal_id: "service:test",
+            tenant_id: "system",
+            image_hash: _valid_hash(),
+            signer: "system",
+            parent_principal: "pid1",
+            expires_at_ms: 1000u64
+        ),
+        image: ImageSpec(
+            executable_path: "/system/test.smf",
+            content_hash: _valid_hash(),
+            signer: "system"
+        ),
+        authority: AuthorityRequest(grants: [CapGrant(
+            label: "fs.read",
+            requested: CapabilityKind.FileRead(path_prefix: "/system"),
+            atten: atten_identity()
+        )]),
+        isolation: IsolationSpec(
+            filesystem_view: "/",
+            process_view: "private",
+            ipc_view: "private",
+            network_view: "none",
+            syscall_allowlist: [4u64, 13u64]
+        ),
+        resources: ResourceBudget(
+            cpu_weight: 100u64,
+            memory_pages: 64u64,
+            process_limit: 4u64,
+            io_weight: 10u64,
+            network_bytes: 0u64,
+            wall_time_ms: 1000u64
+        ),
+        lifecycle: LifecyclePolicy(
+            restart_policy: "on_failure",
+            max_restarts: 3u64,
+            watchdog_timeout_ms: 100u64
+        ),
+        observability: ObservabilityPolicy(
+            audit_required: true,
+            log_retention_ms: 1000u64
+        )
+    )
+
+describe "InitService hardening":
+    it "rejects empty, whitespace, overlong, and duplicate service names":
+        var init = InitService.with_launcher(_launcher_ok)
+        expect(init.register_checked(_svc("", "/sys/a", [])).is_err()).to_equal(true)
+        expect(init.register_checked(_svc("   ", "/sys/a", [])).is_err()).to_equal(true)
+        var long_name = ""
+        var i = 0
+        while i <= INIT_MAX_SERVICE_NAME_LEN:
+            long_name = long_name + "x"
+            i = i + 1
+        expect(init.register_checked(_svc(long_name, "/sys/a", [])).is_err()).to_equal(true)
+        expect(init.register_checked(_svc("vfs", "/sys/vfs", [])).is_ok()).to_equal(true)
+        expect(init.register_checked(_svc("vfs", "/sys/vfs2", [])).is_err()).to_equal(true)
+        expect(init.services.len()).to_equal(1)
+
+    it "rejects invalid binary paths and excessive dependencies":
+        var init = InitService.with_launcher(_launcher_ok)
+        expect(init.register_checked(_svc("bad1", "relative/bin", [])).is_err()).to_equal(true)
+        expect(init.register_checked(_svc("bad2", "/sys/../escape", [])).is_err()).to_equal(true)
+        var many_deps: [text] = []
+        var i = 0
+        while i <= INIT_MAX_DEPS_PER_SERVICE:
+            many_deps = many_deps.push("d{i}")
+            i = i + 1
+        expect(init.register_checked(_svc("too_many", "/sys/x", many_deps)).is_err()).to_equal(true)
+
+    it "rejects self-cycles and multi-hop dependency cycles atomically":
+        var init = InitService.with_launcher(_launcher_ok)
+        expect(init.register_checked(_svc("self", "/sys/self", ["self"])).is_err()).to_equal(true)
+        expect(init.services.len()).to_equal(0)
+
+        expect(init.register_checked(_svc("a", "/sys/a", ["c"])).is_ok()).to_equal(true)
+        expect(init.register_checked(_svc("b", "/sys/b", ["a"])).is_ok()).to_equal(true)
+        expect(init.register_checked(_svc("c", "/sys/c", ["b"])).is_err()).to_equal(true)
+        expect(init.services.len()).to_equal(2)
+        expect(init.has_dependency_cycle()).to_equal(false)
+
+    it "fails closed on resolve_start_order for unsatisfied deps or injected cycles":
+        var init = InitService.with_launcher(_launcher_ok)
+        expect(init.register_checked(_svc("child", "/sys/child", ["missing"])).is_ok()).to_equal(true)
+        expect(init.resolve_start_order_checked().is_err()).to_equal(true)
+        expect(init.resolve_start_order().len()).to_equal(0)
+
+        # Simulate direct struct mutation bypassing register_checked
+        init.services = init.services.push(ServiceInstance(
+            definition: _svc("x", "/sys/x", ["x"]),
+            state: ServiceState.Stopped,
+            restart_count: 0
+        ))
+        expect(init.has_dependency_cycle()).to_equal(true)
+        expect(init.resolve_start_order().len()).to_equal(0)
+        expect(init.can_start_service("x")).to_equal(false)
+
+    it "enforces INIT_MAX_SERVICES cap":
+        var init = InitService.with_launcher(_launcher_ok)
+        var i = 0
+        while i < INIT_MAX_SERVICES:
+            expect(init.register_checked(_svc("svc{i}", "/sys/svc{i}", [])).is_ok()).to_equal(true)
+            i = i + 1
+        expect(init.register_checked(_svc("overflow", "/sys/over", [])).is_err()).to_equal(true)
+        expect(init.services.len() as i64).to_equal(INIT_MAX_SERVICES)
+
+    it "keeps quarantined services quarantined on subsequent exits":
+        var init = InitService.with_launcher(_launcher_ok)
+        expect(init.register_checked(_svc("q", "/sys/q", [])).is_ok()).to_equal(true)
+        init.services[0].state = ServiceState.Quarantined(reason: "limit")
+        val disp = init.handle_service_crash("q", CrashReason.Panic)
+        expect(disp).to_equal(AppExitDisposition.Quarantine)
+        expect(init.services[0].state).to_equal(ServiceState.Quarantined(reason: "limit"))
+        expect(init.can_start_service("q")).to_equal(false)
+
+describe "pcimgr and driver_match hardening":
+    it "validates PCI BDF, BAR index, and overflow-safe BAR ranges":
+        expect(pcimgr_valid_bdf(0u8, 0u8)).to_equal(true)
+        expect(pcimgr_valid_bdf(31u8, 7u8)).to_equal(true)
+        expect(pcimgr_valid_bdf(32u8, 0u8)).to_equal(false)
+        expect(pcimgr_valid_bdf(0u8, 8u8)).to_equal(false)
+
+        expect(pcimgr_valid_bar_index(0u8)).to_equal(true)
+        expect(pcimgr_valid_bar_index(5u8)).to_equal(true)
+        expect(pcimgr_valid_bar_index(6u8)).to_equal(false)
+
+        expect(pcimgr_bar_range_valid(0u64, 4096u64)).to_equal(false)
+        expect(pcimgr_bar_range_valid(0x1000u64, 0u64)).to_equal(false)
+        expect(pcimgr_bar_range_valid(0x1000u64, 0x1000u64)).to_equal(true)
+        expect(pcimgr_bar_range_valid(0xFFFFFFFFFFFFF000u64, 0x1000u64)).to_equal(true)
+        expect(pcimgr_bar_range_valid(0xFFFFFFFFFFFFF000u64, 0x2000u64)).to_equal(false)
+
+    it "fails closed on out-of-range devices and BAR indices":
+        expect(pcimgr_device_count() <= MAX_TRACKED_DEVICES).to_equal(true)
+        expect(pcimgr_get_device_state(MAX_TRACKED_DEVICES)).to_equal(DEV_STATE_FREE)
+        expect(pcimgr_grant_device(MAX_TRACKED_DEVICES, 1u64).is_err()).to_equal(true)
+        expect(pcimgr_release_device(MAX_TRACKED_DEVICES, 1u64).is_err()).to_equal(true)
+        expect(pcimgr_get_bar(0u64, 6u8).size).to_equal(0u64)
+        expect(pcimgr_bar_size(0u64, 6u8)).to_equal(0u64)
+        expect(pcimgr_route_interrupt(MAX_TRACKED_DEVICES, 1u64, 0u64).is_err()).to_equal(true)
+        expect(pcimgr_irq_vector(MAX_TRACKED_DEVICES)).to_equal(0u32)
+
+    it "rejects invalid or unpopulated vendor IDs in match_driver_name":
+        expect(match_driver_name(0x0000u16, 0x0000u16, PCI_CLASS_STORAGE, PCI_SUBCLASS_NVME)).to_equal("")
+        expect(match_driver_name(0xFFFFu16, 0xFFFFu16, PCI_CLASS_NETWORK, 0u8)).to_equal("")
+        expect(match_driver_name(0x1B36u16, 0x0010u16, PCI_CLASS_STORAGE, PCI_SUBCLASS_NVME)).to_equal("nvme")
+
+describe "ClockService hardening":
+    it "saturates tick and deadline addition instead of wrapping":
+        val max_u64: u64 = 0xFFFFFFFFFFFFFFFFu64
+        expect(clock_saturating_add_u64(max_u64, 1u64)).to_equal(max_u64)
+        expect(clock_saturating_add_u64(max_u64 - 5u64, 10u64)).to_equal(max_u64)
+        expect(clock_next_deadline(max_u64 - 2u64, 100u64)).to_equal(max_u64)
+
+    it "rejects zero period on periodic and timerfd alarms":
+        var svc = ClockService.new()
+        expect(svc.clock_arm_periodic_checked(0u64, 5u64, 1u64).is_err()).to_equal(true)
+        expect(svc.clock_arm_timerfd_checked(0u64, 5u64, 1u64).is_err()).to_equal(true)
+        expect(svc.clock_arm_periodic(0u64, 5u64, 1u64).is_null()).to_equal(true)
+        expect(svc.clock_arm_timerfd(0u64, 5u64, 1u64).is_null()).to_equal(true)
+        expect(svc.clock_pending_count()).to_equal(0)
+
+    it "rejects stale generational handles on clock_cancel after slot reuse":
+        var svc = ClockService.new()
+        val stale = svc.clock_arm_oneshot(10u64, 1u64)
+        expect(svc.clock_cancel(stale)).to_equal(true)
+        val fresh = svc.clock_arm_oneshot(20u64, 2u64)
+        expect(fresh.id).to_equal(stale.id)
+        expect(fresh.generation > stale.generation).to_equal(true)
+        expect(svc.clock_cancel(stale)).to_equal(false)
+        expect(svc.clock_pending_count()).to_equal(1)
+
+    it "enforces CLOCK_MAX_ALARMS capacity cap":
+        var svc = ClockService.new()
+        var i = 0
+        while i < CLOCK_MAX_ALARMS:
+            expect(svc.clock_arm_oneshot_checked(1000u64, 1u64).is_ok()).to_equal(true)
+            i = i + 1
+        expect(svc.clock_arm_oneshot_checked(1000u64, 1u64).is_err()).to_equal(true)
+        expect(svc.clock_arm_oneshot(1000u64, 1u64).is_null()).to_equal(true)
+        expect(svc.clock_pending_count()).to_equal(CLOCK_MAX_ALARMS)
+
+describe "SchedService hardening":
+    it "saturates usage and tick math and validates class/priority":
+        val max_u64: u64 = 0xFFFFFFFFFFFFFFFFu64
+        expect(sched_saturating_add_u64(max_u64 - 1u64, 10u64)).to_equal(max_u64)
+        expect(sched_is_valid_priority(0)).to_equal(true)
+        expect(sched_is_valid_priority(4)).to_equal(true)
+        expect(sched_is_valid_priority(-1)).to_equal(false)
+        expect(sched_is_valid_priority(5)).to_equal(false)
+        expect(sched_is_valid_class(SCHED_IDLE)).to_equal(true)
+        expect(sched_is_valid_class(SCHED_IDLE + 1u32)).to_equal(false)
+
+    it "rejects invalid priorities, invalid classes, and duplicate task IDs":
+        var svc = SchedService.new()
+        expect(svc.sched_register_task_checked(1u32, SCHED_NORMAL, -1, 0).is_err()).to_equal(true)
+        expect(svc.sched_register_task_checked(1u32, SCHED_NORMAL, 5, 0).is_err()).to_equal(true)
+        expect(svc.sched_register_task_checked(1u32, SCHED_IDLE + 1u32, PRIO_NORMAL, 0).is_err()).to_equal(true)
+        expect(svc.sched_register_task_checked(42u32, SCHED_DRIVER, PRIO_HIGH, 0).is_ok()).to_equal(true)
+        expect(svc.sched_register_task_checked(42u32, SCHED_DRIVER, PRIO_LOW, 0).is_err()).to_equal(true)
+        expect(svc.sched_recommend_priority(42u32)).to_equal(PRIO_HIGH)
+
+    it "saturates CPU usage accumulation without wrapping":
+        var svc = SchedService.new()
+        val max_u64: u64 = 0xFFFFFFFFFFFFFFFFu64
+        expect(svc.sched_register_task_checked(7u32, SCHED_NORMAL, PRIO_NORMAL, 0).is_ok()).to_equal(true)
+        expect(svc.sched_record_usage(7u32, max_u64 - 5u64)).to_equal(true)
+        expect(svc.sched_record_usage(7u32, 100u64)).to_equal(true)
+        val slot = svc.world.cpu_usages.get_slot_checked(Entity(id: 0, generation: 1), svc.world.base.alloc)
+        expect(svc.world.cpu_usages.dense[slot].ticks_consumed).to_equal(max_u64)
+
+    it "enforces SCHED_MAX_TASKS capacity cap":
+        var svc = SchedService.new()
+        var i = 0
+        while i < SCHED_MAX_TASKS:
+            expect(svc.sched_register_task_checked((i + 1) as u32, SCHED_NORMAL, PRIO_NORMAL, 0).is_ok()).to_equal(true)
+            i = i + 1
+        expect(svc.sched_register_task_checked(9999u32, SCHED_NORMAL, PRIO_NORMAL, 0).is_err()).to_equal(true)
+
+describe "workload_manifest hardening":
+    it "accepts a bounded normalized manifest":
+        expect(compile_workload_manifest(_base_manifest()).is_ok()).to_equal(true)
+
+    it "rejects path traversal, double slashes, dot segments, and empty/whitespace IDs":
+        var trav = _base_manifest()
+        trav.image.executable_path = "/system/../bin/evil"
+        expect(compile_workload_manifest(trav).is_err()).to_equal(true)
+
+        var dotseg = _base_manifest()
+        dotseg.image.executable_path = "/system/./test.smf"
+        expect(compile_workload_manifest(dotseg).is_err()).to_equal(true)
+
+        var dbl = _base_manifest()
+        dbl.image.executable_path = "/system//test.smf"
+        expect(compile_workload_manifest(dbl).is_err()).to_equal(true)
+
+        var ws_id = _base_manifest()
+        ws_id.identity.principal_id = "   "
+        expect(compile_workload_manifest(ws_id).is_err()).to_equal(true)
+
+        var fs_dot = _base_manifest()
+        fs_dot.isolation.filesystem_view = "/data/./sub"
+        expect(compile_workload_manifest(fs_dot).is_err()).to_equal(true)
+
+    it "rejects unbounded memory, process, io_weight, restarts, grants, and syscalls":
+        var mem = _base_manifest()
+        mem.resources.memory_pages = WORKLOAD_MAX_MEMORY_PAGES + 1u64
+        expect(compile_workload_manifest(mem).is_err()).to_equal(true)
+
+        var procs = _base_manifest()
+        procs.resources.process_limit = WORKLOAD_MAX_PROCESS_LIMIT + 1u64
+        expect(compile_workload_manifest(procs).is_err()).to_equal(true)
+
+        var io = _base_manifest()
+        io.resources.io_weight = WORKLOAD_MAX_IO_WEIGHT + 1u64
+        expect(compile_workload_manifest(io).is_err()).to_equal(true)
+
+        var restarts = _base_manifest()
+        restarts.lifecycle.max_restarts = WORKLOAD_MAX_RESTARTS + 1u64
+        expect(compile_workload_manifest(restarts).is_err()).to_equal(true)
+
+        var grants: [CapGrant] = []
+        var g = 0u64
+        while g <= WORKLOAD_MAX_GRANTS:
+            grants = grants.push(CapGrant(
+                label: "g{g}",
+                requested: CapabilityKind.FileRead(path_prefix: "/system"),
+                atten: atten_identity()
+            ))
+            g = g + 1u64
+        var too_many_grants = _base_manifest()
+        too_many_grants.authority.grants = grants
+        expect(compile_workload_manifest(too_many_grants).is_err()).to_equal(true)
+
+        var syscalls: [u64] = []
+        var s = 0u64
+        while s <= WORKLOAD_MAX_SYSCALLS:
+            syscalls = syscalls.push(s + 1u64)
+            s = s + 1u64
+        var too_many_syscalls = _base_manifest()
+        too_many_syscalls.isolation.syscall_allowlist = syscalls
+        expect(compile_workload_manifest(too_many_syscalls).is_err()).to_equal(true)
