@@ -132,7 +132,10 @@ typedef struct {
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
 #define HEAP_OBJECT 4
-#define HEAP_ENUM   7
+#define HEAP_ENUM      7
+#define HEAP_CLOSURE   9
+#define HEAP_WIDE_INT  20
+#define HEAP_WIDE_UINT 21
 
 typedef struct {
     HeapHeader   hdr;
@@ -815,6 +818,20 @@ RuntimeValue rt_enum_check_discriminant(RuntimeValue value, RuntimeValue expecte
 
 /* rt_enum_id lives in src/os/kernel/arch/arm32/runtime_value_shims.spl. */
 
+/* Hosted/codegen ABI (runtime.h, runtime_sffi.rs, arm64/riscv64/aarch64
+ * baremetal stubs): (i64 value, i64 expected_enum_id, i64 expected_discriminant) -> i8.
+ * ID zero is the legacy untyped enum lane (including Result). */
+int8_t rt_enum_check_variant(int64_t value, int64_t expected_enum_id, int64_t expected_discriminant)
+{
+    RuntimeValue rv = (RuntimeValue)value;
+    if (!IS_HEAP(rv)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(rv);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if ((int64_t)e->discriminant != expected_discriminant) return 0;
+    return (expected_enum_id == 0 || e->enum_id == 0 ||
+            (int64_t)e->enum_id == expected_enum_id) ? 1 : 0;
+}
+
 /* rt_is_none(value) → 1 if nil or None enum, 0 otherwise */
 RuntimeValue rt_is_none(RuntimeValue value)
 {
@@ -1114,7 +1131,110 @@ S2(rt_result_ok) S2(rt_result_err) S1(rt_result_is_ok) S1(rt_result_is_err)
 S1(rt_result_unwrap) S2(rt_result_unwrap_or)
 
 S1(rt_weak_ref) S1(rt_weak_deref)
-S1(rt_closure_new) S2(rt_closure_call) S1(rt_closure_bind)
+S2(rt_closure_call) S1(rt_closure_bind)
+
+typedef struct {
+    HeapHeader   hdr;
+    uint64_t     func_ptr;
+    uint32_t     capture_count;
+    uint32_t     _pad;
+    RuntimeValue captures[];
+} RuntimeClosure;
+
+static RuntimeClosure *arm32_as_closure(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return (RuntimeClosure *)0;
+    RuntimeClosure *c = (RuntimeClosure *)DECODE_PTR(value);
+    if (!c || c->hdr.type != HEAP_CLOSURE) return (RuntimeClosure *)0;
+    return c;
+}
+
+/* Codegen ABI (runtime_sffi.rs):
+ *   rt_closure_new         (I64, I32)      -> I64
+ *   rt_closure_set_capture (I64, I32, I64) -> I8
+ *   rt_closure_get_capture (I64, I32)      -> I64
+ *   rt_closure_func_ptr    (I64)           -> I64
+ * Matches riscv64/boot/baremetal_runtime_core.inc.c and ARMv7-A AAPCS. */
+RuntimeValue rt_closure_new(RuntimeValue func_ptr, uint32_t capture_count)
+{
+    if (!func_ptr || capture_count > 4096U) return NIL_VALUE;
+    size_t sz = sizeof(RuntimeClosure) + (size_t)capture_count * sizeof(RuntimeValue);
+    RuntimeClosure *c = (RuntimeClosure *)malloc(sz);
+    if (!c) return NIL_VALUE;
+    c->hdr.type = HEAP_CLOSURE;
+    c->hdr.size = (uint32_t)sz;
+    c->func_ptr = (uint64_t)func_ptr;
+    c->capture_count = capture_count;
+    c->_pad = 0U;
+    for (uint32_t i = 0; i < capture_count; i++) c->captures[i] = NIL_VALUE;
+    return ENCODE_PTR(c);
+}
+
+int8_t rt_closure_set_capture(RuntimeValue closure, uint32_t index, RuntimeValue value)
+{
+    RuntimeClosure *c = arm32_as_closure(closure);
+    if (!c || index >= c->capture_count) return 0;
+    c->captures[index] = value;
+    return 1;
+}
+
+RuntimeValue rt_closure_get_capture(RuntimeValue closure, uint32_t index)
+{
+    RuntimeClosure *c = arm32_as_closure(closure);
+    if (!c || index >= c->capture_count) return NIL_VALUE;
+    return c->captures[index];
+}
+
+RuntimeValue rt_closure_func_ptr(RuntimeValue closure)
+{
+    RuntimeClosure *c = arm32_as_closure(closure);
+    return c ? (RuntimeValue)c->func_ptr : 0;
+}
+
+/* Boxed wide integers for values outside the signed 61-bit inline payload. */
+typedef struct {
+    HeapHeader hdr;
+    int64_t    value;
+} RuntimeWideInt;
+
+typedef struct {
+    HeapHeader hdr;
+    uint64_t   value;
+} RuntimeWideUInt;
+
+static int arm32_int_fits_tagged(int64_t v)
+{
+    return v >= -((int64_t)1 << 60) && v < ((int64_t)1 << 60);
+}
+
+int64_t rt_value_int_wide(int64_t value)
+{
+    if (arm32_int_fits_tagged(value)) {
+        return (int64_t)ENCODE_INT(value);
+    }
+    RuntimeWideInt *n = (RuntimeWideInt *)malloc(sizeof(RuntimeWideInt));
+    if (!n) return (int64_t)ENCODE_INT(value);
+    n->hdr.type = HEAP_WIDE_INT;
+    n->hdr.size = (uint32_t)sizeof(RuntimeWideInt);
+    n->value = value;
+    return (int64_t)ENCODE_PTR(n);
+}
+
+int64_t rt_value_as_int_wide(int64_t value)
+{
+    RuntimeValue rv = (RuntimeValue)value;
+    if (IS_HEAP(rv)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR(rv);
+        if (h && h->type == HEAP_WIDE_INT) return ((RuntimeWideInt *)h)->value;
+        if (h && h->type == HEAP_WIDE_UINT) return (int64_t)((RuntimeWideUInt *)h)->value;
+        return value;
+    }
+    if (IS_INT(rv)) return DECODE_INT(rv);
+    if (IS_NIL(rv)) return 0;
+    if (rv == TRUE_VALUE) return 1;
+    if (rv == FALSE_VALUE) return 0;
+    return value;
+}
 
 
 RuntimeValue rt_mmio_read_u8_real(RuntimeValue addr)
