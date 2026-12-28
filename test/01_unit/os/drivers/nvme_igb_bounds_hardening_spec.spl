@@ -1,0 +1,235 @@
+# Focused bounds, alignment, and overflow hardening checks for NVMe and Intel IGB drivers.
+use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read32, mmio_write32, mmio_write64}
+use os.kernel.types.device_mem_types.{new_device_grant}
+use os.async.os_poll.{OsPoll}
+use os.async.os_waker.{OsWaker}
+use os.drivers.nvme.nvme_types.{NVME_ADMIN_IDENTIFY, NVME_ADMIN_CREATE_IOCQ, NVME_ADMIN_CREATE_IOSQ, IDENTIFY_CNS_NAMESPACE}
+use os.drivers.nvme.nvme_admin_command.{
+    NvmeAdminCommand,
+    nvme_admin_opcode_known,
+    nvme_admin_command_valid_reason,
+    nvme_admin_identify_controller,
+    nvme_admin_identify_namespace,
+    nvme_admin_create_io_completion_queue,
+    nvme_admin_create_io_submission_queue
+}
+use os.drivers.nvme.nvme_async.{NvmeAsyncCompletion}
+use os.drivers.nvme.nvme_block_device.{nvme_block_lba_range_reason}
+use os.drivers.nvme.nvme_controller_contract.{
+    NvmeControllerRegs,
+    nvme_controller_facts,
+    nvme_namespace_facts,
+    nvme_namespace_refusal_reason
+}
+use os.drivers.nvme._NvmeDriver.bulk_io.{nvme_4k_dma_slot_addr, nvme_4k_dma_buffer_reason}
+use os.drivers.nvme._NvmeDriver.dma_allocation.{
+    nvme_alloc_dma,
+    nvme_dma_answer,
+    nvme_alloc_dma_runtime_fallback
+}
+use os.drivers.nvme.nvme_driver.{NvmeDriver}
+use os.drivers.nvme.nvme_queue.{NvmeQueuePair, nvme_reset_controller_state_for_test}
+use os.drivers.intel_igb.igb_device.{
+    IntelIgbDevice,
+    igb_validate_bar0,
+    igb_validate_mmio_offset,
+    igb_validate_mac_bytes,
+    igb_validate_ring,
+    igb_validate_ring_index,
+    igb_validate_tx_frame,
+    igb_validate_rx_buffer
+}
+
+val U64_MAX: u64 = 18446744073709551615u64
+val I64_MAX_U64: u64 = 9223372036854775807u64
+
+describe "NVMe admin command bounds hardening":
+    it "rejects unaligned, overflowing, broadcast, and undersized queue resources":
+        expect(nvme_admin_identify_controller(0x200010u64).unwrap_err()).to_equal("nvme-admin-identify-buffer-unaligned")
+        expect(nvme_admin_identify_controller(0xFFFFFFFFFFFFF000u64).unwrap_err()).to_equal("nvme-admin-identify-buffer-overflow")
+        expect(nvme_admin_identify_namespace(0xFFFFFFFFu32, 0x200000u64).unwrap_err()).to_equal("nvme-admin-identify-namespace-broadcast")
+        expect(nvme_admin_identify_namespace(1u32, 0x200004u64).unwrap_err()).to_equal("nvme-admin-identify-buffer-unaligned")
+        expect(nvme_admin_identify_namespace(1u32, 0xFFFFFFFFFFFFF000u64).unwrap_err()).to_equal("nvme-admin-identify-buffer-overflow")
+        expect(nvme_admin_create_io_completion_queue(1u16, 1u16, 0x300000u64).unwrap_err()).to_equal("nvme-admin-iocq-depth-too-small")
+        expect(nvme_admin_create_io_completion_queue(1u16, 64u16, 0x300010u64).unwrap_err()).to_equal("nvme-admin-iocq-phys-unaligned")
+        expect(nvme_admin_create_io_completion_queue(1u16, 512u16, 0xFFFFFFFFFFFFF000u64).unwrap_err()).to_equal("nvme-admin-iocq-phys-overflow")
+        expect(nvme_admin_create_io_submission_queue(1u16, 1u16, 1u16, 0x310000u64).unwrap_err()).to_equal("nvme-admin-iosq-depth-too-small")
+        expect(nvme_admin_create_io_submission_queue(1u16, 64u16, 1u16, 0x310008u64).unwrap_err()).to_equal("nvme-admin-iosq-phys-unaligned")
+        expect(nvme_admin_create_io_submission_queue(1u16, 128u16, 1u16, 0xFFFFFFFFFFFFF000u64).unwrap_err()).to_equal("nvme-admin-iosq-phys-overflow")
+
+    it "validates admin opcodes, PRP2 alignment, and command payloads":
+        expect(nvme_admin_opcode_known(NVME_ADMIN_IDENTIFY)).to_equal(true)
+        expect(nvme_admin_opcode_known(NVME_ADMIN_CREATE_IOCQ)).to_equal(true)
+        expect(nvme_admin_opcode_known(NVME_ADMIN_CREATE_IOSQ)).to_equal(true)
+        expect(nvme_admin_opcode_known(0xFEu8)).to_equal(false)
+
+        val bad_op = NvmeAdminCommand(opcode: 0xFEu8, nsid: 0u32, prp1: 0u64, prp2: 0u64, cdw10: 0u32, cdw11: 0u32, cdw12: 0u32)
+        expect(nvme_admin_command_valid_reason(bad_op)).to_equal("nvme-admin-opcode-unsupported")
+
+        val bad_prp2 = NvmeAdminCommand(opcode: NVME_ADMIN_IDENTIFY, nsid: 0u32, prp1: 0x200000u64, prp2: 0x201004u64, cdw10: 1u32, cdw11: 0u32, cdw12: 0u32)
+        expect(nvme_admin_command_valid_reason(bad_prp2)).to_equal("nvme-admin-prp2-unaligned")
+
+        val bad_ns = NvmeAdminCommand(opcode: NVME_ADMIN_IDENTIFY, nsid: 0xFFFFFFFFu32, prp1: 0x200000u64, prp2: 0u64, cdw10: IDENTIFY_CNS_NAMESPACE, cdw11: 0u32, cdw12: 0u32)
+        expect(nvme_admin_command_valid_reason(bad_ns)).to_equal("nvme-admin-identify-namespace-broadcast")
+
+describe "NVMe async completion fail-fast guards":
+    it "completes immediately with error status for invalid command ID or uninitialized queue":
+        var waker = OsWaker.new(0u64, 0u64)
+        var bad_cmd = NvmeAsyncCompletion.new(NvmeQueuePair.new(1u16, 8u16), 0xFFFFu16, 1u64)
+        match bad_cmd.poll(waker):
+            case OsPoll.Ready(status): expect(status).to_equal(0xFFFFFFFFu32)
+            case OsPoll.Pending: expect(false).to_equal(true)
+
+        var uninit_q = NvmeAsyncCompletion.new(NvmeQueuePair.new(1u16, 8u16), 0u16, 1u64)
+        match uninit_q.poll(waker):
+            case OsPoll.Ready(status): expect(status).to_equal(0xFFFFFFFFu32)
+            case OsPoll.Pending: expect(false).to_equal(true)
+
+describe "NVMe block device checked LBA and buffer bounds":
+    it "rejects u64 LBA wraparound, zero count, unaligned/zero buffer, and buffer overflow":
+        expect(nvme_block_lba_range_reason(0u64, 1u32, 512u32, 16u64, 0x2000u64, "read")).to_equal("ready")
+        expect(nvme_block_lba_range_reason(U64_MAX, 1u32, 512u32, 16u64, 0x2000u64, "read")).to_equal("NVMe: read beyond namespace capacity")
+        expect(nvme_block_lba_range_reason(0u64, 0u32, 512u32, 16u64, 0x2000u64, "write")).to_equal("NVMe: write zero sector count")
+        expect(nvme_block_lba_range_reason(0u64, 1u32, 512u32, 16u64, 0u64, "read")).to_equal("NVMe: read DMA buffer zero")
+        expect(nvme_block_lba_range_reason(0u64, 1u32, 512u32, 16u64, 0x2002u64, "write")).to_equal("NVMe: write DMA buffer unaligned")
+        expect(nvme_block_lba_range_reason(0u64, 1u32, 0u32, 16u64, 0x2000u64, "read")).to_equal("NVMe: read sector size unknown")
+        expect(nvme_block_lba_range_reason(0u64, 1u32, 512u32, 16u64, U64_MAX - 3u64, "write")).to_equal("NVMe: write DMA buffer overflow")
+
+describe "NVMe controller and namespace contract guards":
+    it "rejects floating VS register, zero required queue depth, and broadcast NSID":
+        val q35_cap = 0x4018200f0107ffu64
+        val bad_vs = nvme_controller_facts(NvmeControllerRegs(cap: q35_cap, vs: 0xFFFFFFFFu32, cc: 0u32, csts: 0u32), 64u32)
+        expect(bad_vs.valid).to_equal(false)
+
+        val zero_req = nvme_controller_facts(NvmeControllerRegs(cap: q35_cap, vs: 0x00010300u32, cc: 0u32, csts: 0u32), 0u32)
+        expect(zero_req.valid).to_equal(false)
+
+        val broadcast_ns = nvme_namespace_facts(0xFFFFFFFFu32, 8192u64, 0u8, 9u32 << 16)
+        expect(broadcast_ns.usable).to_equal(false)
+        expect(nvme_namespace_refusal_reason(broadcast_ns)).to_equal("nvme-namespace-id-broadcast")
+
+describe "NVMe 4K bulk DMA buffer bounds":
+    it "rejects zero base, unaligned buffers, undersized buffers, and full-length wraparound":
+        expect(nvme_4k_dma_slot_addr(0u64, 0u64).unwrap_err()).to_equal("NVMe: 4K batch DMA address zero")
+        expect(nvme_4k_dma_buffer_reason(0x1000u64, 8192u64, 2u64)).to_equal("ready")
+        expect(nvme_4k_dma_buffer_reason(0x1000u64, 4096u64, 0u64)).to_equal("NVMe: empty 4K batch")
+        expect(nvme_4k_dma_buffer_reason(0u64, 4096u64, 1u64)).to_equal("NVMe: 4K DMA address zero")
+        expect(nvme_4k_dma_buffer_reason(0x1004u64, 4096u64, 1u64)).to_equal("NVMe: 4K DMA address not page-aligned")
+        expect(nvme_4k_dma_buffer_reason(0x1000u64, 4095u64, 1u64)).to_equal("NVMe: shared DMA buffer too small")
+        expect(nvme_4k_dma_buffer_reason(0xFFFFFFFFFFFFF000u64, 4096u64, 1u64)).to_equal("NVMe: 4K batch DMA address overflow")
+
+describe "NVMe DMA allocation bounds":
+    it "rejects zero size, oversized requests, range wraparound, and handle overflow":
+        expect(nvme_alloc_dma(0u64).unwrap_err()).to_equal("DMA allocation size zero")
+        expect(nvme_alloc_dma(I64_MAX_U64 + 1u64).unwrap_err()).to_equal("DMA allocation size overflow")
+        expect(nvme_dma_answer(0u64, 0x40000, 0x7000u64, 1u64).unwrap_err()).to_equal("DMA allocation size zero")
+        expect(nvme_dma_answer(8192u64, 0x40000, 0xFFFFFFFFFFFFF000u64, 1u64).unwrap_err()).to_equal("DMA physical address range overflow")
+        expect(nvme_dma_answer(8192u64, 0x40000, 0x7000u64, I64_MAX_U64 + 1u64).unwrap_err()).to_equal("DMA allocation handle overflow")
+        expect(nvme_alloc_dma_runtime_fallback(0u64, "fail").unwrap_err()).to_equal("DMA allocation size zero")
+        expect(nvme_alloc_dma_runtime_fallback(I64_MAX_U64 + 1u64, "fail").unwrap_err()).to_equal("DMA allocation size overflow")
+
+describe "NvmeDriver BAR0, namespace, and capacity guards":
+    it "rejects zero or undersized BAR0 and zero or broadcast NSID":
+        mmio_reset_for_test()
+        nvme_reset_controller_state_for_test()
+        var driver = NvmeDriver.new()
+
+        var zero_bar = new_device_grant()
+        zero_bar.bar0_phys = 0u64
+        expect(driver.init_from_grant(zero_bar).unwrap_err()).to_equal("NVMe: BAR0 physical address zero")
+
+        var high_edge = new_device_grant()
+        high_edge.bar0_phys = 0xC00000FF00u64
+        expect(driver.init_from_grant(high_edge).unwrap_err()).to_equal("NVMe: BAR0 high window too small for controller registers")
+
+        var tiny_bar = new_device_grant()
+        tiny_bar.bar0_phys = 0xE0000000u64
+        tiny_bar.bar0_size = 0x100u64
+        expect(driver.init_from_grant(tiny_bar).is_err()).to_equal(true)
+
+        expect(driver.init_baremetal(0, 0).unwrap_err()).to_equal("[nvme] BAR0 virtual address invalid")
+        expect(driver.init_baremetal(-22, 0).unwrap_err()).to_equal("[nvme] BAR0 virtual address invalid")
+        expect(driver.disable_controller().unwrap_err()).to_equal("NVMe: BAR0 not mapped")
+        expect(driver.enable_controller().unwrap_err()).to_equal("NVMe: BAR0 not mapped")
+        expect(driver.identify_namespace_id(0u32).unwrap_err()).to_contain("nvme-admin-identify-namespace-zero")
+        expect(driver.identify_namespace_id(0xFFFFFFFFu32).unwrap_err()).to_contain("nvme-admin-identify-namespace-broadcast")
+        expect(driver.namespace_sector_count(0u32).is_err()).to_equal(true)
+        expect(driver.namespace_sector_count(0xFFFFFFFFu32).is_err()).to_equal(true)
+        expect(driver.namespace_sector_size(0u32).is_err()).to_equal(true)
+        expect(driver.namespace_sector_size(0xFFFFFFFFu32).is_err()).to_equal(true)
+
+        val bad_cmd = NvmeAdminCommand(opcode: 0xFEu8, nsid: 0u32, prp1: 0u64, prp2: 0u64, cdw10: 0u32, cdw11: 0u32, cdw12: 0u32)
+        expect(driver.run_admin_command(bad_cmd, "bad").unwrap_err()).to_contain("BAR0 not mapped")
+        driver.bar0_virt = 0x10000000u64
+        expect(driver.run_admin_command(bad_cmd, "bad").unwrap_err()).to_contain("nvme-admin-opcode-unsupported")
+
+    it "saturates capacity_bytes on overflow and keeps zero_memory within bounds":
+        mmio_reset_for_test()
+        var driver = NvmeDriver.new()
+        driver.sector_size = 512u32
+        driver.sector_count = U64_MAX
+        expect(driver.capacity_bytes()).to_equal(U64_MAX)
+
+        mmio_write32(0x10004000u64, 0x11223344u32)
+        mmio_write32(0x10004004u64, 0x55667788u32)
+        driver.zero_memory(0u64, 16u64)
+        driver.zero_memory(0x10004000u64, 6u64)
+        expect(mmio_read32(0x10004000u64)).to_equal(0u32)
+        expect(mmio_read32(0x10004004u64)).to_equal(0x55667788u32)
+
+describe "Intel IGB bounds hardening":
+    it "validates BAR0, MMIO offsets, MACs, rings, and frames":
+        expect(igb_validate_bar0(0xFE000000u64, 0x20000u64).is_ok()).to_equal(true)
+        expect(igb_validate_bar0(0u64, 0x20000u64).unwrap_err()).to_equal("intel-igb: bar0 base zero")
+        expect(igb_validate_bar0(0xFE000010u64, 0x20000u64).unwrap_err()).to_equal("intel-igb: bar0 base not page-aligned")
+        expect(igb_validate_bar0(0xFE000000u64, 0x1000u64).unwrap_err()).to_equal("intel-igb: bar0 window too small")
+        expect(igb_validate_bar0(0xFFFFFFFFFFFE0000u64, 0x40000u64).unwrap_err()).to_equal("intel-igb: bar0 range overflow")
+
+        expect(igb_validate_mmio_offset(0x20000u64, 0x0008u64, 4u64).is_ok()).to_equal(true)
+        expect(igb_validate_mmio_offset(0x20000u64, 0x0002u64, 4u64).unwrap_err()).to_equal("intel-igb: unaligned mmio offset")
+        expect(igb_validate_mmio_offset(0x20000u64, 0x20000u64, 8u64).unwrap_err()).to_equal("intel-igb: mmio offset out of bounds")
+        expect(igb_validate_mmio_offset(0x20000u64, 0x1FFFCu64, 4u64).is_ok()).to_equal(true)
+        expect(igb_validate_mmio_offset(0x20000u64, 0x0000u64, 3u64).unwrap_err()).to_equal("intel-igb: invalid mmio access width")
+
+        expect(igb_validate_mac_bytes([0x52u8, 0x54u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8]).is_ok()).to_equal(true)
+        expect(igb_validate_mac_bytes([0x52u8, 0x54u8]).unwrap_err()).to_equal("intel-igb: mac length invalid")
+        expect(igb_validate_mac_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8]).unwrap_err()).to_equal("intel-igb: mac all zero")
+        expect(igb_validate_mac_bytes([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]).unwrap_err()).to_equal("intel-igb: mac multicast or broadcast")
+        expect(igb_validate_mac_bytes([0x01u8, 0x00u8, 0x5Eu8, 0x00u8, 0x00u8, 0x01u8]).unwrap_err()).to_equal("intel-igb: mac multicast or broadcast")
+
+        expect(igb_validate_ring(0x200000u64, 0x300000u64, 256u32).unwrap()).to_equal(4096u64)
+        expect(igb_validate_ring(0u64, 0x300000u64, 256u32).unwrap_err()).to_equal("intel-igb: ring address zero")
+        expect(igb_validate_ring(0x200040u64, 0x300000u64, 256u32).unwrap_err()).to_equal("intel-igb: ring phys not 128-byte aligned")
+        expect(igb_validate_ring(0x200000u64, 0x300000u64, 12u32).unwrap_err()).to_equal("intel-igb: ring descriptor count not multiple of 8")
+        expect(igb_validate_ring(0x200000u64, 0x300000u64, 8192u32).unwrap_err()).to_equal("intel-igb: ring descriptor count out of bounds")
+        expect(igb_validate_ring(0xFFFFFFFFFFFFF800u64, 0x300000u64, 256u32).unwrap_err()).to_equal("intel-igb: ring phys range overflow")
+
+        expect(igb_validate_ring_index(0u32, 8u32).is_ok()).to_equal(true)
+        expect(igb_validate_ring_index(8u32, 8u32).unwrap_err()).to_equal("intel-igb: ring index out of bounds")
+
+        expect(igb_validate_tx_frame(0x1000u64, 0x2000u64, 60u64).is_ok()).to_equal(true)
+        expect(igb_validate_tx_frame(0u64, 0x2000u64, 60u64).unwrap_err()).to_equal("intel-igb: tx frame address zero")
+        expect(igb_validate_tx_frame(0x1000u64, 0x2000u64, 10u64).unwrap_err()).to_equal("intel-igb: tx frame too short")
+        expect(igb_validate_tx_frame(0x1000u64, 0x2000u64, 2000u64).unwrap_err()).to_equal("intel-igb: tx frame too large")
+        expect(igb_validate_tx_frame(U64_MAX - 10u64, 0x2000u64, 60u64).unwrap_err()).to_equal("intel-igb: tx frame virt range overflow")
+
+        expect(igb_validate_rx_buffer(0x1000u64, 1522u64).is_ok()).to_equal(true)
+        expect(igb_validate_rx_buffer(0u64, 1522u64).unwrap_err()).to_equal("intel-igb: rx buffer address zero")
+        expect(igb_validate_rx_buffer(0x1000u64, 8u64).unwrap_err()).to_equal("intel-igb: rx buffer too small")
+        expect(igb_validate_rx_buffer(0x1000u64, 16384u64).unwrap_err()).to_equal("intel-igb: rx buffer too large")
+        expect(igb_validate_rx_buffer(U64_MAX - 10u64, 64u64).unwrap_err()).to_equal("intel-igb: rx buffer virt range overflow")
+
+    it "keeps honest pre-hardware NetworkDevice behavior and rejects bad MAC or link state":
+        val dev = IntelIgbDevice()
+        expect(dev.is_initialized()).to_equal(false)
+        expect(dev.link_up()).to_equal(false)
+        expect(dev.mac_address().len()).to_equal(0)
+        expect(dev.send_frame(0u64, 0x2000u64, 60u64).unwrap_err()).to_equal("intel-igb: tx frame address zero")
+        expect(dev.send_frame(0x1000u64, 0x2000u64, 60u64).unwrap_err()).to_equal("intel-igb: tx descriptor ring not implemented")
+        expect(dev.recv_frame(0u64, 1522u64)).to_equal(0u64)
+        expect(dev.recv_frame(0x1000u64, 1522u64)).to_equal(0u64)
+
+        val bad_dev = IntelIgbDevice(initialized: false, link: true, mac_bytes: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+        expect(bad_dev.link_up()).to_equal(false)
+        expect(bad_dev.mac_address().len()).to_equal(0)
