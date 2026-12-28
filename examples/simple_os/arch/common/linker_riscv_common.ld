@@ -19,6 +19,9 @@
  *   - /DISCARD/ rule
  */
 
+PROVIDE(__stack_size = 8M);
+PROVIDE(__heap_size = 192M);
+
 SECTIONS {
     /* Executable code — entry point first */
     .text : ALIGN(4K) {
@@ -52,7 +55,7 @@ SECTIONS {
     /* Kernel stack (8MB — Simple code uses large stack frames) */
     .stack (NOLOAD) : ALIGN(16) {
         _stack_bottom = .;
-        . += 8M;
+        . += __stack_size;
         _stack_top = .;
     } > RAM
 
@@ -67,7 +70,7 @@ SECTIONS {
      * to carry; 512 MiB of RAM backs it. NOLOAD: no flat-Image bytes. */
     .heap (NOLOAD) : ALIGN(4K) {
         __heap_start = .;
-        . += 192M;
+        . += __heap_size;
         __heap_end = .;
     } > RAM
 

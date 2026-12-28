@@ -21,6 +21,12 @@
 #ifndef ARRAY_CAPACITY
 #define ARRAY_CAPACITY(value) (value)
 #endif
+#ifndef ARRAY_FREE
+#define ARRAY_FREE(ptr) ((void)(ptr))
+#endif
+#ifndef ARRAY_MIN_CAP
+#define ARRAY_MIN_CAP 8U
+#endif
 
 typedef struct {
     HeapHeader    hdr;
@@ -68,11 +74,14 @@ static RuntimeArray *array_new(uint32_t cap)
 static void array_append(RuntimeArray *a, RuntimeValue value)
 {
     if (a->len >= a->cap) {
-        uint32_t cap = a->cap ? a->cap * 2 : 64;
+        if (a->cap > 0x07FFFFFFu) rt_heap_exhausted((size_t)-1);
+        uint32_t cap = a->cap ? a->cap * 2 : ARRAY_MIN_CAP;
+        RuntimeValue *old_items = a->items;
         RuntimeValue *items = array_items_new(a, cap);
-        for (uint32_t i = 0; i < a->len; i++) items[i] = a->items[i];
+        for (uint32_t i = 0; i < a->len; i++) items[i] = old_items[i];
         a->items = items;
         a->cap = cap;
+        if (old_items) ARRAY_FREE(old_items - 1);
     }
     a->items[a->len++] = value;
 }
@@ -82,7 +91,7 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
     int64_t cap = (int64_t)ARRAY_CAPACITY(cap_val);
     if (cap < 0 || cap > 0x0FFFFFFF) rt_heap_exhausted((size_t)-1);
-    return ENCODE_PTR(array_new(cap < 64 ? 64 : (uint32_t)cap));
+    return ENCODE_PTR(array_new(cap < (int64_t)ARRAY_MIN_CAP ? (uint32_t)ARRAY_MIN_CAP : (uint32_t)cap));
 }
 
 /* The array itself, which the caller can keep or ignore. */
@@ -136,7 +145,20 @@ RuntimeValue simpleos_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeV
     if (to < 0) to += a->len;
     if (from < 0) from = 0;
     if (to > a->len) to = a->len;
-    RuntimeArray *out = array_new(by == 1 && from < to ? (uint32_t)(to - from) : 0);
+    uint32_t count = 0;
+    if (from < to) {
+        if (by == 1) {
+            count = (uint32_t)(to - from);
+        } else {
+            int64_t pos = from;
+            while (pos < to) {
+                count++;
+                if (by >= to - pos) break;
+                pos += by;
+            }
+        }
+    }
+    RuntimeArray *out = array_new(count);
     while (from < to) {
         array_append(out, a->items[(uint32_t)from]);
         if (by >= to - from) break;
