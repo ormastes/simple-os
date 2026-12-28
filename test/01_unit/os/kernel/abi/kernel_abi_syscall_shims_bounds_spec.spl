@@ -1,0 +1,314 @@
+"""Boundary, truncation, overflow, and admission-gate tests for kernel/abi shims.
+
+Verifies the targeted fail-closed fixes in:
+- syscall_shim_file.spl (fd truncation, kernel path wraparound/NUL, out bounds, mount/unmount/cap_grant admission)
+- syscall_shim_device.spl (BDF upper-bit aliasing, free_dma size overflow)
+- syscall_shim_g11g12g13.spl (admission gates, 64->32 truncation, range overflow)
+- syscall_shim_time_log_sysinfo.spl (sysinfo/set_hostname admission)
+- syscall_shim_net.spl (network isolation enforcement, recv_from buffer bounds)
+- syscall_shim_process.spl (enter_user_blocking/set_priority/mmap* admission)
+- syscall_shim_ipc.spl (notification admission, wait_any count bounds)
+- desktop_launch_shim.spl (spl_slice_settle current_slot upper-bound guard)
+"""
+
+use std.spec.{describe, it, expect}
+use os.kernel.abi.syscall_shim.{shim_init}
+use os.kernel.abi.syscall_shim_state.{g_shim_scheduler, g_shim_ipc, g_shim_klog}
+use os.kernel.abi.desktop_launch_shim.{spl_slice_settle}
+use os.kernel.abi.syscall_shim_file.{
+    spl_shim_file_capability_check,
+    spl_shim_file_kernel_path_authorize,
+    spl_handle_file_read,
+    spl_handle_file_write,
+    spl_handle_file_close,
+    spl_handle_file_sync,
+    spl_handle_file_stat,
+    spl_handle_ftruncate,
+    spl_handle_lseek,
+    spl_handle_dup2,
+    spl_handle_dup,
+    spl_handle_fcntl,
+    spl_handle_mount,
+    spl_handle_unmount,
+    spl_handle_cap_grant
+}
+use os.kernel.abi.syscall_shim_device.{
+    spl_handle_alloc_dma,
+    spl_handle_free_dma,
+    spl_handle_dma_sync_for_device,
+    spl_handle_dma_sync_for_cpu
+}
+use os.kernel.abi.syscall_shim_g11g12g13.{
+    spl_handle_privctl,
+    spl_handle_mem_grant,
+    spl_handle_mem_revoke,
+    spl_handle_safecopy_from,
+    spl_handle_safecopy_to,
+    spl_handle_brk,
+    spl_handle_system_reboot,
+    spl_handle_schedctl
+}
+use os.kernel.abi.syscall_shim_time_log_sysinfo.{
+    spl_handle_sysinfo,
+    spl_handle_set_hostname
+}
+use os.kernel.abi.syscall_shim_net.{
+    spl_shim_net_capability_check,
+    spl_shim_net_direct_socket_check,
+    spl_shim_net_direct_bind_check,
+    spl_shim_net_direct_listener_check,
+    spl_shim_net_direct_outbound_check,
+    spl_handle_net_socket,
+    spl_handle_net_bind,
+    spl_handle_net_listen,
+    spl_handle_net_connect,
+    spl_handle_net_accept,
+    spl_handle_net_send_to,
+    spl_handle_net_recv_from,
+    spl_handle_net_if_config
+}
+use os.kernel.abi.syscall_shim_process.{
+    spl_handle_set_priority,
+    spl_handle_mmap,
+    spl_handle_munmap,
+    spl_handle_mprotect,
+    spl_handle_sys_mmap,
+    spl_handle_sys_munmap,
+    spl_handle_enter_user_blocking
+}
+use os.kernel.abi.syscall_shim_ipc.{
+    spl_handle_notification_create,
+    spl_handle_notification_signal,
+    spl_handle_notification_wait,
+    spl_handle_notification_poll,
+    spl_handle_notification_destroy,
+    spl_handle_notification_wait_any
+}
+use os.kernel.boot.mmio.{mmio_write8}
+use os.kernel.fd_table.{fd_table_init, fd_activate_task, fd_set, FD_TYPE_FAT32, O_RDWR}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.memory.user_copy.{set_kernel_caller_for_test}
+use os.kernel.memory.vmm_core.{vmm_map_page}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet, CapabilityToken}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags, VM_PRESENT, VM_WRITABLE, VM_USER, VM_NO_EXECUTE,
+    X86_USER_HIGH_LO, x86_kernel_root_map_refused}
+use os.kernel.types.task_types.{TaskId, TaskPriority}
+use test.helpers.syscall_fixture.{syscall_machine_begin}
+
+val _EPERM: i64 = -1
+val _EBADF: i64 = -9
+val _EACCES: i64 = -13
+val _EFAULT: i64 = -14
+val _EINVAL: i64 = -22
+val _OWN_BDF: u64 = 0x000300u64
+val _HIGH_BDF: u64 = 0x01000300u64
+val _FRAME: u64 = 0x14000000u64
+val _PAGE: u64 = _FRAME + (if x86_kernel_root_map_refused(_FRAME, true): X86_USER_HIGH_LO else: 0u64)
+
+fn _cap_set(owner: TaskId, kinds: [CapabilityKind]) -> CapabilitySet:
+    var caps: [CapabilityToken] = []
+    var tid: u64 = 1u64
+    for kind in kinds:
+        caps.push(CapabilityToken(
+            kind: kind, generation: 1u64, owner: owner.id,
+            token_id: tid, parent_token_id: 0u64, depth: 0
+        ))
+        tid = tid + 1u64
+    CapabilitySet(caps: caps, is_pledged: true)
+
+fn _install_task(kinds: [CapabilityKind]) -> TaskId:
+    fd_table_init()
+    var sched = Scheduler.new()
+    val caller = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.empty())
+    sched.current = caller
+    sched.current_slot = sched._find_slot(caller)
+    var ipc = IpcManager.new()
+    ipc.cap_manager.init_task(caller, _cap_set(caller, kinds))
+    set_kernel_caller_for_test(false)
+    shim_init(sched, ipc, KernelLog.new(16))
+    caller
+
+fn _install_isolated_net_task() -> TaskId:
+    fd_table_init()
+    var sched = Scheduler.new()
+    val caller = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.empty())
+    sched.current = caller
+    val slot = sched._find_slot(caller)
+    sched.current_slot = slot
+    var tcb = sched.tasks[slot].unwrap()
+    tcb.isolation.allow_network = false
+    tcb.isolation.profile_id = 7u64
+    sched.tasks[slot] = Some(tcb)
+    var ipc = IpcManager.new()
+    ipc.cap_manager.init_task(caller, _cap_set(caller, [
+        CapabilityKind.NetSocketCreate,
+        CapabilityKind.NetBindIpv4(address: 0x0100007Fu32, port: 8080u16),
+        CapabilityKind.NetListen(port: 8080u16),
+        CapabilityKind.NetConnect(port: 0u16),
+        CapabilityKind.NetRaw
+    ]))
+    set_kernel_caller_for_test(false)
+    shim_init(sched, ipc, KernelLog.new(16))
+    caller
+
+fn _restore():
+    set_kernel_caller_for_test(true)
+    shim_init(Scheduler.new(), IpcManager.new(), KernelLog.new(16))
+
+fn _write_path_bytes(addr: u64, s: text):
+    var i: u64 = 0u64
+    while i < s.byte_len():
+        mmio_write8(addr + i, s.byte_at(i))
+        i = i + 1u64
+
+describe "kernel/abi file shim bounds and admission":
+    it "rejects upper-32-bit-poisoned fd values in capability check and fd shims":
+        val caller = _install_task([])
+        fd_activate_task(caller.id)
+        expect(fd_set(3, FD_TYPE_FAT32, O_RDWR, 1u64)).to_equal(0)
+        val poisoned: u64 = 0x100000003u64
+
+        expect(spl_shim_file_capability_check(31u64, 3u64, 0u64, 0u64, 0u64, 0u64)).to_equal(0)
+        expect(spl_shim_file_capability_check(31u64, poisoned, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_shim_file_capability_check(32u64, poisoned, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_shim_file_capability_check(78u64, poisoned, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+
+        expect(spl_handle_file_read(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_file_write(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_file_close(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_file_sync(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_file_stat(poisoned, 0u64, 0u64, 1u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_ftruncate(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_lseek(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_dup2(poisoned, 3u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_dup2(3u64, poisoned, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_dup(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        expect(spl_handle_fcntl(poisoned, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EBADF)
+        _restore()
+
+    it "rejects wrapping kernel path pointer, embedded NUL, and null/wrapping output buffer":
+        val _caller = _install_task([CapabilityKind.FileRead(path_prefix: "/")])
+        expect(syscall_machine_begin()).to_equal(true)
+        expect(vmm_map_page(VirtAddr(addr: _PAGE), PhysAddr(addr: _FRAME),
+            VmFlags(bits: VM_PRESENT | VM_WRITABLE | VM_USER | VM_NO_EXECUTE))).to_equal(true)
+
+        expect(spl_shim_file_kernel_path_authorize(30u64, 0xFFFFFFFFFFFFFFF8u64, 16u64, 0u64, _FRAME, 64u64)).to_equal(_EFAULT)
+
+        val nul_path = "/demo/a"
+        _write_path_bytes(_FRAME, nul_path)
+        mmio_write8(_FRAME + 3u64, 0u8)
+        expect(spl_shim_file_kernel_path_authorize(30u64, _FRAME, nul_path.byte_len(), 0u64, _FRAME + 128u64, 64u64)).to_equal(_EINVAL)
+
+        val ok_path = "/demo/file.txt"
+        _write_path_bytes(_FRAME, ok_path)
+        expect(spl_shim_file_kernel_path_authorize(30u64, _FRAME, ok_path.byte_len(), 0u64, 0u64, 64u64)).to_equal(_EFAULT)
+        expect(spl_shim_file_kernel_path_authorize(30u64, _FRAME, ok_path.byte_len(), 0u64, 0xFFFFFFFFFFFFFFF8u64, 64u64)).to_equal(_EFAULT)
+        _restore()
+
+    it "refuses mount, unmount, and cap_grant for unprivileged non-kernel callers":
+        val _caller = _install_task([])
+        expect(spl_handle_mount(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_unmount(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_cap_grant(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        _restore()
+
+describe "kernel/abi device shim BDF and DMA size bounds":
+    it "rejects out-of-range BDF values and overflowing free_dma size":
+        val _caller = _install_task([
+            CapabilityKind.DeviceDma(bdf_bus: 0u8, bdf_device: 3u8, bdf_func: 0u8, max_bytes: 8192u64)
+        ])
+        expect(spl_handle_alloc_dma(4096u64, 0u64, _HIGH_BDF, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_free_dma(0x100000u64, 4096u64, _HIGH_BDF, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_free_dma(0x100000u64, 0xFFFFFFFFFFFFFFFFu64, _OWN_BDF, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_dma_sync_for_device(1u64, _HIGH_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_dma_sync_for_cpu(1u64, _HIGH_BDF, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        val _max_caller = _install_task([
+            CapabilityKind.DeviceDma(bdf_bus: 0u8, bdf_device: 3u8, bdf_func: 0u8, max_bytes: 0xFFFFFFFFFFFFFFFFu64)
+        ])
+        expect(spl_handle_free_dma(0x100000u64, 0xFFFFFFFFFFFFFFFFu64, _OWN_BDF, 0u64, 0u64, 0u64)).to_equal(_EINVAL)
+        _restore()
+
+describe "kernel/abi g11/g12/g13 and time/sysinfo admission and bounds":
+    it "refuses unprivileged non-kernel callers on gated g11/g12/g13 and sysinfo/hostname shims":
+        val _caller = _install_task([])
+        expect(spl_handle_privctl(1u64, 1u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_mem_grant(1u64, 0x1000u64, 4096u64, 1u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_mem_revoke(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_safecopy_from(1u64, 1u64, 0u64, 0x1000u64, 8u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_safecopy_to(1u64, 1u64, 0u64, 0x1000u64, 8u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_brk(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_system_reboot(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_schedctl(0u64, 1u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_sysinfo(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_set_hostname(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        _restore()
+
+    it "rejects truncated ids and overflowing ranges for authorized g11/g12 callers":
+        val _caller = _install_task([CapabilityKind.SystemPrivilege, CapabilityKind.VmMap])
+        expect(spl_handle_privctl(0x100000001u64, 1u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_privctl(1u64, 0x100000001u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_privctl(1u64, 2u64, 0x100000002u64, 0u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_mem_grant(0x100000001u64, 0x1000u64, 16u64, 1u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_mem_grant(1u64, 0x1000u64, 16u64, 0x100000001u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_mem_grant(1u64, 0xFFFFFFFFFFFFFFF8u64, 16u64, 1u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_mem_revoke(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_mem_revoke(0x100000001u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_safecopy_from(0x100000001u64, 1u64, 0u64, 0x1000u64, 8u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_safecopy_from(1u64, 0u64, 0u64, 0x1000u64, 8u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_safecopy_from(1u64, 1u64, 0xFFFFFFFFFFFFFFF8u64, 0x1000u64, 16u64, 0u64)).to_equal(_EFAULT)
+        expect(spl_handle_safecopy_to(1u64, 1u64, 0u64, 0xFFFFFFFFFFFFFFF8u64, 16u64, 0u64)).to_equal(_EFAULT)
+        expect(spl_handle_sysinfo(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(1)
+        _restore()
+
+describe "kernel/abi net, process, ipc, and desktop shim guards":
+    it "enforces network isolation across net shim checks and handlers":
+        val _caller = _install_isolated_net_task()
+        expect(spl_shim_net_capability_check(70u64, 2u64, 1u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_shim_net_direct_socket_check()).to_equal(_EACCES)
+        expect(spl_shim_net_direct_bind_check(0x0100007Fu32, 8080u16)).to_equal(_EACCES)
+        expect(spl_shim_net_direct_listener_check(8080u16)).to_equal(_EACCES)
+        expect(spl_shim_net_direct_outbound_check()).to_equal(_EACCES)
+        expect(spl_handle_net_socket(2u64, 1u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_net_bind(3u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_net_listen(3u64, 8u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_net_connect(3u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_net_accept(3u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_net_send_to(3u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_net_recv_from(3u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        expect(spl_handle_net_if_config(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EACCES)
+        _restore()
+
+    it "rejects null and wrapping buffers on spl_handle_net_recv_from":
+        val _caller = _install_task([CapabilityKind.NetConnect(port: 0u16)])
+        expect(spl_handle_net_recv_from(3u64, 0u64, 16u64, 0u64, 0u64, 0u64)).to_equal(_EFAULT)
+        expect(spl_handle_net_recv_from(3u64, 0xFFFFFFFFFFFFFFF8u64, 16u64, 0u64, 0u64, 0u64)).to_equal(_EFAULT)
+        _restore()
+
+    it "enforces admission on process and notification shims and wait_any count bounds":
+        val _caller = _install_task([])
+        expect(spl_handle_enter_user_blocking(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_set_priority(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_mmap(0u64, 4096u64, 3u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_munmap(0x1000u64, 4096u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_mprotect(0x1000u64, 4096u64, 1u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_sys_mmap(0u64, 4096u64, 3u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_sys_munmap(0x1000u64, 4096u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_notification_create(0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_notification_signal(1u64, 1u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_notification_wait(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_notification_poll(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_notification_destroy(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EPERM)
+        expect(spl_handle_notification_wait_any(1u64, 0u64, 0u64, 0u64, 1u64, 0u64)).to_equal(_EPERM)
+
+        val _listen = _install_task([CapabilityKind.IpcListen(port_name: "")])
+        expect(spl_handle_notification_wait_any(1u64, 0u64, 0u64, 0u64, 0u64, 0u64)).to_equal(_EINVAL)
+        expect(spl_handle_notification_wait_any(1u64, 0u64, 0u64, 0u64, 5u64, 0u64)).to_equal(_EINVAL)
+        _restore()
+
+    it "guards spl_slice_settle against an out-of-bounds current_slot":
+        val caller = _install_task([])
+        g_shim_scheduler.current_slot = g_shim_scheduler.tasks.len() as i32 + 10i32
+        expect(spl_slice_settle(caller.id)).to_equal(0)
+        _restore()
