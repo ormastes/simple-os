@@ -1,0 +1,307 @@
+# Tests for dirty-volume FAT mirror marking and mount-time reconciliation.
+# Covers:
+#   - power cut between FAT copy 0 and copy 1 while growing a file -> dirty, reconciled, readable
+#   - corruption on a clean volume -> NOT overwritten, read_at still returns -EIO
+#   - truncate_empty failing mid-FAT-free -> stays dirty, reconciled on remount
+#   - free_unnamed_at failing mid-FAT-free -> stays dirty, reconciled on remount
+#   - rename_at replacing a file failing mid-_free_unnamed -> stays dirty, reconciled on remount
+#   - _sync_dirty_fat_copies bounds sync strictly to 2..data_clusters+2 and preserves top 4 bits
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use os.kernel.fs.fat32.{Fat32Filesystem, fat32_make_dirent, fat32_short_field}
+use os.kernel.errno.{EIO}
+
+val FILE_ATTR: u8 = 0x20u8
+val END: u32 = 0x0FFFFFFFu32
+val CLEAN_BIT: u32 = 0x08000000u32
+
+# Geometry: 32 reserved sectors, two 2-sector FATs (LBAs 32..33 and 34..35),
+# data starts at LBA 36, 2 sectors per cluster (1024 B/cluster).
+# Total sectors = 36 + 10 * 2 = 56 -> data_clusters = 10 (valid clusters 2..11).
+val FAT0_LBA: u64 = 32u64
+val FAT1_LBA: u64 = 34u64
+val DATA_LBA: u64 = 36u64
+val FAT_SIZE: u64 = 2u64
+val DATA_CLUSTERS: u32 = 10u32
+
+var d_lbas: [u64] = []
+var d_sectors: [[u8]] = []
+var d_fail_write_lba: u64 = 0u64
+var d_fail_write_count: i64 = 0
+var d_cut_after_fat0_cluster: u32 = 0u32
+var d_cut_triggered: bool = false
+var d_cut_writes_dead: bool = false
+var d_fail_fat1_writes: bool = false
+var d_fail_all_fat_on_fat1_after_clear_cluster: u32 = 0u32
+var d_fat_writes_dead: bool = false
+
+fn _d_blank() -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 512:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _d_load(lba: u64) -> [u8]:
+    var i = 0
+    while i < d_lbas.len():
+        if d_lbas[i] == lba:
+            return d_sectors[i].slice(0, 512)
+        i = i + 1
+    _d_blank()
+
+fn _d_store(lba: u64, data: [u8]):
+    var i = 0
+    while i < d_lbas.len():
+        if d_lbas[i] == lba:
+            d_sectors[i] = data.slice(0, 512)
+            return
+        i = i + 1
+    d_lbas.push(lba)
+    d_sectors.push(data.slice(0, 512))
+
+class DirtyDisk:
+    id: i64
+
+impl BlockDevice for DirtyDisk:
+    fn sector_size() -> u32:
+        512u32
+
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        if d_cut_writes_dead:
+            return Err("power cut")
+        Ok(_d_load(lba))
+
+    me fn write_sector(lba: u64, data: [u8]) -> Result<bool, text>:
+        if d_cut_writes_dead:
+            return Err("power cut")
+        if d_fat_writes_dead and lba >= FAT0_LBA and lba < DATA_LBA:
+            return Err("fat writes dead")
+        if d_fail_fat1_writes and lba >= FAT1_LBA and lba < DATA_LBA:
+            return Err("fat1 write fault")
+        if d_fail_all_fat_on_fat1_after_clear_cluster >= 2u32 and lba >= FAT1_LBA and lba < DATA_LBA:
+            val c = d_fail_all_fat_on_fat1_after_clear_cluster
+            val off0 = (c.to_i64() % 128) * 4
+            val f0 = _d_load(FAT0_LBA + c.to_u64() / 128u64)
+            val v0 = f0[off0].to_u32() | (f0[off0 + 1].to_u32() << 8u32) | (f0[off0 + 2].to_u32() << 16u32) | (f0[off0 + 3].to_u32() << 24u32)
+            if (v0 & 0x0FFFFFFFu32) == 0u32:
+                d_fat_writes_dead = true
+                return Err("fat1 write fault with rollback blocked")
+        if d_fail_write_lba > 0u64 and lba == d_fail_write_lba:
+            if d_fail_write_count > 0:
+                d_fail_write_count = d_fail_write_count - 1
+            if d_fail_write_count == 0:
+                return Err("injected write fault")
+        _d_store(lba, data)
+        if d_cut_after_fat0_cluster >= 2u32 and lba == FAT0_LBA:
+            val off = d_cut_after_fat0_cluster.to_i64() * 4
+            val v = data[off].to_u32() | (data[off + 1].to_u32() << 8u32) | (data[off + 2].to_u32() << 16u32) | (data[off + 3].to_u32() << 24u32)
+            if (v & 0x0FFFFFFFu32) != END and (v & 0x0FFFFFFFu32) != 0u32:
+                d_cut_triggered = true
+                d_cut_writes_dead = true
+        Ok(true)
+
+    me fn flush() -> Result<bool, text>:
+        Ok(not d_cut_writes_dead)
+
+fn _d_reset_faults():
+    d_fail_write_lba = 0u64
+    d_fail_write_count = 0
+    d_cut_after_fat0_cluster = 0u32
+    d_cut_triggered = false
+    d_cut_writes_dead = false
+    d_fail_fat1_writes = false
+    d_fail_all_fat_on_fat1_after_clear_cluster = 0u32
+    d_fat_writes_dead = false
+
+fn _d_fat_get_raw(copy: u64, cluster: u32) -> u32:
+    val sec_idx = cluster.to_u64() / 128u64
+    val off = (cluster.to_i64() % 128) * 4
+    val s = _d_load(FAT0_LBA + copy * FAT_SIZE + sec_idx)
+    s[off].to_u32() | (s[off + 1].to_u32() << 8u32) | (s[off + 2].to_u32() << 16u32) | (s[off + 3].to_u32() << 24u32)
+
+fn _d_fat_set_copy_raw(copy: u64, cluster: u32, value: u32):
+    val sec_idx = cluster.to_u64() / 128u64
+    val off = (cluster.to_i64() % 128) * 4
+    val lba = FAT0_LBA + copy * FAT_SIZE + sec_idx
+    var s = _d_load(lba)
+    s[off] = (value & 0xFFu32).to_u8()
+    s[off + 1] = ((value >> 8u32) & 0xFFu32).to_u8()
+    s[off + 2] = ((value >> 16u32) & 0xFFu32).to_u8()
+    s[off + 3] = ((value >> 24u32) & 0xFFu32).to_u8()
+    _d_store(lba, s)
+
+fn _d_fat_set(cluster: u32, value: u32):
+    _d_fat_set_copy_raw(0u64, cluster, value)
+    _d_fat_set_copy_raw(1u64, cluster, value)
+
+fn _d_put_root(slot: i64, name: text, start: u32, size: u32):
+    val entry = fat32_make_dirent(fat32_short_field(name), FILE_ATTR, start, size)
+    val lba = DATA_LBA + (slot / 16).to_u64()
+    var s = _d_load(lba)
+    val at = (slot % 16) * 32
+    var i = 0
+    while i < 32:
+        s[at + i] = entry[i]
+        i = i + 1
+    _d_store(lba, s)
+
+fn _d_setup_volume():
+    d_lbas = []
+    d_sectors = []
+    _d_reset_faults()
+    var b = _d_blank()
+    b[12] = 2u8            # 512 bytes per sector
+    b[13] = 2u8            # 2 sectors per cluster
+    b[14] = 32u8           # 32 reserved sectors
+    b[16] = 2u8            # 2 FAT copies
+    b[32] = 56u8           # 56 total sectors -> 10 data clusters (2..11)
+    b[36] = 2u8            # 2 sectors per FAT
+    b[44] = 2u8            # root cluster = 2
+    b[82] = 0x46u8
+    b[83] = 0x41u8
+    b[84] = 0x54u8
+    b[85] = 0x33u8
+    b[86] = 0x32u8
+    b[510] = 0x55u8
+    b[511] = 0xAAu8
+    _d_store(0u64, b)
+    _d_fat_set(0u32, 0x0FFFFFF8u32)
+    _d_fat_set(1u32, END)
+    _d_fat_set(2u32, END)
+    # /GROW.BIN: clusters 3 -> 4 (1500 bytes, room to grow into cluster 5+)
+    _d_put_root(0, "GROW.BIN", 3u32, 1500u32)
+    _d_fat_set(3u32, 4u32)
+    _d_fat_set(4u32, END)
+    var c3 = _d_blank()
+    c3[0] = 0x41u8
+    _d_store(DATA_LBA + 2u64, c3)
+    var c4 = _d_blank()
+    c4[0] = 0x42u8
+    _d_store(DATA_LBA + 4u64, c4)
+    # /SRC.BIN: cluster 5 (100 bytes)
+    _d_put_root(1, "SRC.BIN", 5u32, 100u32)
+    _d_fat_set(5u32, END)
+    var c5 = _d_blank()
+    c5[0] = 0x53u8
+    _d_store(DATA_LBA + 6u64, c5)
+
+fn _d_mounted(dev: BlockDevice) -> Fat32Filesystem:
+    var fs = Fat32Filesystem.new(1u64)
+    expect(fs.mount(dev).is_ok()).to_equal(true)
+    fs
+
+fn _d_bytes(count: i64, fill: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(fill)
+        i = i + 1
+    out
+
+describe "FAT32 dirty-volume mirror marking and reconciliation":
+    it "reconciles FAT copies on mount after a cut between FAT 0 and FAT 1 while growing a file":
+        _d_setup_volume()
+        val dev: BlockDevice = DirtyDisk(id: 1)
+        val fs = _d_mounted(dev)
+        val h = fs.open_at(dev, "/GROW.BIN").unwrap()
+        d_cut_after_fat0_cluster = 4u32
+        expect(fs.write_at(dev, h, 1500u64, _d_bytes(1000, 0x5Au8)).is_err()).to_equal(true)
+        expect(d_cut_triggered).to_equal(true)
+        # Power cut: FAT 0 is dirty and cluster 4 points to 6, while FAT 1 still has END.
+        expect((_d_fat_get_raw(0u64, 1u32) & CLEAN_BIT)).to_equal(0u32)
+        expect((_d_fat_get_raw(0u64, 4u32) & 0x0FFFFFFFu32)).to_equal(6u32)
+        expect((_d_fat_get_raw(1u64, 4u32) & 0x0FFFFFFFu32)).to_equal(END)
+
+        _d_reset_faults()
+        val recovered = _d_mounted(dev)
+        expect((_d_fat_get_raw(1u64, 4u32) & 0x0FFFFFFFu32)).to_equal(6u32)
+        expect((_d_fat_get_raw(0u64, 6u32) & 0x0FFFFFFFu32)).to_equal((_d_fat_get_raw(1u64, 6u32) & 0x0FFFFFFFu32))
+        val rh = recovered.open_at(dev, "/GROW.BIN").unwrap()
+        var out = _d_bytes(1500, 0u8)
+        expect(recovered.read_at(dev, rh, 0u64, out).unwrap()).to_equal(1500u64)
+        expect(out[0]).to_equal(0x41u8)
+        expect(out[1024]).to_equal(0x42u8)
+
+    it "refuses differing FAT copies on a cleanly unmounted volume":
+        _d_setup_volume()
+        expect((_d_fat_get_raw(0u64, 1u32) & CLEAN_BIT)).to_equal(CLEAN_BIT)
+        _d_fat_set_copy_raw(1u64, 4u32, 9u32)
+        val dev: BlockDevice = DirtyDisk(id: 1)
+        val fs = _d_mounted(dev)
+        expect((_d_fat_get_raw(0u64, 4u32) & 0x0FFFFFFFu32)).to_equal(END)
+        expect((_d_fat_get_raw(1u64, 4u32) & 0x0FFFFFFFu32)).to_equal(9u32)
+        val h = fs.open_at(dev, "/GROW.BIN").unwrap()
+        expect(fs.read_at(dev, h, 0u64, _d_bytes(1500, 0u8)).unwrap_err()).to_equal(-EIO)
+
+    it "keeps volume dirty when truncate_empty fails freeing a cluster":
+        _d_setup_volume()
+        val dev: BlockDevice = DirtyDisk(id: 1)
+        val fs = _d_mounted(dev)
+        val h = fs.open_at(dev, "/GROW.BIN").unwrap()
+        # Let FAT0 clear cluster 3, then kill FAT writes on FAT1 write so rollback fails too.
+        d_fail_all_fat_on_fat1_after_clear_cluster = 3u32
+        val cut = fs.truncate_empty(dev, h)
+        expect(cut.is_ok()).to_equal(true)
+        expect((_d_fat_get_raw(0u64, 1u32) & CLEAN_BIT)).to_equal(0u32)
+        expect((_d_fat_get_raw(0u64, 3u32) & 0x0FFFFFFFu32)).to_equal(0u32)
+        expect((_d_fat_get_raw(1u64, 3u32) & 0x0FFFFFFFu32)).to_equal(4u32)
+
+        _d_reset_faults()
+        val recovered = _d_mounted(dev)
+        expect((_d_fat_get_raw(1u64, 3u32) & 0x0FFFFFFFu32)).to_equal(0u32)
+        expect(recovered.stat_at(dev, "/GROW.BIN").unwrap().size).to_equal(0u64)
+
+    it "keeps volume dirty when free_unnamed_at fails freeing a cluster":
+        _d_setup_volume()
+        val dev: BlockDevice = DirtyDisk(id: 1)
+        val fs = _d_mounted(dev)
+        expect(fs.unlink_open_at(dev, "/GROW.BIN", [3u32]).is_ok()).to_equal(true)
+        expect(fs.unnamed_data.len()).to_equal(1)
+        d_fail_all_fat_on_fat1_after_clear_cluster = 3u32
+        fs.free_unnamed_at(dev, [])
+        expect((_d_fat_get_raw(0u64, 1u32) & CLEAN_BIT)).to_equal(0u32)
+        expect((_d_fat_get_raw(0u64, 3u32) & 0x0FFFFFFFu32)).to_equal(0u32)
+        expect((_d_fat_get_raw(1u64, 3u32) & 0x0FFFFFFFu32)).to_equal(4u32)
+
+        _d_reset_faults()
+        val _recovered = _d_mounted(dev)
+        expect((_d_fat_get_raw(1u64, 3u32) & 0x0FFFFFFFu32)).to_equal(0u32)
+
+    it "keeps volume dirty when rename_at replace fails freeing replaced clusters":
+        _d_setup_volume()
+        val dev: BlockDevice = DirtyDisk(id: 1)
+        val fs = _d_mounted(dev)
+        d_fail_all_fat_on_fat1_after_clear_cluster = 3u32
+        expect(fs.rename_at(dev, "/SRC.BIN", "/GROW.BIN").is_ok()).to_equal(true)
+        expect((_d_fat_get_raw(0u64, 1u32) & CLEAN_BIT)).to_equal(0u32)
+        expect((_d_fat_get_raw(0u64, 3u32) & 0x0FFFFFFFu32)).to_equal(0u32)
+        expect((_d_fat_get_raw(1u64, 3u32) & 0x0FFFFFFFu32)).to_equal(4u32)
+
+        _d_reset_faults()
+        val recovered = _d_mounted(dev)
+        expect((_d_fat_get_raw(1u64, 3u32) & 0x0FFFFFFFu32)).to_equal(0u32)
+        expect(recovered.stat_at(dev, "/GROW.BIN").unwrap().size).to_equal(100u64)
+
+    it "bounds dirty FAT sync to valid cluster range and preserves top 4 reserved bits":
+        _d_setup_volume()
+        # Mark volume dirty in copy 0 FAT[1]; keep copy 1 FAT[1] clean to verify FAT[1] is untouched.
+        _d_fat_set_copy_raw(0u64, 1u32, 0xA7FFFFFFu32)
+        _d_fat_set_copy_raw(1u64, 1u32, 0xBFFFFFFFu32)
+        # Cluster 4 (valid): copy 0 has 0x10000000 | END, copy 1 has 0x90000000 | 7.
+        _d_fat_set_copy_raw(0u64, 4u32, 0x1FFFFFFFu32)
+        _d_fat_set_copy_raw(1u64, 4u32, 0x90000007u32)
+        # Entry 12 == data_clusters + 2 (out of valid cluster range 2..12).
+        _d_fat_set_copy_raw(0u64, 12u32, 0x000000AAu32)
+        _d_fat_set_copy_raw(1u64, 12u32, 0x000000BBu32)
+        val dev: BlockDevice = DirtyDisk(id: 1)
+        val _fs = _d_mounted(dev)
+        # FAT[1] untouched on both copies.
+        expect(_d_fat_get_raw(0u64, 1u32)).to_equal(0xA7FFFFFFu32)
+        expect(_d_fat_get_raw(1u64, 1u32)).to_equal(0xBFFFFFFFu32)
+        # Valid cluster 4 synced in lower 28 bits, preserving copy 1 top nibble (0x9).
+        expect(_d_fat_get_raw(1u64, 4u32)).to_equal(0x9FFFFFFFu32)
+        # Entry 12 (past data_clusters + 2) left untouched.
+        expect(_d_fat_get_raw(1u64, 12u32)).to_equal(0x000000BBu32)
