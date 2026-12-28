@@ -1,7 +1,10 @@
-/* Unit test for ARM32 boot runtime closure, wide-int, and enum-check helpers.
+/* Unit test for ARM32 C-owned boot runtime closure and wide-int helpers.
  * Included against definitions extracted from
  * examples/simple_os/arch/arm32/boot/baremetal_stubs.c by
- * arm32_runtime_lang_ops_test.shs (host ASan+UBSan, and optional qemu-arm). */
+ * arm32_runtime_lang_ops_test.shs (host ASan+UBSan, and optional qemu-arm).
+ * Note: rt_enum_check_variant is owned by
+ * src/os/kernel/arch/arm32/runtime_value_shims.spl and covered by
+ * test/01_unit/os/kernel/arch/arm32_runtime_value_shims_spec.spl. */
 #include <stddef.h>
 #include <stdint.h>
 #ifndef ARM32_BAREMETAL_QEMU
@@ -145,54 +148,11 @@ static void test_wide_ints(void)
                  (int64_t)0xFFFFFFFFFFFFFFFFULL);
 }
 
-static void test_enum_check_variant(void)
-{
-    const uint32_t hash_some = 4053299545u;
-    const uint32_t hash_none = 2371748697u;
-    const uint32_t hash_ok = 2405352012u;
-    const uint32_t hash_err = 4200179024u;
-
-    RuntimeValue opt_some = rt_enum_new(1, (int32_t)hash_some, ENCODE_INT(123));
-    RuntimeValue opt_none = rt_enum_new(1, (int32_t)hash_none, 0);
-    RuntimeValue res_ok = rt_enum_new(0, (int32_t)hash_ok, ENCODE_INT(7));
-    RuntimeValue res_err = rt_enum_new(0, (int32_t)hash_err, ENCODE_INT(1));
-    RuntimeValue typed = rt_enum_new(7, 2, ENCODE_INT(55));
-    RuntimeValue closure = rt_closure_new((RuntimeValue)0x40001000ULL, 1U);
-    RuntimeValue wide = (RuntimeValue)rt_value_int_wide((int64_t)0x7FFFFFFFFFFFFFFFULL);
-
-    check_eq_i64("opt Some match", rt_enum_check_variant((int64_t)opt_some, 1, (int64_t)hash_some), 1);
-    check_eq_i64("opt Some wrong disc", rt_enum_check_variant((int64_t)opt_some, 1, (int64_t)hash_none), 0);
-    check_eq_i64("opt Some wrong enum_id", rt_enum_check_variant((int64_t)opt_some, 2, (int64_t)hash_some), 0);
-    check_eq_i64("opt Some wildcard enum_id", rt_enum_check_variant((int64_t)opt_some, 0, (int64_t)hash_some), 1);
-    check_eq_i64("opt None match", rt_enum_check_variant((int64_t)opt_none, 1, (int64_t)hash_none), 1);
-
-    /* Legacy untyped enum_id == 0 matches both expected_enum_id == 0 and typed expectations. */
-    check_eq_i64("res Ok wildcard", rt_enum_check_variant((int64_t)res_ok, 0, (int64_t)hash_ok), 1);
-    check_eq_i64("res Ok vs Err", rt_enum_check_variant((int64_t)res_ok, 0, (int64_t)hash_err), 0);
-    check_eq_i64("res Err wildcard", rt_enum_check_variant((int64_t)res_err, 0, (int64_t)hash_err), 1);
-    check_eq_i64("res Ok legacy typed", rt_enum_check_variant((int64_t)res_ok, 7, (int64_t)hash_ok), 1);
-
-    /* Typed ordinal enum. */
-    check_eq_i64("typed match", rt_enum_check_variant((int64_t)typed, 7, 2), 1);
-    check_eq_i64("typed wrong disc", rt_enum_check_variant((int64_t)typed, 7, 3), 0);
-    check_eq_i64("typed wrong id", rt_enum_check_variant((int64_t)typed, 8, 2), 0);
-    check_eq_i64("typed wildcard id", rt_enum_check_variant((int64_t)typed, 0, 2), 1);
-
-    /* Nil and non-enum values return 0. */
-    check_eq_i64("nil", rt_enum_check_variant((int64_t)NIL_VALUE, 0, 0), 0);
-    check_eq_i64("zero", rt_enum_check_variant(0, 0, 0), 0);
-    check_eq_i64("tagged int", rt_enum_check_variant((int64_t)ENCODE_INT(2), 7, 2), 0);
-    check_eq_i64("heap-null", rt_enum_check_variant((int64_t)TAG_HEAP, 0, 0), 0);
-    check_eq_i64("closure", rt_enum_check_variant((int64_t)closure, 0, 0), 0);
-    check_eq_i64("wide int", rt_enum_check_variant((int64_t)wide, 0, 0), 0);
-}
-
 static int run_all(void)
 {
     g_failures = 0;
     test_closures();
     test_wide_ints();
-    test_enum_check_variant();
     return g_failures;
 }
 

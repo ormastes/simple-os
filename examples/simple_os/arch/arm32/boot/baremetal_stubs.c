@@ -816,21 +816,7 @@ RuntimeValue rt_enum_check_discriminant(RuntimeValue value, RuntimeValue expecte
     return (e->discriminant == (uint32_t)(int32_t)expected) ? 1 : 0;
 }
 
-/* rt_enum_id lives in src/os/kernel/arch/arm32/runtime_value_shims.spl. */
-
-/* Hosted/codegen ABI (runtime.h, runtime_sffi.rs, arm64/riscv64/aarch64
- * baremetal stubs): (i64 value, i64 expected_enum_id, i64 expected_discriminant) -> i8.
- * ID zero is the legacy untyped enum lane (including Result). */
-int8_t rt_enum_check_variant(int64_t value, int64_t expected_enum_id, int64_t expected_discriminant)
-{
-    RuntimeValue rv = (RuntimeValue)value;
-    if (!IS_HEAP(rv)) return 0;
-    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(rv);
-    if (!e || e->hdr.type != HEAP_ENUM) return 0;
-    if ((int64_t)e->discriminant != expected_discriminant) return 0;
-    return (expected_enum_id == 0 || e->enum_id == 0 ||
-            (int64_t)e->enum_id == expected_enum_id) ? 1 : 0;
-}
+/* rt_enum_id and rt_enum_check_variant live in src/os/kernel/arch/arm32/runtime_value_shims.spl. */
 
 /* rt_is_none(value) → 1 if nil or None enum, 0 otherwise */
 RuntimeValue rt_is_none(RuntimeValue value)
