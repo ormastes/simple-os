@@ -46,7 +46,6 @@ typedef struct {
 } RuntimeString;
 
 static unsigned char g_heap[64 * 1024] __attribute__((aligned(16)));
-static uintptr_t g_heap_off = 0;
 static unsigned char g_virtq[8192] __attribute__((aligned(4096)));
 static unsigned char g_dma[1024] __attribute__((aligned(512)));
 static unsigned char g_riscv_file_buf[8192] __attribute__((aligned(16)));
@@ -70,14 +69,82 @@ __attribute__((weak, noreturn)) void rt_heap_exhausted(size_t bytes)
     uart_puts("[PANIC] heap exhausted\r\n");
     for (;;) __asm__ volatile("wfi");
 }
-#define RV_HEAP_EXHAUSTED_REPORT() rt_heap_exhausted(size)
-#include "../../common/baremetal_bump_heap.h"
+#include "../../common/simpleos_reclaim_heap.h"
+
+__attribute__((weak)) extern unsigned char __heap_start[];
+__attribute__((weak)) extern unsigned char __heap_end[];
+#define RV32_HEAP_MAX (64U * 1024U * 1024U)
+static SimpleosReclaimHeap g_heap_state;
+
+static void rv_heap_init(void)
+{
+    if (g_heap_state.storage) return;
+    unsigned char *base = g_heap;
+    size_t cap = sizeof(g_heap);
+    uintptr_t raw_start = (uintptr_t)__heap_start;
+    uintptr_t raw_end = (uintptr_t)__heap_end;
+    if (raw_start != 0U && raw_end > raw_start) {
+        uintptr_t start = (raw_start + 15U) & ~(uintptr_t)15U;
+        uintptr_t end = raw_end & ~(uintptr_t)15U;
+        if (end > start) {
+            size_t span = (size_t)(end - start);
+            if (span > RV32_HEAP_MAX) span = RV32_HEAP_MAX;
+            if (span > cap) {
+                base = (unsigned char *)start;
+                cap = span;
+            }
+        }
+    }
+    g_heap_state.storage = base;
+    g_heap_state.capacity = cap;
+    g_heap_state.used = 0;
+    g_heap_state.last = NULL;
+    g_heap_state.live_bytes = 0;
+    g_heap_state.object_bytes = 0;
+    g_heap_state.objects = 0;
+    for (unsigned i = 0; i < SIMPLEOS_HEAP_BINS; i++) g_heap_state.bins[i] = NULL;
+}
+
+static void *rv_alloc(size_t size)
+{
+    rv_heap_init();
+    void *p = simpleos_reclaim_alloc(&g_heap_state, size);
+    if (!p) rt_heap_exhausted(size);
+    return p;
+}
+
+static void rv_free(void *ptr)
+{
+    if (!ptr || !g_heap_state.storage) return;
+    if (simpleos_reclaim_block(&g_heap_state, ptr)) {
+        simpleos_reclaim_free(&g_heap_state, ptr);
+    }
+}
+
+uint32_t rt_rv32_heap_capacity(void)
+{
+    rv_heap_init();
+    return (uint32_t)g_heap_state.capacity;
+}
+
+uint32_t rt_rv32_heap_live_bytes(void)
+{
+    rv_heap_init();
+    return (uint32_t)g_heap_state.live_bytes;
+}
+
+uint32_t rt_rv32_heap_used_bytes(void)
+{
+    rv_heap_init();
+    return (uint32_t)g_heap_state.used;
+}
 
 /* Width-independent helpers shared with riscv64 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
 #include "../../common/riscv_common.h"
 #define ARRAY_ALLOC(size) rv_alloc(size)
+#define ARRAY_FREE(ptr)   rv_free(ptr)
 #define ARRAY_EQUAL(a, b) rt_native_eq(a, b)
 #include "../../common/boot/baremetal_arrays.h"
 
