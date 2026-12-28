@@ -15733,9 +15733,13 @@ static int     _bare_in_taken  = 0;
 static int     _bare_out_taken = 0;
 struct bare_file {
     int      used;
+    int      fd_open;       /* 1 while fd 3+i is open, 0 after close() */
+    int      unlinked;      /* 1 when unlinked while fd_open == 1 */
     int      is_output;
     int      is_random;     /* /dev/urandom: read() yields hardware entropy */
     int      no_read;       /* an input that was opened only to write */
+    int      fd_flags;      /* F_GETFD/F_SETFD (bit 0 = FD_CLOEXEC) */
+    uint64_t status_flags;  /* F_GETFL/F_SETFL (access mode + O_APPEND/O_NONBLOCK) */
     char     name[96];
     uint8_t *data;
     uint64_t size;      /* logical file size */
@@ -15760,10 +15764,18 @@ void simpleos_bare_exec_reset(void) {
     if (_bare_spawn_depth > 0) return;
     for (int i = 0; i < BARE_MAX_FILES; i++) {
         _bare_files[i].used = 0;
+        _bare_files[i].fd_open = 0;
+        _bare_files[i].unlinked = 0;
         _bare_files[i].is_output = 0;
         _bare_files[i].is_random = 0;
+        _bare_files[i].no_read = 0;
+        _bare_files[i].fd_flags = 0;
+        _bare_files[i].status_flags = 0;
+        _bare_files[i].name[0] = '\0';
+        _bare_files[i].data = 0;
         _bare_files[i].size = 0;
         _bare_files[i].pos = 0;
+        _bare_files[i].cap = 0;
     }
     _bare_in_taken = 0;
     _bare_out_taken = 0;
@@ -15776,9 +15788,43 @@ static void _bare_exec_reset_files(void) {
     simpleos_bare_exec_reset();
 }
 
+static int _bare_name_eq(const char *a, const char *b) {
+    for (int k = 0; a[k] || b[k]; k++)
+        if (a[k] != b[k]) return 0;
+    return 1;
+}
+
+static struct bare_file *_bare_output_find(const char *path) {
+    for (int i = 0; i < BARE_MAX_FILES; i++) {
+        struct bare_file *bf = &_bare_files[i];
+        if (bf->used && bf->is_output && !bf->unlinked && _bare_name_eq(bf->name, path))
+            return bf;
+    }
+    return 0;
+}
+
+static void _bare_output_release(struct bare_file *bf) {
+    if (bf->is_output && bf->data == _bare_out_buf)
+        _bare_out_taken = 0;
+    bf->used = 0;
+    bf->fd_open = 0;
+    bf->unlinked = 0;
+    bf->is_output = 0;
+    bf->is_random = 0;
+    bf->no_read = 0;
+    bf->fd_flags = 0;
+    bf->status_flags = 0;
+    bf->name[0] = '\0';
+    bf->data = 0;
+    bf->size = 0;
+    bf->pos = 0;
+    bf->cap = 0;
+}
+
 static struct bare_file *_bare_fd_lookup(uint64_t fd) {
     for (int i = 0; i < BARE_MAX_FILES; i++)
-        if (_bare_files[i].used && (uint64_t)(3 + i) == fd) return &_bare_files[i];
+        if (_bare_files[i].used && _bare_files[i].fd_open && (uint64_t)(3 + i) == fd)
+            return &_bare_files[i];
     (void)fd; return 0;
 }
 
@@ -15820,7 +15866,8 @@ static void _bare_dump_output(struct bare_file *f) {
 
 static void _bare_dump_all_outputs(void) {
     for (int i = 0; i < BARE_MAX_FILES; i++)
-        if (_bare_files[i].used && _bare_files[i].is_output && _bare_files[i].size > 0)
+        if (_bare_files[i].used && _bare_files[i].is_output &&
+            !_bare_files[i].unlinked && _bare_files[i].size > 0)
             _bare_dump_output(&_bare_files[i]);
 }
 
@@ -15989,8 +16036,23 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             }
             *out = (int64_t)p; return 1;
         }
-        case 11:  *out = 0; return 1;   /* munmap */
-        case 12:  *out = 0; return 1;   /* mprotect */
+        case 11: {  /* munmap(addr, len): validate bounds; reclaim LIFO top */
+            if (a1 == 0 || (a0 & 0xFFFULL) != 0 || _user_heap_base == 0 ||
+                a0 < _user_heap_base || a0 >= _user_heap_end) {
+                *out = -22; return 1;                  /* -EINVAL */
+            }
+            uint64_t aligned = (a1 + 0xFFFULL) & ~0xFFFULL;
+            if (aligned < a1 || aligned > _user_heap_end - a0) {
+                *out = -22; return 1;                  /* -EINVAL */
+            }
+            if (a0 + aligned == _user_heap_cur) {
+                if (_bare_user_ok(a0, aligned, 1))
+                    __builtin_memset((void *)(uintptr_t)a0, 0, (size_t)aligned);
+                _user_heap_cur = a0;
+            }
+            *out = 0; return 1;
+        }
+        case 12:  *out = -95; return 1;  /* mprotect: -EOPNOTSUPP (no prot change) */
         case 15:  /* brk */
             if (a0 == 0) { *out = (int64_t)(_user_heap_cur ? _user_heap_cur : _user_heap_base); }
             else if (a0 >= _user_heap_base && a0 <= _user_heap_end) { _user_heap_cur = a0; *out = (int64_t)a0; }
@@ -16018,13 +16080,32 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             if (slot < 0) { *out = -24; return 1; }    /* -EMFILE */
             struct bare_file *nf = &_bare_files[slot];
             uint64_t flags = a2;
-            nf->no_read = !(flags & 0x40u) && (flags & 3u) == 1u;
+            uint64_t status_flags = flags & (3u | 0x400u | 0x800u);
+            int fd_flags = (flags & 0x80000u) ? 1 : 0;
             if (flags & 0x40u) {                       /* O_CREAT => output */
                 /* Log creates too. Only input opens were traced, so a linker's
                  * unique-temp create was INVISIBLE in the serial log and the
                  * resulting -EMFILE looked like slot exhaustion when 3 of 8
                  * slots were free (lane C4 rung 4 mis-diagnosis, 2026-08-06). */
                 _bare_dbg_path("[sc] create path=", path);
+                struct bare_file *ex = _bare_output_find(path);
+                if (ex) {
+                    if (flags & 0x80u) { *out = -17; return 1; }  /* -EEXIST */
+                    if (ex->fd_open) { *out = -24; return 1; }    /* -EMFILE */
+                    if ((flags & 0x200u) && (flags & 3u) == 0u) {
+                        *out = -22; return 1;                     /* -EINVAL */
+                    }
+                    if (flags & 0x200u) {
+                        __builtin_memset(ex->data, 0, (size_t)ex->size);
+                        ex->size = 0;
+                    }
+                    ex->fd_open = 1;
+                    ex->pos = 0;
+                    ex->no_read = ((flags & 3u) == 1u);
+                    ex->fd_flags = fd_flags;
+                    ex->status_flags = status_flags;
+                    *out = 3 + (int64_t)(ex - _bare_files); return 1;
+                }
                 if (_bare_out_taken) {
                     /* There is exactly ONE output buffer, but a linker needs
                      * TWO O_CREATs: llvm::sys::fs::createUniqueFile CREATES
@@ -16041,8 +16122,13 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                      * that would silently drop a produced artifact. */
                     for (int i = 0; i < BARE_MAX_FILES; i++) {
                         struct bare_file *ef = &_bare_files[i];
-                        if (ef->used && ef->is_output && ef->size == 0) {
+                        if (ef->used && ef->is_output && !ef->unlinked && ef->size == 0) {
+                            ef->fd_open = 1;
+                            ef->unlinked = 0;
                             ef->pos = 0;
+                            ef->no_read = ((flags & 3u) == 1u);
+                            ef->fd_flags = fd_flags;
+                            ef->status_flags = status_flags;
                             _bare_copy_name(ef->name, path);
                             *out = 3 + i; return 1;
                         }
@@ -16050,7 +16136,10 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                     *out = -24; return 1;
                 }
                 _bare_out_taken = 1;
-                nf->used = 1; nf->is_output = 1; nf->is_random = 0;
+                nf->used = 1; nf->fd_open = 1; nf->unlinked = 0;
+                nf->is_output = 1; nf->is_random = 0;
+                nf->no_read = ((flags & 3u) == 1u);
+                nf->fd_flags = fd_flags; nf->status_flags = status_flags;
                 nf->data = _bare_out_buf; nf->cap = BARE_OUT_CAP;
                 nf->size = 0; nf->pos = 0;
                 _bare_copy_name(nf->name, path);
@@ -16063,10 +16152,32 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
              * works here — no RAM preload. Re-open re-reads (idempotent bytes);
              * each fd keeps its own cursor into the shared read buffer. */
             if (is_rand) {                             /* readable random device */
-                nf->used = 1; nf->is_output = 0; nf->is_random = 1;
+                nf->used = 1; nf->fd_open = 1; nf->unlinked = 0;
+                nf->is_output = 0; nf->is_random = 1;
+                nf->no_read = ((flags & 3u) == 1u);
+                nf->fd_flags = fd_flags; nf->status_flags = status_flags;
                 nf->data = 0; nf->size = 0; nf->pos = 0; nf->cap = 0;
                 _bare_copy_name(nf->name, "/dev/urandom");
                 *out = 3 + slot; return 1;
+            }
+            {
+                struct bare_file *ex = _bare_output_find(path);
+                if (ex) {
+                    if (ex->fd_open) { *out = -24; return 1; }    /* -EMFILE */
+                    if ((flags & 0x200u) && (flags & 3u) == 0u) {
+                        *out = -22; return 1;                     /* -EINVAL */
+                    }
+                    if (flags & 0x200u) {
+                        __builtin_memset(ex->data, 0, (size_t)ex->size);
+                        ex->size = 0;
+                    }
+                    ex->fd_open = 1;
+                    ex->pos = 0;
+                    ex->no_read = ((flags & 3u) == 1u);
+                    ex->fd_flags = fd_flags;
+                    ex->status_flags = status_flags;
+                    *out = 3 + (int64_t)(ex - _bare_files); return 1;
+                }
             }
             _bare_dbg_path("[sc] open path=", path);
             {
@@ -16114,7 +16225,10 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                     *out = -5; return 1;               /* -EIO */
                 }
                 _bare_in_taken = 1;
-                nf->used = 1; nf->is_output = 0; nf->is_random = 0;
+                nf->used = 1; nf->fd_open = 1; nf->unlinked = 0;
+                nf->is_output = 0; nf->is_random = 0;
+                nf->no_read = ((flags & 3u) == 1u);
+                nf->fd_flags = fd_flags; nf->status_flags = status_flags;
                 nf->data = inbuf; nf->cap = cap;
                 nf->size = br; nf->pos = 0;
                 _bare_copy_name(nf->name, path);
@@ -16127,8 +16241,9 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             }
         }
         case 31: {  /* read(fd, buf, count) */
+            if (a0 == 0) { *out = 0; return 1; }       /* stdin: EOF */
             struct bare_file *rf = _bare_fd_lookup(a0);
-            if (!rf) { *out = 0; return 1; }           /* std fd 0 / unknown: EOF */
+            if (!rf) { *out = -9; return 1; }          /* -EBADF */
             if (rf->no_read) { *out = -9; return 1; }  /* -EBADF: an input opened to write */
             if (rf->is_random) {                       /* /dev/urandom */
                 uint64_t want = a2 < (1u << 20) ? a2 : (1u << 20);  /* a short read is allowed */
@@ -16153,8 +16268,9 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                 *out = (int64_t)a2; return 1;
             }
             struct bare_file *wf = _bare_fd_lookup(a0);
-            if (wf && wf->is_output) {
+            if (wf && wf->is_output && (wf->status_flags & 3u) != 0u) {
                 const uint8_t *p = (const uint8_t *)(uintptr_t)a1;
+                if (wf->status_flags & 0x400u) wf->pos = wf->size;  /* O_APPEND */
                 if (wf->pos > wf->cap || a2 > wf->cap - wf->pos) {
                     *out = -28; return 1;                      /* -ENOSPC */
                 }
@@ -16169,33 +16285,99 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             *out = -9; return 1;                       /* -EBADF */
         }
         case 33: {  /* close(fd) */
+            if (a0 < 3) { *out = 0; return 1; }
             struct bare_file *cf = _bare_fd_lookup(a0);
-            if (cf) { cf->pos = 0; }                   /* keep output data for exit dump */
+            if (!cf) { *out = -9; return 1; }          /* -EBADF */
+            cf->fd_open = 0;
+            cf->pos = 0;
+            if (cf->unlinked) {
+                _bare_output_release(cf);
+            } else if (!cf->is_output) {
+                if (cf->data) nvme_free_aligned(cf->data);
+                _bare_output_release(cf);
+            }
+            /* Live non-unlinked output files stay for exit dump, stat, rename,
+             * unlink, and re-open. */
             *out = 0; return 1;
         }
-        case 43: *out = 0; return 1;                   /* ftruncate — accept */
-        case 39: {  /* unlink(path, len) — accept (RAM) */
+        case 43: {  /* ftruncate(fd, length) — RAM output files only */
+            struct bare_file *tf = _bare_fd_lookup(a0);
+            if (!tf) { *out = -9; return 1; }          /* -EBADF */
+            if (tf->is_random) { *out = -22; return 1; } /* -EINVAL */
+            if (!tf->is_output) { *out = -30; return 1; } /* -EROFS */
+            if ((tf->status_flags & 3u) == 0u) { *out = -9; return 1; } /* -EBADF */
+            if ((int64_t)a1 < 0) { *out = -22; return 1; } /* -EINVAL */
+            if (a1 > tf->cap) { *out = -27; return 1; } /* -EFBIG */
+            if (a1 > tf->size)
+                __builtin_memset(tf->data + tf->size, 0, (size_t)(a1 - tf->size));
+            else if (a1 < tf->size)
+                __builtin_memset(tf->data + a1, 0, (size_t)(tf->size - a1));
+            tf->size = a1;
+            *out = 0; return 1;
+        }
+        case 39: {  /* unlink(path, len) — RAM output files only */
             char path[BARE_PATH_CAP];
             int64_t n = _bare_authorize(39, a0, a1, 0, path);
-            *out = n < 0 ? n : 0; return 1;
+            if (n < 0) { *out = n; return 1; }
+            struct bare_file *uf = _bare_output_find(path);
+            if (uf) {
+                if (uf->fd_open) { uf->unlinked = 1; uf->name[0] = '\0'; }
+                else { _bare_output_release(uf); }
+                *out = 0; return 1;
+            }
+            if (path[0] == '/' && path[1] == '\0') { *out = -21; return 1; } /* -EISDIR */
+            if (_bare_is_random(path)) { *out = -30; return 1; }             /* -EROFS */
+            uint32_t ucluster = 0, usize = 0;
+            if (_bare_find(39, 0, path, &ucluster, &usize)) {
+                *out = -30; return 1;                  /* -EROFS */
+            }
+            *out = -2; return 1;                       /* -ENOENT */
         }
-        case 69: *out = 0; return 1;                   /* fcntl — accept (F_SETFD/SETFL etc.) */
-        case 44: {  /* rename(old,oldlen,new,newlen) — rename RAM output file */
-            struct bare_file *rnf = 0;
+        case 69: {  /* fcntl(fd, cmd, arg) */
+            if (a0 < 3) {
+                if (a1 == 1) { *out = 0; return 1; }   /* F_GETFD */
+                if (a1 == 2) { *out = 0; return 1; }   /* F_SETFD */
+                if (a1 == 3) { *out = (a0 == 0) ? 0 : 1; return 1; } /* F_GETFL */
+                if (a1 == 4) { *out = 0; return 1; }   /* F_SETFL */
+                if (a1 == 0x534F0001u) { *out = (int64_t)a0; return 1; } /* F_SIMPLEOS_GET_OFD */
+                *out = -22; return 1;                  /* -EINVAL */
+            }
+            struct bare_file *ff = _bare_fd_lookup(a0);
+            if (!ff) { *out = -9; return 1; }          /* -EBADF */
+            if (a1 == 1) { *out = ff->fd_flags; return 1; } /* F_GETFD */
+            if (a1 == 2) { ff->fd_flags = (int)(a2 & 1ULL); *out = 0; return 1; } /* F_SETFD */
+            if (a1 == 3) { *out = (int64_t)ff->status_flags; return 1; } /* F_GETFL */
+            if (a1 == 4) {                             /* F_SETFL */
+                ff->status_flags = (ff->status_flags & 3u) | (a2 & (0x400u | 0x800u));
+                *out = 0; return 1;
+            }
+            if (a1 == 0x534F0001u) { *out = (int64_t)a0; return 1; } /* F_SIMPLEOS_GET_OFD */
+            *out = -22; return 1;                      /* -EINVAL */
+        }
+        case 44: {  /* rename(old,oldlen,new,newlen) — RAM output files only */
             char ob[BARE_PATH_CAP], nb[BARE_PATH_CAP];
             int64_t n = _bare_authorize(44, a0, a1, 0, ob);
             if (n >= 0) n = _bare_authorize(4400, a2, a3, 0, nb);
             if (n < 0) { *out = n; return 1; }
-            for (int i = 0; i < BARE_MAX_FILES; i++) {
-                struct bare_file *bf = &_bare_files[i];
-                if (bf->used && bf->is_output) {
-                    int eq = 1;
-                    for (int k = 0; ob[k] || bf->name[k]; k++)
-                        if (ob[k] != bf->name[k]) { eq = 0; break; }
-                    if (eq) { rnf = bf; break; }
+            struct bare_file *rnf = _bare_output_find(ob);
+            if (!rnf) {
+                uint32_t rcluster = 0, rsize = 0;
+                if ((ob[0] == '/' && ob[1] == '\0') || _bare_is_random(ob) ||
+                    _bare_find(44, 0, ob, &rcluster, &rsize)) {
+                    *out = -30; return 1;              /* -EROFS */
                 }
+                *out = -2; return 1;                   /* -ENOENT */
             }
-            if (rnf) _bare_copy_name(rnf->name, nb);
+            if (nb[0] == '/' && nb[1] == '\0') { *out = -21; return 1; } /* -EISDIR */
+            if (_bare_is_random(nb)) { *out = -30; return 1; }           /* -EROFS */
+            if (!_bare_name_eq(ob, nb)) {
+                struct bare_file *dst = _bare_output_find(nb);
+                if (dst && dst != rnf) {
+                    if (dst->fd_open) { dst->unlinked = 1; dst->name[0] = '\0'; }
+                    else { _bare_output_release(dst); }
+                }
+                _bare_copy_name(rnf->name, nb);
+            }
             *out = 0; return 1;
         }
         case 34: {  /* stat/fstat. fstat(fd,0,buf,1): a0=fd(<16),a2=buf.
@@ -16203,21 +16385,23 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                      * (u32)@16, st_size(u64)@48, total 96 bytes. */
             uint8_t *sb = (uint8_t *)(uintptr_t)a2;
             if (!_bare_user_ok(a2, 96, 1)) { *out = -14; return 1; }
-            struct bare_file *sf = (a0 < 16) ? _bare_fd_lookup(a0) : 0;
             if (a0 < 16) {                             /* fstat(fd) */
-                for (int i = 0; i < 96; i++) sb[i] = 0;
-                if (sf) {                              /* regular RAM file */
-                    *(volatile uint32_t *)(void *)(sb + 16) = 0100000u | 0644u; /* S_IFREG */
-                    *(volatile uint64_t *)(void *)(sb + 48) = sf->size;
-                } else {                               /* std fd => char device */
+                if (a0 <= 2) {                         /* std fd => char device */
+                    for (int i = 0; i < 96; i++) sb[i] = 0;
                     *(volatile uint32_t *)(void *)(sb + 16) = 020000u | 0666u;  /* S_IFCHR */
+                    *out = 0; return 1;
                 }
+                struct bare_file *sf = _bare_fd_lookup(a0);
+                if (!sf) { *out = -9; return 1; }      /* -EBADF */
+                for (int i = 0; i < 96; i++) sb[i] = 0;
+                *(volatile uint32_t *)(void *)(sb + 16) = 0100000u | 0644u; /* S_IFREG */
+                *(volatile uint64_t *)(void *)(sb + 48) = sf->size;
                 *out = 0; return 1;
             }
-            /* stat(path): resolve on-demand off FAT32/NVMe (real sector reads
-             * work under the loaded user cr3 — see the open handler). Non-files
-             * (include dirs, output paths) fall through to -ENOENT so clang
-             * creates the output afresh. */
+            /* stat(path): resolve RAM outputs first, then on-demand off
+             * FAT32/NVMe (real sector reads work under the loaded user cr3 —
+             * see the open handler). Non-files (include dirs, output paths)
+             * fall through to -ENOENT so clang creates the output afresh. */
             char path[BARE_PATH_CAP];
             int64_t n = _bare_authorize(34, a0, a1, 0, path);
             if (n < 0) {
@@ -16225,6 +16409,13 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
                 *out = (n == -14 || n == -22 || n == -36) ? n : -2; return 1;
             }
             _bare_dbg_path("[sc] stat path=", path);
+            struct bare_file *rf = _bare_output_find(path);
+            if (rf) {
+                for (int i = 0; i < 96; i++) sb[i] = 0;
+                *(volatile uint32_t *)(void *)(sb + 16) = 0100000u | 0644u;
+                *(volatile uint64_t *)(void *)(sb + 48) = rf->size;
+                *out = 0; return 1;
+            }
             /* Root "/" must stat as a DIRECTORY: clang's FileManager stats the
              * parent dir of the source before looking the file up; if "/" is
              * ENOENT it reports the source missing without ever opening it. */
@@ -16240,14 +16431,17 @@ static int _bare_exec_handle(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2
             *out = -2; return 1;                       /* -ENOENT (output path: create) */
         }
         case 46: {  /* lseek(fd, off, whence) */
+            if (a0 < 3) { *out = -29; return 1; }      /* std streams: -ESPIPE */
             struct bare_file *lf = _bare_fd_lookup(a0);
-            if (!lf) { *out = -29; return 1; }         /* std streams: -ESPIPE */
-            uint64_t np;
-            if (a2 == 1) np = lf->pos + a1;            /* SEEK_CUR */
-            else if (a2 == 2) np = lf->size + a1;      /* SEEK_END */
-            else np = a1;                              /* SEEK_SET */
-            lf->pos = np;
-            *out = (int64_t)np; return 1;
+            if (!lf) { *out = -9; return 1; }          /* -EBADF */
+            if (a2 > 2) { *out = -22; return 1; }      /* -EINVAL */
+            int64_t base = (a2 == 1) ? (int64_t)lf->pos
+                         : (a2 == 2) ? (int64_t)lf->size
+                         : 0;
+            int64_t off = (int64_t)a1;
+            if (off < -base) { *out = -22; return 1; } /* -EINVAL */
+            lf->pos = (uint64_t)(base + off);
+            *out = base + off; return 1;
         }
         case 47: {  /* getcwd(buf, size) -> "/" */
             char *cb = (char *)(uintptr_t)a0;
