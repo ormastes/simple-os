@@ -148,6 +148,29 @@ uint32_t rt_rv32_heap_used_bytes(void)
 #define ARRAY_EQUAL(a, b) rt_native_eq(a, b)
 #include "../../common/boot/baremetal_arrays.h"
 
+/* Change the length within the allocated capacity; 1 when done, else 0. */
+int8_t rt_array_set_len_known(RuntimeValue array, int64_t len)
+{
+    RuntimeArray *a = array_ptr((uintptr_t)array);
+    if (!a || !a->items || len < 0 || (uint64_t)len > (uint64_t)a->cap) return 0;
+    uint32_t next = (uint32_t)len;
+    while (a->len > next) {
+        a->len--;
+        a->items[a->len] = NIL_VALUE;
+    }
+    a->len = next;
+    return 1;
+}
+
+/* Store a plain word encoded as a tagged int, matching rt_typed_words_u64_set/at. */
+int8_t rt_typed_words_u64_push(uintptr_t arr, int64_t val)
+{
+    RuntimeArray *a = array_ptr(arr);
+    if (!a) return 0;
+    array_append(a, (RuntimeValue)((uint64_t)val << 3));
+    return 1;
+}
+
 static void uart_put_u32(uint32_t v)
 {
     char buf[10];
