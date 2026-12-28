@@ -1,0 +1,180 @@
+"""
+# Multi-CPU CR3 Tracking and COW PML4 Isolation Specification
+
+Regression spec for Wave 63A:
+- `simpleos_x86_64_page_table_in_use_checked_on_one_processor_2026-12-24`:
+  `vmm_address_space_is_loaded` checks every recorded CPU CR3 slot, so
+  `destroy_ended_user_address_space` refuses to free an address space loaded on
+  a secondary CPU until that CPU clears or switches away from it.
+- `vmm_handle_cow_fault` reads the old PTE from `space.pml4` rather than the
+  kernel PML4 (`g_vmm.pml4_phys`), decrements the old page refcount, updates
+  `space.pml4` to RW+new_pa, and zeroes the replacement page when the old PTE
+  is not present (even if stale non-present address bits are set).
+"""
+
+use std.spec.{describe, it, expect}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read64, mmio_write64}
+use os.kernel.memory.pmm.{
+    pmm_init_identity_range, pmm_get_manager, pmm_alloc_page_raw,
+    pmm_free_pages, pmm_ref_page, pmm_get_refcount
+}
+use os.kernel.memory.user_address_space.{destroy_ended_user_address_space}
+use os.kernel.memory.vmm.{
+    vmm_init_sparse_for_test, PAGE_SIZE, PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ADDR_MASK
+}
+use os.kernel.memory.vmm_core.{vmm_map_page, _load_cr3}
+use os.kernel.memory.vmm_address_space.{
+    create_user_address_space, vmm_map_page_in, vmm_read_pte_in, vmm_replace_pte_in,
+    vmm_record_cpu_cr3, vmm_clear_cpu_cr3, vmm_reset_active_cr3s_for_test,
+    vmm_address_space_loaded_on_any_cpu, vmm_address_space_is_loaded,
+    activate_user_address_space_on_cpu
+}
+use os.kernel.memory.vmm_vma.{vmm_handle_cow_fault}
+use os.kernel.types.memory_types.{PhysAddr, VirtAddr, VmFlags}
+use os.kernel.types.task_types.{AddressSpace}
+use os.kernel.types.vmspace_types.{ProcessVmSpace, VmArea, VMA_ANON, VMA_READ, VMA_WRITE, VMA_COW}
+
+val _TEST_VA: u64 = 0x10000000000
+
+fn _start_memory():
+    mmio_reset_for_test()
+    vmm_reset_active_cr3s_for_test()
+    expect(pmm_init_identity_range(64 * 1024 * 1024, 1024 * 1024, 2 * 1024 * 1024)).to_equal(true)
+    expect(vmm_init_sparse_for_test(pmm_get_manager(), 0)).to_equal(true)
+    _load_cr3(0u64)
+
+describe "multi-CPU active CR3 tracking":
+    it "refuses to destroy an address space loaded on CPU 1 while CPU 0 holds another root":
+        _start_memory()
+        val other = create_user_address_space()
+        val page = pmm_alloc_page_raw()
+        mmio_write64(page, 0xCAFEBABE11223344u64)
+        val space = create_user_address_space()
+        expect(vmm_map_page_in(space, VirtAddr(addr: _TEST_VA), PhysAddr(addr: page), VmFlags.user_rw())).to_equal(true)
+        val free_before = pmm_free_pages()
+
+        # CPU 0 holds `other`, CPU 1 holds `space` (with low flag bits masked off).
+        _load_cr3(other.phys_root)
+        vmm_record_cpu_cr3(0u32, other.phys_root)
+        vmm_record_cpu_cr3(1u32, space.phys_root | 0x00000000000000ABu64)
+
+        expect(vmm_address_space_loaded_on_any_cpu(space)).to_equal(true)
+        expect(vmm_address_space_is_loaded(space)).to_equal(true)
+
+        destroy_ended_user_address_space(space)
+        # Nothing freed while CPU 1 still uses the tables.
+        expect(pmm_free_pages()).to_equal(free_before)
+        expect(vmm_read_pte_in(space, VirtAddr(addr: _TEST_VA)) & PTE_ADDR_MASK).to_equal(page)
+        expect(mmio_read64(page)).to_equal(0xCAFEBABE11223344u64)
+
+        # Once CPU 1 switches away (clears its slot), the space may be freed.
+        vmm_clear_cpu_cr3(1u32)
+        expect(vmm_address_space_loaded_on_any_cpu(space)).to_equal(false)
+        expect(vmm_address_space_is_loaded(space)).to_equal(false)
+
+        destroy_ended_user_address_space(space)
+        expect(pmm_free_pages()).to_be_greater_than(free_before)
+
+    it "returns false for null roots and ignores out-of-range CPU ids":
+        _start_memory()
+        val zero_space = AddressSpace(phys_root: 0u64, id: 0u64)
+        expect(vmm_address_space_loaded_on_any_cpu(zero_space)).to_equal(false)
+
+        val space = create_user_address_space()
+        vmm_record_cpu_cr3(64u32, space.phys_root)
+        vmm_record_cpu_cr3(99u32, space.phys_root)
+        expect(vmm_address_space_loaded_on_any_cpu(space)).to_equal(false)
+
+        activate_user_address_space_on_cpu(2u32, space)
+        expect(vmm_address_space_loaded_on_any_cpu(space)).to_equal(true)
+        vmm_clear_cpu_cr3(64u32)
+        expect(vmm_address_space_loaded_on_any_cpu(space)).to_equal(true)
+        _load_cr3(0u64)
+        # Still held in CPU 2's recorded slot even after CR3 switched away.
+        expect(vmm_address_space_loaded_on_any_cpu(space)).to_equal(true)
+        vmm_clear_cpu_cr3(2u32)
+        expect(vmm_address_space_loaded_on_any_cpu(space)).to_equal(false)
+
+describe "vmm_handle_cow_fault PML4 isolation":
+    it "copies exact bytes from space.pml4 instead of the kernel PML4 and decrements old refcount":
+        _start_memory()
+        val kernel_pa = pmm_alloc_page_raw()
+        val user_pa = pmm_alloc_page_raw()
+        expect(kernel_pa != user_pa).to_equal(true)
+
+        # Distinct sentinel patterns at the same VA in kernel vs user PML4.
+        mmio_write64(kernel_pa, 0xBAD0BAD0BAD0BAD0u64)
+        mmio_write64(kernel_pa + 8u64, 0x1111111111111111u64)
+        mmio_write64(user_pa, 0x123456789ABCDEF0u64)
+        mmio_write64(user_pa + 8u64, 0x55AA55AA55AA55AAu64)
+
+        expect(vmm_map_page(VirtAddr(addr: _TEST_VA), PhysAddr(addr: kernel_pa), VmFlags.user_rw())).to_equal(true)
+
+        val user_as = create_user_address_space()
+        expect(vmm_map_page_in(user_as, VirtAddr(addr: _TEST_VA), PhysAddr(addr: user_pa), VmFlags.user_rx())).to_equal(true)
+        # Simulate fork sharing: ensure user_pa has 2 references.
+        if pmm_get_refcount(user_pa) == 0u16:
+            pmm_ref_page(user_pa)
+        pmm_ref_page(user_pa)
+        val refs_before = pmm_get_refcount(user_pa)
+        expect(refs_before).to_equal(2u16)
+
+        val area = VmArea(
+            start: _TEST_VA,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE | VMA_COW,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        var space = ProcessVmSpace(pml4: user_as.phys_root, id: user_as.id, vma_count: 1u64, areas: [area])
+        expect(vmm_handle_cow_fault(space, _TEST_VA)).to_equal(0)
+
+        val new_pte = vmm_read_pte_in(user_as, VirtAddr(addr: _TEST_VA))
+        val new_pa = new_pte & PTE_ADDR_MASK
+        expect((new_pte & PTE_PRESENT) != 0u64).to_equal(true)
+        expect((new_pte & PTE_WRITABLE) != 0u64).to_equal(true)
+        expect((new_pte & PTE_USER) != 0u64).to_equal(true)
+        expect(new_pa != 0u64).to_equal(true)
+        expect(new_pa != user_pa).to_equal(true)
+        expect(new_pa != kernel_pa).to_equal(true)
+
+        # Copied bytes come from space.pml4 (user_pa), not kernel PML4 (kernel_pa).
+        expect(mmio_read64(new_pa)).to_equal(0x123456789ABCDEF0u64)
+        expect(mmio_read64(new_pa + 8u64)).to_equal(0x55AA55AA55AA55AAu64)
+        # Old user page refcount decremented by 1; kernel page untouched.
+        expect(pmm_get_refcount(user_pa)).to_equal(1u16)
+        expect(mmio_read64(kernel_pa)).to_equal(0xBAD0BAD0BAD0BAD0u64)
+
+    it "zeroes replacement page when old PTE in space.pml4 is not present":
+        _start_memory()
+        val stale_pa = pmm_alloc_page_raw()
+        mmio_write64(stale_pa, 0xDEADBEEFDEADBEEFu64)
+        mmio_write64(stale_pa + PAGE_SIZE - 8u64, 0xFEEDC0DEFEEDC0DEu64)
+
+        val user_as = create_user_address_space()
+        expect(vmm_map_page_in(user_as, VirtAddr(addr: _TEST_VA), PhysAddr(addr: stale_pa), VmFlags.user_rx())).to_equal(true)
+        val present_pte = vmm_read_pte_in(user_as, VirtAddr(addr: _TEST_VA))
+        # Clear PTE_PRESENT while leaving address bits intact.
+        val non_present_pte = stale_pa & PTE_ADDR_MASK
+        expect(vmm_replace_pte_in(user_as, VirtAddr(addr: _TEST_VA), present_pte, non_present_pte)).to_equal(true)
+
+        val area = VmArea(
+            start: _TEST_VA,
+            len: PAGE_SIZE,
+            kind: VMA_ANON,
+            flags: VMA_READ | VMA_WRITE | VMA_COW,
+            backing: 0u64,
+            backing_offset: 0u64
+        )
+        var space = ProcessVmSpace(pml4: user_as.phys_root, id: user_as.id, vma_count: 1u64, areas: [area])
+        expect(vmm_handle_cow_fault(space, _TEST_VA)).to_equal(0)
+
+        val new_pte = vmm_read_pte_in(user_as, VirtAddr(addr: _TEST_VA))
+        val new_pa = new_pte & PTE_ADDR_MASK
+        expect((new_pte & PTE_PRESENT) != 0u64).to_equal(true)
+        expect((new_pte & PTE_WRITABLE) != 0u64).to_equal(true)
+        expect(new_pa != 0u64).to_equal(true)
+        expect(new_pa != stale_pa).to_equal(true)
+        expect(mmio_read64(new_pa)).to_equal(0u64)
+        expect(mmio_read64(new_pa + PAGE_SIZE - 8u64)).to_equal(0u64)
