@@ -217,7 +217,10 @@ typedef struct {
 #define HEAP_ARRAY  2
 #define HEAP_MAP    3
 #define HEAP_OBJECT 4
-#define HEAP_ENUM   7
+#define HEAP_ENUM      7
+#define HEAP_CLOSURE   9
+#define HEAP_WIDE_INT  20
+#define HEAP_WIDE_UINT 21
 
 typedef struct {
     HeapHeader   hdr;
@@ -393,12 +396,67 @@ void *memset(void *dst, int c, size_t n)
 
 void *memmove(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const uint8_t    *s = (const uint8_t *)src;
+    if (n == 0U || d == s) return dst;
     if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+        if (n >= 4U && (((uintptr_t)d ^ (uintptr_t)s) & 3U) == 0U) {
+            while (((uintptr_t)d & 3U) != 0U) {
+                *d++ = *s++;
+                n--;
+            }
+            while (n >= 16U) {
+                const uint32_t *ws = (const uint32_t *)s;
+                volatile uint32_t *wd = (volatile uint32_t *)d;
+                wd[0] = ws[0];
+                wd[1] = ws[1];
+                wd[2] = ws[2];
+                wd[3] = ws[3];
+                d += 16;
+                s += 16;
+                n -= 16U;
+            }
+            while (n >= 4U) {
+                *(volatile uint32_t *)d = *(const uint32_t *)s;
+                d += 4;
+                s += 4;
+                n -= 4U;
+            }
+        }
+        while (n > 0U) {
+            *d++ = *s++;
+            n--;
+        }
+    } else {
+        d += n;
+        s += n;
+        if (n >= 4U && (((uintptr_t)d ^ (uintptr_t)s) & 3U) == 0U) {
+            while (((uintptr_t)d & 3U) != 0U) {
+                *--d = *--s;
+                n--;
+            }
+            while (n >= 16U) {
+                d -= 16;
+                s -= 16;
+                const uint32_t *ws = (const uint32_t *)s;
+                volatile uint32_t *wd = (volatile uint32_t *)d;
+                wd[3] = ws[3];
+                wd[2] = ws[2];
+                wd[1] = ws[1];
+                wd[0] = ws[0];
+                n -= 16U;
+            }
+            while (n >= 4U) {
+                d -= 4;
+                s -= 4;
+                *(volatile uint32_t *)d = *(const uint32_t *)s;
+                n -= 4U;
+            }
+        }
+        while (n > 0U) {
+            *--d = *--s;
+            n--;
+        }
     }
     return dst;
 }
@@ -1069,10 +1127,11 @@ RuntimeValue rt_gui_hline(int64_t y, int64_t x, int64_t count, int64_t color)
 }
 
 /* No span kernel on this architecture. 0 tells the framebuffer driver to blend
- * pixel by pixel with its own exact code. */
-RuntimeValue rt_gui_blend_span8(uint64_t framebuffer_addr, uint64_t width,
-                                uint64_t height, uint64_t pitch, uint64_t xy,
-                                RuntimeValue src, uint64_t src_offset, uint64_t count)
+ * pixel by pixel with its own exact code. Signature matches
+ * drivers/framebuffer/fb_driver.spl (u64, u32, u32, u32, i64, [u32], i64, i64 -> i64). */
+RuntimeValue rt_gui_blend_span8(uint64_t framebuffer_addr, uint32_t width,
+                                uint32_t height, uint32_t pitch, int64_t xy,
+                                RuntimeValue src, int64_t src_offset, int64_t count)
 {
     (void)framebuffer_addr; (void)width; (void)height; (void)pitch;
     (void)xy; (void)src; (void)src_offset; (void)count;
@@ -1959,6 +2018,19 @@ RuntimeValue rt_enum_id(RuntimeValue value)
     return (RuntimeValue)(int64_t)e->enum_id;
 }
 
+/* Hosted/codegen ABI (runtime.h, runtime_sffi.rs, arm32/arm64/riscv64
+ * baremetal stubs): (i64 value, i64 expected_enum_id, i64 expected_discriminant) -> i8.
+ * ID zero is the legacy untyped enum lane (including Result). */
+int8_t rt_enum_check_variant(RuntimeValue value, int64_t expected_enum_id, int64_t expected_discriminant)
+{
+    if (!IS_HEAP(value)) return 0;
+    RuntimeEnum *e = (RuntimeEnum *)DECODE_PTR(value);
+    if (!e || e->hdr.type != HEAP_ENUM) return 0;
+    if ((int64_t)e->discriminant != expected_discriminant) return 0;
+    return (expected_enum_id == 0 || e->enum_id == 0 ||
+            (int64_t)e->enum_id == expected_enum_id) ? 1 : 0;
+}
+
 /* rt_is_none(value) → 1 if nil or None enum, 0 otherwise */
 RuntimeValue rt_is_none(RuntimeValue value)
 {
@@ -2292,7 +2364,113 @@ S1(rt_result_unwrap) S2(rt_result_unwrap_or)
 
 /* --- Weak references & closures --- */
 S1(rt_weak_ref) S1(rt_weak_deref)
-S1(rt_closure_new) S2(rt_closure_call) S1(rt_closure_bind)
+/* Keep rt_closure_call / rt_closure_bind fail-closed via not_written: compiled
+ * code invokes closures directly via rt_closure_func_ptr + rt_closure_get_capture
+ * (matching arm32, arm64, and x86_64 baremetal stubs). */
+S2(rt_closure_call) S1(rt_closure_bind)
+
+typedef struct {
+    HeapHeader   hdr;
+    uint64_t     func_ptr;
+    uint32_t     capture_count;
+    uint32_t     _pad;
+    RuntimeValue captures[];
+} RuntimeClosure;
+
+static RuntimeClosure *x86_32_as_closure(RuntimeValue value)
+{
+    if (!IS_HEAP(value)) return (RuntimeClosure *)0;
+    RuntimeClosure *c = (RuntimeClosure *)DECODE_PTR(value);
+    if (!c || c->hdr.type != HEAP_CLOSURE) return (RuntimeClosure *)0;
+    return c;
+}
+
+/* Codegen ABI (runtime_sffi.rs):
+ *   rt_closure_new         (I64, I32)      -> I64
+ *   rt_closure_set_capture (I64, I32, I64) -> I8
+ *   rt_closure_get_capture (I64, I32)      -> I64
+ *   rt_closure_func_ptr    (I64)           -> I64
+ * Matches arm32/boot/baremetal_stubs.c and riscv64/boot/baremetal_runtime_core.inc.c. */
+RuntimeValue rt_closure_new(RuntimeValue func_ptr, uint32_t capture_count)
+{
+    if (!func_ptr || capture_count > 4096U) return NIL_VALUE;
+    size_t sz = sizeof(RuntimeClosure) + (size_t)capture_count * sizeof(RuntimeValue);
+    RuntimeClosure *c = (RuntimeClosure *)malloc(sz);
+    if (!c) return NIL_VALUE;
+    c->hdr.type = HEAP_CLOSURE;
+    c->hdr.size = (uint32_t)sz;
+    c->func_ptr = (uint64_t)func_ptr;
+    c->capture_count = capture_count;
+    c->_pad = 0U;
+    for (uint32_t i = 0; i < capture_count; i++) c->captures[i] = NIL_VALUE;
+    return ENCODE_PTR(c);
+}
+
+int8_t rt_closure_set_capture(RuntimeValue closure, uint32_t index, RuntimeValue value)
+{
+    RuntimeClosure *c = x86_32_as_closure(closure);
+    if (!c || index >= c->capture_count) return 0;
+    c->captures[index] = value;
+    return 1;
+}
+
+RuntimeValue rt_closure_get_capture(RuntimeValue closure, uint32_t index)
+{
+    RuntimeClosure *c = x86_32_as_closure(closure);
+    if (!c || index >= c->capture_count) return NIL_VALUE;
+    return c->captures[index];
+}
+
+RuntimeValue rt_closure_func_ptr(RuntimeValue closure)
+{
+    RuntimeClosure *c = x86_32_as_closure(closure);
+    return c ? (RuntimeValue)c->func_ptr : 0;
+}
+
+/* Boxed wide integers for values outside the signed 61-bit inline payload. */
+typedef struct {
+    HeapHeader hdr;
+    int64_t    value;
+} RuntimeWideInt;
+
+typedef struct {
+    HeapHeader hdr;
+    uint64_t   value;
+} RuntimeWideUInt;
+
+static int x86_32_int_fits_tagged(int64_t v)
+{
+    return v >= -((int64_t)1 << 60) && v < ((int64_t)1 << 60);
+}
+
+int64_t rt_value_int_wide(int64_t value)
+{
+    if (x86_32_int_fits_tagged(value)) {
+        return (int64_t)ENCODE_INT(value);
+    }
+    RuntimeWideInt *n = (RuntimeWideInt *)malloc(sizeof(RuntimeWideInt));
+    if (!n) return (int64_t)ENCODE_INT(value);
+    n->hdr.type = HEAP_WIDE_INT;
+    n->hdr.size = (uint32_t)sizeof(RuntimeWideInt);
+    n->value = value;
+    return (int64_t)ENCODE_PTR(n);
+}
+
+int64_t rt_value_as_int_wide(int64_t value)
+{
+    RuntimeValue rv = (RuntimeValue)value;
+    if (IS_HEAP(rv)) {
+        HeapHeader *h = (HeapHeader *)DECODE_PTR(rv);
+        if (h && h->type == HEAP_WIDE_INT) return ((RuntimeWideInt *)h)->value;
+        if (h && h->type == HEAP_WIDE_UINT) return (int64_t)((RuntimeWideUInt *)h)->value;
+        return value;
+    }
+    if (IS_INT(rv)) return DECODE_INT(rv);
+    if (IS_NIL(rv)) return 0;
+    if (rv == TRUE_VALUE) return 1;
+    if (rv == FALSE_VALUE) return 0;
+    return value;
+}
 
 /* ===================================================================
  * 11. Real x86_32 port-I/O, MMIO, and CPU overrides
