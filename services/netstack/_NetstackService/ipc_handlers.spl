@@ -48,6 +48,11 @@ use os.kernel.types.ipc_types.{IPC_FLAG_ASYNC}
 use os.kernel.log.klog_api.{log_raw_println}
 use os.kernel.boot.mmio.{mmio_read8, mmio_read16, mmio_read32, mmio_read64}
 
+# Queue bounds for untrusted IPC traffic.
+val MAX_CONNECT_WAITS: i64 = 256
+val MAX_SERVICE_REPLIES: i64 = 256
+val IPC_MAX_BACKLOG: u32 = 128
+
 # IPC method constants for network syscalls
 impl NetstackService:
     @unsafe(reason: "receives an untrusted kernel IPC address through the raw syscall boundary", capabilities: [ffi, raw_ptr])
@@ -63,14 +68,23 @@ impl NetstackService:
     @unsafe(reason: "reads and dispatches a raw kernel IPC message descriptor", capabilities: [ffi, raw_ptr])
     me _dispatch_ipc(msg_addr: u64):
         """Parse and dispatch an IPC request."""
-
-        val src_port = mmio_read64(msg_addr)
-        val method = mmio_read32(msg_addr + 16)
-        val payload_len = mmio_read32(msg_addr + 24)
-        val payload_addr = msg_addr + IPC_OWNED_V1_HEADER_BYTES
+        if msg_addr == 0u64:
+            return
         # Only call 132 checks the right to reach this service and gives the one
         # right to answer. Anything else (call 20, a reply) is not carried out.
         if mmio_read32(msg_addr + 20) != IPC_FLAG_ASYNC:
+            return
+
+        val src_port = mmio_read64(msg_addr)
+        if src_port == 0u64:
+            return
+        val method = mmio_read32(msg_addr + 16)
+        val payload_len = mmio_read32(msg_addr + 24)
+        val payload_addr = msg_addr + IPC_OWNED_V1_HEADER_BYTES
+        if payload_addr < msg_addr:
+            return
+        if payload_len.to_u64() > IPC_OWNED_V1_MAX_PAYLOAD_BYTES:
+            self._send_ipc_error(src_port, "payload too large")
             return
 
         # A socket belongs to the program whose request made it. To everybody else
@@ -162,10 +176,12 @@ impl NetstackService:
     me _ipc_listen(src_port: u64, payload_addr: u64, payload_len: u32):
         """Listen on socket. Payload: fd(i32) | backlog(u32) | port(u16)."""
         val fd = mmio_read32(payload_addr).to_i32()
-        val backlog = mmio_read32(payload_addr + 4)
+        val raw_backlog = mmio_read32(payload_addr + 4)
+        val backlog = if raw_backlog > IPC_MAX_BACKLOG: IPC_MAX_BACKLOG else: raw_backlog
         # The kernel checked the right to listen on the port in the message.
         val named = mmio_read16(payload_addr + 8)
-        if named == 0u16 or self.tcp.sockets.get_socket(fd).unwrap().local_addr.port != named:
+        val sock = self.tcp.sockets.get_socket(fd)
+        if not sock.? or named == 0u16 or sock.unwrap().local_addr.port != named:
             self._send_ipc_error(src_port, "not the bound port")
             return
 
@@ -180,6 +196,9 @@ impl NetstackService:
         val fd = mmio_read32(payload_addr).to_i32()
         val ip_val = mmio_read32(payload_addr + 4)
         val port = mmio_read16(payload_addr + 8)
+        if port == 0u16:
+            self._send_ipc_error(src_port, "invalid port")
+            return
         val flags = if payload_len >= 14u32: mmio_read32(payload_addr + 10) else: 0u32
         val remote = SockAddr(ip: Ipv4Address.from_memory(ip_val), port: port)
 
@@ -193,9 +212,13 @@ impl NetstackService:
                 Ok(_): self._send_ipc_i32(src_port, 0)
                 Err(msg): self._send_ipc_error(src_port, msg)
             return
+        val nonblock = (flags & NET_CONNECT_FLAG_NONBLOCK) != 0
+        if not nonblock and self.connect_waits.len() >= MAX_CONNECT_WAITS:
+            self._send_ipc_error(src_port, "too many pending connects")
+            return
         match self.tcp.connect(fd, remote):
             Ok(conn_id):
-                if (flags & NET_CONNECT_FLAG_NONBLOCK) != 0:
+                if nonblock:
                     self._send_ipc_status(src_port, 0 - ERR_EINPROGRESS)
                 else:
                     self.connect_waits.push(ConnectWait(reply_port: src_port, conn_id: conn_id))
@@ -228,9 +251,26 @@ impl NetstackService:
     @unsafe(reason: "reads a validated-size send request from raw IPC memory", capabilities: [ffi, raw_ptr])
     me _ipc_send(src_port: u64, payload_addr: u64, payload_len: u32):
         """Send data. Payload: fd(i32) | data(bytes)."""
+        if payload_len < 4u32 or payload_len.to_u64() > IPC_OWNED_V1_MAX_PAYLOAD_BYTES:
+            self._send_ipc_error(src_port, "invalid send length")
+            return
 
         val fd = mmio_read32(payload_addr).to_i32()
         val data_len = payload_len - 4
+
+        val sock = self.tcp.sockets.get_socket(fd)
+        if not sock.?:
+            self._send_ipc_error(src_port, "invalid fd")
+            return
+        val s = sock.unwrap()
+        val is_tcp = socket_is_tcp(s)
+        if not is_tcp:
+            if s.remote_addr.port == 0u16:
+                self._send_ipc_error(src_port, "UDP socket not connected")
+                return
+            if data_len.to_u64() > ETH_MAX_FRAME - 42u64:
+                self._send_ipc_error(src_port, "UDP payload too large")
+                return
 
         var data: [u8] = []
         var i: u32 = 0
@@ -238,34 +278,29 @@ impl NetstackService:
             data.push(mmio_read8(payload_addr + 4 + i.to_u64()))
             i = i + 1
 
-        val sock = self.tcp.sockets.get_socket(fd)
-        if sock.?:
-            val s = sock.unwrap()
-            if socket_is_tcp(s):
-                match self.tcp.send(fd, data):
-                    Ok(n): self._send_ipc_i32(src_port, n.to_i32())
-                    Err(msg): self._send_ipc_error(src_port, msg)
-            else:
-                # UDP: send immediately
-                val r = s.remote_addr
-                if r.port != 0u16:
-                    val local_port = if s.local_addr.port != 0u16: s.local_addr.port else: self._alloc_ephemeral_port()
-                    val udp_pkt = udp_build(local_port, r.port, data)
-                    self.send_ipv4(r.ip, IP_PROTO_UDP, udp_pkt)
-                    self._send_ipc_i32(src_port, data.len().to_i32())
-                else:
-                    self._send_ipc_error(src_port, "UDP socket not connected")
+        if is_tcp:
+            match self.tcp.send(fd, data):
+                Ok(n): self._send_ipc_i32(src_port, n.to_i32())
+                Err(msg): self._send_ipc_error(src_port, msg)
         else:
-            self._send_ipc_error(src_port, "invalid fd")
+            # UDP: send immediately
+            val r = s.remote_addr
+            val local_port = if s.local_addr.port != 0u16: s.local_addr.port else: self._alloc_ephemeral_port()
+            val udp_pkt = udp_build(local_port, r.port, data)
+            self.send_ipv4(r.ip, IP_PROTO_UDP, udp_pkt)
+            self._send_ipc_i32(src_port, data.len().to_i32())
 
     @unsafe(reason: "reads a validated-size receive request from raw IPC memory", capabilities: [ffi, raw_ptr])
     me _ipc_recv(src_port: u64, payload_addr: u64, payload_len: u32):
         """Receive data. Payload: fd(i32) | max_len(u32)."""
+        if payload_len < 8u32:
+            self._send_ipc_error(src_port, "short recv request")
+            return
 
         val fd = mmio_read32(payload_addr).to_i32()
         # Not more than one answer carries: what is taken out here is gone.
         val wanted = mmio_read32(payload_addr + 4).to_u64()
-        val room = IPC_OWNED_V1_MAX_PAYLOAD_BYTES - 4
+        val room = if IPC_OWNED_V1_MAX_PAYLOAD_BYTES > 4u64: IPC_OWNED_V1_MAX_PAYLOAD_BYTES - 4u64 else: 0u64
         val max_len = if wanted < room: wanted else: room
 
         val sock = self.tcp.sockets.get_socket(fd)
@@ -341,50 +376,70 @@ impl NetstackService:
     # ========================================================================
 
     me send_replies():
-        while self.replies.len() > 0:
-            val one = self.replies[0]
+        var i = 0
+        while i < self.replies.len():
+            val one = self.replies[i]
             _ipc_send_raw(one.port, self.port_id, one.data)
-            self.replies.remove(0)
+            i = i + 1
+        while self.replies.len() > 0:
+            self.replies.pop()
+
+    me _push_reply(dst_port: u64, data: [u8]):
+        if dst_port == 0u64 or self.replies.len() >= MAX_SERVICE_REPLIES:
+            return
+        self.replies.push(ServiceReply(port: dst_port, data: data))
 
     me _send_ipc_i32(dst_port: u64, value: i32):
         """Send an IPC reply with status OK + i32 value."""
         var buf: [u8] = []
         _push_i32(buf, STATUS_OK)
         _push_i32(buf, value)
-        self.replies.push(ServiceReply(port: dst_port, data: buf))
+        self._push_reply(dst_port, buf)
 
     me _send_ipc_status(dst_port: u64, status: i32):
         """Send an IPC reply with an errno-style status and no value."""
         var buf: [u8] = []
         _push_i32(buf, status)
         _push_i32(buf, 0)
-        self.replies.push(ServiceReply(port: dst_port, data: buf))
+        self._push_reply(dst_port, buf)
 
     me _send_ipc_bytes(dst_port: u64, data: [u8]):
         """Send an IPC reply with status OK + byte payload."""
+        val room = if IPC_OWNED_V1_MAX_PAYLOAD_BYTES > 4u64: IPC_OWNED_V1_MAX_PAYLOAD_BYTES - 4u64 else: 0u64
+        val limit = if data.len().to_u64() < room: data.len().to_u64() else: room
         var buf: [u8] = []
         _push_i32(buf, STATUS_OK)
         var i: u64 = 0
-        while i < data.len():
+        while i < limit:
             buf.push(data[i])
             i = i + 1
-        self.replies.push(ServiceReply(port: dst_port, data: buf))
+        self._push_reply(dst_port, buf)
 
     me _send_ipc_text(dst_port: u64, msg: text):
         """Send an IPC reply with status OK + text payload."""
+        val room = if IPC_OWNED_V1_MAX_PAYLOAD_BYTES > 4u64: IPC_OWNED_V1_MAX_PAYLOAD_BYTES - 4u64 else: 0u64
         var buf: [u8] = []
         _push_i32(buf, STATUS_OK)
+        var count: u64 = 0
         for b in msg.bytes():
+            if count >= room:
+                break
             buf.push(b)
-        self.replies.push(ServiceReply(port: dst_port, data: buf))
+            count = count + 1
+        self._push_reply(dst_port, buf)
 
     me _send_ipc_error(dst_port: u64, msg: text):
         """Send an IPC error reply."""
+        val room = if IPC_OWNED_V1_MAX_PAYLOAD_BYTES > 4u64: IPC_OWNED_V1_MAX_PAYLOAD_BYTES - 4u64 else: 0u64
         var buf: [u8] = []
         _push_i32(buf, STATUS_ERR)
+        var count: u64 = 0
         for b in msg.bytes():
+            if count >= room:
+                break
             buf.push(b)
-        self.replies.push(ServiceReply(port: dst_port, data: buf))
+            count = count + 1
+        self._push_reply(dst_port, buf)
 
 # ============================================================================
 # Serialization Helpers
