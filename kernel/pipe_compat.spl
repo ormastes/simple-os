@@ -17,7 +17,8 @@ use os.kernel.errno.{EINVAL, EMFILE, ENFILE, ERESTART}
 use os.kernel.fd_table.{fd_alloc, fd_set, fd_close, fd_is_valid, fd_get_refcount, fd_get_status_flags, fd_set_poll_notification, fd_update_ready, fd_update_ready_by_backend, fd_get_type, fd_get_backend_handle}
 use os.kernel.ipc.notif_global.{g_notification_table, notification_wake_global}
 use os.kernel.ipc.notification.{notification_create, notification_destroy}
-use os.kernel.boot.mmio.{mmio_write32, mmio_write8, mmio_read8}
+use os.kernel.boot.mmio.{mmio_write32}
+use os.kernel.memory.user_copy.{caller_copyin_bytes, user_copyout_bytes}
 
 # Pipe buffer configuration
 val PIPE_BUF_SIZE: u64 = 4096
@@ -150,11 +151,114 @@ pub fn pipe_open() -> PipeEnds:
 
     PipeEnds(status: 0, read_fd: read_fd, write_fd: write_fd)
 
+fn _pipe_peek_bytes(pidx: u64, count: u64) -> [u8]:
+    """Copy up to `count` bytes from the pipe ring buffer without advancing head."""
+    var out: [u8] = []
+    var pos = _pipe_head[pidx]
+    var i: u64 = 0
+    while i < count:
+        val buf_off = _pipe_buf_offset(pidx, pos)
+        out.push(_pipe_buffers[buf_off])
+        pos = (pos + 1) % PIPE_BUF_SIZE
+        i = i + 1
+    out
+
+fn _pipe_consume_bytes(pidx: u64, count: u64):
+    """Advance head and notify writers after bytes have been copied out."""
+    _pipe_head[pidx] = (_pipe_head[pidx] + count) % PIPE_BUF_SIZE
+    _pipe_count[pidx] = _pipe_count[pidx] - count
+    if count > 0:
+        fd_update_ready_by_backend(3, pidx, _POLLOUT, 0 as i16)
+        if _pipe_count[pidx] == 0:
+            fd_update_ready_by_backend(2, pidx, 0 as i16, _POLLIN)
+        notification_wake_global(_pipe_space_notif[pidx])
+
+fn _pipe_append_bytes(pidx: u64, data: [u8], count: u64):
+    """Append `count` already-copied bytes into the pipe ring buffer and notify readers."""
+    var i: u64 = 0
+    while i < count:
+        val buf_off = _pipe_buf_offset(pidx, _pipe_tail[pidx])
+        _pipe_buffers[buf_off] = data[i]
+        _pipe_tail[pidx] = (_pipe_tail[pidx] + 1) % PIPE_BUF_SIZE
+        _pipe_count[pidx] = _pipe_count[pidx] + 1
+        i = i + 1
+    if count > 0:
+        fd_update_ready_by_backend(2, pidx, _POLLIN, 0 as i16)
+        if _pipe_count[pidx] >= PIPE_BUF_SIZE:
+            fd_update_ready_by_backend(3, pidx, 0 as i16, _POLLOUT)
+        notification_wake_global(_pipe_data_notif[pidx])
+
+pub fn pipe_read_bytes(fd: i32, max_len: u64) -> (i64, [u8]):
+    """Read from a pipe into a kernel-owned byte buffer.
+
+    Returns (bytes_read, bytes), (0, []) on EOF, or (-errno, []) on error.
+    """
+    if not fd_is_valid(fd):
+        return (-9, [])
+    if fd_get_type(fd) != 2:
+        return (-9, [])
+
+    val pidx = fd_get_backend_handle(fd)
+    if pidx >= MAX_PIPES or not _pipe_active[pidx]:
+        return (-9, [])
+
+    if _pipe_count[pidx] == 0:
+        if _pipe_write_closed[pidx]:
+            return (0, [])  # EOF: write end closed, no more data
+        if (fd_get_status_flags(fd) & 2048) != 0:
+            return (0 - _PIPE_EAGAIN as i64, [])
+        return (0 - ERESTART as i64, [])
+
+    if max_len == 0:
+        return (0, [])
+
+    var to_read = max_len
+    if to_read > _pipe_count[pidx]:
+        to_read = _pipe_count[pidx]
+    val out = _pipe_peek_bytes(pidx, to_read)
+    _pipe_consume_bytes(pidx, to_read)
+    (to_read as i64, out)
+
+pub fn pipe_write_bytes(fd: i32, data: [u8]) -> i64:
+    """Write a kernel-owned byte buffer to a pipe; returns -EPIPE if read end closed.
+
+    Returns bytes written, which may be fewer than `data.len()` when the pipe is full,
+    or -errno on error: -ERESTART when nothing fits and the caller has to wait.
+    """
+    if not fd_is_valid(fd):
+        return -9
+    if fd_get_type(fd) != 3:
+        return -9
+
+    val pidx = fd_get_backend_handle(fd)
+    if pidx >= MAX_PIPES or not _pipe_active[pidx]:
+        return -9
+
+    if _pipe_read_closed[pidx]:
+        return 0 - _PIPE_EPIPE as i64
+
+    val count = data.len() as u64
+    if count == 0:
+        return 0
+
+    if _pipe_count[pidx] >= PIPE_BUF_SIZE:
+        if (fd_get_status_flags(fd) & 2048) != 0:
+            return 0 - _PIPE_EAGAIN as i64
+        return 0 - ERESTART as i64
+
+    val avail = PIPE_BUF_SIZE - _pipe_count[pidx]
+    var to_write = count
+    if to_write > avail:
+        to_write = avail
+    _pipe_append_bytes(pidx, data, to_write)
+    to_write as i64
+
 pub fn pipe_read(fd: i32, buf_addr: u64, count: u64) -> i64:
     """Read from a pipe; returns 0 on EOF (write end closed).
 
     Returns bytes read on success, or -errno on error: -ERESTART when the pipe is
-    empty and the caller has to wait.
+    empty and the caller has to wait, -14 (-EFAULT) if copyout fails without
+    consuming unread bytes.
     """
     if not fd_is_valid(fd):
         return -9
@@ -162,7 +266,7 @@ pub fn pipe_read(fd: i32, buf_addr: u64, count: u64) -> i64:
         return -9
 
     val pidx = fd_get_backend_handle(fd)
-    if not _pipe_active[pidx]:
+    if pidx >= MAX_PIPES or not _pipe_active[pidx]:
         return -9
 
     if _pipe_count[pidx] == 0:
@@ -172,30 +276,28 @@ pub fn pipe_read(fd: i32, buf_addr: u64, count: u64) -> i64:
             return 0 - _PIPE_EAGAIN as i64
         return 0 - ERESTART as i64
 
-    # Read up to `count` bytes from the ring buffer
-    var bytes_read: u64 = 0
-    while bytes_read < count and _pipe_count[pidx] > 0:
-        val buf_off = _pipe_buf_offset(pidx, _pipe_head[pidx])
-        val byte = _pipe_buffers[buf_off]
-        mmio_write8(buf_addr + bytes_read, byte)
-        _pipe_head[pidx] = (_pipe_head[pidx] + 1) % PIPE_BUF_SIZE
-        _pipe_count[pidx] = _pipe_count[pidx] - 1
-        bytes_read = bytes_read + 1
+    if count == 0:
+        return 0
 
-    # Signal space available for writers
-    if bytes_read > 0:
-        fd_update_ready_by_backend(3, pidx, _POLLOUT, 0 as i16)
-        if _pipe_count[pidx] == 0:
-            fd_update_ready_by_backend(2, pidx, 0 as i16, _POLLIN)
-        notification_wake_global(_pipe_space_notif[pidx])
+    var to_read = count
+    if to_read > _pipe_count[pidx]:
+        to_read = _pipe_count[pidx]
 
-    bytes_read as i64
+    # Peek before copyout so a failed user write preserves all unread pipe bytes.
+    val out = _pipe_peek_bytes(pidx, to_read)
+    val copied = user_copyout_bytes(buf_addr, out)
+    if copied < 0 or copied != to_read as i64:
+        return -14
+
+    _pipe_consume_bytes(pidx, to_read)
+    to_read as i64
 
 pub fn pipe_write(fd: i32, buf_addr: u64, count: u64) -> i64:
     """Write to a pipe; returns -EPIPE if read end closed.
 
     Returns bytes written, which may be fewer than `count` when the pipe is full,
-    or -errno on error: -ERESTART when nothing fits and the caller has to wait.
+    or -errno on error: -ERESTART when nothing fits and the caller has to wait,
+    -14 (-EFAULT) if copyin fails without mutating pipe state.
     """
     if not fd_is_valid(fd):
         return -9
@@ -203,41 +305,36 @@ pub fn pipe_write(fd: i32, buf_addr: u64, count: u64) -> i64:
         return -9
 
     val pidx = fd_get_backend_handle(fd)
-    if not _pipe_active[pidx]:
+    if pidx >= MAX_PIPES or not _pipe_active[pidx]:
         return -9
 
     # Check if read end is closed (broken pipe)
     if _pipe_read_closed[pidx]:
         return 0 - _PIPE_EPIPE as i64
 
-    var bytes_written: u64 = 0
+    if count == 0:
+        return 0
 
-    while bytes_written < count:
-        # Full: report what was written so far, or that the caller must wait
-        if _pipe_count[pidx] >= PIPE_BUF_SIZE:
-            if bytes_written > 0:
-                break
-            if (fd_get_status_flags(fd) & 2048) != 0:
-                return 0 - _PIPE_EAGAIN as i64
-            return 0 - ERESTART as i64
+    # Full: report that the caller must wait before attempting copyin
+    if _pipe_count[pidx] >= PIPE_BUF_SIZE:
+        if (fd_get_status_flags(fd) & 2048) != 0:
+            return 0 - _PIPE_EAGAIN as i64
+        return 0 - ERESTART as i64
 
-        # Write bytes into ring buffer
-        while bytes_written < count and _pipe_count[pidx] < PIPE_BUF_SIZE:
-            val byte = mmio_read8(buf_addr + bytes_written)
-            val buf_off = _pipe_buf_offset(pidx, _pipe_tail[pidx])
-            _pipe_buffers[buf_off] = byte
-            _pipe_tail[pidx] = (_pipe_tail[pidx] + 1) % PIPE_BUF_SIZE
-            _pipe_count[pidx] = _pipe_count[pidx] + 1
-            bytes_written = bytes_written + 1
+    val avail = PIPE_BUF_SIZE - _pipe_count[pidx]
+    var to_write = count
+    if to_write > avail:
+        to_write = avail
 
-    # Signal data available for readers
-    if bytes_written > 0:
-        fd_update_ready_by_backend(2, pidx, _POLLIN, 0 as i16)
-        if _pipe_count[pidx] >= PIPE_BUF_SIZE:
-            fd_update_ready_by_backend(3, pidx, 0 as i16, _POLLOUT)
-        notification_wake_global(_pipe_data_notif[pidx])
+    val copied = caller_copyin_bytes(buf_addr, to_write)
+    if copied == nil:
+        return -14
+    val data = copied.unwrap()
+    if data.len() as u64 != to_write:
+        return -14
 
-    bytes_written as i64
+    _pipe_append_bytes(pidx, data, to_write)
+    to_write as i64
 
 pub fn pipe_close_read(fd: i32) -> i32:
     """Close the read end of a pipe."""
