@@ -1,0 +1,367 @@
+"""Bounds and fail-closed hardening checks for FAT32 atomic replace, capsules, receipts, and win_vfs."""
+
+use std.spec.{describe, it, expect}
+use std.fs_driver.block_device.{BlockDevice}
+use std.common.crypto.crc32.{crc32c}
+use std.common.text_bytes.{bytes_to_text}
+use os.kernel.errno.{EINVAL}
+use os.kernel.fs.fat32.{Fat32Filesystem, fat32_mount_clear}
+use os.kernel.fs.fat32_atomic_replace.{
+    FAT32_REPLACE_MAX_IMAGES, Fat32ReplaceError, Fat32ReplaceImage,
+    Fat32ReplaceRecord, Fat32ReplaceState,
+    fat32_atomic_replace_commit_device, fat32_atomic_replace_provisioned_descriptor,
+    fat32_atomic_replace_recover_device, fat32_atomic_replace_route_allowed,
+    fat32_replace_coalesce_images, fat32_replace_encode_header,
+    fat32_replace_header_valid, fat32_replace_image,
+    fat32_replace_reclaim_transition
+}
+use os.kernel.fs.fat32_executable_identity_owner_v1.{
+    Fat32ExecutableIdentitySnapshotV1, Fat32ExecutableMountRequestV1,
+    Fat32ExecutableObjectIdentityV1, Fat32ExecutableObjectObservationV1,
+    fat32_executable_identity_close_mount_v1,
+    fat32_executable_identity_observe_v1,
+    fat32_executable_identity_open_mount_v1,
+    fat32_executable_identity_snapshot_current_v1
+}
+use os.kernel.fs.lockless_owner_claim_v1.{
+    LocklessClaimOutcomeV1, lockless_owner_claim_bounded_v1,
+    lockless_owner_claim_new_v1, lockless_owner_try_claim_v1
+}
+use os.kernel.fs.block_device_identity_owner_v1.{
+    BlockDeviceIdentityErrorV1, BlockDeviceRegionBindingV1,
+    BlockDeviceRegistrationV1, BlockDeviceSealV1, BlockDevicePinLeaseV1,
+    block_device_identity_create_v1, block_device_identity_pin_v1,
+    block_device_identity_unmount_v1, block_device_identity_unpin_v1,
+    block_device_identity_validate_v1
+}
+use os.kernel.fs.block_backend_capsule_owner_v1.{
+    BlockBackendCapsuleErrorV1, BlockBackendIoLeaseV1,
+    block_backend_capsule_flush_v1, block_backend_capsule_read_v1,
+    block_backend_capsule_release_v1, block_backend_capsule_write_v1
+}
+use os.kernel.fs.fat32_capsule_mount_owner_v1.{
+    Fat32CapsuleMountErrorV1, Fat32CapsuleMountOperationV1,
+    fat32_capsule_mount_flush_v1, fat32_capsule_mount_read_v1,
+    fat32_capsule_mount_release_v1, fat32_capsule_mount_write_v1
+}
+use os.kernel.fs.vfs_mutation_receipt_owner_v1.{vfs_mutation_owner_status_v1}
+use os.kernel.fs.win_vfs.win_vfs_driver.{
+    WIN_VFS_MAX_OPEN_HANDLES, WIN_VFS_MAX_PATH_LEN, WinVfsDriver,
+    win_vfs_make_for_test
+}
+use os.services.vfs.vfs.{FileFlags}
+use lib.common.privilege.id_path.{id_path_intern}
+use lib.common.privilege.principal.{Principal, PrincipalKind}
+use lib.common.privilege.authority_token.{AuthorityToken, AuthorityLevel}
+use lib.common.win_fs.window_record.{WindowRecord, WindowState, Rect, BufferRef}
+
+fn _sec(fill: u8) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 512:
+        out.push(fill)
+        i = i + 1
+    out
+
+fn _with_u32_le(data: [u8], at: i64, value: u32) -> [u8]:
+    var out = data
+    var i = 0
+    while i < 4:
+        out[at + i] = ((value >> (i * 8).to_u32()) & 0xFFu32).to_u8()
+        i = i + 1
+    out
+
+fn _resign_header(header: [u8], at: i64, value: u32) -> [u8]:
+    val unsigned = _with_u32_le(_with_u32_le(header, at, value), 172, 0u32)
+    _with_u32_le(unsigned, 172, crc32c(unsigned))
+
+fn _rec(dest_off: i64, src_off: i64, lfn_slots: i64, images: [Fat32ReplaceImage]) -> Fat32ReplaceRecord:
+    Fat32ReplaceRecord(
+        bank: 0, state: Fat32ReplaceState.Committed, generation: 1u64,
+        destination_parent_cluster: 2u32, destination_lba: 100u64, destination_offset: dest_off,
+        source_parent_cluster: 2u32, source_lba: 100u64, source_offset: src_off,
+        source_lfn_slots: lfn_slots,
+        old_first_cluster: 20u32, old_size: 512u64,
+        new_first_cluster: 30u32, new_size: 512u64,
+        reclaim_current: 20u32, reclaim_next: 0x0FFFFFF8u32, images: images)
+
+fn _dirent(name: text, cluster: u32, size: u32) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(0u8)
+        i = i + 1
+    var ni = 0
+    while ni < 11:
+        out[ni] = if ni < name.len(): name.slice(ni, ni + 1).ord().to_u8() else: 0x20u8
+        ni = ni + 1
+    out[11] = 0x20u8
+    out[20] = ((cluster >> 16) & 0xffu32).to_u8()
+    out[21] = ((cluster >> 24) & 0xffu32).to_u8()
+    out[26] = (cluster & 0xffu32).to_u8()
+    out[27] = ((cluster >> 8) & 0xffu32).to_u8()
+    out[28] = (size & 0xffu32).to_u8()
+    out[29] = ((size >> 8) & 0xffu32).to_u8()
+    out[30] = ((size >> 16) & 0xffu32).to_u8()
+    out[31] = ((size >> 24) & 0xffu32).to_u8()
+    out
+
+fn _repeat_char(ch: text, count: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+var g_genmax_writes: i64 = 0
+var g_genmax_reads: i64 = 0
+
+class GenMaxJournalDisk:
+    newest_state: Fat32ReplaceState
+
+impl BlockDevice for GenMaxJournalDisk:
+    fn sector_size() -> u32: 512u32
+
+    me fn read_sector(lba: u64) -> Result<[u8], text>:
+        g_genmax_reads = g_genmax_reads + 1
+        if lba == 2u64:
+            return Ok(fat32_atomic_replace_provisioned_descriptor())
+        if lba == 32u64 or lba == 66u64:
+            return Ok(_sec(0xFFu8))
+        if lba == 100u64:
+            return Ok(_sec(0x01u8))
+        val payload = _sec(0x05u8)
+        if lba == 17u64:
+            return Ok(payload)
+        if lba == 16u64:
+            val img = fat32_replace_image(100u64, payload).unwrap()
+            val rec = Fat32ReplaceRecord(
+                bank: 0, state: self.newest_state, generation: 0xFFFFFFFFFFFFFFFFu64,
+                destination_parent_cluster: 2u32, destination_lba: 100u64, destination_offset: 32,
+                source_parent_cluster: 2u32, source_lba: 100u64, source_offset: 64,
+                source_lfn_slots: 0,
+                old_first_cluster: 20u32, old_size: 512u64,
+                new_first_cluster: 30u32, new_size: 512u64,
+                reclaim_current: 20u32, reclaim_next: 0x0FFFFFF8u32, images: [img])
+            return Ok(fat32_replace_encode_header(rec, crc32c(payload)).unwrap())
+        if lba == 24u64:
+            return Ok(_sec(0u8))
+        Err("unexpected read")
+
+    me fn write_sector(_lba: u64, _data: [u8]) -> Result<bool, text>:
+        g_genmax_writes = g_genmax_writes + 1
+        Err("unexpected write")
+
+    me fn flush() -> Result<bool, text>:
+        Ok(true)
+
+fn _setup_win_vfs() -> WinVfsDriver:
+    val drv = win_vfs_make_for_test()
+    drv.mount_result("win", "")
+    drv.test_insert(WindowRecord(
+        wid: 1u64, generation: 1u64, app: "banking", title: "Account",
+        state: WindowState.Normal,
+        geometry: Rect(x: 0, y: 0, w: 1, h: 1),
+        buffer_ref: BufferRef(kind: "shm", handle: 0, bytes: 0),
+        acl_id_path: id_path_intern("id.user.public")))
+    drv.test_set_current_token(AuthorityToken.mock(
+        id_path: id_path_intern("id.user.public"),
+        level: AuthorityLevel.Internal,
+        principal: Principal(kind: PrincipalKind.Local, id: "alice")))
+    drv
+
+describe "FAT32 atomic replace bounds and overflow hardening":
+    it "rejects oversized coalesce input lists eagerly":
+        var dups: [Fat32ReplaceImage] = []
+        val one = fat32_replace_image(100u64, _sec(1u8)).unwrap()
+        var i = 0
+        while i < 65:
+            dups.push(one)
+            i = i + 1
+        expect(fat32_replace_coalesce_images(dups).unwrap_err()).to_equal(Fat32ReplaceError.TooLarge)
+
+    it "rejects invalid dirent offsets, lfn slot counts, and short images at encode":
+        val img = fat32_replace_image(100u64, _sec(1u8)).unwrap()
+        expect(fat32_replace_encode_header(_rec(-32, 64, 0, [img]), 0u32).is_err()).to_equal(true)
+        expect(fat32_replace_encode_header(_rec(512, 64, 0, [img]), 0u32).is_err()).to_equal(true)
+        expect(fat32_replace_encode_header(_rec(16, 64, 0, [img]), 0u32).is_err()).to_equal(true)
+        expect(fat32_replace_encode_header(_rec(32, -32, 0, [img]), 0u32).is_err()).to_equal(true)
+        expect(fat32_replace_encode_header(_rec(32, 512, 0, [img]), 0u32).is_err()).to_equal(true)
+        expect(fat32_replace_encode_header(_rec(32, 64, -1, [img]), 0u32).is_err()).to_equal(true)
+        expect(fat32_replace_encode_header(_rec(32, 64, 21, [img]), 0u32).is_err()).to_equal(true)
+        val short_img = Fat32ReplaceImage(lba: 100u64, bytes: [1u8], checksum: crc32c([1u8]))
+        expect(fat32_replace_encode_header(_rec(32, 64, 0, [short_img]), 0u32).is_err()).to_equal(true)
+
+    it "rejects re-signed headers with bad offsets or lfn slots":
+        val payload = _sec(7u8)
+        val img = fat32_replace_image(100u64, payload).unwrap()
+        val hdr = fat32_replace_encode_header(_rec(32, 64, 1, [img]), crc32c(payload)).unwrap()
+        expect(fat32_replace_header_valid(hdr, payload, 0)).to_equal(true)
+        expect(fat32_replace_header_valid(_resign_header(hdr, 48, 512u32), payload, 0)).to_equal(false)
+        expect(fat32_replace_header_valid(_resign_header(hdr, 64, 16u32), payload, 0)).to_equal(false)
+        expect(fat32_replace_header_valid(_resign_header(hdr, 68, 21u32), payload, 0)).to_equal(false)
+
+    it "rejects reserved cluster 1 as reclaim next":
+        expect(fat32_replace_reclaim_transition(20u32, 1u32, 1u32, false, 30u32).is_err()).to_equal(true)
+
+    it "fails closed on u64 generation exhaustion during commit and recover":
+        g_genmax_writes = 0
+        val done_dev: BlockDevice = GenMaxJournalDisk(newest_state: Fat32ReplaceState.Done)
+        val img = fat32_replace_image(100u64, _sec(3u8)).unwrap()
+        val commit_r = fat32_atomic_replace_commit_device(
+            done_dev, _rec(32, 64, 0, [img]), 4096u32, 32u32, 32u32, 34u32, 2u32, 3996u32, 100u32, 1u32, 2u32)
+        expect(commit_r.unwrap_err()).to_equal(Fat32ReplaceError.Conflict)
+        expect(g_genmax_writes).to_equal(0)
+
+        val rec_dev: BlockDevice = GenMaxJournalDisk(newest_state: Fat32ReplaceState.Committed)
+        val rec_r = fat32_atomic_replace_recover_device(
+            rec_dev, 4096u32, 32u32, 32u32, 34u32, 2u32, 3996u32, 100u32, 1u32, 2u32)
+        expect(rec_r.unwrap_err()).to_equal(Fat32ReplaceError.NeedsRepair)
+
+    it "rejects NUL, traversal, and non-exact paths in public mutation API before disk I/O":
+        g_genmax_reads = 0
+        g_genmax_writes = 0
+        val dev: BlockDevice = GenMaxJournalDisk(newest_state: Fat32ReplaceState.Done)
+        val fs = Fat32Filesystem.make_for_dirent_test(32u32, 100u32, 512u32, 1u32, 3996u32, _sec(0u8))
+        expect(fs.create_at(dev, "").unwrap_err()).to_equal(-EINVAL)
+        expect(fs.create_at(dev, "/a\0b").unwrap_err()).to_equal(-EINVAL)
+        expect(fs.mkdir_at(dev, "/a\0b").unwrap_err()).to_equal(-EINVAL)
+        expect(fs.unlink_at(dev, "/" + _repeat_char("a", 4097)).unwrap_err()).to_equal(-EINVAL)
+        expect(fs.rmdir_at(dev, "").unwrap_err()).to_equal(-EINVAL)
+        expect(fs.rename_at(dev, "/ok", "/bad\0name").unwrap_err()).to_equal(-EINVAL)
+        expect(fs.atomic_replace_at(dev, "/OTHER.TMP", "/SERVER.DB").unwrap_err()).to_equal(-EINVAL)
+        expect(fs.atomic_replace_at(dev, "/SERVER.TMP", "/../SERVER.DB").unwrap_err()).to_equal(-EINVAL)
+        expect(g_genmax_reads).to_equal(0)
+        expect(g_genmax_writes).to_equal(0)
+        expect(fat32_atomic_replace_route_allowed("/SERVER.TMP\0", "/SERVER.DB")).to_equal(false)
+
+describe "executable identity, lockless claim, capsules, and receipts bounds":
+    it "rejects out-of-sector dirent offset and invalid cluster numbers":
+        expect(fat32_executable_identity_open_mount_v1(Fat32ExecutableMountRequestV1(
+            device_id: 9201u64, volume_serial: 0x9201u32, root_cluster: 0x0ffffff0u32)).is_err()).to_be(true)
+        val mount = fat32_executable_identity_open_mount_v1(Fat32ExecutableMountRequestV1(
+            device_id: 9202u64, volume_serial: 0x9202u32, root_cluster: 2u32)).unwrap()
+        val off_oob = Fat32ExecutableObjectObservationV1(
+            directory_cluster: 2u32, dirent_sector: 80u64, dirent_offset: 512,
+            dirent: _dirent("APP     ELF", 10u32, 4u32), lfn_utf16: [])
+        expect(fat32_executable_identity_observe_v1(mount, off_oob).is_err()).to_be(true)
+        val bad_cluster1 = Fat32ExecutableObjectObservationV1(
+            directory_cluster: 2u32, dirent_sector: 80u64, dirent_offset: 0,
+            dirent: _dirent("APP     ELF", 1u32, 4u32), lfn_utf16: [])
+        expect(fat32_executable_identity_observe_v1(mount, bad_cluster1).is_err()).to_be(true)
+        val bad_eoc = Fat32ExecutableObjectObservationV1(
+            directory_cluster: 2u32, dirent_sector: 80u64, dirent_offset: 0,
+            dirent: _dirent("APP     ELF", 0x0ffffff8u32, 4u32), lfn_utf16: [])
+        expect(fat32_executable_identity_observe_v1(mount, bad_eoc).is_err()).to_be(true)
+        val nonzero_empty = Fat32ExecutableObjectObservationV1(
+            directory_cluster: 2u32, dirent_sector: 80u64, dirent_offset: 0,
+            dirent: _dirent("APP     ELF", 0u32, 16u32), lfn_utf16: [])
+        expect(fat32_executable_identity_observe_v1(mount, nonzero_empty).is_err()).to_be(true)
+        val zero_proof = Fat32ExecutableIdentitySnapshotV1(
+            identity: Fat32ExecutableObjectIdentityV1(
+                device_id: 0u64, volume_serial: 0u32, mount_generation: 0u32,
+                mount_instance_nonce: 0u64, directory_cluster: 0u32,
+                dirent_sector: 0u64, dirent_offset: 0, first_cluster: 0u32,
+                file_size: 0u32, short_name_checksum: 0u8, short_name_hash: 0u64,
+                short_lookup_hash: 0u64, long_name_hash: 0u64,
+                has_long_name: false, long_name_ascii_only: true,
+                object_generation: 0u32),
+            _mount_slot: 0, _mount_nonce: 0u64, _object_slot: 0, _object_nonce: 0u64)
+        expect(fat32_executable_identity_snapshot_current_v1(zero_proof)).to_be(false)
+        expect(fat32_executable_identity_close_mount_v1(mount).unwrap()).to_be(true)
+
+    it "keeps negative and zero bounded claim attempts failing closed as Busy":
+        val claim = lockless_owner_claim_new_v1()
+        expect(lockless_owner_claim_bounded_v1(claim, -5)).to_equal(LocklessClaimOutcomeV1.Busy)
+        expect(lockless_owner_claim_bounded_v1(claim, 0)).to_equal(LocklessClaimOutcomeV1.Busy)
+        expect(lockless_owner_try_claim_v1(claim)).to_equal(LocklessClaimOutcomeV1.Claimed)
+
+    it "checks high-LBA region overlap without u64 overflow":
+        val high_a = BlockDeviceRegionBindingV1(
+            backend_kind: 77u32, backend_owner_id: 92001u64,
+            backend_generation: 1u64,
+            base_lba: 0xFFFFFFFFFFFFFFF0u64, sector_count: 15u64)
+        val high_b = BlockDeviceRegionBindingV1(
+            backend_kind: 77u32, backend_owner_id: 92001u64,
+            backend_generation: 1u64,
+            base_lba: 0xFFFFFFFFFFFFFFF5u64, sector_count: 5u64)
+        val reg_a = block_device_identity_create_v1(high_a).unwrap()
+        expect(block_device_identity_create_v1(high_b).unwrap_err()).to_equal(BlockDeviceIdentityErrorV1.RegionConflict)
+        val pin = block_device_identity_pin_v1(reg_a, high_a).unwrap()
+        block_device_identity_unpin_v1(pin).unwrap()
+        block_device_identity_unmount_v1(reg_a).unwrap()
+        expect(block_device_identity_validate_v1(BlockDeviceSealV1.invalid_probe(), high_a).is_err()).to_be(true)
+        expect(block_device_identity_unmount_v1(BlockDeviceRegistrationV1.invalid_probe()).is_err()).to_be(true)
+        expect(block_device_identity_unpin_v1(BlockDevicePinLeaseV1.invalid_probe()).is_err()).to_be(true)
+
+    it "rejects zero invalid probes in block backend and fat32 capsule mount owners":
+        val bad_lease = BlockBackendIoLeaseV1.invalid_probe()
+        expect(block_backend_capsule_read_v1(bad_lease, 0u64).unwrap_err()).to_equal(BlockBackendCapsuleErrorV1.StaleLease)
+        expect(block_backend_capsule_write_v1(bad_lease, 0u64, [1u8]).unwrap_err()).to_equal(BlockBackendCapsuleErrorV1.StaleLease)
+        expect(block_backend_capsule_flush_v1(bad_lease).unwrap_err()).to_equal(BlockBackendCapsuleErrorV1.StaleLease)
+        expect(block_backend_capsule_release_v1(bad_lease).unwrap_err()).to_equal(BlockBackendCapsuleErrorV1.StaleLease)
+        val bad_op = Fat32CapsuleMountOperationV1.invalid_probe()
+        expect(fat32_capsule_mount_read_v1(bad_op, 0u64).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.StaleOperation)
+        expect(fat32_capsule_mount_write_v1(bad_op, 0u64, [1u8]).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.StaleOperation)
+        expect(fat32_capsule_mount_flush_v1(bad_op).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.StaleOperation)
+        expect(fat32_capsule_mount_release_v1(bad_op).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.StaleOperation)
+
+    it "reports non-quarantined status from receipt owner":
+        val status = vfs_mutation_owner_status_v1().unwrap()
+        expect(status.quarantined).to_be(false)
+
+describe "win_vfs path, numeric, read-size, and handle bounds hardening":
+    it "rejects traversal, NUL, backslash, drive-letter, double-slash, and oversized paths":
+        val drv = _setup_win_vfs()
+        val too_long = "/" + _repeat_char("a", WIN_VFS_MAX_PATH_LEN)
+        for bad in ["", "banking/1/title", "/../banking/1/title", "/./banking/1/title",
+                    "/banking//1/title", "/banking\\1\\title", "/banking/1\0/title",
+                    "C:/banking/1/title", "/C:/banking/1/title", "/bank:ing/1/title",
+                    too_long]:
+            val open_r = drv.open_result(bad, FileFlags.read_only())
+            expect(open_r.ok).to_equal(false)
+            expect(open_r.error).to_contain("EINVAL")
+            expect(drv.stat(bad).is_err()).to_equal(true)
+            expect(drv.read_bytes(bad).len()).to_equal(0)
+            if bad != "":
+                val rd = drv.readdir_result(bad)
+                expect(rd.ok).to_equal(false)
+                expect(rd.error).to_contain("EINVAL")
+
+    it "rejects invalid mount arguments with NUL or excess length":
+        val drv = win_vfs_make_for_test()
+        expect(drv.mount_result("win\0", "").ok).to_equal(false)
+        expect(drv.mount_result("win", "opt\0").ok).to_equal(false)
+        expect(drv.mount_result(_repeat_char("w", 257), "").ok).to_equal(false)
+        expect(drv.mount("win\0", "").is_err()).to_equal(true)
+
+    it "rejects non-numeric, trailing-junk, and overflowing window ids":
+        val drv = _setup_win_vfs()
+        expect(drv.open_result("/banking/1abc/title", FileFlags.read_only()).ok).to_equal(false)
+        expect(drv.open_result("/banking/99999999999999999999999999/title", FileFlags.read_only()).ok).to_equal(false)
+        expect(drv.open_result("/banking/1/title", FileFlags.read_only()).ok).to_equal(true)
+
+    it "caps open handles, guards handle overflow, rejects handle 0, and honors read size":
+        val drv = _setup_win_vfs()
+        expect(drv.read(0u64, 16u64).unwrap_err()).to_equal("EBADF")
+        expect(drv.close(0u64).unwrap_err()).to_equal("EBADF")
+        var first = 0u64
+        var i = 0
+        while i < WIN_VFS_MAX_OPEN_HANDLES:
+            val r = drv.open_result("/banking/1/title", FileFlags.read_only())
+            expect(r.ok).to_equal(true)
+            if i == 0:
+                first = r.value
+            i = i + 1
+        val overflow_table = drv.open_result("/banking/1/title", FileFlags.read_only())
+        expect(overflow_table.ok).to_equal(false)
+        expect(overflow_table.error).to_contain("EMFILE")
+        expect(drv.read(first, 0u64).unwrap().len()).to_equal(0)
+        expect(bytes_to_text(drv.read(first, 3u64).unwrap())).to_equal("Acc")
+        expect(bytes_to_text(drv.read(first, 64u64).unwrap())).to_equal("Account")
+        expect(drv.close(first).is_ok()).to_equal(true)
+        drv.next_handle = 0xFFFFFFFFFFFFFFFFu64
+        val exhausted = drv.open_result("/banking/1/title", FileFlags.read_only())
+        expect(exhausted.ok).to_equal(false)
+        expect(exhausted.error).to_contain("EMFILE")
