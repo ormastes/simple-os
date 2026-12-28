@@ -1,0 +1,490 @@
+# USB, xHCI, and HDA Audio Bounds Hardening Spec
+#
+# Verifies fail-closed bounds checks across USB/xHCI and HDA audio drivers:
+#   - xhci_trb: ring validity, overflow-free trb_addr, length clamping, slot/type masks
+#   - xhci_regs: cap/port/slot/ep/interrupter bounds, doorbell & runtime guards
+#   - xhci_driver: init/command/doorbell/rt guards against invalid rings/offsets/IDs
+#   - xhci_enum: device descriptor validation and zero-length/truncated walk termination
+#   - usb_msc: CBW/CDB/LBA/transfer-length overflow, LBA32 sentinel, CSW residue
+#   - usb_hid_bridge: usage/bit-range/timestamp/USB-addr/VID-PID bounds
+#   - usb_hid_input_backend: report length, usage, dedup, queue caps, dimension clamps
+#   - hda_codec_probe: codec/node/widget/verb/response/capability bounds
+#   - hda_controller: CORB packing masks, ring div-by-zero, timer overflow, alignment,
+#                     verb/response/stream descriptor validation
+#   - hda_dma_resources: PCM negative/overflow offset guards, silent stream guard
+#   - hda_pci_binding: BAR type, IRQ 0xFF, BDF, and index bounds
+
+use std.spec
+use std.io_runtime.{read_file}
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_read32, mmio_write16, mmio_write32}
+use os.drivers.usb.xhci_trb.{
+    TrbRing, trb_ring_new, trb_ring_is_valid, trb_transfer_len_valid, trb_slot_id_valid,
+    trb_addr, trb_write, trb_read, trb_type_field, trb_normal_cmd, trb_data,
+    trb_cmd_address_device, trb_cmd_configure_ep, TRB_MAX_TRANSFER_LEN, TRB_TYPE_NORMAL
+}
+use os.drivers.usb.xhci_regs.{
+    XhciCapRegs, XhciPortRegs, XhciDoorbell, XhciRuntimeRegs,
+    xhci_cap_length_valid, xhci_port_valid, xhci_slot_valid,
+    xhci_endpoint_id_valid, xhci_interrupter_valid
+}
+use os.drivers.usb.xhci_driver.{
+    XhciController, xhci_init, xhci_send_command, xhci_send_command_with_slot,
+    xhci_ring_doorbell, xhci_rt_read32, xhci_rt_write32
+}
+use os.drivers.usb.xhci_enum.{
+    usb_desc_validate_device, usb_desc_next_offset,
+    usb_desc_is_valid_header, usb_desc_walk_types, xhci_enumerate
+}
+use os.drivers.usb.usb_msc.{
+    UsbBulkTransport, usb_msc_checked_transfer_len,
+    usb_msc_inquiry, usb_msc_read_capacity, usb_msc_init
+}
+use os.drivers.usb.usb_hid_bridge.{
+    HidReportField, HidReportDescriptor, HidDevice, HidHotplugBridge
+}
+use os.drivers.usb.usb_hid_input_backend.{
+    UsbHidInputBackend, hid_usage_to_key
+}
+use os.drivers.input.ps2_keyboard.{Key}
+use os.drivers.audio.hda_codec_probe.{
+    HdaCodecCapability, hda_codec_addr_valid, hda_node_id_valid,
+    hda_widget_range_valid, hda_verb_valid, hda_response_valid, hda_capability_valid
+}
+use os.drivers.audio.hda_controller.{
+    HdaController, HdaRingBuffer, HdaPeriodTimer,
+    hda_build_corb_entry, hda_output_stream_id_at, hda_ack_irq_at, hda_stop_stream_at
+}
+use os.drivers.audio.hda_dma_resources.{
+    hda_dma_prepare_silent_stream, hda_dma_write_pcm_i16
+}
+
+# ---------------------------------------------------------------------------
+# Minimal configurable BOT fake for MSC bounds tests
+# ---------------------------------------------------------------------------
+
+var _b_next_id: i64 = 1
+var _b_ids: [i64] = []
+var _b_fifo: [[u8]] = []
+var _b_mode: [i64] = []    # 0=lba_overflow, 1=bad_residue, 2=short_inq
+
+fn _b_find(id: i64) -> i64:
+    var i: i64 = 0
+    while i < _b_ids.len():
+        if _b_ids[i] == id:
+            return i
+        i = i + 1
+    -1
+
+class BoundsFakeBot:
+    inst_id: i64
+
+impl BoundsFakeBot:
+    static fn create(mode: i64) -> BoundsFakeBot:
+        val id = _b_next_id
+        _b_next_id = _b_next_id + 1
+        _b_ids.push(id)
+        _b_fifo.push([])
+        _b_mode.push(mode)
+        BoundsFakeBot(inst_id: id)
+
+fn _b_make_csw(tag: i64, residue: i64, status: u8) -> [u8]:
+    [
+        0x55u8, 0x53u8, 0x42u8, 0x53u8,
+        (tag & 0xFF).to_u8(),
+        ((tag >> 8) & 0xFF).to_u8(),
+        ((tag >> 16) & 0xFF).to_u8(),
+        ((tag >> 24) & 0xFF).to_u8(),
+        (residue & 0xFF).to_u8(),
+        ((residue >> 8) & 0xFF).to_u8(),
+        ((residue >> 16) & 0xFF).to_u8(),
+        ((residue >> 24) & 0xFF).to_u8(),
+        status
+    ]
+
+impl UsbBulkTransport for BoundsFakeBot:
+    fn bulk_out(data: [u8]) -> Result<i64, text>:
+        val idx = _b_find(self.inst_id)
+        if idx < 0:
+            return Err("unregistered")
+        if data.len() != 31:
+            return Err("bad cbw len")
+        val tag = data[4].to_i64() | (data[5].to_i64() << 8) | (data[6].to_i64() << 16) | (data[7].to_i64() << 24)
+        val mode = _b_mode[idx]
+        var q: [u8] = []
+        if mode == 0:
+            # READ CAPACITY(10) returning last_lba = 0xFFFFFFFF (overflow sentinel)
+            q = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x02u8, 0x00u8]
+            for b in _b_make_csw(tag, 0, 0x00u8):
+                q.push(b)
+        elif mode == 1:
+            # INQUIRY with valid 36-byte payload but CSW residue > 36
+            var i: i64 = 0
+            while i < 36:
+                q.push(0x00u8)
+                i = i + 1
+            for b in _b_make_csw(tag, 40, 0x00u8):
+                q.push(b)
+        else:
+            # INQUIRY with short 35-byte payload and 0 residue
+            var i: i64 = 0
+            while i < 35:
+                q.push(0x00u8)
+                i = i + 1
+            for b in _b_make_csw(tag, 0, 0x00u8):
+                q.push(b)
+        _b_fifo[idx] = q
+        Ok(31)
+
+    fn bulk_in(max_len: i64) -> Result<[u8], text>:
+        val idx = _b_find(self.inst_id)
+        if idx < 0:
+            return Err("unregistered")
+        val fifo = _b_fifo[idx]
+        var out: [u8] = []
+        var i: i64 = 0
+        while i < max_len and i < fifo.len():
+            out.push(fifo[i])
+            i = i + 1
+        _b_fifo[idx] = fifo.slice(i, fifo.len())
+        Ok(out)
+
+fn _empty_xhci_ctrl() -> XhciController:
+    XhciController(
+        mmio_base: 0,
+        cap_length: 0,
+        op_base: 0,
+        rt_base: 0,
+        db_base: 0,
+        max_slots: 0,
+        max_ports: 0,
+        cmd_ring: trb_ring_new(0),
+        event_ring_base: 0,
+        event_ring_cycle: true,
+        dcbaa_phys: 0
+    )
+
+# ---------------------------------------------------------------------------
+# xHCI TRB bounds
+# ---------------------------------------------------------------------------
+
+describe "xhci_trb bounds hardening":
+    it "validates ring base, minimum size, and enqueue slot":
+        expect(trb_ring_is_valid(trb_ring_new(0))).to_equal(false)
+        expect(trb_ring_is_valid(TrbRing(base: 0x10000u64, size: 0u32, enqueue: 0u32, cycle: true))).to_equal(false)
+        expect(trb_ring_is_valid(TrbRing(base: 0x10000u64, size: 1u32, enqueue: 0u32, cycle: true))).to_equal(false)
+        expect(trb_ring_is_valid(TrbRing(base: 0x10000u64, size: 4u32, enqueue: 3u32, cycle: true))).to_equal(false)
+        expect(trb_ring_is_valid(TrbRing(base: 0x10000u64, size: 4u32, enqueue: 2u32, cycle: true))).to_equal(true)
+
+    it "guards trb_write on invalid rings without writing or wrapping":
+        mmio_reset_for_test()
+        var bad_size = TrbRing(base: 0x10000u64, size: 1u32, enqueue: 0u32, cycle: true)
+        trb_write(bad_size, 0xAAAAu64, 5u32, trb_type_field(TRB_TYPE_NORMAL))
+        expect(bad_size.enqueue.to_i64()).to_equal(0)
+
+        var bad_enq = TrbRing(base: 0x10000u64, size: 4u32, enqueue: 3u32, cycle: true)
+        trb_write(bad_enq, 0xBBBBu64, 6u32, trb_type_field(TRB_TYPE_NORMAL))
+        val (p, s, c) = trb_read(0x10000u64, 3u32)
+        expect(p.to_i64()).to_equal(0)
+        expect(s.to_i64()).to_equal(0)
+        expect(c.to_i64()).to_equal(0)
+
+    it "computes trb_addr without u32 overflow":
+        val addr = trb_addr(0x100000u64, 0x10000000u32)
+        expect(addr.to_i64()).to_equal(0x100000 + 0x100000000)
+
+    it "clamps oversized transfer lengths instead of truncating to zero":
+        expect(trb_transfer_len_valid(TRB_MAX_TRANSFER_LEN)).to_equal(true)
+        expect(trb_transfer_len_valid(TRB_MAX_TRANSFER_LEN + 1u32)).to_equal(false)
+        val (_, n_stat, _) = trb_normal_cmd(0x2000u64, 0x20000u32, true)
+        expect(n_stat.to_i64()).to_equal(TRB_MAX_TRANSFER_LEN.to_i64())
+        val (_, d_stat, _) = trb_data(0x2000u64, 0x30000u32, true, true)
+        expect(d_stat.to_i64()).to_equal(TRB_MAX_TRANSFER_LEN.to_i64())
+
+    it "masks type and slot fields cleanly":
+        expect(trb_type_field(0xFFu32).to_i64()).to_equal(0x3F << 10)
+        expect(trb_slot_id_valid(0u32)).to_equal(false)
+        expect(trb_slot_id_valid(1u32)).to_equal(true)
+        expect(trb_slot_id_valid(255u32)).to_equal(true)
+        expect(trb_slot_id_valid(256u32)).to_equal(false)
+        val (_, _, a_ctrl) = trb_cmd_address_device(0x105u32, 0x4000u64, false)
+        expect(((a_ctrl >> 24) & 0xFFu32).to_i64()).to_equal(5)
+        val (_, _, c_ctrl) = trb_cmd_configure_ep(0x209u32, 0x4000u64, false)
+        expect(((c_ctrl >> 24) & 0xFFu32).to_i64()).to_equal(9)
+
+# ---------------------------------------------------------------------------
+# xHCI register, driver, and enumeration bounds
+# ---------------------------------------------------------------------------
+
+describe "xhci_regs and xhci_driver bounds hardening":
+    it "validates cap length, port, slot, endpoint, and interrupter ranges":
+        expect(xhci_cap_length_valid(0x10u32)).to_equal(false)
+        expect(xhci_cap_length_valid(0x20u32)).to_equal(true)
+        expect(xhci_cap_length_valid(0x100u32)).to_equal(false)
+        expect(xhci_port_valid(0u32, 4u32)).to_equal(true)
+        expect(xhci_port_valid(4u32, 4u32)).to_equal(false)
+        expect(xhci_port_valid(255u32, 300u32)).to_equal(false)
+        expect(xhci_slot_valid(0u32, 16u32)).to_equal(false)
+        expect(xhci_slot_valid(16u32, 16u32)).to_equal(true)
+        expect(xhci_slot_valid(17u32, 16u32)).to_equal(false)
+        expect(xhci_endpoint_id_valid(0u32)).to_equal(false)
+        expect(xhci_endpoint_id_valid(31u32)).to_equal(true)
+        expect(xhci_endpoint_id_valid(32u32)).to_equal(false)
+        expect(xhci_interrupter_valid(0u32)).to_equal(true)
+        expect(xhci_interrupter_valid(1023u32)).to_equal(true)
+        expect(xhci_interrupter_valid(1024u32)).to_equal(false)
+
+    it "guards db_base alignment, port offset overflow, doorbell slot, and runtime ir_base":
+        mmio_reset_for_test()
+        mmio_write32(0x10014u64, 0x203u32)
+        val cap = XhciCapRegs.new(0x10000u64)
+        expect(cap.db_base().to_i64()).to_equal(0x10200)
+
+        val port_big = XhciPortRegs.new(0x100000u64, 0x10000000u32)
+        expect(port_big.base.to_i64()).to_equal(0x100400 + 0x100000000)
+
+        val db = XhciDoorbell.new(0x20000u64)
+        db.ring(256u32, 0xDEADBEEFu32)
+        expect(mmio_read32(0x20000u64 + 1024u64).to_i64()).to_equal(0)
+
+        val rt = XhciRuntimeRegs.new(0x30000u64)
+        expect(rt.ir_base(1024u32).to_i64()).to_equal(0)
+        expect(XhciRuntimeRegs.new(0u64).ir_base(0u32).to_i64()).to_equal(0)
+
+    it "fails closed on uninitialized controller in init, command, doorbell, and rt":
+        mmio_reset_for_test()
+        val ctrl = _empty_xhci_ctrl()
+        expect(xhci_init(ctrl).is_err()).to_equal(true)
+        expect(xhci_send_command(ctrl, 9u32, 0u64, 0u32).is_err()).to_equal(true)
+        expect(xhci_send_command_with_slot(ctrl, 9u32, 0u64, 0u32).is_err()).to_equal(true)
+        xhci_ring_doorbell(ctrl, 1u32, 1u32)
+        xhci_rt_write32(ctrl, 0u32, 0x00u64, 0x55u32)
+        expect(xhci_rt_read32(ctrl, 0u32, 0x00u64).to_i64()).to_equal(0)
+        expect(xhci_enumerate(ctrl).len()).to_equal(0)
+
+describe "xhci_enum descriptor walk bounds":
+    it "validates device descriptor header length and type":
+        expect(usb_desc_validate_device(18u8, 1u8)).to_equal(true)
+        expect(usb_desc_validate_device(17u8, 1u8)).to_equal(false)
+        expect(usb_desc_validate_device(18u8, 2u8)).to_equal(false)
+
+    it "rejects zero-length, bLength<2, negative, and truncated descriptors":
+        expect(usb_desc_next_offset(10, 0, 4)).to_equal(4)
+        expect(usb_desc_next_offset(10, 0, 0)).to_equal(-1)
+        expect(usb_desc_next_offset(10, 0, 1)).to_equal(-1)
+        expect(usb_desc_next_offset(10, -1, 4)).to_equal(-1)
+        expect(usb_desc_next_offset(10, 8, 4)).to_equal(-1)
+        expect(usb_desc_is_valid_header([0x04u8, 0x02u8, 0x00u8, 0x00u8], 0)).to_equal(true)
+        expect(usb_desc_is_valid_header([0x00u8, 0x02u8], 0)).to_equal(false)
+        expect(usb_desc_is_valid_header([0x05u8, 0x02u8, 0x00u8], 0)).to_equal(false)
+
+    it "terminates descriptor walk cleanly on zero-length descriptor":
+        val with_zero: [u8] = [0x03u8, 0x02u8, 0x00u8, 0x00u8, 0x04u8, 0x03u8, 0x04u8, 0x00u8]
+        val types = usb_desc_walk_types(with_zero)
+        expect(types.len()).to_equal(1)
+        expect(types[0].to_i64()).to_equal(2)
+
+        val valid_stream: [u8] = [0x02u8, 0x02u8, 0x03u8, 0x04u8, 0x00u8, 0x02u8, 0x05u8]
+        val valid_types = usb_desc_walk_types(valid_stream)
+        expect(valid_types.len()).to_equal(3)
+        expect(valid_types[0].to_i64()).to_equal(2)
+        expect(valid_types[1].to_i64()).to_equal(4)
+        expect(valid_types[2].to_i64()).to_equal(5)
+
+# ---------------------------------------------------------------------------
+# USB MSC bounds
+# ---------------------------------------------------------------------------
+
+describe "usb_msc bounds hardening":
+    it "checks transfer length overflow and limits":
+        expect(usb_msc_checked_transfer_len(8, 512).is_ok()).to_equal(true)
+        expect(usb_msc_checked_transfer_len(0, 512).is_err()).to_equal(true)
+        expect(usb_msc_checked_transfer_len(65536, 512).is_err()).to_equal(true)
+        expect(usb_msc_checked_transfer_len(1, 0).is_err()).to_equal(true)
+        expect(usb_msc_checked_transfer_len(1, 65537).is_err()).to_equal(true)
+
+    it "rejects READ CAPACITY(10) 0xFFFFFFFF LBA overflow sentinel":
+        val t = BoundsFakeBot.create(0)
+        expect(usb_msc_read_capacity(t).is_err()).to_equal(true)
+
+    it "rejects CSW residue exceeding transfer length":
+        val t = BoundsFakeBot.create(1)
+        expect(usb_msc_inquiry(t).is_err()).to_equal(true)
+
+    it "rejects short inquiry response":
+        val t = BoundsFakeBot.create(2)
+        expect(usb_msc_inquiry(t).is_err()).to_equal(true)
+
+# ---------------------------------------------------------------------------
+# USB HID bridge & input backend bounds
+# ---------------------------------------------------------------------------
+
+describe "usb_hid_bridge bounds hardening":
+    it "validates HID report field usage and bit bounds":
+        var ok_field = HidReportField.create(7, 0x04, 0, 8)
+        expect(ok_field.is_valid()).to_equal(true)
+        var bad_page = HidReportField.create(-1, 0, 0, 8)
+        expect(bad_page.is_valid()).to_equal(false)
+        var bad_usage = HidReportField.create(7, 0x10000, 0, 8)
+        expect(bad_usage.is_valid()).to_equal(false)
+        var bad_range = HidReportField.create(7, 1, 8190, 8)
+        expect(bad_range.is_valid()).to_equal(false)
+
+        var desc = HidReportDescriptor.keyboard()
+        expect(desc.add_field(bad_usage)).to_equal("invalid_usage")
+        expect(desc.add_field(bad_range)).to_equal("invalid_bounds")
+        expect(desc.field_count).to_equal(2)
+
+    it "rejects negative timestamps and invalid USB addresses/IDs":
+        var dev = HidDevice.create(1, 0, 0x1234, 0x5678, "kbd")
+        expect(dev.receive_report(-5)).to_equal("invalid_timestamp")
+        expect(dev.last_report_us).to_equal(0)
+
+        var bridge = HidHotplugBridge.create()
+        expect(bridge.on_attach(0, 0x1234, 0x5678, "bad")).to_equal("invalid_addr")
+        expect(bridge.on_attach(128, 0x1234, 0x5678, "bad")).to_equal("invalid_addr")
+        expect(bridge.on_attach(1, 0x10000, 0x5678, "bad")).to_equal("invalid_id")
+        expect(bridge.on_attach(1, 0x1234, -1, "bad")).to_equal("invalid_id")
+        expect(bridge.on_detach(0)).to_equal("invalid_addr")
+        expect(bridge.on_detach(128)).to_equal("invalid_addr")
+        expect(bridge.device_count).to_equal(0)
+
+describe "usb_hid_input_backend bounds hardening":
+    it "rejects out-of-range usages and clamps non-positive screen dimensions":
+        expect(hid_usage_to_key(-1)).to_equal(Key.Unknown)
+        expect(hid_usage_to_key(0x100)).to_equal(Key.Unknown)
+        var tiny = UsbHidInputBackend.create(0, -10)
+        expect(tiny.screen_width).to_equal(1)
+        expect(tiny.screen_height).to_equal(1)
+
+    it "deduplicates repeated keys and drops oversized keyboard/mouse reports":
+        var backend = UsbHidInputBackend.create(100, 100)
+        expect(backend.push_keyboard_report([0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])).to_equal(true)
+        expect(backend.poll_key().is_some()).to_equal(true)
+        expect(backend.poll_key().is_none()).to_equal(true)
+
+        var big_kbd: [u8] = []
+        var i: i64 = 0
+        while i < 65:
+            big_kbd.push(0x00u8)
+            i = i + 1
+        expect(backend.push_keyboard_report(big_kbd)).to_equal(false)
+
+        var big_mouse: [u8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        expect(backend.push_mouse_report(big_mouse)).to_equal(false)
+
+    it "enforces pending key and mouse queue caps fail-closed":
+        var backend = UsbHidInputBackend.create(100, 100)
+        var k: i64 = 0
+        var key_press_accepted: i64 = 0
+        while k < 140:
+            val key_code = if (k % 2) == 0: 0x04u8 else: 0x00u8
+            val shift_mod = if (k % 2) == 0: 0x02u8 else: 0x00u8
+            val ok = backend.push_keyboard_report([shift_mod, 0x00u8, key_code, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+            if ok and (k % 2) == 0:
+                key_press_accepted = key_press_accepted + 1
+            k = k + 1
+        expect(key_press_accepted).to_equal(64)
+        # Queue is full at 128 events; a new key press must be rejected fail-closed
+        expect(backend.push_keyboard_report([0x02u8, 0x00u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])).to_equal(false)
+        var drained_keys: i64 = 0
+        while backend.poll_key().is_some():
+            drained_keys = drained_keys + 1
+        expect(drained_keys).to_equal(128)
+
+        var m: i64 = 0
+        var mouse_accepted: i64 = 0
+        while m < 140:
+            if backend.push_mouse_report([0x00u8, 0x01u8, 0x00u8]):
+                mouse_accepted = mouse_accepted + 1
+            m = m + 1
+        expect(mouse_accepted).to_equal(128)
+        expect(backend.push_mouse_report([0x01u8, 0x01u8, 0x00u8])).to_equal(false)
+
+# ---------------------------------------------------------------------------
+# HDA audio bounds
+# ---------------------------------------------------------------------------
+
+describe "hda_codec_probe bounds hardening":
+    it "validates codec addr, node id, widget range, verb, response, and capability":
+        expect(hda_codec_addr_valid(0)).to_equal(true)
+        expect(hda_codec_addr_valid(14)).to_equal(true)
+        expect(hda_codec_addr_valid(15)).to_equal(false)
+        expect(hda_node_id_valid(0)).to_equal(true)
+        expect(hda_node_id_valid(127)).to_equal(true)
+        expect(hda_node_id_valid(128)).to_equal(false)
+        expect(hda_widget_range_valid(2, 10)).to_equal(true)
+        expect(hda_widget_range_valid(120, 9)).to_equal(false)
+        expect(hda_verb_valid(0xF00, 0x00)).to_equal(true)
+        expect(hda_verb_valid(0x1000, 0x00)).to_equal(false)
+        expect(hda_verb_valid(0xF00, 0x100)).to_equal(false)
+        expect(hda_response_valid(0x10EC0892)).to_equal(true)
+        expect(hda_response_valid(0)).to_equal(false)
+        expect(hda_response_valid(0xFFFFFFFF)).to_equal(false)
+        expect(hda_response_valid(0xFFFF1234)).to_equal(false)
+        val cap = HdaCodecCapability.create("test", 0x10EC, 0x0892)
+        expect(hda_capability_valid(cap)).to_equal(true)
+        var bad_cap = HdaCodecCapability.create("bad", 0x10EC, 0x0892)
+        bad_cap.max_channels = 17
+        expect(hda_capability_valid(bad_cap)).to_equal(false)
+
+describe "hda_controller bounds hardening":
+    it "masks CORB verb entry fields so bits do not bleed":
+        val entry = hda_build_corb_entry(0x12, 0x85, 0x1F00, 0x1AB)
+        expect(((entry >> 28) & 0x0Fu32).to_i64()).to_equal(0x02)
+        expect(((entry >> 20) & 0xFFu32).to_i64()).to_equal(0x05)
+        expect(((entry >> 8) & 0xFFFu32).to_i64()).to_equal(0xF00)
+        expect((entry & 0xFFu32).to_i64()).to_equal(0xAB)
+
+    it "guards zero bar0 helpers and zero-entry ring buffers":
+        expect(hda_output_stream_id_at(0)).to_equal(-1)
+        expect(hda_ack_irq_at(0)).to_equal(0)
+        hda_stop_stream_at(0, 0)
+        hda_stop_stream_at(0x1000, 30)
+
+        var ring = HdaRingBuffer.create(0x200000, 0, 0)
+        expect(ring.advance_write()).to_equal(0)
+        expect(ring.advance_read()).to_equal(0)
+        expect(ring.is_empty()).to_equal(true)
+        expect(ring.is_full()).to_equal(true)
+
+    it "returns zero on invalid or overflowing period timer calculations":
+        var bad_timer = HdaPeriodTimer.create(48000, 0, 16, 1024, 4)
+        expect(bad_timer.bytes_per_period()).to_equal(0)
+        expect(bad_timer.bytes_per_buffer()).to_equal(0)
+        var huge_timer = HdaPeriodTimer.create(48000, 8, 32, 0x4000000000000000, 4)
+        expect(huge_timer.bytes_per_period()).to_equal(0)
+        expect(huge_timer.bytes_per_buffer()).to_equal(0)
+
+    it "rejects unaligned DMA addresses, invalid verbs, bad responses, and invalid streams":
+        mmio_reset_for_test()
+        var unaligned = HdaController.create(0x1000, 11, 0x200040, 0x201020)
+        expect(unaligned.setup_corb()).to_contain("unaligned")
+        expect(unaligned.setup_rirb()).to_contain("unaligned")
+        expect(unaligned.setup_position_buffer(0x202010)).to_contain("unaligned")
+
+        var ctl = HdaController.create(0x1000, 11, 0x200000, 0x201000)
+        expect(ctl.send_verb(15, 0, 0xF00, 0)).to_contain("invalid codec")
+        expect(ctl.send_verb(0, 128, 0xF00, 0)).to_contain("invalid node")
+        expect(ctl.send_verb(0, 0, 0x1000, 0)).to_contain("invalid command")
+        expect(ctl.configure_stream(0, 0x300040, 0x0011u16)).to_contain("unaligned")
+        expect(ctl.configure_stream(30, 0x300000, 0x0011u16)).to_contain("invalid")
+
+        ctl.setup_rirb()
+        mmio_write16(0x100Eu64, 1u16)
+        mmio_write32(0x201000u64, 0xFFFFFFFFu32)
+        expect(ctl.probe_codec()).to_contain("invalid codec response")
+
+describe "hda_dma_resources and hda_pci_binding bounds":
+    it "fails closed on invalid DMA resource handles and negative/overflow PCM offsets":
+        expect(hda_dma_prepare_silent_stream(0)).to_equal(false)
+        expect(hda_dma_write_pcm_i16(0, 0, 2, [1, 2])).to_equal(0)
+        expect(hda_dma_write_pcm_i16(0, -1, 2, [1, 2])).to_equal(0)
+        expect(hda_dma_write_pcm_i16(0, 0, 0, [1, 2])).to_equal(0)
+        expect(hda_dma_write_pcm_i16(0, 0, 17, [1, 2])).to_equal(0)
+
+    it "guards PCI BAR type, IRQ 0xFF, BDF, and device count bounds":
+        val src = read_file("src/os/drivers/audio/hda_pci_binding.spl")
+        expect(src).to_contain("index >= count")
+        expect(src).to_contain("irq < 255")
+        expect(src).to_contain("bar_type == 2 or bar_type == 6")
+        expect(src).to_contain("addr == 0xFFFFFFF0")
