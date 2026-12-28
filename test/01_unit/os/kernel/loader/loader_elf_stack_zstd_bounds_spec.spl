@@ -1,0 +1,328 @@
+"""
+Loader ELF, segment, stack, zstd, namespace, registry, spawn-authority, and hash hardening specs.
+"""
+use std.spec.{describe, it, expect}
+use std.common.compress.{CompressionCodec, default_compression_options, compress_bytes}
+use os.kernel.loader.user_elf_validation.{
+    validate_simple_user_elf64, BootLifecycleTracker, UserElfValidationResult
+}
+use os.kernel.loader.segment_mapper.{map_segment, map_all, map_stack, highest_loaded_address}
+use os.kernel.types.task_types.{UserLoadSegment, AddressSpace}
+use os.kernel.loader.stack_builder.{
+    AuxEntry, DEFAULT_USER_STACK_SIZE, MAX_STACK_ARGC, MAX_STACK_ENVC, MAX_STACK_AUXC,
+    build_initial_stack_checked
+}
+use os.kernel.loader.smf.{
+    SMF64_MAGIC_0, SMF64_MAGIC_1, SMF64_MAGIC_2, SMF64_MAGIC_3,
+    SMF_HEADER_TRAILER_SIZE, smf_extract_executable_stub_unchecked
+}
+use os.kernel.loader.zstd_decompress.{
+    ZSTD_MAX_BLOCK_SIZE, zstd_decompress, zstd_decompress_bounded
+}
+use os.kernel.loader.app_namespace.{
+    app_namespace_default, app_namespace_create, app_namespace_with_cwd,
+    app_namespace_resolve_path, app_namespace_library_candidates
+}
+use os.kernel.loader.app_registry.{
+    app_registry_clear, app_registry_load, app_registry_register,
+    app_registry_entries, app_registry_canonical_from_bytes,
+    app_registry_lookup_by_fat32, app_registry_cache_bytes, app_registry_cached_bytes
+}
+use os.kernel.loader.spawn_authority.{
+    SPAWN_AUTHORITY_EPERM,
+    spawn_authority_reopen_bootstrap, spawn_authority_set_root_task,
+    spawn_authority_forbid_ambient_after_pid1, spawn_authority_root_task,
+    spawn_authority_check_ambient, spawn_authority_check_spawn,
+    spawn_authority_note_caller, spawn_authority_current_caller,
+    spawn_authority_clear_caller
+}
+use os.kernel.loader.fs_exec_resolve.{fs_exec_resolve}
+use os.kernel.loader.workload_image_hash.{
+    workload_image_blake3_hash, workload_image_hash_is_canonical, workload_image_hash_matches
+}
+
+extern fn rt_text_to_bytes(s: text) -> [u8]
+
+fn _push_u16_le(buf: [u8], v: u64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out
+
+fn _push_u32_le(buf: [u8], v: u64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out
+
+fn _push_u64_le(buf: [u8], v: u64) -> [u8]:
+    var out = _push_u32_le(buf, v & 0xFFFFFFFFu64)
+    _push_u32_le(out, (v >> 32u64) & 0xFFFFFFFFu64)
+
+fn _zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _elf64_hdr(entry: u64, phoff: u64, phentsize: u64, phnum: u64) -> [u8]:
+    var b: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 2u8, 1u8, 1u8]
+    b = b + _zeros(9)
+    b = _push_u16_le(b, 2u64)
+    b = _push_u16_le(b, 62u64)
+    b = _push_u32_le(b, 1u64)
+    b = _push_u64_le(b, entry)
+    b = _push_u64_le(b, phoff)
+    b = _push_u64_le(b, 0u64)
+    b = _push_u32_le(b, 0u64)
+    b = _push_u16_le(b, 64u64)
+    b = _push_u16_le(b, phentsize)
+    b = _push_u16_le(b, phnum)
+    b = _push_u16_le(b, 0u64)
+    b = _push_u16_le(b, 0u64)
+    b = _push_u16_le(b, 0u64)
+    b
+
+fn _phdr64(p_type: u64, p_flags: u64, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64) -> [u8]:
+    var b: [u8] = []
+    b = _push_u32_le(b, p_type)
+    b = _push_u32_le(b, p_flags)
+    b = _push_u64_le(b, p_offset)
+    b = _push_u64_le(b, p_vaddr)
+    b = _push_u64_le(b, p_vaddr)
+    b = _push_u64_le(b, p_filesz)
+    b = _push_u64_le(b, p_memsz)
+    b = _push_u64_le(b, p_align)
+    b
+
+fn _valid_user_elf64() -> [u8]:
+    var b = _elf64_hdr(0x400080u64, 64u64, 56u64, 1u64)
+    b = b + _phdr64(1u64, 5u64, 0x80u64, 0x400080u64, 4u64, 4u64, 0x1000u64)
+    b = b + _zeros(0x80 - b.len())
+    b = b + [0xC3u8, 0x90u8, 0x90u8, 0x90u8]
+    b
+
+fn _zstd_raw_frame(payload: [u8], fcs_override: i64?) -> [u8]:
+    var out: [u8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8]
+    val fcs_val = if fcs_override.?: fcs_override.unwrap() else: payload.len()
+    # Single_Segment=1, 4-byte FCS (flag=2) => 0xA0
+    out.push(0xA0u8)
+    out = _push_u32_le(out, fcs_val.to_u64())
+    val hdr = 1 | (0 << 1) | (payload.len() << 3)
+    out.push((hdr & 0xFF).to_u8())
+    out.push(((hdr >> 8) & 0xFF).to_u8())
+    out.push(((hdr >> 16) & 0xFF).to_u8())
+    out + payload
+
+describe "user_elf_validation hardening":
+    it "accepts a valid W^X-clean user ELF64 executable":
+        val res = validate_simple_user_elf64(_valid_user_elf64())
+        expect(res.valid).to_equal(true)
+        expect(res.pt_load_count).to_equal(1)
+
+    it "rejects excessive phnum, phoff overflow, and wrong phentsize":
+        val too_many = _elf64_hdr(0x400080u64, 64u64, 56u64, 200u64)
+        expect(validate_simple_user_elf64(too_many).reason).to_equal("rejected:too-many-program-headers")
+
+        val bad_size = _elf64_hdr(0x400080u64, 64u64, 64u64, 1u64)
+        expect(validate_simple_user_elf64(bad_size).reason).to_equal("rejected:missing-program-headers")
+
+        val wrap_phoff = _elf64_hdr(0x400080u64, 0xFFFFFFFFFFFFFFF0u64, 56u64, 1u64)
+        expect(validate_simple_user_elf64(wrap_phoff).reason).to_equal("rejected:phdr-out-of-bounds")
+
+    it "rejects RWX segments, offset OOB, vaddr overflow, overlap, and non-exec entry":
+        var rwx = _elf64_hdr(0x400080u64, 64u64, 56u64, 1u64)
+        rwx = rwx + _phdr64(1u64, 7u64, 0x80u64, 0x400080u64, 4u64, 4u64, 0x1000u64) + _zeros(16)
+        expect(validate_simple_user_elf64(rwx).reason).to_equal("rejected:pt-load-wx")
+
+        var oob = _elf64_hdr(0x400080u64, 64u64, 56u64, 1u64)
+        oob = oob + _phdr64(1u64, 5u64, 0x200u64, 0x400080u64, 4u64, 4u64, 0x1000u64)
+        expect(validate_simple_user_elf64(oob).reason).to_equal("rejected:pt-load-offset-out-of-bounds")
+
+        var cross_kernel = _elf64_hdr(0x400080u64, 64u64, 56u64, 1u64)
+        cross_kernel = cross_kernel + _phdr64(1u64, 5u64, 0x80u64, 0xFFFF7FFFFFFF0000u64, 0u64, 0x20000u64, 0x1000u64) + _zeros(16)
+        expect(validate_simple_user_elf64(cross_kernel).reason).to_equal("rejected:pt-load-kernel-addr")
+
+        var overlap = _elf64_hdr(0x4000C0u64, 64u64, 56u64, 2u64)
+        overlap = overlap + _phdr64(1u64, 5u64, 0xC0u64, 0x4000C0u64, 4u64, 0x2000u64, 0x1000u64)
+        overlap = overlap + _phdr64(1u64, 4u64, 0xC0u64, 0x4010C0u64, 4u64, 0x1000u64, 0x1000u64)
+        overlap = overlap + _zeros(0xC0 - overlap.len()) + [0xC3u8, 0x90u8, 0x90u8, 0x90u8]
+        expect(validate_simple_user_elf64(overlap).reason).to_equal("rejected:pt-load-overlap")
+
+        var data_entry = _elf64_hdr(0x400080u64, 64u64, 56u64, 1u64)
+        data_entry = data_entry + _phdr64(1u64, 4u64, 0x80u64, 0x400080u64, 4u64, 4u64, 0x1000u64)
+        data_entry = data_entry + _zeros(0x80 - data_entry.len()) + [0xC3u8, 0x90u8, 0x90u8, 0x90u8]
+        expect(validate_simple_user_elf64(data_entry).reason).to_equal("rejected:entry-not-in-exec-pt-load")
+
+        var shared_wx = _elf64_hdr(0x4000C0u64, 64u64, 56u64, 2u64)
+        shared_wx = shared_wx + _phdr64(1u64, 5u64, 0xC0u64, 0x4000C0u64, 4u64, 0x10u64, 0x1000u64)
+        shared_wx = shared_wx + _phdr64(1u64, 6u64, 0xE0u64, 0x4000E0u64, 4u64, 0x10u64, 0x1000u64)
+        shared_wx = shared_wx + _zeros(0xE4 - shared_wx.len())
+        expect(validate_simple_user_elf64(shared_wx).reason).to_equal("rejected:pt-load-shared-page-wx")
+
+    it "rejects negative relocs in BootLifecycleTracker":
+        var tracker = BootLifecycleTracker.new()
+        val ok_elf = validate_simple_user_elf64(_valid_user_elf64())
+        expect(tracker.launch_user_process(1u64, "app", ok_elf, -1)).to_equal("rejected:invalid-relocs")
+
+describe "segment_mapper hardening":
+    it "rejects single RWX segment, kernel-space segment, and overlapping segments":
+        val space = AddressSpace(phys_root: 0, id: 0)
+        val rwx = UserLoadSegment(virt_addr: 0x4000u64, mem_size: 0x1000u64, file_size: 0u64, flags: 7u32, align: 0x1000u64, data: [])
+        expect(map_segment(space, rwx, []).unwrap_err()).to_equal("segment is writable and executable")
+
+        val kern = UserLoadSegment(virt_addr: 0xFFFF800000001000u64, mem_size: 0x1000u64, file_size: 0u64, flags: 4u32, align: 0x1000u64, data: [])
+        expect(map_segment(space, kern, []).unwrap_err()).to_equal("segment address outside user range")
+
+        val a = UserLoadSegment(virt_addr: 0x4000u64, mem_size: 0x2000u64, file_size: 0u64, flags: 4u32, align: 0x1000u64, data: [])
+        val b = UserLoadSegment(virt_addr: 0x5000u64, mem_size: 0x1000u64, file_size: 0u64, flags: 4u32, align: 0x1000u64, data: [])
+        expect(map_all(space, [a, b], []).unwrap_err()).to_equal("segments overlap")
+
+        val bad_align = UserLoadSegment(virt_addr: 0x4000u64, mem_size: 0x1000u64, file_size: 0u64, flags: 4u32, align: 3u64, data: [])
+        expect(map_segment(space, bad_align, []).unwrap_err()).to_equal("segment alignment is not power of two")
+
+    it "rejects oversized or kernel-space or unaligned stack_top in map_stack":
+        val space = AddressSpace(phys_root: 0, id: 0)
+        expect(map_stack(space, 0x10000000u64, 0x9000000u64, []).is_err()).to_equal(true)
+        expect(map_stack(space, 0xFFFF800000010000u64, 0x4000u64, []).is_err()).to_equal(true)
+        expect(map_stack(space, 0x10008u64, 0x4000u64, []).is_err()).to_equal(true)
+
+    it "returns 0 in highest_loaded_address on overflow segment":
+        val wrap = UserLoadSegment(virt_addr: 0xFFFFFFFFFFFFF000u64, mem_size: 0x2000u64, file_size: 0u64, flags: 4u32, align: 0x1000u64, data: [])
+        expect(highest_loaded_address([wrap])).to_equal(0u64)
+
+describe "stack_builder hardening":
+    it "rejects auxv counts above MAX_STACK_AUXC":
+        var auxv: [AuxEntry] = []
+        var i: u64 = 0u64
+        while i <= MAX_STACK_AUXC:
+            auxv.push(AuxEntry(aux_type: 1u64, value: 0u64))
+            i = i + 1u64
+        val res = build_initial_stack_checked(0x0000008000000000u64, DEFAULT_USER_STACK_SIZE, 8u64, [], ["app/main.spl"], [], auxv)
+        expect(res.is_err()).to_equal(true)
+
+    it "rejects argc and envc above hard caps":
+        var many_args: [text] = []
+        var i: u64 = 0u64
+        while i <= MAX_STACK_ARGC:
+            many_args.push("a")
+            i = i + 1u64
+        expect(build_initial_stack_checked(0x0000008000000000u64, DEFAULT_USER_STACK_SIZE, 8u64, [], many_args, [], []).is_err()).to_equal(true)
+
+        var many_env: [text] = []
+        var j: u64 = 0u64
+        while j <= MAX_STACK_ENVC:
+            many_env.push("E=1")
+            j = j + 1u64
+        expect(build_initial_stack_checked(0x0000008000000000u64, DEFAULT_USER_STACK_SIZE, 8u64, [], ["app/main.spl"], many_env, []).is_err()).to_equal(true)
+
+describe "smf unchecked fail-closed hardening":
+    it "returns empty instead of falling back when stub_size exceeds header_offset":
+        var blob: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8] + _zeros(60)
+        var trailer: [u8] = [SMF64_MAGIC_0, SMF64_MAGIC_1, SMF64_MAGIC_2, SMF64_MAGIC_3] + _zeros(48)
+        trailer = _push_u32_le(trailer, 999u64)  # stub_size > header_offset(64)
+        trailer = _push_u32_le(trailer, 64u64)
+        trailer = trailer + [1u8, 1u8, 1u8]
+        trailer = trailer + _zeros(SMF_HEADER_TRAILER_SIZE - trailer.len())
+        blob = blob + trailer
+        expect(smf_extract_executable_stub_unchecked(blob).len()).to_equal(0)
+
+describe "zstd_decompress bomb protection":
+    it "enforces caller output bound on valid frames":
+        val data: [u8] = [0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8]
+        val opts = default_compression_options(CompressionCodec.zstd)
+        val encoded = compress_bytes(data, opts)
+        expect(zstd_decompress_bounded(encoded, 4).is_err()).to_equal(true)
+        expect(zstd_decompress_bounded(encoded, 8).unwrap()).to_equal(data)
+
+    it "rejects empty input, reserved block type, oversized block, oversized window, and trailing bytes":
+        expect(zstd_decompress([]).is_err()).to_equal(true)
+
+        # Reserved block type (3)
+        var reserved: [u8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x20u8, 0x00u8, 0x07u8, 0x00u8, 0x00u8]
+        expect(zstd_decompress(reserved).is_err()).to_equal(true)
+
+        # Block size > 128 KiB (ZSTD_MAX_BLOCK_SIZE + 1)
+        val bad_bsz = ZSTD_MAX_BLOCK_SIZE + 1
+        val bh = 1 | (1 << 1) | (bad_bsz << 3)  # last RLE block claiming > 128 KiB
+        var big_block: [u8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x20u8, 0x00u8]
+        big_block.push((bh & 0xFF).to_u8())
+        big_block.push(((bh >> 8) & 0xFF).to_u8())
+        big_block.push(((bh >> 16) & 0xFF).to_u8())
+        big_block.push(0x41u8)
+        expect(zstd_decompress(big_block).is_err()).to_equal(true)
+
+        # Window descriptor with exponent=25 (> 16 MiB)
+        val big_win: [u8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x00u8, 0xC8u8, 0x01u8, 0x00u8, 0x00u8]
+        expect(zstd_decompress(big_win).is_err()).to_equal(true)
+
+        # Trailing garbage byte after valid raw frame
+        var with_trail = _zstd_raw_frame([0x61u8, 0x62u8], nil)
+        with_trail.push(0xFFu8)
+        expect(zstd_decompress(with_trail).is_err()).to_equal(true)
+
+        # RLE bomb exceeding caller bound
+        val rle_sz = 1024
+        val rle_hdr = 1 | (1 << 1) | (rle_sz << 3)
+        var rle_bomb: [u8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x60u8]  # single segment, 2-byte FCS
+        val fcs2 = rle_sz - 256
+        rle_bomb.push((fcs2 & 0xFF).to_u8())
+        rle_bomb.push(((fcs2 >> 8) & 0xFF).to_u8())
+        rle_bomb.push((rle_hdr & 0xFF).to_u8())
+        rle_bomb.push(((rle_hdr >> 8) & 0xFF).to_u8())
+        rle_bomb.push(((rle_hdr >> 16) & 0xFF).to_u8())
+        rle_bomb.push(0x41u8)
+        expect(zstd_decompress_bounded(rle_bomb, 64).is_err()).to_equal(true)
+
+describe "app_namespace, app_registry, spawn_authority, fs_exec_resolve, workload_image_hash hardening":
+    it "rejects prefix-confusion cwd and traversal sonames in app_namespace":
+        val ns_opt = app_namespace_create("/app", "/", ["/app"], [], ["/lib"])
+        expect(ns_opt.is_some()).to_equal(true)
+        val ns = ns_opt.unwrap()
+        expect(app_namespace_resolve_path(ns, "demo/file.txt")).to_equal(Some("/app/demo/file.txt"))
+        expect(app_namespace_with_cwd(ns, "/").unwrap().cwd).to_equal("/")
+        expect(app_namespace_with_cwd(ns, "/../app2").is_none()).to_equal(true)
+        expect(app_namespace_library_candidates(ns, "../evil.smf", []).len()).to_equal(0)
+        expect(app_namespace_library_candidates(ns, "dir/lib.smf", []).len()).to_equal(0)
+        expect(app_namespace_create("relative/root", "/", [], [], []).is_none()).to_equal(true)
+
+    it "rejects traversal paths, bad leaves, and enforces registry cap in app_registry":
+        app_registry_clear()
+        app_registry_load("/sys/apps/../bad|BAD.SMF|false\n/sys/apps/ok|../EVIL.SMF|false\n/sys/apps/good|GOOD.SMF|false\n")
+        expect(app_registry_entries().len()).to_equal(1)
+        expect(app_registry_lookup_by_fat32("../EVIL.SMF").is_none()).to_equal(true)
+        expect(app_registry_canonical_from_bytes(rt_text_to_bytes("/sys/apps/../../etc/passwd")).is_none()).to_equal(true)
+        app_registry_register("/sys/apps/bad2", "a/b.smf", false)
+        expect(app_registry_entries().len()).to_equal(1)
+        app_registry_cache_bytes("/sys/apps/good", [1u8, 2u8])
+        expect(app_registry_cached_bytes("/sys/apps/good").len()).to_equal(2)
+
+    it "locks out root re-arming after forbid_ambient_after_pid1 while sealed":
+        spawn_authority_reopen_bootstrap()
+        spawn_authority_set_root_task(0)
+        spawn_authority_forbid_ambient_after_pid1()
+        spawn_authority_set_root_task(0)
+        expect(spawn_authority_root_task()).to_equal(-1)
+        expect(spawn_authority_check_ambient(0)).to_equal(SPAWN_AUTHORITY_EPERM)
+        expect(spawn_authority_check_ambient(-5)).to_equal(SPAWN_AUTHORITY_EPERM)
+        expect(spawn_authority_check_spawn(-5, 0)).to_equal(SPAWN_AUTHORITY_EPERM)
+        spawn_authority_note_caller(-42)
+        expect(spawn_authority_current_caller()).to_equal(-1)
+        spawn_authority_clear_caller()
+        spawn_authority_reopen_bootstrap()
+        spawn_authority_set_root_task(0)
+
+    it "keeps fs_exec_resolve empty command fail-closed":
+        expect(fs_exec_resolve("")).to_equal("")
+
+    it "verifies workload_image_hash with constant-time match and strict format":
+        val payload: [u8] = [0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8]
+        val digest = workload_image_blake3_hash(payload)
+        expect(workload_image_hash_is_canonical(digest)).to_equal(true)
+        expect(workload_image_hash_matches(digest, payload)).to_equal(true)
+        expect(workload_image_hash_matches(digest, [0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x70u8])).to_equal(false)
+        expect(workload_image_hash_matches("sha256:" + "0" * 64, payload)).to_equal(false)
