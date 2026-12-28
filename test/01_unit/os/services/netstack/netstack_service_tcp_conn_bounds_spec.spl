@@ -1,0 +1,448 @@
+# Focused bounds, queue-cap, arithmetic-overflow, and cleanup checks for
+# _NetstackService/{frame_processing,ipc_handlers,proto_helpers} and
+# _TcpConnection/{data_and_segments,output_and_timers,state_machine}.
+use std.spec.*
+use os.kernel.boot.mmio.{mmio_reset_for_test, mmio_write8, mmio_write16, mmio_write32, mmio_write64}
+use os.kernel.types.ipc_types.{IPC_FLAG_ASYNC}
+use os.drivers.virtio.virtio_net.{VirtioNetDriver}
+use os.userlib.ipc_endpoint.{IPC_OWNED_V1_MAX_PAYLOAD_BYTES}
+use os.services.netstack.ethernet.{EthAddress, eth_build, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETH_MAX_FRAME}
+use os.services.netstack.arp.{arp_build_request, arp_build_reply, ARP_REQUEST}
+use os.services.netstack.ipv4.{Ipv4Address, ipv4_build, ipv4_write_header, net_put_u16, net_put_u32, net_checksum, IP_PROTO_TCP, IP_PROTO_UDP, IP_PROTO_ICMP}
+use os.services.netstack.udp.{udp_build}
+use os.services.netstack.tcp.{
+    TcpState, TcpHeader, TcpSegment, tcp_header_blank, tcp_build_with_checksum,
+    TCP_FLAG_SYN, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_MSS, TCP_DEFAULT_PEER_MSS,
+    TCP_MAX_RETRIES, TCP_MAX_RTO
+}
+use os.services.netstack.tcp_connection.{TcpConnection, TCP_MAX_EARLY, TCP_RECV_BUFFER_CAP, tcp_connection_blank}
+use os.services.netstack.tcp_table.{TcpOut}
+use os.services.netstack.socket.{SocketProtocol, SockAddr}
+use os.services.netstack.netstack_service.{NetstackService, ConnectWait, ServiceReply}
+use os.services.netstack._NetstackService.frame_processing.{_le_u64}
+use os.services.netstack._NetstackService.proto_helpers.{_ipc_send_raw}
+use os.services.netstack._NetstackService.ipc_handlers.{MAX_CONNECT_WAITS, MAX_SERVICE_REPLIES, IPC_MAX_BACKLOG}
+use os.services.netstack._TcpConnection.output_and_timers.{TCP_MAX_SAID, TCP_MAX_CWND, TCP_U64_MAX}
+
+val AT: u64 = 0x5000u64
+val OURS: u32 = 0x0A00020Fu32
+val PEER: u32 = 0x0A000202u32
+val PEER_MEM: u32 = 0x0202000Au32
+val CLIENT: u64 = 88u64
+
+fn make_svc() -> NetstackService:
+    mmio_reset_for_test()
+    var svc = NetstackService.new(VirtioNetDriver.new())
+    svc.take_secret()
+    svc
+
+fn put32(mut to: [u8], value: u32):
+    for shift in [0u32, 8u32, 16u32, 24u32]:
+        to.push(((value >> shift) & 0xFFu32).to_u8())
+
+fn field(fd: i32, rest: [u8]) -> [u8]:
+    var out: [u8] = []
+    put32(out, fd.to_u32())
+    for b in rest:
+        out.push(b)
+    out
+
+fn sock_addr(ip: u32, port: u16) -> [u8]:
+    var out: [u8] = []
+    put32(out, ip)
+    out.push((port & 0xFFu16).to_u8())
+    out.push((port >> 8).to_u8())
+    out
+
+fn write_req(port: u64, method: u32, payload: [u8]):
+    mmio_write64(AT, port)
+    mmio_write64(AT + 8, 0u64)
+    mmio_write32(AT + 16, method)
+    mmio_write32(AT + 20, IPC_FLAG_ASYNC)
+    mmio_write32(AT + 24, payload.len().to_u32())
+    mmio_write32(AT + 28, 0u32)
+    val size = payload.len().to_u64()
+    for i in 0u64..size:
+        mmio_write8(AT + 32 + i, payload[i])
+        if i + 2 <= size:
+            val half = payload[i].to_u16() | (payload[i + 1].to_u16() << 8)
+            mmio_write16(AT + 32 + i, half)
+            if i + 4 <= size:
+                val high = payload[i + 2].to_u32() | (payload[i + 3].to_u32() << 8)
+                mmio_write32(AT + 32 + i, half.to_u32() | (high << 16))
+
+fn failure(why: text) -> [u8]:
+    field(-1, why.bytes())
+
+fn build_eth_ipv4(proto: u8, payload: [u8]) -> [u8]:
+    val pkt = ipv4_build(Ipv4Address.from_u32(PEER), Ipv4Address.from_u32(OURS), proto, payload)
+    eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_IPV4, pkt)
+
+fn build_arp_frame(sender_ip: u32, op: u16, htype: u16, ptype: u16) -> [u8]:
+    var f = eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_ARP,
+        arp_build_reply(EthAddress.broadcast(), sender_ip, EthAddress.zero(), OURS))
+    net_put_u16(f, 14, htype)
+    net_put_u16(f, 16, ptype)
+    net_put_u16(f, 20, op)
+    f
+
+fn make_established_conn() -> TcpConnection:
+    var conn = TcpConnection.new_client(Ipv4Address.from_u32(OURS), 12345u16, Ipv4Address.from_u32(PEER), 80u16)
+    conn.set_iss(1000u32)
+    conn.state = TcpState.Established
+    conn.mss = 536u64
+    conn.peer_mss = 536u64
+    conn.snd_wnd = 4096u64
+    conn.snd_wnd_max = 4096u64
+    conn.cwnd = 2144u64
+    conn.irs = 2000u32
+    conn.rcv_nxt = 2001u32
+    conn.rcv_adv = 2001u32 + TCP_RECV_BUFFER_CAP.to_u32()
+    conn
+
+describe "NetstackService frame_processing bounds":
+    it "rejects runt, oversized, and wrapping lengths in take_frame and _dispatch_frame":
+        var svc = make_svc()
+        val arp = eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_ARP,
+            arp_build_reply(EthAddress.broadcast(), PEER, EthAddress.zero(), OURS))
+        svc.frame_buffer.write_span(arp, 0, 0, arp.len())
+        svc.take_frame(0u64)
+        svc.take_frame(13u64)
+        svc.take_frame(ETH_MAX_FRAME + 1u64)
+        svc.take_frame(0xFFFFFFFFFFFFFFFFu64)
+        expect(svc.arp_table.place_of(PEER)).to_equal(-1)
+
+        var big: [u8] = [0u8; 1515]
+        net_put_u16(big, 12, ETHERTYPE_ARP)
+        svc._dispatch_frame(big)
+        expect(svc.arp_table.place_of(PEER)).to_equal(-1)
+        svc._dispatch_frame([1u8, 2u8, 3u8])
+        expect(svc.arp_table.place_of(PEER)).to_equal(-1)
+
+        # Valid ARP frame is accepted.
+        svc._dispatch_frame(arp)
+        expect(svc.arp_table.place_of(PEER) >= 0).to_equal(true)
+
+    it "rejects malformed ARP frames and invalid sender IPs, consumes wait packet once":
+        var svc = make_svc()
+        svc.handle_arp(build_arp_frame(PEER, ARP_REQUEST, 2u16, ETHERTYPE_IPV4), 60)
+        svc.handle_arp(build_arp_frame(PEER, ARP_REQUEST, 1u16, 0x86DDu16), 60)
+        svc.handle_arp(build_arp_frame(PEER, 9u16, 1u16, ETHERTYPE_IPV4), 60)
+        svc.handle_arp(build_arp_frame(0u32, ARP_REQUEST, 1u16, ETHERTYPE_IPV4), 60)
+        svc.handle_arp(build_arp_frame(0x7F000001u32, ARP_REQUEST, 1u16, ETHERTYPE_IPV4), 60)
+        svc.handle_arp(build_arp_frame(0xFFFFFFFFu32, ARP_REQUEST, 1u16, ETHERTYPE_IPV4), 60)
+        expect(svc.arp_table.count).to_equal(0u32)
+
+        val good = eth_build(EthAddress.zero(), EthAddress.broadcast(), ETHERTYPE_ARP,
+            arp_build_reply(EthAddress.broadcast(), PEER, EthAddress.zero(), OURS))
+        # Length > buffer len or > ETH_MAX_FRAME rejected.
+        svc.handle_arp(good, good.len() + 1)
+        svc.handle_arp([0u8; 1600], 1515)
+        expect(svc.arp_table.place_of(PEER)).to_equal(-1)
+
+        # Valid ARP reply learns neighbor and clears arp_wait_length.
+        svc.arp_wait_ip = PEER
+        svc.arp_wait_length = 20
+        svc.handle_arp(good, good.len())
+        expect(svc.arp_table.place_of(PEER) >= 0).to_equal(true)
+        expect(svc.arp_wait_ip).to_equal(0u32)
+        expect(svc.arp_wait_length).to_equal(0)
+
+    it "rejects truncated IPv4 packets while accepting padded Ethernet frames":
+        var svc = make_svc()
+        val lfd = svc.tcp.open(SocketProtocol.Tcp)
+        expect(svc.tcp.bind(lfd, SockAddr.any(80u16)).is_ok()).to_equal(true)
+        expect(svc.tcp.listen(lfd, 4u32).is_ok()).to_equal(true)
+
+        val syn = tcp_build_with_checksum(40000u16, 80u16, 1u32, 0u32, TCP_FLAG_SYN, 65535u16, [], Ipv4Address.from_u32(PEER), Ipv4Address.from_u32(OURS))
+        var truncated = build_eth_ipv4(IP_PROTO_TCP, syn)
+        # Claim IPv4 total_length = 200 bytes (truncated relative to 60-byte frame).
+        net_put_u16(truncated, 16, 200u16)
+        net_put_u16(truncated, 24, 0u16)
+        net_put_u16(truncated, 24, net_checksum(truncated, 14, 34, 0u32))
+        svc.frame_buffer.write_span(truncated, 0, 0, truncated.len())
+        expect(svc._tcp_frame(truncated.len())).to_equal(true)
+        expect(svc.tcp.conns.len()).to_equal(0)
+
+        # Claim IPv4 total_length = 12 bytes (< IHL * 4 = 20).
+        var tiny_ip = build_eth_ipv4(IP_PROTO_TCP, syn)
+        net_put_u16(tiny_ip, 16, 12u16)
+        net_put_u16(tiny_ip, 24, 0u16)
+        net_put_u16(tiny_ip, 24, net_checksum(tiny_ip, 14, 34, 0u32))
+        svc.frame_buffer.write_span(tiny_ip, 0, 0, tiny_ip.len())
+        expect(svc._tcp_frame(tiny_ip.len())).to_equal(true)
+        expect(svc.tcp.conns.len()).to_equal(0)
+
+        # Valid 60-byte padded UDP frame is still delivered.
+        svc.udp_table.bind(53u16, 1, 0)
+        val udp_frame = build_eth_ipv4(IP_PROTO_UDP, udp_build(5000u16, 53u16, [9u8, 8u8]))
+        svc._dispatch_frame(udp_frame)
+        expect(svc.udp_table.next_length(53u16, 1)).to_equal(2)
+
+        # Oversized frame rejected by _tcp_frame.
+        expect(svc._tcp_frame(ETH_MAX_FRAME.to_i64() + 1)).to_equal(false)
+
+    it "drops oversized send_ipv4 payloads, bad queued TCP frames, invalid _leave/_finish/_ask_for, and short _le_u64":
+        var svc = make_svc()
+        svc.send_ipv4(Ipv4Address.from_u32(PEER), IP_PROTO_UDP, [1u8; 1481])
+        expect(svc.arp_wait_length).to_equal(0)
+
+        svc._ask_for(PEER, [1u8, 2u8, 3u8], -1, 2, true)
+        expect(svc.arp_wait_length).to_equal(0)
+        svc._ask_for(PEER, [1u8, 2u8, 3u8], 2, 5, true)
+        expect(svc.arp_wait_length).to_equal(0)
+        svc._ask_for(PEER, [0u8; 1510], 0, 1501, true)
+        expect(svc.arp_wait_length).to_equal(0)
+
+        # Oversized queued outbound TCP segment is popped and skipped instead of stalling.
+        svc.tcp.out.push(TcpOut(remote: Ipv4Address.from_u32(PEER), segment: TcpSegment(header: tcp_header_blank(), data: [0u8; 1500])))
+        expect(svc.next_tcp_frame()).to_equal(0)
+        expect(svc.tcp.out.len()).to_equal(0)
+
+        expect(svc._leave(PEER, 10)).to_equal(0)
+        expect(svc._leave(PEER, ETH_MAX_FRAME.to_i64() + 1)).to_equal(0)
+        expect(svc._finish(-1, 60)).to_equal(0)
+        expect(svc._finish(99, 60)).to_equal(0)
+        expect(_le_u64([1u8, 2u8, 3u8], 0u64)).to_equal(0u64)
+        expect(_le_u64([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], 2u64)).to_equal(0u64)
+
+describe "NetstackService ipc_handlers and proto_helpers bounds":
+    it "rejects null msg_addr, port 0, oversized IPC payload, and port 0 connect":
+        var svc = make_svc()
+        svc._dispatch_ipc(0u64)
+        expect(svc.replies.len()).to_equal(0)
+
+        write_req(0u64, 1u32, [1u8])
+        svc._dispatch_ipc(AT)
+        expect(svc.replies.len()).to_equal(0)
+
+        mmio_write64(AT, CLIENT)
+        mmio_write64(AT + 8, 0u64)
+        mmio_write32(AT + 16, 6u32)
+        mmio_write32(AT + 20, IPC_FLAG_ASYNC)
+        mmio_write32(AT + 24, (IPC_OWNED_V1_MAX_PAYLOAD_BYTES + 1u64).to_u32())
+        mmio_write32(AT + 28, 0u32)
+        svc._dispatch_ipc(AT)
+        expect(svc.replies.len()).to_equal(1)
+        expect(svc.replies[0].data).to_equal(failure("payload too large"))
+        svc.replies.pop()
+
+        # Connect port 0 rejected for both TCP and UDP.
+        write_req(CLIENT, 1u32, [1u8])
+        svc._dispatch_ipc(AT)
+        write_req(CLIENT, 1u32, [2u8])
+        svc._dispatch_ipc(AT)
+        svc.send_replies()
+
+        write_req(CLIENT, 4u32, field(3, sock_addr(PEER_MEM, 0u16)))
+        svc._dispatch_ipc(AT)
+        expect(svc.replies[0].data).to_equal(failure("invalid port"))
+        write_req(CLIENT, 4u32, field(4, sock_addr(PEER_MEM, 0u16)))
+        svc._dispatch_ipc(AT)
+        expect(svc.replies[1].data).to_equal(failure("invalid port"))
+
+    it "clamps listen backlog, rejects oversized UDP send, and caps connect_waits/replies":
+        var svc = make_svc()
+        write_req(CLIENT, 1u32, [1u8])
+        svc._dispatch_ipc(AT)
+        write_req(CLIENT, 2u32, field(3, sock_addr(0u32, 80u16)))
+        svc._dispatch_ipc(AT)
+        write_req(CLIENT, 3u32, field(3, field(99999, [80u8, 0u8])))
+        svc._dispatch_ipc(AT)
+        expect(svc.tcp.sockets.get_socket(3).unwrap().backlog).to_equal(IPC_MAX_BACKLOG)
+
+        # Direct _ipc_listen on missing fd does not panic.
+        svc.replies = []
+        write_req(CLIENT, 3u32, field(999, field(5, [80u8, 0u8])))
+        svc._ipc_listen(CLIENT, AT + 32, 10u32)
+        expect(svc.replies[0].data).to_equal(failure("not the bound port"))
+
+        # Oversized UDP send rejected before copy.
+        svc.replies = []
+        write_req(CLIENT, 1u32, [2u8])
+        svc._dispatch_ipc(AT)
+        write_req(CLIENT, 4u32, field(4, sock_addr(PEER_MEM, 53u16)))
+        svc._dispatch_ipc(AT)
+        var big_udp = field(4, [0u8; 1473])
+        write_req(CLIENT, 6u32, big_udp)
+        svc._dispatch_ipc(AT)
+        expect(svc.replies[svc.replies.len() - 1].data).to_equal(failure("UDP payload too large"))
+
+        # Blocking TCP connect refused when connect_waits is at MAX_CONNECT_WAITS.
+        svc.replies = []
+        write_req(CLIENT, 1u32, [1u8])
+        svc._dispatch_ipc(AT)
+        for k in 0..MAX_CONNECT_WAITS:
+            svc.connect_waits.push(ConnectWait(reply_port: CLIENT, conn_id: (k + 1).to_u64()))
+        write_req(CLIENT, 4u32, field(5, sock_addr(PEER_MEM, 80u16)))
+        svc._dispatch_ipc(AT)
+        expect(svc.replies[svc.replies.len() - 1].data).to_equal(failure("too many pending connects"))
+        expect(svc.connect_waits.len()).to_equal(MAX_CONNECT_WAITS)
+
+        # Reply queue cap and clamp to IPC_OWNED_V1_MAX_PAYLOAD_BYTES.
+        svc.replies = []
+        svc._send_ipc_bytes(CLIENT, [7u8; 5000])
+        expect(svc.replies[0].data.len().to_u64()).to_equal(IPC_OWNED_V1_MAX_PAYLOAD_BYTES)
+        for _ in 0..(MAX_SERVICE_REPLIES + 10):
+            svc._send_ipc_i32(CLIENT, 1)
+        expect(svc.replies.len()).to_equal(MAX_SERVICE_REPLIES)
+        svc.send_replies()
+        expect(svc.replies.len()).to_equal(0)
+
+        # _ipc_send_raw safely ignores invalid port / empty / oversized payloads.
+        _ipc_send_raw(0u64, 1u64, [0u8, 0u8, 0u8, 0u8])
+        _ipc_send_raw(CLIENT, 1u64, [])
+        _ipc_send_raw(CLIENT, 1u64, [0u8; 4097])
+
+describe "TcpConnection bounds, caps, overflow guards, and cleanup":
+    it "rejects invalid send_span/recv_span bounds and detached rings without corrupting counts":
+        var conn = make_established_conn()
+        expect(conn.send_span([1u8, 2u8, 3u8], -1, 1)).to_equal(-1)
+        expect(conn.send_span([1u8, 2u8, 3u8], 0, -5)).to_equal(-1)
+        expect(conn.send_span([1u8, 2u8, 3u8], 2, 5)).to_equal(-1)
+        expect(conn.send_ring().len()).to_equal(0)
+
+        # Valid write and read round-trip.
+        expect(conn.send_span([10u8, 20u8, 30u8], 1, 2)).to_equal(2)
+        expect(conn.send_ring().len()).to_equal(2)
+
+        conn.recv_ring().put(0, [5u8, 6u8, 7u8, 8u8], 0, 4)
+        conn.recv_ring().commit(4)
+        var out = [0u8; 3]
+        expect(conn.recv_span(out, -1, 2)).to_equal(0)
+        expect(conn.recv_span(out, 0, -2)).to_equal(0)
+        expect(conn.recv_span(out, 4, 1)).to_equal(0)
+        expect(conn.recv_ring().len()).to_equal(4)
+        # Length clamped to buffer.len() - at.
+        expect(conn.recv_span(out, 1, 10)).to_equal(2)
+        expect(out).to_equal([0u8, 5u8, 6u8])
+        expect(conn.recv_ring().len()).to_equal(2)
+
+        # _taken clamps count > have without underflow.
+        conn._taken(999u64)
+        expect(conn.recv_ring().len()).to_equal(0)
+
+        # Detached ring reports send_room == 0 and send_span == -1.
+        var detached = tcp_connection_blank()
+        detached.state = TcpState.Established
+        expect(detached.send_room()).to_equal(0u64)
+        expect(detached.send_span([1u8], 0, 1)).to_equal(-1)
+
+    it "fails closed on zero/oversized MSS, zero peer_mss, and bounds retries/RTO/cwnd":
+        var conn = make_established_conn()
+        conn.peer_mss = 0u64
+        var syn = tcp_header_blank()
+        syn.seq_num = 2000u32
+        syn.window = 4096u16
+        conn._take_syn(syn)
+        expect(conn.mss).to_equal(TCP_DEFAULT_PEER_MSS)
+
+        conn.send_span([1u8, 2u8, 3u8, 4u8], 0, 4)
+        conn.mss = 0u64
+        expect(conn.next_segment(tcp_header_blank())).to_equal(false)
+        conn.mss = TCP_MSS.to_u64() + 1u64
+        expect(conn.next_segment(tcp_header_blank())).to_equal(false)
+        conn.mss = 536u64
+        expect(conn.next_segment(tcp_header_blank())).to_equal(true)
+
+        # _rtt_sample clamps huge samples without overflow.
+        conn.srtt_x8 = 0u64
+        conn._rtt_sample(TCP_U64_MAX)
+        expect(conn.rto <= TCP_MAX_RTO).to_equal(true)
+
+        # _advance handles backwards clock, zero cwnd, and cwnd cap.
+        conn.snd_una = 1000u32
+        conn.snd_max = 1010u32
+        conn.rtt_running = true
+        conn.rtt_seq = 1004u32
+        conn.rtt_start = 5000u64
+        conn.now_ms = 100u64
+        conn.cwnd = 0u64
+        conn.ssthresh = 0u64
+        conn._advance(1004u32)
+        expect(conn.cwnd > 0u64).to_equal(true)
+        conn.cwnd = TCP_MAX_CWND
+        conn.snd_max = 1020u32
+        conn._advance(1010u32)
+        expect(conn.cwnd).to_equal(TCP_MAX_CWND)
+
+        # Retransmit status saturates near u64::MAX and reports timeout at TCP_MAX_RETRIES.
+        conn.deadline = TCP_U64_MAX - 10u64
+        conn.rto = 0u64
+        conn.retries = 0u32
+        conn.snd_una = 1000u32
+        conn.snd_max = 1010u32
+        expect(conn.retransmit_status_at(TCP_U64_MAX)).to_equal("pending")
+        conn.retries = TCP_MAX_RETRIES
+        expect(conn.retransmit_status_at(0u64)).to_equal("timeout")
+
+        # pass_time fails closed at TCP_MAX_RETRIES without wrapping u32.
+        conn.retries = 0xFFFFFFFFu32
+        conn.deadline = 10u64
+        conn.pass_time(100u64)
+        expect(conn.is_closed()).to_equal(true)
+        expect(conn.last_error).to_equal("timeout")
+        expect(conn.retries).to_equal(0u32)
+
+    it "caps TCP_MAX_SAID, caps TCP_MAX_EARLY OOO flood, guards invalid take args, and cleans _drop":
+        var conn = make_established_conn()
+        for k in 0..(TCP_MAX_SAID + 20):
+            conn._say(1000u32, TCP_FLAG_ACK)
+        expect(conn.said.count).to_equal(TCP_MAX_SAID)
+        conn.said.count = 0
+
+        # Invalid take / take_usual args leave state untouched.
+        var hdr = tcp_header_blank()
+        hdr.seq_num = conn.rcv_nxt
+        hdr.ack_num = conn.snd_una
+        hdr.flags = TCP_FLAG_ACK
+        hdr.window = 4096u16
+        conn.take(hdr, [1u8, 2u8], -1, 1, PEER)
+        conn.take(hdr, [1u8, 2u8], 0, -1, PEER)
+        conn.take(hdr, [1u8, 2u8], 1, 5, PEER)
+        expect(conn.take_usual(hdr, [1u8, 2u8], 0, -1)).to_equal(false)
+        expect(conn.take_usual(hdr, [1u8, 2u8], 2, 1)).to_equal(false)
+        expect(conn.recv_ring().len()).to_equal(0)
+
+        # Out-of-order flood capped at TCP_MAX_EARLY disjoint stretches.
+        for k in 0..(TCP_MAX_EARLY + 10):
+            var ooo = tcp_header_blank()
+            ooo.seq_num = conn.rcv_nxt + 10u32 + (k * 10).to_u32()
+            ooo.ack_num = conn.snd_una
+            ooo.flags = TCP_FLAG_ACK
+            ooo.window = 4096u16
+            conn.take(ooo, [0x41u8, 0x42u8], 0, 2, PEER)
+        expect(conn.recv_ring().early.len()).to_equal(2 * TCP_MAX_EARLY)
+
+        # _drop clears control/retransmit state and early queue while keeping unread recv data.
+        conn.recv_ring().put(0, [9u8], 0, 1)
+        conn.recv_ring().commit(1)
+        conn.send_span([1u8, 2u8], 0, 2)
+        conn.fin_queued = true
+        conn.rtt_running = true
+        conn.resend_first = true
+        conn.ask_window = true
+        conn.in_recovery = true
+        conn.dup_acks = 3u32
+        conn.retries = 4u32
+        conn.deadline = 5000u64
+        conn.ack_due = true
+        conn._drop("peer-reset")
+        expect(conn.is_closed()).to_equal(true)
+        expect(conn.last_error).to_equal("peer-reset")
+        expect(conn.send_ring().len()).to_equal(0)
+        expect(conn.recv_ring().early.len()).to_equal(0)
+        expect(conn.recv_ring().len()).to_equal(1)
+        expect(conn.fin_queued).to_equal(false)
+        expect(conn.rtt_running).to_equal(false)
+        expect(conn.resend_first).to_equal(false)
+        expect(conn.ask_window).to_equal(false)
+        expect(conn.in_recovery).to_equal(false)
+        expect(conn.dup_acks).to_equal(0u32)
+        expect(conn.retries).to_equal(0u32)
+        expect(conn.deadline).to_equal(0u64)
+        expect(conn.ack_due).to_equal(false)
+
+        # _window recovers cleanly if rcv_adv fell behind rcv_nxt.
+        conn.rcv_adv = conn.rcv_nxt - 5u32
+        expect(conn._window() > 0u16).to_equal(true)
