@@ -166,6 +166,29 @@ static void _serial_putchar_impl(char c)
     while (!(inb(0x3F8 + 5) & 0x20)) {}
     outb(0x3F8, (uint8_t)c);
 }
+
+/* How many bytes the port takes at once when it says it is empty: 16 after
+ * serial_init has turned its FIFO on. */
+static uint32_t _serial_burst = 1;
+
+/* In a virtual machine each port access leaves the guest, and one byte at a time
+ * the log took a third of a desktop frame. The string instruction leaves once
+ * for a burst. */
+static void _serial_write(const char *s, uint64_t len)
+{
+    while (len) {
+        uint64_t n = len < _serial_burst ? len : _serial_burst;
+        len -= n;
+        while (!(inb(0x3F8 + 5) & 0x20)) {}
+#if defined(__x86_64__)
+        uint16_t port = 0x3F8;
+        __asm__ volatile("cld; rep outsb" : "+S"(s), "+c"(n) : "d"(port) : "memory", "cc");
+#else
+        while (n--) outb(0x3F8, (uint8_t)*s++);
+#endif
+    }
+}
+
 /* Public alias used by the rest of this file */
 #define serial_putchar _serial_putchar_impl
 
@@ -185,8 +208,11 @@ static char serial_getchar(void)
 static void _serial_puts_impl(const char *s)
 {
     while (*s) {
-        if (*s == '\n') _serial_putchar_impl('\r');
-        _serial_putchar_impl(*s++);
+        uint64_t n = 0;
+        while (s[n] && s[n] != '\n') ++n;
+        _serial_write(s, n);
+        s += n;
+        if (*s) { _serial_write("\r\n", 2); ++s; }
     }
 }
 #define serial_puts _serial_puts_impl
@@ -8436,6 +8462,7 @@ static void _serial_init(void)
     outb(0x3F8 + 3, 0x03);
     /* Enable FIFO, clear, 14-byte threshold */
     outb(0x3F8 + 2, 0xC7);
+    _serial_burst = (inb(0x3F8 + 2) & 0xC0) == 0xC0 ? 16 : 1;   /* an 8250 has no FIFO */
     /* IRQs enabled, RTS/DSR set */
     outb(0x3F8 + 4, 0x0B);
 }
@@ -8980,13 +9007,13 @@ RuntimeValue rt_profiler_record_return(RuntimeValue a) { (void)a; return NIL_VAL
 RuntimeValue serial_println(RuntimeValue val) {
     if (_is_heap_string_val(val)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(val);
-        for (uint64_t i = 0; i < s->len; i++) serial_putchar(s->data[i]);
+        _serial_write(s->data, s->len);
     } else if (_is_valid_raw_cstr_val(val)) {
         serial_puts((const char *)(uintptr_t)val);
     } else {
         baremetal_print_tagged(val);
     }
-    serial_puts("\r\n");
+    _serial_write("\r\n", 2);
     return NIL_VALUE;
 }
 
