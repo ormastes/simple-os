@@ -204,11 +204,13 @@ rt_x86_enter_user_first:
     xorl    %eax, %eax
     iretq
 .Lenter_clean:
-    /* C is immediately before the hardware CPL transition.  eax/edx have
-     * already been zeroed for the child, so the receipt preserves its ABI. */
+    /* C is immediately before the hardware CPL transition. It uses eax and edx, so
+     * they are zeroed again: the program starts with every register 0. */
     movw    $0x3f8, %dx
     movb    $'C', %al
     outb    %al, %dx
+    xorl    %eax, %eax
+    xorl    %edx, %edx
     iretq
     .size rt_x86_enter_user_first, . - rt_x86_enter_user_first
 
