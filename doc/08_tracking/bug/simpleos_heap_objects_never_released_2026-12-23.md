@@ -144,3 +144,12 @@ Deleted on 2026-12-25. The release kit and the README use
 and x86_32 it also turns interrupts off; arm and riscv only wait in a loop, so
 an interrupt handler could still run there. No runtime stops the other CPUs. On
 x86_64 a second CPU only halts today, so nothing goes on.
+
+## 2026-12-29: the x86_64 desktop collects
+
+`simpleos_reclaim_collect.h` marks from the stack, the registers and the data
+sections, and frees the rest, when the desktop loop is idle. Any number that
+looks like an address keeps its block: in a measured desktop 172 MB stayed where
+123 MB were really reached. Tests: `test/01_unit/os/kernel/boot/reclaim_collect_test.shs`.
+Still open: servers without the desktop loop do not collect, and no other
+architecture does.

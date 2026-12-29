@@ -4,8 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Single-owner freestanding heap. Explicit free is the ONLY release boundary:
- * retained RuntimeValue objects are never reclaimed by frame-wide rewinding.
+/* Single-owner freestanding heap. A block is released by an explicit free, or by
+ * simpleos_reclaim_collect.h once nothing refers to it: retained RuntimeValue
+ * objects are never reclaimed by frame-wide rewinding.
  * Physical links coalesce neighbours; size bins avoid scanning live objects.
  * The caller supplies 16-byte-aligned storage and serializes access, as it did
  * for the former bump heap. No allocation moves except explicit realloc. */
@@ -17,12 +18,17 @@ struct SimpleosHeapBlock {
     SimpleosHeapBlock *free_previous;
 };
 
-#define SIMPLEOS_HEAP_BINS 32
+/* Free blocks of less than 1024 bytes: a list for each size. Larger ones: eight
+ * lists for each doubling, so what a search has to pass over stays short. */
+#define SIMPLEOS_HEAP_BINS 256
 #define SIMPLEOS_HEAP_ALIGNMENT 16u
 #define SIMPLEOS_HEAP_LIVE ((size_t)1)
 /* The block starts with a HeapHeader. The span is a multiple of 16, so this and
  * three more bits are free. A move keeps it, free drops it. */
 #define SIMPLEOS_HEAP_OBJECT ((size_t)2)
+/* For simpleos_reclaim_collect.h: the block may be collected; it was reached. */
+#define SIMPLEOS_HEAP_COLLECT ((size_t)4)
+#define SIMPLEOS_HEAP_MARK ((size_t)8)
 #define SIMPLEOS_HEAP_FLAGS ((size_t)15)
 
 typedef struct {
@@ -31,10 +37,12 @@ typedef struct {
     size_t used;
     SimpleosHeapBlock *last;
     SimpleosHeapBlock *bins[SIMPLEOS_HEAP_BINS];
+    uint32_t used_bins[SIMPLEOS_HEAP_BINS / 32];    /* a bit for each list with blocks */
     /* What is allocated now, block headers included; `used` is only the top. */
     size_t live_bytes;
     size_t object_bytes;    /* of these in blocks marked SIMPLEOS_HEAP_OBJECT */
     size_t objects;
+    size_t new_flags;       /* 0, or SIMPLEOS_HEAP_COLLECT for blocks made from now on */
 } SimpleosReclaimHeap;
 
 _Static_assert(sizeof(SimpleosHeapBlock) % SIMPLEOS_HEAP_ALIGNMENT == 0,
@@ -52,10 +60,11 @@ static inline size_t simpleos_reclaim_span(const SimpleosHeapBlock *block)
 
 static inline unsigned simpleos_reclaim_bin(size_t span)
 {
-    unsigned bin = 0;
-    for (span >>= 5; span > 1 && bin + 1 < SIMPLEOS_HEAP_BINS; span >>= 1)
-        ++bin;
-    return bin;
+    if (span < 1024) return (unsigned)(span / 16);
+    unsigned doublings = 0;
+    for (; span >= 2048; span >>= 1) ++doublings;
+    unsigned bin = 64 + doublings * 8 + (unsigned)((span - 1024) / 128);
+    return bin < SIMPLEOS_HEAP_BINS ? bin : SIMPLEOS_HEAP_BINS - 1;
 }
 
 static inline SimpleosHeapBlock *simpleos_reclaim_next(
@@ -70,7 +79,8 @@ static inline void simpleos_reclaim_unlink(SimpleosReclaimHeap *heap,
 {
     unsigned bin = simpleos_reclaim_bin(simpleos_reclaim_span(block));
     if (block->free_previous) block->free_previous->free_next = block->free_next;
-    else heap->bins[bin] = block->free_next;
+    else if (!(heap->bins[bin] = block->free_next))
+        heap->used_bins[bin / 32] &= ~((uint32_t)1 << (bin % 32));
     if (block->free_next) block->free_next->free_previous = block->free_previous;
     block->free_previous = block->free_next = NULL;
 }
@@ -83,6 +93,7 @@ static inline void simpleos_reclaim_insert(SimpleosReclaimHeap *heap,
     block->free_next = heap->bins[bin];
     if (block->free_next) block->free_next->free_previous = block;
     heap->bins[bin] = block;
+    heap->used_bins[bin / 32] |= (uint32_t)1 << (bin % 32);
 }
 
 static inline int simpleos_reclaim_needed(size_t bytes, size_t *span)
@@ -118,6 +129,10 @@ static inline SimpleosHeapBlock *simpleos_reclaim_find_free(
     SimpleosReclaimHeap *heap, size_t needed, unsigned start_bin, unsigned end_bin)
 {
     for (unsigned bin = start_bin; bin < end_bin; ++bin) {
+        if (!(heap->used_bins[bin / 32] >> (bin % 32))) {
+            bin |= 31;      /* no more in this word */
+            continue;
+        }
         for (SimpleosHeapBlock *block = heap->bins[bin]; block; block = block->free_next)
             if (simpleos_reclaim_span(block) >= needed) return block;
     }
@@ -157,13 +172,13 @@ static inline void *simpleos_reclaim_alloc(SimpleosReclaimHeap *heap, size_t byt
             else heap->last = tail;
             simpleos_reclaim_insert(heap, tail);
         }
-        block->span_flags |= SIMPLEOS_HEAP_LIVE;
+        block->span_flags |= SIMPLEOS_HEAP_LIVE | heap->new_flags;
         heap->live_bytes += simpleos_reclaim_span(block);
         return block + 1;
     }
     if (heap->used > heap->capacity || needed > heap->capacity - heap->used) return NULL;
     block = (SimpleosHeapBlock *)(heap->storage + heap->used);
-    block->span_flags = needed | SIMPLEOS_HEAP_LIVE;
+    block->span_flags = needed | SIMPLEOS_HEAP_LIVE | heap->new_flags;
     block->previous = heap->last;
     block->free_next = block->free_previous = NULL;
     heap->last = block;

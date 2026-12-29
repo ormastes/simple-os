@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "../../common/x86_64_array_layout.h"
 #include "../../common/simpleos_reclaim_heap.h"
+#include "../../common/simpleos_reclaim_collect.h"
 
 #include "embedded_ssh_host_rsa.h"
 #include "embedded_ssh_host_rsa_crt.h"
@@ -165,6 +166,29 @@ static void _serial_putchar_impl(char c)
     while (!(inb(0x3F8 + 5) & 0x20)) {}
     outb(0x3F8, (uint8_t)c);
 }
+
+/* How many bytes the port takes at once when it says it is empty: 16 after
+ * serial_init has turned its FIFO on. */
+static uint32_t _serial_burst = 1;
+
+/* In a virtual machine each port access leaves the guest, and one byte at a time
+ * the log took a third of a desktop frame. The string instruction leaves once
+ * for a burst. */
+static void _serial_write(const char *s, uint64_t len)
+{
+    while (len) {
+        uint64_t n = len < _serial_burst ? len : _serial_burst;
+        len -= n;
+        while (!(inb(0x3F8 + 5) & 0x20)) {}
+#if defined(__x86_64__)
+        uint16_t port = 0x3F8;
+        __asm__ volatile("cld; rep outsb" : "+S"(s), "+c"(n) : "d"(port) : "memory", "cc");
+#else
+        while (n--) outb(0x3F8, (uint8_t)*s++);
+#endif
+    }
+}
+
 /* Public alias used by the rest of this file */
 #define serial_putchar _serial_putchar_impl
 
@@ -184,8 +208,11 @@ static char serial_getchar(void)
 static void _serial_puts_impl(const char *s)
 {
     while (*s) {
-        if (*s == '\n') _serial_putchar_impl('\r');
-        _serial_putchar_impl(*s++);
+        uint64_t n = 0;
+        while (s[n] && s[n] != '\n') ++n;
+        _serial_write(s, n);
+        s += n;
+        if (*s) { _serial_write("\r\n", 2); ++s; }
     }
 }
 #define serial_puts _serial_puts_impl
@@ -827,6 +854,64 @@ int64_t rt_heap_aux_live_bytes(void)
     return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes);
 }
 
+/* Give back what nothing refers to any more, if at least `growth` bytes came
+ * since the last time. The first call only says that the start is over: what was
+ * made until then (drivers, their rings, page tables) is never given back.
+ *
+ * Only for the desktop loop. All addresses are then in .data and .bss, on the
+ * boot stack, in the heap or in these registers: tasks have no kernel stack of
+ * their own (kernel_stack is 0 in every scheduler row; the system call and trap
+ * stacks are in .bss), a second CPU only halts, and the PS/2 interrupt handler
+ * does not use the heap. On any other stack, or with a linker script that does
+ * not name the ranges, nothing is done. */
+extern char __data_start[] __attribute__((weak));
+extern char __bss_end[] __attribute__((weak));
+extern char _stack_bottom[] __attribute__((weak));
+extern char _stack_top[] __attribute__((weak));
+/* They map the heap: each entry would keep the block at its address. */
+extern char boot_page_tables_end[] __attribute__((weak));
+static uint64_t _collect_map[SIMPLEOS_COLLECT_MAP_WORDS(SIMPLEOS_BAREMETAL_HEAP_BYTES)];
+
+__attribute__((noinline)) int64_t rt_x86_64_heap_collect(int64_t growth)
+{
+    static size_t kept;
+    if (!_heap_state.new_flags) {
+        simpleos_reclaim_collect_arm(&_heap_state);
+        kept = _heap_state.live_bytes;
+        return 0;
+    }
+    if (_heap_state.live_bytes < kept) kept = _heap_state.live_bytes;
+    if (growth < 0 || _heap_state.live_bytes - kept < (size_t)growth) return 0;
+    uintptr_t registers[6];     /* the ones a called function must keep */
+    __asm__ volatile("movq %%rbx, 0(%0)\n\tmovq %%rbp, 8(%0)\n\tmovq %%r12, 16(%0)\n\t"
+                     "movq %%r13, 24(%0)\n\tmovq %%r14, 32(%0)\n\tmovq %%r15, 40(%0)"
+                     : : "r"(registers) : "memory");
+    const char *here = (const char *)registers;
+    if (!__data_start || !boot_page_tables_end || !__bss_end || !_stack_bottom || !_stack_top ||
+        here < _stack_bottom || here >= _stack_top) return 0;
+    /* All of .data and .bss but the page tables, the heap and the map: in this
+     * order, as crt0 is linked first and _heap is declared before the map. */
+    const char *tables = (const char *)boot_pml4, *map = (const char *)_collect_map;
+    if ((uintptr_t)tables > (uintptr_t)_heap || (uintptr_t)_heap > (uintptr_t)map) return 0;
+    const SimpleosCollectRoots roots[] = {
+        {here, _stack_top},     /* the registers above are the start of this */
+        {__data_start, tables},
+        {boot_page_tables_end, _heap},
+        {_heap + sizeof(_heap), map},
+        {map + sizeof(_collect_map), __bss_end},
+    };
+    size_t freed = simpleos_reclaim_collect(&_heap_state, _collect_map, roots, 5);
+    kept = _heap_state.live_bytes;
+    serial_puts("[heap] collected freed=");
+    serial_put_hex((uint64_t)freed);
+    serial_puts(" kept=");
+    serial_put_hex((uint64_t)kept);
+    serial_puts(" top=");
+    serial_put_hex((uint64_t)_heap_off);
+    serial_puts("\r\n");
+    return (int64_t)freed;
+}
+
 uint64_t rt_baremetal_heap_reserved_end(void)
 {
     return ((uint64_t)(uintptr_t)_heap + sizeof(_heap) + 0xFFFULL) & ~0xFFFULL;
@@ -862,26 +947,24 @@ __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
 void *malloc(size_t sz)
 {
     void *caller = __builtin_return_address(0);
-    /* Trace large allocations, and only the FIRST one past the warn mark:
-     * tracing every small alloc there flooded serial (53k lines) and starved
-     * the TCG boot once real fonts loaded. */
+    /* Trace large allocations that make the heap grow, and only the FIRST one past
+     * the warn mark: tracing every small alloc there flooded serial (53k lines) and
+     * starved the TCG boot once real fonts loaded. A reused block says nothing: a
+     * window that is resized takes ten of them per frame, and each byte is a VM exit. */
     static int warn_latched = 0;
-    int trace = sz >= 0x100000 || (!warn_latched && _heap_off >= BAREMETAL_HEAP_WARN_SIZE);
-    if (_heap_off >= BAREMETAL_HEAP_WARN_SIZE) warn_latched = 1;
-    if (trace) {
+    size_t before = _heap_off;
+    void *p = simpleos_reclaim_alloc(&_heap_state, sz);
+    if (!p) rt_heap_exhausted(sz);
+    if ((sz >= 0x100000 && _heap_off != before) || (!warn_latched && _heap_off >= BAREMETAL_HEAP_WARN_SIZE)) {
+        warn_latched = warn_latched || _heap_off >= BAREMETAL_HEAP_WARN_SIZE;
         serial_puts("[heap] alloc sz=");
         serial_put_hex((uint64_t)sz);
         serial_puts(" off_before=");
+        serial_put_hex((uint64_t)before);
+        serial_puts(" off_after=");
         serial_put_hex((uint64_t)_heap_off);
         serial_puts(" caller=");
         serial_put_hex((uint64_t)(uintptr_t)caller);
-        serial_puts("\r\n");
-    }
-    void *p = simpleos_reclaim_alloc(&_heap_state, sz);
-    if (!p) rt_heap_exhausted(sz);
-    if (trace) {
-        serial_puts("[heap] alloc off_after=");
-        serial_put_hex((uint64_t)_heap_off);
         serial_puts("\r\n");
     }
     /* One line per 32MiB of heap growth so serial shows WHICH phase grew it
@@ -8380,6 +8463,7 @@ static void _serial_init(void)
     outb(0x3F8 + 3, 0x03);
     /* Enable FIFO, clear, 14-byte threshold */
     outb(0x3F8 + 2, 0xC7);
+    _serial_burst = (inb(0x3F8 + 2) & 0xC0) == 0xC0 ? 16 : 1;   /* an 8250 has no FIFO */
     /* IRQs enabled, RTS/DSR set */
     outb(0x3F8 + 4, 0x0B);
 }
@@ -8574,6 +8658,19 @@ RuntimeValue rt_gui_set_fb(RuntimeValue addr, RuntimeValue w)
     serial_puts(" fb_w=");
     serial_hex(g_fb_w);
     serial_puts("\r\n");
+    return 0;
+}
+
+/* A scanout that its owner already programmed, of any adapter: nothing here asks
+ * the VGA ports what is shown, for bochs-display and virtio-gpu have none. */
+RuntimeValue rt_gui_set_fb_size(RuntimeValue addr, RuntimeValue w, RuntimeValue h)
+{
+    g_fb_addr = (uint64_t)addr;
+    g_fb_w = (uint64_t)w;
+    g_fb_h = (uint64_t)h;
+    g_fb_width = (uint32_t)g_fb_w;
+    g_fb_height = (uint32_t)g_fb_h;
+    g_fb_pitch = g_fb_width * 4u;
     return 0;
 }
 
@@ -8924,13 +9021,13 @@ RuntimeValue rt_profiler_record_return(RuntimeValue a) { (void)a; return NIL_VAL
 RuntimeValue serial_println(RuntimeValue val) {
     if (_is_heap_string_val(val)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(val);
-        for (uint64_t i = 0; i < s->len; i++) serial_putchar(s->data[i]);
+        _serial_write(s->data, s->len);
     } else if (_is_valid_raw_cstr_val(val)) {
         serial_puts((const char *)(uintptr_t)val);
     } else {
         baremetal_print_tagged(val);
     }
-    serial_puts("\r\n");
+    _serial_write("\r\n", 2);
     return NIL_VALUE;
 }
 
@@ -18632,23 +18729,11 @@ static inline uint32_t _bm_unbox_pixel(RuntimeValue slot)
     return (uint32_t)(((uint64_t)slot >> 3) & 0xFFFFFFFFULL);
 }
 
-/* Source-over alpha composite, mirroring engine2d_blend_pixel
- * (runtime_simd_dispatch.c:697) operation for operation, including the
- * two early exits -- which are also what keeps out_a >= 1, so the three
- * divisions below can never divide by zero. */
-static uint32_t _bm_blend_pixel(uint32_t sp, uint32_t dp)
+#include "../../common/pixel_blend.h"
+
+static inline uint32_t _bm_blend_pixel(uint32_t sp, uint32_t dp)
 {
-    uint32_t sa = (sp >> 24) & 0xFFu;
-    if (sa == 255u) return sp;
-    if (sa == 0u) return dp;
-    uint32_t da = (dp >> 24) & 0xFFu;
-    uint32_t inv = 255u - sa;
-    uint32_t dst_weight = (da * inv) / 255u;
-    uint32_t out_a = sa + dst_weight;          /* >= sa >= 1 */
-    uint32_t r = (((sp >> 16) & 0xFFu) * sa + ((dp >> 16) & 0xFFu) * dst_weight) / out_a;
-    uint32_t g = (((sp >> 8) & 0xFFu) * sa + ((dp >> 8) & 0xFFu) * dst_weight) / out_a;
-    uint32_t b = ((sp & 0xFFu) * sa + (dp & 0xFFu) * dst_weight) / out_a;
-    return (out_a << 24) | (r << 16) | (g << 8) | b;
+    return simpleos_blend_pixel(sp, dp, 0);
 }
 
 /* rt_engine2d_simd_fill_span_u32: fill dst[offset .. offset+count) with a
@@ -18892,13 +18977,19 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
     if (sa == 0u) return dst;
     for (int64_t i = 0; i < n; i++) {
         uint32_t dp = _bm_unbox_pixel(items[off + i]);
-        items[off + i] = _bm_box_pixel(_bm_blend_pixel(sp, dp));
+        items[off + i] = _bm_box_pixel(simpleos_blend_pixel(sp, dp, 1));
     }
     return dst;
 }
 
 #define SIMPLEOS_DEFINE_RT_GUI_BLEND_SPAN8 1
 #include "direct_lfb_blend_span.h"
+
+RuntimeValue rt_gui_blend_rect8(RuntimeValue framebuffer_addr, RuntimeValue xy, RuntimeValue wh, RuntimeValue color)
+{
+    return simpleos_blend_scanout_rect(g_fb_addr, g_fb_width, g_fb_height, g_fb_pitch,
+        (uint64_t)framebuffer_addr, (uint64_t)xy, (uint64_t)wh, (uint32_t)(uint64_t)color);
+}
 
 /* rt_font_glyph_index is NOT implemented here -- see the report. The
  * freestanding build has no TrueType table parser (glass_render.c's

@@ -69,6 +69,7 @@ SECTIONS
     /* Initialized data */
     .data ALIGN(4K) :
     {
+        __data_start = .;
         *(.data)
         *(.data.*)
     }
@@ -101,6 +102,7 @@ SECTIONS
      * 0x950a cascading fault. */
     .stack ALIGN(4K) (NOLOAD) :
     {
+        _stack_bottom = .;
         . = . + 8M;  /* 8MB stack — Simple code uses large stack frames */
         _stack_top = .;
     }

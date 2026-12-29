@@ -1,10 +1,20 @@
 # SimpleOS desktop at 3840x2160 dies after about five content frames
 
-Status: OPEN (P1), 2026-12-24. One run, figures below. **Library
+Status: REPAIRED on x86_64, 2026-12-29 (see the next section). First seen
+2026-12-24. One run, figures below. **Library
 fb4390dface (2026-12-23)**: it lacks the four memory repairs of 2026-12-24
 (ff980c5e1e5, a798bda9df4, d8c75f32f37, 6452f7b8170), so this is the state of
 that library, not of today's. The owner of the 4K memory question measures
 main with today's library.
+
+## Repaired 2026-12-29 (x86_64)
+
+The desktop loop gives back what no root reaches when it is idle, and a frame
+paints only what changed. The 4K desktop made 48 frames under KVM without a
+panic (drag p50 47 ms, first frame 2.35 s). At 1280x800, 231 random actions made
+1000 frames in 280 s; the heap stayed between 251 and 284 MB. A kernel that
+fills each freed block with a pattern showed the same pictures and no fault.
+arm64 and riscv64 were not measured.
 
 ## What was seen
 

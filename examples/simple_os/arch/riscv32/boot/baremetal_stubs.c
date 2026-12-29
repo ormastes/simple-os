@@ -140,6 +140,8 @@ static void rv_heap_init(void)
     g_heap_state.object_bytes = 0;
     g_heap_state.objects = 0;
     for (unsigned i = 0; i < SIMPLEOS_HEAP_BINS; i++) g_heap_state.bins[i] = NULL;
+    for (unsigned i = 0; i < SIMPLEOS_HEAP_BINS / 32; i++) g_heap_state.used_bins[i] = 0;
+    g_heap_state.new_flags = 0;
 }
 
 static void *rv_alloc(size_t size)
