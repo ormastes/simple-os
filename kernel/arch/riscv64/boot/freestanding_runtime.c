@@ -199,16 +199,20 @@ static spl_i64 rt_heap(void *ptr) {
 
 static RtHeapHeader *rt_as_heap(spl_i64 value, spl_u8 kind) {
     spl_u64 raw = (spl_u64)value;
+    spl_u64 addr;
     RtHeapHeader *header;
     if ((raw & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
-        header = (RtHeapHeader *)(raw & ~RT_VALUE_TAG_MASK);
+        addr = raw & ~RT_VALUE_TAG_MASK;
     } else if ((raw & RT_VALUE_TAG_MASK) == 0ULL && raw >= 0x10000ULL) {
-        header = (RtHeapHeader *)raw;
+        addr = raw;
     } else {
         return (RtHeapHeader *)0;
     }
-    header = (RtHeapHeader *)(raw & ~RT_VALUE_TAG_MASK);
-    if (!header || header->object_type != kind) {
+    if (addr < RT_RAM_WINDOW_BASE || addr > RT_RAM_WINDOW_END - sizeof(RtHeapHeader)) {
+        return (RtHeapHeader *)0;
+    }
+    header = (RtHeapHeader *)(unsigned long)addr;
+    if (header->object_type != kind) {
         return (RtHeapHeader *)0;
     }
     return header;
