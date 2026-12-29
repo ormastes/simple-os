@@ -868,6 +868,8 @@ extern char __data_start[] __attribute__((weak));
 extern char __bss_end[] __attribute__((weak));
 extern char _stack_bottom[] __attribute__((weak));
 extern char _stack_top[] __attribute__((weak));
+/* They map the heap: each entry would keep the block at its address. */
+extern char boot_page_tables_end[] __attribute__((weak));
 static uint64_t _collect_map[SIMPLEOS_COLLECT_MAP_WORDS(SIMPLEOS_BAREMETAL_HEAP_BYTES)];
 
 __attribute__((noinline)) int64_t rt_x86_64_heap_collect(int64_t growth)
@@ -885,19 +887,20 @@ __attribute__((noinline)) int64_t rt_x86_64_heap_collect(int64_t growth)
                      "movq %%r13, 24(%0)\n\tmovq %%r14, 32(%0)\n\tmovq %%r15, 40(%0)"
                      : : "r"(registers) : "memory");
     const char *here = (const char *)registers;
-    if (!__data_start || !__bss_end || !_stack_bottom || !_stack_top ||
+    if (!__data_start || !boot_page_tables_end || !__bss_end || !_stack_bottom || !_stack_top ||
         here < _stack_bottom || here >= _stack_top) return 0;
-    /* All of .data and .bss but the heap and the map, whichever comes first. */
-    const char *map = (const char *)_collect_map;
-    int heap_first = (uintptr_t)_heap < (uintptr_t)map;
-    const char *one = heap_first ? _heap : map, *two = heap_first ? map : _heap;
+    /* All of .data and .bss but the page tables, the heap and the map: in this
+     * order, as crt0 is linked first and _heap is declared before the map. */
+    const char *tables = (const char *)boot_pml4, *map = (const char *)_collect_map;
+    if ((uintptr_t)tables > (uintptr_t)_heap || (uintptr_t)_heap > (uintptr_t)map) return 0;
     const SimpleosCollectRoots roots[] = {
         {here, _stack_top},     /* the registers above are the start of this */
-        {__data_start, one},
-        {one + (heap_first ? sizeof(_heap) : sizeof(_collect_map)), two},
-        {two + (heap_first ? sizeof(_collect_map) : sizeof(_heap)), __bss_end},
+        {__data_start, tables},
+        {boot_page_tables_end, _heap},
+        {_heap + sizeof(_heap), map},
+        {map + sizeof(_collect_map), __bss_end},
     };
-    size_t freed = simpleos_reclaim_collect(&_heap_state, _collect_map, roots, 4);
+    size_t freed = simpleos_reclaim_collect(&_heap_state, _collect_map, roots, 5);
     kept = _heap_state.live_bytes;
     serial_puts("[heap] collected freed=");
     serial_put_hex((uint64_t)freed);

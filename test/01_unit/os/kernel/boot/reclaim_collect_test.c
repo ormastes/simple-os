@@ -22,15 +22,19 @@ static unsigned dice(unsigned n)
     return (seed >> 8) % n;
 }
 
-/* One of the ways in which the kernel writes down the address of a block. */
-static uintptr_t written(int to)
+/* One of the ways in which the kernel writes down the address of a block, in
+ * another block or in a root. */
+static uintptr_t written(int to, int in_block)
 {
     if (to < 0) return dice(2) ? 0 : ((uintptr_t)0xFF << 24 | dice(1 << 24));   /* a pixel */
     uintptr_t at = (uintptr_t)block[to];
     switch (dice(5)) {
     case 0: return at;
     case 1: return at | 1;                                      /* tagged */
-    case 2: return at + dice((unsigned)(words[to] * 8));        /* in the middle */
+    case 2: {                                                   /* in the middle */
+        size_t bytes = words[to] * 8, most = SIMPLEOS_COLLECT_INSIDE - sizeof(SimpleosHeapBlock);
+        return at + dice((unsigned)(in_block && bytes > most ? most : bytes));
+    }
     case 3: return at << 3;                                     /* boxed integer */
     default: return at | (uintptr_t)0xFFFFC00000000000u;        /* upper half */
     }
@@ -77,12 +81,18 @@ int main(void)
             int i = (int)dice(COUNT), s = (int)dice(SLOTS), to = dice(3) ? -1 : (int)dice(COUNT);
             if (!block[i] || (to >= 0 && !block[to])) continue;
             link_to[i][s] = to;
-            block[i][s] = written(to);
+            block[i][s] = written(to, 1);
         }
         for (int r = 0; r < 8; ++r) {
             root_to[r] = dice(2) ? -1 : (int)dice(COUNT);
             if (root_to[r] >= 0 && !block[root_to[r]]) root_to[r] = -1;
-            root[r] = written(root_to[r]);
+            root[r] = written(root_to[r], 0);
+        }
+        /* Every block has a number that looks like an address, but is none. */
+        for (int i = 0; i < COUNT; ++i) {
+            int of = (int)dice(COUNT), deep = words[of] * 8 > SIMPLEOS_COLLECT_INSIDE && dice(2);
+            if (block[i]) block[i][SLOTS + 1] = !block[of] ? 0 :
+                deep ? (uintptr_t)block[of] + SIMPLEOS_COLLECT_INSIDE : ((uintptr_t)block[of] + 16) << 3;
         }
         memset(keep, 0, sizeof keep);
         for (int r = 0; r < 8; ++r) reach(root_to[r]);

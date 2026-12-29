@@ -12,9 +12,15 @@
  * block from before that, or of a block that stays could be its address:
  * tagged in the low bits, in the middle of the block, in the upper half of the
  * address space, or as a boxed integer (shifted by 3).
+ * A word inside a block counts for less, because pictures are full of numbers
+ * that look like addresses (an opaque pixel divided by 8 is one in this heap):
+ * as a boxed integer it has to be the exact address of a block, and otherwise it
+ * has to lie within SIMPLEOS_COLLECT_INSIDE bytes of the start of one. That is
+ * enough for a buffer that was aligned to a page by hand.
  * The caller names ALL memory that can hold an address, its registers and stack
  * too, and lets nothing else use the heap meanwhile. */
 #define SIMPLEOS_COLLECT_ADDRESS_BITS (((uintptr_t)1 << 46) - 1)
+#define SIMPLEOS_COLLECT_INSIDE 8192u
 
 typedef struct {
     const void *from;
@@ -34,7 +40,7 @@ static inline void simpleos_reclaim_collect_arm(SimpleosReclaimHeap *heap)
     heap->new_flags = SIMPLEOS_HEAP_COLLECT;
 }
 
-static inline void simpleos_collect_note(SimpleosCollector *c, uintptr_t address)
+static inline void simpleos_collect_note(SimpleosCollector *c, uintptr_t address, size_t inside)
 {
     uintptr_t at = address - (uintptr_t)c->heap->storage;
     if (at >= c->heap->used) return;
@@ -43,6 +49,7 @@ static inline void simpleos_collect_note(SimpleosCollector *c, uintptr_t address
     while (!seen) seen = c->starts[--word];     /* bit 0 of the map is always set */
     size_t start = word * 64 + 63 - (size_t)__builtin_clzll(seen);
     SimpleosHeapBlock *block = (SimpleosHeapBlock *)(c->heap->storage + start * 16);
+    if (at - start * 16 > inside) return;
     if ((block->span_flags & (SIMPLEOS_HEAP_LIVE | SIMPLEOS_HEAP_MARK)) != SIMPLEOS_HEAP_LIVE) return;
     block->span_flags |= SIMPLEOS_HEAP_MARK;
     block->free_next = c->pending;
@@ -55,8 +62,20 @@ static inline void simpleos_collect_read(SimpleosCollector *c, const void *from,
     uintptr_t low = (uintptr_t)c->heap->storage, used = c->heap->used;
     for (; (uintptr_t)(p + 1) <= (uintptr_t)to; ++p) {
         uintptr_t direct = *p & SIMPLEOS_COLLECT_ADDRESS_BITS, boxed = *p >> 3;
-        if (direct - low < used) simpleos_collect_note(c, direct);
-        if (boxed - low < used) simpleos_collect_note(c, boxed);
+        if (direct - low < used) simpleos_collect_note(c, direct, SIZE_MAX);
+        if (boxed - low < used) simpleos_collect_note(c, boxed, SIZE_MAX);
+    }
+}
+
+static inline void simpleos_collect_read_block(SimpleosCollector *c, SimpleosHeapBlock *b)
+{
+    const uintptr_t *p = (const uintptr_t *)(b + 1), *end = (const uintptr_t *)((unsigned char *)b + simpleos_reclaim_span(b));
+    uintptr_t low = (uintptr_t)c->heap->storage, used = c->heap->used;
+    for (; p < end; ++p) {
+        uintptr_t direct = *p & SIMPLEOS_COLLECT_ADDRESS_BITS, boxed = *p >> 3;
+        if (direct - low < used) simpleos_collect_note(c, direct, SIMPLEOS_COLLECT_INSIDE);
+        /* Payloads start 16-byte aligned, right behind the block header. */
+        if (!(*p & 127) && boxed - low < used) simpleos_collect_note(c, boxed, sizeof(SimpleosHeapBlock));
     }
 }
 
@@ -86,7 +105,7 @@ static inline size_t simpleos_reclaim_collect(SimpleosReclaimHeap *heap, uint64_
         SimpleosHeapBlock *b = c.pending;
         c.pending = b->free_next;
         b->free_next = NULL;
-        simpleos_collect_read(&c, b + 1, (unsigned char *)b + simpleos_reclaim_span(b));
+        simpleos_collect_read_block(&c, b);
     }
     for (SimpleosHeapBlock *b = first; b;) {
         SimpleosHeapBlock *next = simpleos_reclaim_next(heap, b);

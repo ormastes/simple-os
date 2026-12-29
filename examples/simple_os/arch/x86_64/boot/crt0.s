@@ -678,6 +678,8 @@ boot_high_pd:
     .space 4096    /* 512 entries * 8 bytes = 4 KiB for 1 GiB high-MMIO map */
 boot_text_pt:
     .space 4096    /* 512 4 KiB entries for runtime W^X text probe */
+.global boot_page_tables_end
+boot_page_tables_end:
 
     /* FXRSTOR image: all registers zero, every exception masked. Loaded on every
      * way in from ring 3 and before a program starts. */
