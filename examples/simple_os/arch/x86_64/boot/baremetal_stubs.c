@@ -16717,10 +16717,10 @@ int64_t rt_x86_tss_init(void) {
 extern const uint8_t _ps2_stubs[] __attribute__((weak));
 void rt_x86_ps2_gates(void)
 {
-    static const uint8_t vectors[5] = { 0x21, 0x27, 0x2C, 0x2F, 0xFF };
+    static const uint8_t vectors[6] = { 0x20, 0x21, 0x27, 0x2C, 0x2F, 0xFF };
     struct __attribute__((packed)) { uint16_t limit; uint64_t base; } idt;
     __asm__ __volatile__("sidt %0" : "=m"(idt));
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         uint64_t stub = (uint64_t)(uintptr_t)_ps2_stubs + 16u * (unsigned)i;
         uint8_t *gate = (uint8_t *)(uintptr_t)(idt.base + 16u * vectors[i]);
         *(volatile uint16_t *)(void *)gate = (uint16_t)stub;
@@ -16729,6 +16729,9 @@ void rt_x86_ps2_gates(void)
     }
     __asm__ __volatile__("movq %0, %%cr8" : : "r"(15ULL) : "memory");
 }
+
+/* One unit: an interrupt that waits is taken after hlt has begun, never between. */
+void rt_x86_sti_hlt(void) { __asm__ __volatile__("sti; hlt" : : : "memory"); }
 
 /* ----------------------------------------------------------------------------
  * rt_syscall_dispatch — called from syscall_entry.s trampoline
