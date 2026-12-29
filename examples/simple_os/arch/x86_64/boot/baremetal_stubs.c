@@ -947,26 +947,24 @@ __attribute__((noreturn)) void rt_heap_exhausted(size_t bytes)
 void *malloc(size_t sz)
 {
     void *caller = __builtin_return_address(0);
-    /* Trace large allocations, and only the FIRST one past the warn mark:
-     * tracing every small alloc there flooded serial (53k lines) and starved
-     * the TCG boot once real fonts loaded. */
+    /* Trace large allocations that make the heap grow, and only the FIRST one past
+     * the warn mark: tracing every small alloc there flooded serial (53k lines) and
+     * starved the TCG boot once real fonts loaded. A reused block says nothing: a
+     * window that is resized takes ten of them per frame, and each byte is a VM exit. */
     static int warn_latched = 0;
-    int trace = sz >= 0x100000 || (!warn_latched && _heap_off >= BAREMETAL_HEAP_WARN_SIZE);
-    if (_heap_off >= BAREMETAL_HEAP_WARN_SIZE) warn_latched = 1;
-    if (trace) {
+    size_t before = _heap_off;
+    void *p = simpleos_reclaim_alloc(&_heap_state, sz);
+    if (!p) rt_heap_exhausted(sz);
+    if ((sz >= 0x100000 && _heap_off != before) || (!warn_latched && _heap_off >= BAREMETAL_HEAP_WARN_SIZE)) {
+        warn_latched = warn_latched || _heap_off >= BAREMETAL_HEAP_WARN_SIZE;
         serial_puts("[heap] alloc sz=");
         serial_put_hex((uint64_t)sz);
         serial_puts(" off_before=");
+        serial_put_hex((uint64_t)before);
+        serial_puts(" off_after=");
         serial_put_hex((uint64_t)_heap_off);
         serial_puts(" caller=");
         serial_put_hex((uint64_t)(uintptr_t)caller);
-        serial_puts("\r\n");
-    }
-    void *p = simpleos_reclaim_alloc(&_heap_state, sz);
-    if (!p) rt_heap_exhausted(sz);
-    if (trace) {
-        serial_puts("[heap] alloc off_after=");
-        serial_put_hex((uint64_t)_heap_off);
         serial_puts("\r\n");
     }
     /* One line per 32MiB of heap growth so serial shows WHICH phase grew it
