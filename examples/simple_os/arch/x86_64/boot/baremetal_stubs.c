@@ -10567,14 +10567,24 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
 }
 
 
+/* The capacity that compiled code passes for the literal `[]`
+ * (compile_collection_lit in ormastes/simple). */
+#define ARRAY_EMPTY_LITERAL 16
+/* Slots of the first data block of an array that had no room. */
+#define ARRAY_FIRST_SLOTS 4
+
 /* rt_array_new: create a new array with given capacity.
  * Cranelift codegen passes RAW capacity (iconst.i64 N), NOT tagged.
- * Must use raw value, not DECODE_INT. */
+ * Must use raw value, not DECODE_INT.
+ * The capacity only saves growing: every array that is filled goes through a
+ * push, which makes room when there is none, and every read is bounded by the
+ * length. `[]` therefore reserves nothing. Most empty lists of a program stay
+ * empty, and 16 slots cost 128 bytes in each of them. */
 RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
     int64_t cap = (int64_t)simpleos_raw_or_encoded_int(cap_val);
     if (cap < 0) rt_heap_exhausted((size_t)-1);
-    if (cap < 16) cap = 16;
+    if (cap_val == ARRAY_EMPTY_LITERAL) cap = 0;
     if (cap > 0x100000) cap = 0x100000; /* safety limit */
     size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(alloc_size);
@@ -10680,7 +10690,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
          * in-place mutation do not keep using a stale handle after growth. */
         uint32_t old_cap = a->cap;
         uint32_t new_cap = a->cap * 2;
-        if (new_cap < 128) new_cap = 128;
+        if (new_cap < ARRAY_FIRST_SLOTS) new_cap = ARRAY_FIRST_SLOTS;
         RuntimeValue *new_items = NULL;
         if (items == runtime_array_inline_items(a)) {
             new_items = (RuntimeValue *)malloc((size_t)new_cap * sizeof(RuntimeValue));
