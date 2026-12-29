@@ -1,0 +1,275 @@
+"""Bounds, path-confinement, and monotonicity hardening specs for services/vfs."""
+
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_read}
+use std.fs_driver.error.{FsError}
+use std.fs_driver.gpt_partition.{GptPartition}
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.fs_driver.direct_io.{DirectIoExtent, direct_io_nvme_filesystem_extension}
+use os.drivers.nvme.nvme_storage_model.{
+    NvmeNamespaceIdentity, NvmeNamespaceMode, NvmeQueueAssignment,
+    NvmeQueueRole, NvmeFilesystemLease, NvmeFilesystemConsumer
+}
+use os.kernel.types.capability_types.{
+    CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_QUEUE_SUBMIT,
+    SIMPLEOS_NVME_SYSTEM_QUEUE_ID
+}
+use os.kernel.types.fs_types.{FileFlags, FsNode, FsNodeKind, DirEntry}
+use os.services.vfs.atomic_profile_store.{AtomicProfileStore}
+use os.services.vfs.desktop_root_view.{DesktopRootView, desktop_root_visible}
+use os.services.vfs.nvfs_connector.{
+    NvfsVfsConnection, nvfs_vfs_connect, nvfs_vfs_connect_owned_device,
+    nvfs_vfs_close, nvfs_vfs_read_bytes, nvfs_vfs_write_text,
+    nvfs_vfs_file_size
+}
+use os.services.vfs.nvme_filesystem_mounts.{
+    vfs_nvme_partition_lease, vfs_nvme_block_device_lease_reason,
+    vfs_nvme_driver_instance_for_lease, vfs_nvme_buffered_driver_instance_for_lease
+}
+use os.services.vfs.nvme_filesystem_direct_io.{
+    vfs_boot_nvme_direct_io_extent_matches_request
+}
+use os.services.vfs.executable_read_v1.{vfs_read_executable_bytes_result_v1}
+use os.services.vfs.direct_fat32_boot_reader.{
+    direct_fat32_boot_reader_reset, vfs_boot_read_pure_nvme_fat32_path_bytes
+}
+use os.services.vfs.arm_fs_exec_vfs.{arm_fs_exec_read_regular_file_bounded_v1}
+
+fn _read_os_src(path: text) -> text:
+    val direct = file_read(path)
+    if direct != "":
+        return direct
+    if path.starts_with("src/os/"):
+        return file_read(path.substring(7, path.len()))
+    direct
+
+fn _dir_entry(name: text) -> DirEntry:
+    DirEntry(
+        name: name,
+        node: FsNode(
+            id: 1u64, kind: FsNodeKind.File, size: 1u64, permissions: 0o644,
+            owner: 0, group: 0, created_ns: 0, modified_ns: 0
+        )
+    )
+
+fn _ro_flags() -> FileFlags:
+    FileFlags(read: true, write: false, append: false, create: false, truncate: false, directory: false)
+
+fn _valid_lease(lba_size: u32, base_lba: u64, lba_count: u64) -> NvmeFilesystemLease:
+    val ns = NvmeNamespaceIdentity(
+        controller_id: 1u32, nsid: 1u32, lba_size: lba_size,
+        lba_count: lba_count, eui64: 1u64, nguid_lo: 0u64, nguid_hi: 0u64,
+        uuid_lo: 0u64, uuid_hi: 0u64
+    )
+    val q = NvmeQueueAssignment(
+        owner_task: 0u64,
+        rights: CAP_RIGHT_READ + CAP_RIGHT_WRITE + CAP_RIGHT_QUEUE_SUBMIT,
+        controller_id: 1u32, nsid: 1u32,
+        queue_id: SIMPLEOS_NVME_SYSTEM_QUEUE_ID, max_depth: 64u16,
+        role: NvmeQueueRole.System
+    )
+    NvmeFilesystemLease(
+        namespace_identity: ns, base_lba: base_lba, lba_count: lba_count,
+        mode: NvmeNamespaceMode.System, queue: q,
+        provider: "simple-driver", grant_kind: "kernel-owned-resource",
+        shared_block_interface: true, iommu_or_broker: true
+    )
+
+fn _gpt_part(first_lba: u64, last_lba: u64) -> GptPartition:
+    GptPartition(
+        index: 1u32, first_lba: first_lba, last_lba: last_lba,
+        type_guid_lo: 1u64, type_guid_hi: 0u64,
+        unique_guid_lo: 1u64, unique_guid_hi: 0u64
+    )
+
+describe "AtomicProfileStore path and capacity hardening":
+    it "rejects traversal, backslash, control chars, dot-space, and non-canonical paths":
+        var store = AtomicProfileStore.new("/profile", "FAT32", 4096)
+        val bad_paths = [
+            "", "/", "profile/a.txt", "/profile/../secret",
+            "/profile\\a.txt", "/profile/a\0b", "/profile/a\nb",
+            "/profile/a\x01b", "/profile/.. /x", "/profile/. /x",
+            "/profile//a.txt", "/profile/a.txt/"
+        ]
+        for bad in bad_paths:
+            val w = store.write_atomic(bad, "x")
+            expect(w.ok).to_equal(false)
+            expect(w.error_code).to_equal("EINVAL")
+            val d = store.delete_entry(bad)
+            expect(d.ok).to_equal(false)
+            expect(d.error_code).to_equal("EINVAL")
+            expect(store.read_bytes(bad)).to_equal("")
+            expect(store.file_exists(bad)).to_equal(false)
+        val cd = store.create_dir("/profile/../escape")
+        expect(cd.ok).to_equal(false)
+        expect(cd.error_code).to_equal("EINVAL")
+
+    it "clamps negative capacity to zero and blocks generation overflow":
+        var store = AtomicProfileStore.new("/profile", "FAT32", -10)
+        expect(store.capacity_bytes).to_equal(0)
+        val enospc = store.write_atomic("/profile/a.txt", "1")
+        expect(enospc.ok).to_equal(false)
+        expect(enospc.error_code).to_equal("ENOSPC")
+        store.capacity_bytes = 100
+        store.next_generation = 0x7fffffffffffffff
+        val overflow = store.write_atomic("/profile/a.txt", "1")
+        expect(overflow.ok).to_equal(false)
+        expect(overflow.error_code).to_equal("EOVERFLOW")
+
+    it "replaces target atomically on rename and confines list_dir to slash boundary":
+        var store = AtomicProfileStore.new("/profile", "FAT32", 4096)
+        expect(store.write_atomic("/profile/a.txt", "old").ok).to_equal(true)
+        expect(store.write_atomic("/profile/b.txt", "target").ok).to_equal(true)
+        expect(store.write_atomic("/profile2/leak.txt", "secret").ok).to_equal(true)
+        val rn = store.rename_entry("/profile/a.txt", "/profile/b.txt")
+        expect(rn.ok).to_equal(true)
+        expect(store.files.len()).to_equal(2)
+        expect(store.read_bytes("/profile/b.txt")).to_equal("old")
+        expect(store.file_exists("/profile/a.txt")).to_equal(false)
+        val listed = store.list_dir("/profile")
+        expect(listed.len()).to_equal(1)
+        expect(listed[0]).to_equal("/profile/b.txt")
+
+describe "DesktopRootView path confinement hardening":
+    it "refuses backslash, control bytes, and dot-space traversal segments":
+        val view = DesktopRootView(label: "test")
+        val bad_paths = [
+            "/SYS\\SECRET", "/SYS/SECRET\0X", "/SYS/SECRET\nX",
+            "/SYS/.. /APPS", "/SYS/ .. /APPS", "/SYS/.../APPS"
+        ]
+        for bad in bad_paths:
+            expect(view.stat(bad).unwrap_err()).to_equal(bad + ": no such file or folder")
+            expect(view.open(bad, _ro_flags()).unwrap_err()).to_equal(bad + ": no such file or folder")
+            expect(view.readdir(bad).unwrap_err()).to_equal(bad + ": no such file or folder")
+
+    it "filters unsafe names from desktop_root_visible":
+        val entries = [
+            _dir_entry("OK.TXT"),
+            _dir_entry("a..b"),
+            _dir_entry(".."),
+            _dir_entry(".. "),
+            _dir_entry("bad/name"),
+            _dir_entry("bad\\name"),
+            _dir_entry("bad\0name")
+        ]
+        val shown = desktop_root_visible("", entries)
+        expect(shown.len()).to_equal(2)
+        expect(shown[0].name).to_equal("OK.TXT")
+        expect(shown[1].name).to_equal("a..b")
+
+describe "NVFS connector path and copied-handle confinement":
+    it "rejects backslash, control chars, trailing newline, and dot-space mount paths":
+        val bad_mounts = [
+            "/nvfs\\x", "/nvfs\0", "/nvfs\n", "/nvfs\x01", "/nvfs/.. /x", "/nvfs/. /x"
+        ]
+        for bad in bad_mounts:
+            val r = nvfs_vfs_connect(bad, "bad", false, 0, 0)
+            expect(r.is_err()).to_equal(true)
+            expect(r.unwrap_err()).to_equal(FsError.InvalidArg)
+
+    it "enforces authoritative slot read_only, mount_path, and max_bytes against copied records":
+        val connected = nvfs_vfs_connect("/nvfs-ro", "ro", true, 0, 0)
+        expect(connected.is_ok()).to_equal(true)
+        val conn = connected.unwrap()
+        val forged = NvfsVfsConnection(
+            conn_id: conn.conn_id,
+            mount_path: "/",
+            read_only: false,
+            want_caps: conn.want_caps,
+            require_caps: conn.require_caps,
+            max_bytes: 0x7fffffffffffffff
+        )
+        val w = nvfs_vfs_write_text(forged, "/nvfs-ro/x.txt", "nope")
+        expect(w.is_err()).to_equal(true)
+        expect(w.unwrap_err()).to_equal(FsError.Permission)
+        val outside = nvfs_vfs_read_bytes(forged, "/etc/passwd")
+        expect(outside.is_err()).to_equal(true)
+        expect(outside.unwrap_err()).to_equal(FsError.InvalidArg)
+        val bad_child = nvfs_vfs_read_bytes(forged, "/nvfs-ro/.. /x")
+        expect(bad_child.is_err()).to_equal(true)
+        expect(bad_child.unwrap_err()).to_equal(FsError.InvalidArg)
+        expect(nvfs_vfs_close(conn).is_ok()).to_equal(true)
+        val double_close = nvfs_vfs_close(conn)
+        expect(double_close.is_err()).to_equal(true)
+        expect(double_close.unwrap_err()).to_equal(FsError.StaleHandle)
+
+describe "NVMe mount and direct-I/O bounds":
+    it "rejects zero sector size and out-of-range partition/lease bounds":
+        val zero_dev = MemBlockDevice.new(16u64, 0u32)
+        val zero_lease = _valid_lease(0u32, 0u64, 16u64)
+        expect(vfs_nvme_block_device_lease_reason(zero_dev, zero_lease)).to_equal(
+            "nvme-fs-block-device-sector-size-invalid")
+        val parent = _valid_lease(512u32, 0xfffffffffffffff0u64, 16u64)
+        val ok_edge = vfs_nvme_partition_lease(parent, _gpt_part(14u64, 14u64))
+        expect(ok_edge.is_ok()).to_equal(true)
+        val end_overflow = vfs_nvme_partition_lease(parent, _gpt_part(15u64, 15u64))
+        expect(end_overflow.is_err()).to_equal(true)
+        expect(end_overflow.unwrap_err()).to_equal("nvme-gpt-partition-end-overflow")
+        val huge_parent = _valid_lease(512u32, 0xfffffffffffffff8u64, 16u64)
+        val overflow = vfs_nvme_partition_lease(huge_parent, _gpt_part(4u64, 12u64))
+        expect(overflow.is_err()).to_equal(true)
+        val dev = MemBlockDevice.new(16u64, 512u32)
+        val too_big = _valid_lease(512u32, 0u64, 0x8000000000000000u64)
+        val inst = vfs_nvme_driver_instance_for_lease("big", dev, too_big, NvmeFilesystemConsumer.Fat32)
+        expect(inst.is_err()).to_equal(true)
+        expect(inst.unwrap_err()).to_equal("nvme-fs-lease-sector-count-out-of-range")
+        val binst = vfs_nvme_buffered_driver_instance_for_lease("big", dev, too_big, NvmeFilesystemConsumer.Fat32)
+        expect(binst.is_err()).to_equal(true)
+        expect(binst.unwrap_err()).to_equal("nvme-fs-lease-sector-count-out-of-range")
+
+    it "rejects negative file offset in direct I/O extent matching":
+        val ext = direct_io_nvme_filesystem_extension("fat32", 512u32)
+        val mapped = DirectIoExtent(
+            consumer: "fat32", file_offset: -4096i64,
+            storage_lba: 8u64, sector_size: 512u32, byte_len: 4096u64
+        )
+        expect(vfs_boot_nvme_direct_io_extent_matches_request(ext, mapped, -4096i64, 4096u64)).to_equal(false)
+
+describe "Executable and direct FAT32 boot path guards":
+    it "rejects non-canonical and traversal paths in executable readers":
+        val bad_paths = ["", "/", "bin/sh", "/bin/../sh", "/bin\\sh", "/bin/a\0b", "/bin/.. /sh"]
+        for bad in bad_paths:
+            val r1 = vfs_read_executable_bytes_result_v1(bad)
+            expect(r1.is_err()).to_equal(true)
+            expect(r1.unwrap_err()).to_equal(FsError.InvalidArg)
+            val r2 = arm_fs_exec_read_regular_file_bounded_v1(bad, 4096u64)
+            expect(r2.is_err()).to_equal(true)
+            expect(r2.unwrap_err()).to_equal(FsError.InvalidArg)
+
+    it "rejects traversal paths in direct FAT32 boot reader":
+        direct_fat32_boot_reader_reset()
+        expect(vfs_boot_read_pure_nvme_fat32_path_bytes("/SYS/FONTS/../SECRET").len()).to_equal(0)
+        expect(vfs_boot_read_pure_nvme_fat32_path_bytes("/SYS\\VERSION.TXT").len()).to_equal(0)
+        expect(vfs_boot_read_pure_nvme_fat32_path_bytes("/SYS/VERSION\0.TXT").len()).to_equal(0)
+
+describe "Source contracts for freestanding FAT32, NVMe perf, and generation guards":
+    it "enforces BPB, FAT cycle, and overflow guards in freestanding modules":
+        val arm_src = _read_os_src("src/os/services/vfs/arm_fs_exec_vfs.spl")
+        expect(arm_src).to_contain("_ARM_FAT_MAX_CHAIN_HOPS")
+        expect(arm_src).to_contain("_arm_dirent_is_sys_dir(data, off)")
+        expect(arm_src).to_contain("_arm_dirent_is_apps_dir(data, off)")
+        expect(arm_src).to_contain("if cluster_bytes == 0u64:")
+        expect(arm_src).to_contain("if g_arm_fat_size > 0 and sector_index >= g_arm_fat_size:")
+
+        val dirent_src = _read_os_src("src/os/services/vfs/arm_fs_exec_dirent.spl")
+        expect(dirent_src).to_contain("if off < 0 or off > 0x7FFFFFF4")
+
+        val fat_src = _read_os_src("src/os/services/vfs/direct_fat32_boot_reader.spl")
+        expect(fat_src).to_contain("fn _vfs_boot_bpb_geometry_valid(")
+        expect(fat_src).to_contain("val fat_offset: u64 = cluster.to_u64() * 4u64")
+        expect(fat_src).to_contain("if sector_index >= g_direct_fat32_boot_reader.fat_size.to_u64():")
+
+        val perf_src = _read_os_src("src/os/services/vfs/q35_pure_nvme_perf_boot.spl")
+        expect(perf_src).to_contain("if ops > 0xffffffffffffffffu64 / 1000000u64:")
+        expect(perf_src).to_contain("if sector_size == 0u32 or sector_size > 4096u32 or (4096u32 % sector_size) != 0u32:")
+        expect(perf_src).to_contain("if arena_base_lba > 0xffffffffffffffffu64 - 1u64 - sectors_per_4k:")
+
+        val lease_perf_src = _read_os_src("src/os/services/vfs/nvme_q35_lease_perf.spl")
+        expect(lease_perf_src).to_contain("overflow-")
+        expect(lease_perf_src).to_contain("invalid-lba-size")
+
+        val gen_src = _read_os_src("src/os/services/vfs/nvme_device_generation_authority_v1.spl")
+        expect(gen_src).to_contain("if lease.queue.controller_id != controller_id or lease.queue.nsid != namespace_id:")
+
+        val dio_src = _read_os_src("src/os/services/vfs/nvme_filesystem_direct_io.spl")
+        expect(dio_src).to_contain("if mapped.storage_lba > 0x7fffffffffffffffu64 / sector_bytes:")
