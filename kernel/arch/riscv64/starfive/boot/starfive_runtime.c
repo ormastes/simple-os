@@ -212,7 +212,7 @@ spl_i64 rt_dma_cache_line_size(void) {
 }
 
 spl_i64 rt_string_new_literal(const spl_u8 *bytes, spl_u64 len) {
-    return rt_string_new((spl_i64)(spl_u64)bytes, (spl_i64)len);
+    return text_shared(rt_string_new((spl_i64)(spl_u64)bytes, (spl_i64)len));
 }
 
 spl_i64 rt_value_unbox_int(spl_i64 value) {

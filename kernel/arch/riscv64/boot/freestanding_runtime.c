@@ -170,6 +170,19 @@ void *rt_alloc(spl_i64 size) {
     return (void *)next;
 }
 
+#if __riscv_xlen == 64
+#define BUMP_TEXT_VALUE   spl_i64
+#define BUMP_TEXT         RtString
+#define BUMP_TEXT_TYPE(t) ((t)->header.object_type)
+#define BUMP_TEXT_BASE    0
+#define BUMP_TEXT_TOP     g_freestanding_heap_next
+#define BUMP_TEXT_BOTTOM  0x87000000UL /* as g_freestanding_heap_next */
+#define BUMP_TEXT_ALIGN   8UL
+#include "../../../../../../examples/09_embedded/simple_os/arch/common/baremetal_bump_text_release.h"
+#else /* riscv32: core_runtime.spl makes the literals and cannot mark them, so nothing is released */
+static spl_i64 text_shared(spl_i64 text) { return text; }
+#endif
+
 void rt_free(void *ptr) {
     (void)ptr;
 }
@@ -321,12 +334,22 @@ spl_i64 rt_raw_u64_to_string(spl_i64 raw) {
     return rt_string_new((spl_i64)(spl_u64)buf, (spl_i64)len);
 }
 
+#if __riscv_xlen == 64
+spl_i64 rt_string_unscoped(spl_i64 value) {
+    return rt_as_string(value) ? 1 : 0;
+}
+
+spl_i64 rt_string_release_fresh(spl_i64 value, spl_i64 unscoped) {
+    return unscoped == 1 ? rt_string_free(value) : 0;
+}
+#endif
+
 spl_i64 rt_to_string(spl_i64 value) {
     char buf[21];
     spl_u64 len = 0;
     spl_i64 signed_value;
     if (rt_as_string(value)) {
-        return value;
+        return text_shared(value);
     }
     if ((((spl_u64)value) & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_INT) {
         signed_value = value >> 3;
@@ -1036,7 +1059,7 @@ spl_i64 rt_string_split(spl_i64 value, spl_i64 sep_value) {
         return out;
     }
     if (sep->len == 0) {
-        rt_array_push(out, value);
+        rt_array_push(out, text_shared(value));
         return out;
     }
     while (start <= string->len) {

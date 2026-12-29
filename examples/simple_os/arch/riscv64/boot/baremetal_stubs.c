@@ -154,16 +154,14 @@ void rv64_stack_guard_check(void);
 #define RV_ALLOC_GUARD_CHECK() rv64_stack_guard_check()
 #include "../../common/baremetal_bump_heap.h"
 
-/* The compiler releases a text that a runtime function made, and counts on
- * rt_string_free to refuse one that has another holder. Whoever hands out its own
- * argument, or a literal, passes it through here: nothing that exists now is ever
- * released. That loses little, since only the newest block can be. */
-static uintptr_t g_text_floor = 0;
-static RuntimeValue text_shared(RuntimeValue text)
-{
-    g_text_floor = g_heap_off;
-    return text;
-}
+#define BUMP_TEXT_VALUE   RuntimeValue
+#define BUMP_TEXT         RuntimeString
+#define BUMP_TEXT_TYPE(t) ((t)->hdr.type)
+#define BUMP_TEXT_BASE    RV_HEAP_BASE
+#define BUMP_TEXT_TOP     g_heap_off
+#define BUMP_TEXT_BOTTOM  0
+#define BUMP_TEXT_ALIGN   16UL
+#include "../../common/baremetal_bump_text_release.h"
 
 /* Width-independent helpers shared with riscv32 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
