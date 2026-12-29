@@ -13,6 +13,9 @@
  * The shared runtime also writes to the serial port (rt_riscv_uart_put, at
  * RT_RISCV_UART_BASE).
  */
+/* Both boot.spl and fpga_boot.spl define their own @section(".text.entry")
+ * _start; suppress the generic _start -> __simple_entry_start trampoline. */
+#define SIMPLE_FREESTANDING_RUNTIME_NO_ENTRY 1
 #include "../../riscv64/boot/freestanding_runtime.c"
 
 /* The linker keeps this word outside the BSS-clear span.  Every hart checks
