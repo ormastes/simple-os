@@ -294,3 +294,13 @@ or QMP evidence, and TODO806 remains the combined runtime blocker.
   block, so do not put raw page tables or random data in the root ranges.
 - To compare two kernels, take the same screens and count different pixels. A
   kernel that fills freed blocks with a pattern shows a block freed too early.
+- The idle x86_64 desktop sleeps (`x86_idle_wait` in `compositor/ps2_interrupt.spl`,
+  installed through `desktop/baremetal_platform_time.spl`): `sti; hlt` until a key,
+  the mouse or timer 0 of the PC, at most 50 ms. Host CPU of the idle guest fell
+  from 100 % to 1 % of a core (2026-12-30). Work that needs every loop pass must
+  say so where `idle_wait_us` is set, or it runs 20 times a second.
+- The loop polls for 0.5 s after input (`STAY_AWAKE_US`). Without that the host's
+  core clocks down between two events and a focus change takes 25 ms, not 17.
+- The taskbar shows UTC from the battery clock (`drivers/rtc/rtc.spl`), read once at
+  the start. The pinned "00:00" picture is taken before the loop sets the time.
+  Leave the clock (x 1218..1242, y 34..40 at 1280x800) out when you compare screens.

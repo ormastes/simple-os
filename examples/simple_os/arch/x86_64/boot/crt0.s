@@ -430,7 +430,7 @@ _fault_handler:
 .align 16
 .global _ps2_stubs
 _ps2_stubs:
-.irp vector, 0x21, 0x27, 0x2C, 0x2F
+.irp vector, 0x20, 0x21, 0x27, 0x2C, 0x2F
     .align 16
     pushq $\vector
     jmp _ps2_interrupt
