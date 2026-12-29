@@ -13,7 +13,7 @@ not claim that the planned single dedicated-host facade has been implemented.
 |---|---|---|
 | Pure-Simple POSIX compatibility | `src/os/posix/mod.spl` and the sibling `*_compat.spl` / `*_async.spl` modules | Existing synchronous POSIX-shaped wrappers over SOSIX/IPC and kernel-owned facades. `posix_init()` is the initialization entry. |
 | Dedicated host mapping contract | `src/lib/common/platform/dedicated_host.spl` | Canonical POSIX-shaped mmap protection/flag validation, mapping ownership/error results, read-only preload result, and provider trait. |
-| Hosted POSIX provider | `src/os/hosted/dedicated_host_posix.spl` | Linux/POSIX runtime-ABI provider for fd/anonymous mmap, mprotect, munmap, and mmap-backed read-only preload. |
+| Hosted POSIX provider | `src/os/hosted/dedicated_host_posix.spl` | Linux/POSIX provider for fd/anonymous mmap, mprotect and munmap (through `std.sosix.memory_map`), and a read-only preload that reads the file. |
 | Native SimpleOS provider | `src/os/startup/dedicated_host_simpleos.spl` | Anonymous/private syscall mappings plus VFS read-ahead/materialization; file-backed/shared mmap is explicitly unsupported. |
 | Manifest pre-main admission | `src/app/startup/host_startup.spl` | Lightweight declared-argument parser and declared preload execution returning ready/blocked-before-main. |
 | POSIX facility inventory | `src/os/posix/posix_server_contract.spl` | Existing profile/facility inventory and honest backing/status descriptions. |
