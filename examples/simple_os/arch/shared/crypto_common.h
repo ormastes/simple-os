@@ -30,6 +30,21 @@ static void _crypto_wipe(void *p, size_t n)
     while (n--) *v++ = 0;
 }
 
+static void _crypto_wipe_free(void *p, size_t n)
+{
+    if (!p) return;
+    _crypto_wipe(p, n);
+    free(p);
+}
+
+/* The curve and hash code keeps digits of the scalar and message words in its own
+ * frames. Call this from the function that called it: this frame covers those. */
+static __attribute__((noinline)) void _crypto_wipe_stack(void)
+{
+    uint8_t frames[4096];
+    _crypto_wipe(frames, sizeof(frames));
+}
+
 /* ===================================================================
  * Crypto constant tables
  * =================================================================== */
@@ -213,7 +228,8 @@ static void _sha512_process_block(const uint8_t *block, uint64_t *h)
     h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
 }
 
-static void _crypto_sha512(const uint8_t *msg, uint32_t msg_len, uint8_t out[64])
+/* False when there is no memory: the caller stops then. */
+static int _crypto_sha512(const uint8_t *msg, uint32_t msg_len, uint8_t out[64])
 {
     uint64_t bit_len = (uint64_t)msg_len * 8;
     uint32_t padded_len = msg_len + 1;
@@ -223,7 +239,7 @@ static void _crypto_sha512(const uint8_t *msg, uint32_t msg_len, uint8_t out[64]
     /* Use stack buffer for small messages, malloc for large */
     uint8_t stack_buf[256];
     uint8_t *padded = (padded_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(padded_len);
-    if (!padded) { for (int i = 0; i < 64; i++) out[i] = 0; return; }
+    if (!padded) { for (int i = 0; i < 64; i++) out[i] = 0; return 0; }
 
     for (uint32_t i = 0; i < padded_len; i++) padded[i] = 0;
     for (uint32_t i = 0; i < msg_len; i++) padded[i] = msg[i];
@@ -240,7 +256,10 @@ static void _crypto_sha512(const uint8_t *msg, uint32_t msg_len, uint8_t out[64]
         for (int b = 0; b < 8; b++)
             out[i * 8 + b] = (uint8_t)(h[i] >> (56 - b * 8));
 
-    if (padded != stack_buf) free(padded);
+    if (padded != stack_buf) _crypto_wipe_free(padded, padded_len);
+    else _crypto_wipe(stack_buf, sizeof(stack_buf));
+    _crypto_wipe(h, sizeof(h));
+    return 1;
 }
 
 /* SHA-512 result buffer for rt_sha512_hash/rt_sha512_byte */
@@ -260,9 +279,9 @@ RV_INT rt_sha512_hash(RV_INT data_rv, RV_INT unused)
     for (uint32_t i = 0; i < data_len; i++)
         data[i] = (uint8_t)(DECODE_INT(CRYPTO_ARRAY_ITEMS(arr)[i]) & 0xFF);
 
-    _crypto_sha512(data, data_len, _sha512_result);
+    int hashed = _crypto_sha512(data, data_len, _sha512_result);
     free(data);
-    return 64;
+    return hashed ? 64 : -1;
 }
 
 RV_INT rt_sha512_byte(RV_INT index)
@@ -1370,36 +1389,41 @@ static void _ed25519_create_keypair(const uint8_t seed[32], uint8_t pk[32], uint
 
     for (int i = 0; i < 32; i++) sk[i] = seed[i];
     for (int i = 0; i < 32; i++) sk[32+i] = pk[i];
+    /* The point as well: its Z belongs to the scalar. */
+    _crypto_wipe(h, sizeof(h));
+    _crypto_wipe(&A, sizeof(A));
+    _crypto_wipe_stack();
 }
 
-static void _ed25519_sign(const uint8_t *msg, uint32_t msg_len,
+/* 0, or -1 with a signature of zeros when there is no memory. */
+static int _ed25519_sign(const uint8_t *msg, uint32_t msg_len,
                            const uint8_t sk[64], uint8_t sig[64])
 {
-    uint8_t h[64];
-    _crypto_sha512(sk, 32, h);
+    int result = -1;
+    uint8_t h[64], a_scalar[32], nonce[64], r_scalar[32];
+    ge_p3 R;
+    for (int i = 0; i < 64; i++) sig[i] = 0;
+    _crypto_sha512(sk, 32, h); /* short enough to need no memory */
 
-    uint8_t a_scalar[32];
     for (int i = 0; i < 32; i++) a_scalar[i] = h[i];
     a_scalar[0] &= 248;
     a_scalar[31] &= 127;
     a_scalar[31] |= 64;
 
     /* r = H(h[32..63] || msg) mod L */
-    uint8_t nonce[64];
     {
         uint32_t total = 32 + msg_len;
         uint8_t *tmp = (uint8_t *)malloc(total ? total : 1);
-        if (!tmp) return;
+        if (!tmp) goto done;
         for (int i = 0; i < 32; i++) tmp[i] = h[32+i];
         for (uint32_t i = 0; i < msg_len; i++) tmp[32+i] = msg[i];
-        _crypto_sha512(tmp, total, nonce);
-        free(tmp);
+        int hashed = _crypto_sha512(tmp, total, nonce);
+        _crypto_wipe_free(tmp, total);
+        if (!hashed) goto done;
     }
-    uint8_t r_scalar[32];
     sc_reduce(r_scalar, nonce);
 
     /* R = [r]B */
-    ge_p3 R;
     ge_scalarmult_base(&R, r_scalar);
     uint8_t R_bytes[32];
     ge_tobytes(R_bytes, &R);
@@ -1409,12 +1433,13 @@ static void _ed25519_sign(const uint8_t *msg, uint32_t msg_len,
     {
         uint32_t total = 32 + 32 + msg_len;
         uint8_t *tmp = (uint8_t *)malloc(total ? total : 1);
-        if (!tmp) return;
+        if (!tmp) goto done;
         for (int i = 0; i < 32; i++) tmp[i] = R_bytes[i];
         for (int i = 0; i < 32; i++) tmp[32+i] = sk[32+i];
         for (uint32_t i = 0; i < msg_len; i++) tmp[64+i] = msg[i];
-        _crypto_sha512(tmp, total, hram);
+        int hashed = _crypto_sha512(tmp, total, hram);
         free(tmp);
+        if (!hashed) goto done;
     }
     uint8_t hram_reduced[32];
     sc_reduce(hram_reduced, hram);
@@ -1424,6 +1449,16 @@ static void _ed25519_sign(const uint8_t *msg, uint32_t msg_len,
 
     for (int i = 0; i < 32; i++) sig[i] = R_bytes[i];
     for (int i = 0; i < 32; i++) sig[32+i] = S[i];
+    result = 0;
+done:
+    /* The point as well: its Z belongs to the scalar. */
+    _crypto_wipe(h, sizeof(h));
+    _crypto_wipe(a_scalar, sizeof(a_scalar));
+    _crypto_wipe(nonce, sizeof(nonce));
+    _crypto_wipe(r_scalar, sizeof(r_scalar));
+    _crypto_wipe(&R, sizeof(R));
+    _crypto_wipe_stack();
+    return result;
 }
 
 /* Verify: check [S]B == R + [H(R||pk||msg)]A.
@@ -1444,8 +1479,9 @@ static int _ed25519_verify(const uint8_t *msg, uint32_t msg_len,
         for (int i = 0; i < 32; i++) tmp[i] = sig[i];
         for (int i = 0; i < 32; i++) tmp[32+i] = pk[i];
         for (uint32_t i = 0; i < msg_len; i++) tmp[64+i] = msg[i];
-        _crypto_sha512(tmp, total, h);
+        int hashed = _crypto_sha512(tmp, total, h);
         free(tmp);
+        if (!hashed) return -1;
     }
     uint8_t h_scalar[32];
     sc_reduce(h_scalar, h);
@@ -1487,10 +1523,11 @@ RV_INT rt_ed25519_keypair(RV_INT seed_rv, RV_INT pk_rv)
 {
     uint32_t seed_len = 0;
     uint8_t *seed = _crypto_rv_to_bytes((RuntimeValue)seed_rv, &seed_len);
-    if (!seed || seed_len != 32) { if (seed) free(seed); return -1; }
+    if (!seed || seed_len != 32) { _crypto_wipe_free(seed, seed_len); return -1; }
     uint8_t pk[32], sk[64];
     _ed25519_create_keypair(seed, pk, sk);
-    free(seed);
+    _crypto_wipe_free(seed, seed_len);
+    _crypto_wipe(sk, sizeof(sk));
     if (_crypto_bytes_to_rv(pk, 32, (RuntimeValue)pk_rv) != 0) return -1;
     return 0;
 }
@@ -1500,10 +1537,12 @@ RV_INT rt_ed25519_sign(RV_INT msg_rv, RV_INT sk_rv, RV_INT sig_rv)
     uint32_t msg_len = 0, sk_len = 0;
     uint8_t *msg = _crypto_rv_to_bytes((RuntimeValue)msg_rv, &msg_len);
     uint8_t *sk = _crypto_rv_to_bytes((RuntimeValue)sk_rv, &sk_len);
-    if (!sk || sk_len != 64) { if (msg) free(msg); if (sk) free(sk); return -1; }
+    if (!msg || !sk || sk_len != 64) { if (msg) free(msg); _crypto_wipe_free(sk, sk_len); return -1; }
     uint8_t sig[64];
-    _ed25519_sign(msg ? msg : (const uint8_t*)"", msg_len, sk, sig);
-    if (msg) free(msg); free(sk);
+    int result = _ed25519_sign(msg, msg_len, sk, sig);
+    free(msg);
+    _crypto_wipe_free(sk, sk_len);
+    if (result != 0) return -1;
     if (_crypto_bytes_to_rv(sig, 64, (RuntimeValue)sig_rv) != 0) return -1;
     return 0;
 }
@@ -1529,18 +1568,19 @@ RV_INT rt_ed25519_sign_seed(RV_INT seed_rv, RV_INT msg_rv)
     uint32_t seed_len = 0, msg_len = 0;
     uint8_t *seed = _crypto_rv_to_bytes((RuntimeValue)seed_rv, &seed_len);
     uint8_t *msg = _crypto_rv_to_bytes((RuntimeValue)msg_rv, &msg_len);
-    if (!seed || seed_len != 32) {
+    if (!msg || !seed || seed_len != 32) {
         if (seed) { _crypto_wipe(seed, seed_len); free(seed); }
         if (msg) free(msg);
         return NIL_VALUE;
     }
     uint8_t pk[32], sk[64], sig[64];
     _ed25519_create_keypair(seed, pk, sk);
-    _ed25519_sign(msg ? msg : (const uint8_t*)"", msg_len, sk, sig);
+    int result = _ed25519_sign(msg, msg_len, sk, sig);
     _crypto_wipe(seed, seed_len);
     free(seed);
-    if (msg) free(msg);
+    free(msg);
     _crypto_wipe(sk, sizeof(sk));
+    if (result != 0) return NIL_VALUE;
     return _crypto_make_byte_array(sig, 64);
 }
 
@@ -1550,12 +1590,12 @@ RV_INT rt_ed25519_verify(RV_INT msg_rv, RV_INT pk_rv, RV_INT sig_rv)
     uint8_t *msg = _crypto_rv_to_bytes((RuntimeValue)msg_rv, &msg_len);
     uint8_t *pk = _crypto_rv_to_bytes((RuntimeValue)pk_rv, &pk_len);
     uint8_t *sig = _crypto_rv_to_bytes((RuntimeValue)sig_rv, &sig_len);
-    if (!pk || pk_len != 32 || !sig || sig_len != 64) {
+    if (!msg || !pk || pk_len != 32 || !sig || sig_len != 64) {
         if (msg) free(msg); if (pk) free(pk); if (sig) free(sig);
         return -1;
     }
-    int result = _ed25519_verify(msg ? msg : (const uint8_t*)"", msg_len, pk, sig);
-    if (msg) free(msg); free(pk); free(sig);
+    int result = _ed25519_verify(msg, msg_len, pk, sig);
+    free(msg); free(pk); free(sig);
     return (RV_INT)result;
 }
 

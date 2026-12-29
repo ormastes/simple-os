@@ -8,13 +8,11 @@ typedef long long spl_i64;
 typedef unsigned long long spl_u64;
 typedef unsigned char spl_u8;
 
-#define ED25519_HELPER_MAX_CONCAT 4096ULL
-
 extern spl_i64 rt_byte_array_new_len(spl_i64 len_value);
 extern spl_i64 rt_array_len(spl_i64 array_value);
 extern spl_i64 rt_array_get(spl_i64 collection, spl_i64 index_value);
 extern spl_i64 rt_array_data_ptr(spl_i64 collection);
-extern spl_i64 rt_tls13_sha512_full(spl_i64 data_value);
+extern void rt_crypto_sha512_head(const spl_u8 *head, spl_u64 head_len, spl_i64 data_value, spl_u8 out[64]);
 
 #include "rv64_crypto_array_abi.h"
 
@@ -64,38 +62,11 @@ static spl_i64 rt_copy_64_bytes_out(const spl_u8 in[64]) {
     return out;
 }
 
-static spl_i64 rt_concat_arrays3(spl_i64 a_value, spl_i64 b_value, spl_i64 c_value) {
-    spl_u64 a_len = (spl_u64)rt_array_len(a_value);
-    spl_u64 b_len = (spl_u64)rt_array_len(b_value);
-    spl_u64 c_len = (spl_u64)rt_array_len(c_value);
-    spl_u64 total = a_len + b_len + c_len;
-    if (total > ED25519_HELPER_MAX_CONCAT) {
-        return rt_empty_bytes();
-    }
-    spl_i64 staged[ED25519_HELPER_MAX_CONCAT];
-    spl_u64 out_i = 0;
-    for (spl_u64 i = 0; i < a_len; i = i + 1ULL) {
-        staged[out_i] = rt_crypto_array_get(a_value, (spl_i64)i);
-        out_i = out_i + 1ULL;
-    }
-    for (spl_u64 i = 0; i < b_len; i = i + 1ULL) {
-        staged[out_i] = rt_crypto_array_get(b_value, (spl_i64)i);
-        out_i = out_i + 1ULL;
-    }
-    for (spl_u64 i = 0; i < c_len; i = i + 1ULL) {
-        staged[out_i] = rt_crypto_array_get(c_value, (spl_i64)i);
-        out_i = out_i + 1ULL;
-    }
-
-    spl_i64 out = rt_crypto_byte_array_new_len((spl_i64)total);
-    spl_i64 *data = (spl_i64 *)(spl_u64)rt_array_data_ptr(out);
-    if (!data) {
-        return rt_empty_bytes();
-    }
-    for (spl_u64 i = 0; i < total; i = i + 1ULL) {
-        data[i] = staged[i];
-    }
-    return out;
+/* The curve and hash code keeps digits of the scalar and message words in its own
+ * frames. Call this from the function that called it: this frame covers those. */
+static __attribute__((noinline)) void ed25519_wipe_stack(void) {
+    spl_u8 frames[4096];
+    rt_crypto_wipe(frames, sizeof(frames));
 }
 
 static void ed25519_clamp_scalar(spl_u8 a[32]) {
@@ -124,7 +95,10 @@ spl_i64 rt_ed25519_sc_reduce_64(spl_i64 scalar64_value) {
         return rt_empty_bytes();
     }
     x25519_sc_reduce(scalar);
-    return rt_copy_32_bytes_out(scalar);
+    spl_i64 result = rt_copy_32_bytes_out(scalar);
+    rt_crypto_wipe(scalar, sizeof(scalar));
+    ed25519_wipe_stack();
+    return result;
 }
 
 spl_i64 rt_ed25519_sc_muladd(spl_i64 a_value, spl_i64 b_value, spl_i64 c_value) {
@@ -132,71 +106,54 @@ spl_i64 rt_ed25519_sc_muladd(spl_i64 a_value, spl_i64 b_value, spl_i64 c_value) 
     spl_u8 b[32];
     spl_u8 c[32];
     spl_u8 out[32];
-    if (!rt_copy_32_bytes_in(a_value, a) ||
-        !rt_copy_32_bytes_in(b_value, b) ||
-        !rt_copy_32_bytes_in(c_value, c)) {
-        return rt_empty_bytes();
+    spl_i64 result;
+    if (rt_copy_32_bytes_in(a_value, a) &&
+        rt_copy_32_bytes_in(b_value, b) &&
+        rt_copy_32_bytes_in(c_value, c)) {
+        x25519_sc_muladd(out, a, b, c);
+        result = rt_copy_32_bytes_out(out);
+    } else {
+        result = rt_empty_bytes();
     }
-    x25519_sc_muladd(out, a, b, c);
-    return rt_copy_32_bytes_out(out);
+    rt_crypto_wipe(a, sizeof(a));
+    rt_crypto_wipe(b, sizeof(b));
+    rt_crypto_wipe(c, sizeof(c));
+    ed25519_wipe_stack();
+    return result;
 }
 
+/* An empty array when an argument is refused or there is no memory. */
 spl_i64 rt_ed25519_sign_seed(spl_i64 seed_value, spl_i64 public_key_value, spl_i64 message_value) {
     spl_u8 seed[32];
-    spl_u8 public_key[32];
     spl_u8 h[64];
-    spl_u8 a[32];
-    spl_u8 r_scalar[32];
-    spl_u8 r_enc[32];
-    spl_u8 s_scalar[32];
-    if (!rt_copy_32_bytes_in(seed_value, seed) || !rt_copy_32_bytes_in(public_key_value, public_key)) {
-        return rt_empty_bytes();
-    }
-
-    spl_i64 h_value = rt_tls13_sha512_full(seed_value);
-    if (!rt_copy_64_bytes_in(h_value, h)) {
-        return rt_empty_bytes();
-    }
-    for (spl_u64 i = 0; i < 32ULL; i = i + 1ULL) {
-        a[i] = h[i];
-    }
-    ed25519_clamp_scalar(a);
-
-    spl_i64 prefix_value = rt_crypto_byte_array_new_len(32);
-    spl_i64 *prefix_data = (spl_i64 *)(spl_u64)rt_array_data_ptr(prefix_value);
-    if (!prefix_data) {
-        return rt_empty_bytes();
-    }
-    for (spl_u64 i = 0; i < 32ULL; i = i + 1ULL) {
-        prefix_data[i] = rt_int((spl_i64)h[32ULL + i]);
-    }
-
-    spl_i64 prefix_msg_value = rt_concat_arrays3(prefix_value, message_value, rt_empty_bytes());
-    spl_i64 r_hash_value = rt_tls13_sha512_full(prefix_msg_value);
-    spl_i64 r_value = rt_ed25519_sc_reduce_64(r_hash_value);
-    if (!rt_copy_32_bytes_in(r_value, r_scalar)) {
-        return rt_empty_bytes();
-    }
-
-    ge_p3 r_point;
-    x25519_ge_scalarmult_base(&r_point, r_scalar, 0);
-    ed25519_encode_point(r_enc, &r_point);
-
-    spl_i64 r_enc_value = rt_copy_32_bytes_out(r_enc);
-    spl_i64 k_input_value = rt_concat_arrays3(r_enc_value, public_key_value, message_value);
-    spl_i64 k_hash_value = rt_tls13_sha512_full(k_input_value);
-    spl_i64 k_value = rt_ed25519_sc_reduce_64(k_hash_value);
-    spl_u8 k_scalar[32];
-    if (!rt_copy_32_bytes_in(k_value, k_scalar)) {
-        return rt_empty_bytes();
-    }
-
-    x25519_sc_muladd(s_scalar, k_scalar, a, r_scalar);
-
+    spl_u8 nonce[64];
+    spl_u8 head[64]; /* R, then the public key */
+    spl_u8 k[64];
     spl_u8 sig[64];
-    for (spl_u64 i = 0; i < 32ULL; i = i + 1ULL) {
-        sig[i] = r_enc[i];
-        sig[32ULL + i] = s_scalar[i];
+    ge_p3 r_point;
+    spl_i64 no_bytes = rt_empty_bytes();
+    spl_i64 result = no_bytes;
+    if (rt_copy_32_bytes_in(seed_value, seed) && rt_copy_32_bytes_in(public_key_value, head + 32)) {
+        rt_crypto_sha512_head(seed, 32ULL, no_bytes, h);
+        ed25519_clamp_scalar(h);
+        rt_crypto_sha512_head(h + 32, 32ULL, message_value, nonce);
+        x25519_sc_reduce(nonce);
+        x25519_ge_scalarmult_base(&r_point, nonce, 0);
+        ed25519_encode_point(head, &r_point);
+
+        rt_crypto_sha512_head(head, 64ULL, message_value, k);
+        x25519_sc_reduce(k);
+        x25519_sc_muladd(sig + 32, k, h, nonce);
+        for (spl_u64 i = 0; i < 32ULL; i = i + 1ULL) {
+            sig[i] = head[i];
+        }
+        result = rt_copy_64_bytes_out(sig);
     }
-    return rt_copy_64_bytes_out(sig);
+    rt_crypto_wipe(seed, sizeof(seed));
+    rt_crypto_wipe(h, sizeof(h));
+    rt_crypto_wipe(nonce, sizeof(nonce));
+    /* The point as well: its Z belongs to the scalar. */
+    rt_crypto_wipe(&r_point, sizeof(r_point));
+    ed25519_wipe_stack();
+    return result;
 }
