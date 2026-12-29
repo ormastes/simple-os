@@ -96,7 +96,7 @@ static_assert(offsetof(simpleos_server_data_grant_v1, subtree_hash) == 32, "serv
 static_assert(offsetof(simpleos_server_data_lease_receipt_v1, owner_epoch) == 64, "server-data lease offsets");
 static_assert(offsetof(simpleos_server_data_lease_receipt_v1, state) == 72, "server-data lease state offset");
 static_assert(offsetof(simpleos_server_data_recovery_receipt_v1, reason_code) == 36, "server-data recovery offsets");
-#else
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(simpleos_server_data_namespace_id_v1) == 8, "server-data namespace ID ABI");
 _Static_assert(sizeof(simpleos_server_data_lease_id_v1) == 24, "server-data lease ID ABI");
 _Static_assert(sizeof(simpleos_server_data_grant_v1) == 40, "server-data grant ABI");
