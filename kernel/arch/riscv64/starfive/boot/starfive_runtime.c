@@ -42,7 +42,8 @@ extern spl_u64 starfive_dtb_policy_select(
 );
 
 static spl_u64 starfive_read_fdt_magic(spl_u64 address) {
-    if (address == 0ULL) return 0ULL;
+    if (address == 0ULL || (address & 3ULL) != 0ULL ||
+        address > 0xFFFFFFFFFFFFFFFFULL - 3ULL) return 0ULL;
     const volatile spl_u8 *dtb = (const volatile spl_u8 *)address;
     return ((spl_u64)dtb[0] << 24) | ((spl_u64)dtb[1] << 16) |
            ((spl_u64)dtb[2] << 8) | (spl_u64)dtb[3];
@@ -104,12 +105,17 @@ void rt_starfive_mmio_write32(spl_u64 address, spl_u64 value) {
 }
 
 void rt_starfive_delay_ms(spl_u64 milliseconds) {
+    if (milliseconds == 0ULL) return;
+    const spl_u64 max_ms = 0xFFFFFFFFFFFFFFFFULL / RT_RISCV_TICKS_PER_MS;
+    const spl_u64 target_ticks = milliseconds > max_ms
+        ? 0xFFFFFFFFFFFFFFFFULL
+        : milliseconds * RT_RISCV_TICKS_PER_MS;
     spl_u64 start;
     spl_u64 now;
     __asm__ volatile("rdtime %0" : "=r"(start));
     do {
         __asm__ volatile("rdtime %0" : "=r"(now));
-    } while ((now - start) < (milliseconds * RT_RISCV_TICKS_PER_MS));
+    } while ((now - start) < target_ticks);
 }
 
 /* Bare-metal service fallback: there is no userspace syscall ABI in this
@@ -145,11 +151,14 @@ static spl_u64 starfive_align_up(spl_u64 value, spl_u64 alignment) {
 static void starfive_ccache_flush_range(spl_u64 start, spl_u64 size) {
     if (size == 0ULL) return;
     spl_u64 line = start & ~(JH7110_CCACHE_LINE_SIZE - 1ULL);
-    const spl_u64 end = start + size;
+    const spl_u64 end = size > 0xFFFFFFFFFFFFFFFFULL - start
+        ? 0xFFFFFFFFFFFFFFFFULL
+        : start + size;
     volatile spl_u64 *flush64 = (volatile spl_u64 *)JH7110_CCACHE_FLUSH64;
     __asm__ volatile("fence rw, rw" ::: "memory");
     while (line < end) {
         *flush64 = line;
+        if (line > 0xFFFFFFFFFFFFFFFFULL - JH7110_CCACHE_LINE_SIZE) break;
         line += JH7110_CCACHE_LINE_SIZE;
     }
     __asm__ volatile("fence rw, rw" ::: "memory");
@@ -158,6 +167,7 @@ static void starfive_ccache_flush_range(spl_u64 start, spl_u64 size) {
 spl_i64 rt_dma_alloc(spl_i64 size, int direction) {
     (void)direction;
     if (size <= 0) return -1;
+    if ((spl_u64)size > STARFIVE_DMA_POOL_SIZE - g_starfive_dma_used) return -1;
     const spl_u64 rounded = starfive_align_up((spl_u64)size, STARFIVE_DMA_PAGE_SIZE);
     if (rounded > STARFIVE_DMA_POOL_SIZE - g_starfive_dma_used) return -1;
     int slot = -1;
