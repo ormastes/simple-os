@@ -66,7 +66,7 @@ time_t time(time_t *tloc) {
 clock_t clock(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return (clock_t)-1;
-    return (clock_t)(ts.tv_sec * CLOCKS_PER_SEC + ts.tv_nsec / 1000);
+    return (clock_t)((uint64_t)ts.tv_sec * (uint64_t)CLOCKS_PER_SEC + (uint64_t)(ts.tv_nsec / 1000));
 }
 
 int nanosleep(const struct timespec *req, struct timespec *rem) {
@@ -172,11 +172,11 @@ struct tm *gmtime(const time_t *timer) {
     _tm_buf.tm_yday = days;
 
     int leap = _is_leap(year);
-    _days_in_month[1] = leap ? 29 : 28;
-
     int month = 0;
-    while (month < 12 && days >= _days_in_month[month]) {
-        days -= _days_in_month[month];
+    while (month < 12) {
+        int dim = (leap && month == 1) ? 29 : _days_in_month[month];
+        if (days < dim) break;
+        days -= dim;
         month++;
     }
     _tm_buf.tm_mon  = month;
@@ -314,8 +314,10 @@ size_t strftime(char *s, size_t max, const char *fmt, const struct tm *tm) {
             /* Unknown specifier -- output literally */
             if (pos < max) s[pos] = '%';
             pos++;
-            if (pos < max) s[pos] = *fmt;
-            pos++;
+            if (*fmt) {
+                if (pos < max) s[pos] = *fmt;
+                pos++;
+            }
             break;
         }
         if (*fmt) fmt++;

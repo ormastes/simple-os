@@ -32,6 +32,7 @@ int inet_pton(int af, const char *src, void *dst) {
 
     for (oi = 0; oi < 4; oi++) {
         if (*p < '0' || *p > '9') return 0;     /* need >=1 digit */
+        const char *octet_start = p;
         uint32_t v = 0;
         int digits = 0;
         while (*p >= '0' && *p <= '9') {
@@ -39,8 +40,8 @@ int inet_pton(int af, const char *src, void *dst) {
             if (++digits > 3 || v > 255u) return 0;
             p++;
         }
-        /* Reject leading zeros ("01") — they read as octal to humans. */
-        if (digits > 1 && src[0] == '0' && oi == 0 && p - src == digits && *src == '0')
+        /* Reject leading zeros ("01") in any octet. */
+        if (digits > 1 && *octet_start == '0')
             return 0;
         octets[oi] = v;
         if (oi < 3) {

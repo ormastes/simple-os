@@ -23,27 +23,30 @@ int ftw(const char *dirpath, int (*fn)(const char *, const void *, int), int nop
 /* flock() lives in simpleos_filelock.c — defining it here too put TWO 'T flock'
  * symbols in libsimpleos_c.a, where -z muldefs makes the winner arbitrary. */
 
-/* Minimal fnmatch: only supports '*' (any run incl empty) and '?' (single char). */
+/* Minimal fnmatch: only supports '*' (any run incl empty) and '?' (single char).
+ * Iterative two-pointer matching avoids exponential backtracking and stack overflow. */
 int fnmatch(const char *pattern, const char *string, int flags) {
     (void)flags;
     if (!pattern || !string) return FNM_NOMATCH;
-    while (*pattern) {
-        if (*pattern == '*') {
-            pattern++;
-            if (!*pattern) return 0;
-            while (*string) {
-                if (fnmatch(pattern, string, 0) == 0) return 0;
-                string++;
-            }
+    const char *p = pattern;
+    const char *s = string;
+    const char *star = NULL;
+    const char *match = NULL;
+
+    while (*s) {
+        if (*p == '*') {
+            star = p++;
+            match = s;
+        } else if (*p == '?' || *p == *s) {
+            p++;
+            s++;
+        } else if (star) {
+            p = star + 1;
+            s = ++match;
+        } else {
             return FNM_NOMATCH;
         }
-        if (*pattern == '?') {
-            if (!*string) return FNM_NOMATCH;
-        } else if (*pattern != *string) {
-            return FNM_NOMATCH;
-        }
-        pattern++;
-        string++;
     }
-    return *string ? FNM_NOMATCH : 0;
+    while (*p == '*') p++;
+    return *p ? FNM_NOMATCH : 0;
 }

@@ -45,6 +45,12 @@ long strtol(const char *nptr, char **endptr, int base) {
     long result = 0;
     int any = 0;
 
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (endptr) *endptr = (char *)nptr;
+        errno = EINVAL;
+        return 0;
+    }
+
     /* Skip whitespace */
     while (_is_space(*s)) s++;
 
@@ -97,6 +103,12 @@ unsigned long strtoul(const char *nptr, char **endptr, int base) {
     unsigned long result = 0;
     int any = 0;
 
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (endptr) *endptr = (char *)nptr;
+        errno = EINVAL;
+        return 0;
+    }
+
     while (_is_space(*s)) s++;
 
     /* Optional sign (unsigned, but strtoul accepts leading +/-) */
@@ -140,7 +152,7 @@ unsigned long strtoul(const char *nptr, char **endptr, int base) {
         return ULONG_MAX;
     }
 
-    return neg ? (unsigned long)(-(long)result) : result;
+    return neg ? (0UL - result) : result;
 }
 
 long long strtoll(const char *nptr, char **endptr, int base) {
@@ -148,6 +160,12 @@ long long strtoll(const char *nptr, char **endptr, int base) {
     int neg = 0;
     long long result = 0;
     int any = 0;
+
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (endptr) *endptr = (char *)nptr;
+        errno = EINVAL;
+        return 0;
+    }
 
     while (_is_space(*s)) s++;
 
@@ -197,6 +215,12 @@ unsigned long long strtoull(const char *nptr, char **endptr, int base) {
     unsigned long long result = 0;
     int any = 0;
 
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (endptr) *endptr = (char *)nptr;
+        errno = EINVAL;
+        return 0;
+    }
+
     while (_is_space(*s)) s++;
 
     int neg = 0;
@@ -238,7 +262,7 @@ unsigned long long strtoull(const char *nptr, char **endptr, int base) {
         return ULLONG_MAX;
     }
 
-    return neg ? (unsigned long long)(-(long long)result) : result;
+    return neg ? (0ULL - result) : result;
 }
 
 /* ====================================================================
@@ -411,32 +435,42 @@ static void _qsort_impl(char *base, size_t lo, size_t hi, size_t size,
         /* Median-of-three pivot selection */
         size_t mid = lo + n / 2;
         size_t pivot_idx = _median3(base, lo, mid, hi, size, compar);
-        _swap(base + pivot_idx * size, base + hi * size, size);
-        char *pivot = base + hi * size;
+        _swap(base + pivot_idx * size, base + lo * size, size);
 
-        /* Partition (Lomuto scheme) */
-        size_t i = lo;
-        for (size_t j = lo; j < hi; j++) {
-            if (compar(base + j * size, pivot) <= 0) {
-                _swap(base + i * size, base + j * size, size);
+        /* 3-way Dutch National Flag partition: [lo..lt-1] < pivot,
+         * [lt..gt] == pivot, [gt+1..hi] > pivot. Avoids O(N^2) on duplicates. */
+        size_t lt = lo;
+        size_t i = lo + 1;
+        size_t gt = hi;
+        while (i <= gt) {
+            int cmp = compar(base + i * size, base + lt * size);
+            if (cmp < 0) {
+                _swap(base + lt * size, base + i * size, size);
+                lt++;
+                i++;
+            } else if (cmp > 0) {
+                _swap(base + i * size, base + gt * size, size);
+                if (gt == 0) break;
+                gt--;
+            } else {
                 i++;
             }
         }
-        _swap(base + i * size, base + hi * size, size);
 
         /* Recurse on the smaller partition, loop on the larger (tail-call opt) */
-        size_t left_size = (i > lo) ? i - 1 - lo : 0;
-        size_t right_size = (hi > i) ? hi - i - 1 : 0;
+        size_t left_size = (lt > lo) ? lt - lo : 0;
+        size_t right_size = (hi > gt) ? hi - gt : 0;
 
         if (left_size < right_size) {
-            if (i > lo + 1)
-                _qsort_impl(base, lo, i - 1, size, compar);
-            lo = i + 1;
+            if (left_size > 1)
+                _qsort_impl(base, lo, lt - 1, size, compar);
+            if (gt == hi) return;
+            lo = gt + 1;
         } else {
-            if (i + 1 < hi)
-                _qsort_impl(base, i + 1, hi, size, compar);
-            if (i == 0) return;
-            hi = i - 1;
+            if (right_size > 1)
+                _qsort_impl(base, gt + 1, hi, size, compar);
+            if (lt == 0) return;
+            hi = lt - 1;
         }
     }
 }

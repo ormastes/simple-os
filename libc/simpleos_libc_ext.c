@@ -115,7 +115,7 @@ size_t mbstowcs(wchar_t *dst, const char *src, size_t n) {
 size_t wcstombs(char *dst, const wchar_t *src, size_t n) {
     size_t i = 0;
     while (src[i] && i < n) {
-        if (src[i] > 0x7F) { errno = EILSEQ; return (size_t)-1; }
+        if (src[i] < 0 || src[i] > 0x7F) { errno = EILSEQ; return (size_t)-1; }
         if (dst) dst[i] = (char)src[i];
         i++;
     }
@@ -312,6 +312,7 @@ extern const char __text_start[] __attribute__((weak));
 extern const char __text_end[] __attribute__((weak));
 
 int dladdr(const void *addr, Dl_info *info) {
+    if (!info || !__text_start || !__text_end) return 0;
     uintptr_t a = (uintptr_t)addr;
     if (a < (uintptr_t)__text_start || a >= (uintptr_t)__text_end) return 0;
     info->dli_fname = "";

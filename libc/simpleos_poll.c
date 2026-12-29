@@ -27,15 +27,24 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
 }
 
 int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo_p, const void *sigmask) {
-    (void)sigmask;
+    /* Atomic signal-mask installation during wait is not kernel-supported;
+     * fail closed instead of silently ignoring a non-null mask. */
+    if (sigmask != NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
     int timeout = -1;
     if (tmo_p) {
         if (tmo_p->tv_sec < 0 || tmo_p->tv_nsec < 0 || tmo_p->tv_nsec >= 1000000000L) {
             errno = EINVAL;
             return -1;
         }
-        int64_t ms = (int64_t)tmo_p->tv_sec * 1000 + (int64_t)((tmo_p->tv_nsec + 999999L) / 1000000L);
-        timeout = ms > 2147483647LL ? 2147483647 : (int)ms;
+        if (tmo_p->tv_sec >= 2147484) {
+            timeout = 2147483647;
+        } else {
+            int64_t ms = (int64_t)tmo_p->tv_sec * 1000 + (int64_t)((tmo_p->tv_nsec + 999999L) / 1000000L);
+            timeout = ms > 2147483647LL ? 2147483647 : (int)ms;
+        }
     }
     return poll(fds, nfds, timeout);
 }

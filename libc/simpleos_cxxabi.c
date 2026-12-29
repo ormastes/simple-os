@@ -49,8 +49,10 @@ void __cxa_finalize(void *dso_handle) {
     for (int i = _atexit_count - 1; i >= 0; i--) {
         if (!dso_handle || _atexit_fns[i].dso == dso_handle) {
             if (_atexit_fns[i].fn) {
-                _atexit_fns[i].fn(_atexit_fns[i].arg);
+                void (*fn)(void *) = _atexit_fns[i].fn;
+                void *arg = _atexit_fns[i].arg;
                 _atexit_fns[i].fn = (void (*)(void *))0;
+                fn(arg);
             }
         }
     }
@@ -264,7 +266,7 @@ void __stack_chk_init(void) {
 
 void __libc_init_array(void) {
     __stack_chk_init();
-    if (!__init_array_start || !__init_array_end) return;
+    if (!__init_array_start || !__init_array_end || __init_array_end <= __init_array_start) return;
     size_t count = (size_t)(__init_array_end - __init_array_start);
     for (size_t i = 0; i < count; i++) {
         if (__init_array_start[i]) {

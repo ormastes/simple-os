@@ -80,10 +80,17 @@ int lstat(const char *path, struct stat *buf) {
 struct _DIR_impl {
     char *names;            /* from malloc */
     char *next;
+    size_t buf_size;
     int64_t left;           /* names not handed out yet */
     struct dirent entry;
     char path[];
 };
+
+static size_t _dir_bounded_len(const char *s, size_t max) {
+    size_t len = 0;
+    while (len < max && s[len] != '\0') len++;
+    return len;
+}
 
 static int _dir_load(struct _DIR_impl *d) {
     for (size_t size = 4096; size <= 16u << 20; size *= 2) {
@@ -94,6 +101,7 @@ static int _dir_load(struct _DIR_impl *d) {
         if (r >= 0) {
             free(d->names);
             d->names = d->next = names;
+            d->buf_size = size;
             d->left = r;
             return 0;
         }
@@ -105,7 +113,9 @@ static int _dir_load(struct _DIR_impl *d) {
 }
 
 DIR *opendir(const char *name) {
+    if (!name) { errno = EFAULT; return NULL; }
     size_t length = strlen(name);
+    if (length > (size_t)-1 - sizeof(struct _DIR_impl) - 1) { errno = ENOMEM; return NULL; }
     struct _DIR_impl *d = malloc(sizeof *d + length + 1);
     if (!d) { errno = ENOMEM; return NULL; }
     memset(d, 0, sizeof *d);
@@ -116,8 +126,12 @@ DIR *opendir(const char *name) {
 
 struct dirent *readdir(DIR *dirp) {
     struct _DIR_impl *d = (struct _DIR_impl *)dirp;
-    if (d->left == 0) return NULL;
-    size_t length = strlen(d->next);
+    if (!d || d->left <= 0 || !d->names || !d->next) return NULL;
+    size_t used = (size_t)(d->next - d->names);
+    if (used >= d->buf_size) { errno = EIO; return NULL; }
+    size_t rem = d->buf_size - used;
+    size_t length = _dir_bounded_len(d->next, rem);
+    if (length >= rem) { errno = EIO; return NULL; }
     if (length >= sizeof d->entry.d_name) { errno = ENAMETOOLONG; return NULL; }
     memcpy(d->entry.d_name, d->next, length + 1);
     d->next += length + 1;
@@ -127,12 +141,14 @@ struct dirent *readdir(DIR *dirp) {
 
 int closedir(DIR *dirp) {
     struct _DIR_impl *d = (struct _DIR_impl *)dirp;
+    if (!d) { errno = EBADF; return -1; }
     free(d->names);
     free(d);
     return 0;
 }
 
 void rewinddir(DIR *dirp) {
+    if (!dirp) return;
     /* When the kernel refuses, the stream stays where it is; errno says why. */
     _dir_load((struct _DIR_impl *)dirp);
 }
@@ -622,10 +638,9 @@ char *tmpnam(char *s) {
 
 FILE *freopen(const char *path, const char *mode, FILE *stream) {
     if (!stream) { errno = EBADF; return NULL; }
-    /* Close old fd */
-    close(stream->fd);
+    if (!mode) { errno = EINVAL; return NULL; }
 
-    /* Parse mode flags (reuse fopen logic) */
+    /* Parse and validate mode flags BEFORE closing the existing descriptor. */
     int flags = 0;
     if (strcmp(mode, "r") == 0 || strcmp(mode, "rb") == 0)
         flags = O_RDONLY;
@@ -646,6 +661,12 @@ FILE *freopen(const char *path, const char *mode, FILE *stream) {
         errno = EINVAL;
         return NULL;
     }
+
+    /* Close old fd and leave stream in a clean closed state if open fails. */
+    if (stream->fd >= 0) close(stream->fd);
+    stream->fd    = -1;
+    stream->eof   = 0;
+    stream->error = 0;
 
     int fd = open(path, flags, 0644);
     if (fd < 0) return NULL; /* open() already set errno */

@@ -25,9 +25,11 @@ struct emutls_control {
 void *__emutls_get_address(struct emutls_control *c) {
     if (c->object == NULL) {
         size_t align = c->align < sizeof(void *) ? sizeof(void *) : c->align;
+        if ((align & (align - 1)) != 0 || c->size > (size_t)-1 - (align - 1)) _Exit(134);
         char *raw = malloc(c->size + align - 1);
         if (raw == NULL) _Exit(134);    /* the caller cannot handle NULL */
-        char *object = (char *)(((uintptr_t)raw + align - 1) & ~(uintptr_t)(align - 1));
+        uintptr_t rem = (uintptr_t)raw & (align - 1);
+        char *object = raw + (rem ? align - rem : 0);
         if (c->value != NULL) memcpy(object, c->value, c->size);
         else memset(object, 0, c->size);
         c->object = object;
