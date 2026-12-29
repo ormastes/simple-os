@@ -296,6 +296,44 @@ static int extend(void)
 }
 void check_extend(void) { leave(extend()); }
 
+/* `[]` takes a header and no slots, and every use of it works without them. */
+extern i64 rt_array_new(i64 capacity), rt_array_copy(i64 array), rt_array_concat(i64 a, i64 b);
+extern i64 rt_array_slice(i64 array, i64 start, i64 end), rt_array_clear(i64 array), rt_pop(i64 array);
+extern i64 rt_native_eq(i64 a, i64 b);
+extern signed char rt_array_set(i64 array, i64 index, i64 value);
+extern i64 rt_index_get(i64 array, i64 index);
+extern void rt_array_free(i64 array);
+static unsigned size_of(i64 array) { return *(volatile unsigned *)((array & ~7LL) + 4); }
+static int empty(void)
+{
+    int step = 0;
+    i64 a = rt_array_new(16), next = new_array(); /* 16: what compiled code passes for `[]` */
+    WANT(size_of(a) == 32 && size_of(rt_array_new(3)) == 32 + 3 * 8);
+    WANT(rt_array_len(a) == 0 && rt_array_get(a, 0) == 3 && rt_array_get(a, -1) == 3 && rt_index_get(a, 0) == 3);
+    rt_array_set(a, 0, INT(9));
+    WANT(rt_pop(a) == 3 && rt_array_fill_span(a, 0, 0, 9) == 0 && rt_array_set_len_known(a, 1) == 0);
+    rt_array_clear(a);
+    WANT(rt_native_eq(a, rt_array_new(16)) && !rt_native_eq(a, next));
+    WANT(rt_array_len(rt_array_copy(a)) == 0 && rt_array_len(rt_array_concat(a, a)) == 0);
+    WANT(rt_array_len(rt_array_concat(a, next)) == 5 && rt_array_len(rt_array_slice(a, 0, 4)) == 0);
+    WANT(rt_array_len(a) == 0 && same(next, 1, 2, 3, 4, 5));
+    i64 two = rt_array_slice(next, 1, 3), three = rt_array_concat(two, rt_array_slice(next, 0, 1));
+    WANT(rt_array_len(two) == 2 && rt_array_get(two, 0) == INT(2) && rt_array_get(two, 1) == INT(3));
+    WANT(rt_array_len(three) == 3 && rt_array_get(three, 2) == INT(1) && same(next, 1, 2, 3, 4, 5));
+    i64 other = rt_array_new(16), copy = rt_array_copy(a);
+    for (i64 i = 0; i < 1000; i++) {
+        rt_array_push(a, INT(i)); rt_array_push(other, INT(-i));
+        if (i < 9) rt_array_push(copy, INT(i + 5));
+        WANT(rt_array_len(a) == i + 1);
+    }
+    for (i64 i = 0; i < 1000; i++) if (rt_array_get(a, i) != INT(i) || rt_array_get(other, i) != INT(-i)) return 90;
+    WANT(rt_array_len(copy) == 9 && rt_array_get(copy, 8) == INT(13) && same(next, 1, 2, 3, 4, 5));
+    rt_array_free(rt_array_new(16)); rt_array_free(other); rt_array_free(rt_array_new(16));
+    WANT(rt_array_get(a, 999) == INT(999) && same(next, 1, 2, 3, 4, 5));
+    return 0;
+}
+void check_empty(void) { leave(empty()); }
+
 extern void rt_fb_blit_array32(i64 to, i64 to_stride, i64 pixels, i64 stride, i64 width, i64 height);
 static int blit(void)
 {

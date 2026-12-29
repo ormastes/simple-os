@@ -60,8 +60,38 @@ static int counters_right(void)
     return live == heap.live_bytes && before == heap.last && seen <= COUNT;
 }
 
+/* A list that has no slots yet: its data pointer is the end of its own block,
+ * where the next block or nothing starts. The list stays, a block behind it may
+ * stay, and everything else goes. */
+static int list_without_slots(void)
+{
+    static _Alignas(16) unsigned char place[4096];
+    static uint64_t bits[SIMPLEOS_COLLECT_MAP_WORDS(sizeof place)];
+    SimpleosReclaimHeap h = {place, sizeof place, 0, NULL, {NULL}};
+    simpleos_reclaim_collect_arm(&h);
+    uintptr_t *lists[2], *other;
+    for (int i = 0; i < 2; ++i) {       /* the second one is the last block */
+        other = simpleos_reclaim_alloc(&h, 64);
+        lists[i] = simpleos_reclaim_alloc(&h, 32);
+        if (!other || !lists[i]) return 0;
+        memset(other, 0, 64);
+        lists[i][0] = 11; lists[i][1] = lists[i][2] = 0;
+        lists[i][3] = (uintptr_t)(lists[i] + 4);
+    }
+    uintptr_t names[2] = {(uintptr_t)lists[0] | 1, (uintptr_t)lists[1] | 1};
+    const SimpleosCollectRoots all = {names, names + 2};
+    size_t gone = simpleos_reclaim_collect(&h, bits, &all, 1);
+    for (int i = 0; i < 2; ++i)
+        if (!simpleos_reclaim_block(&h, lists[i]) || lists[i][0] != 11 || lists[i][3] != (uintptr_t)(lists[i] + 4)) return 0;
+    if (gone != 96) return 0;           /* the block in front of the first list */
+    names[0] = names[1] = 0;
+    simpleos_reclaim_collect(&h, bits, &all, 1);
+    return h.live_bytes == 0;
+}
+
 int main(void)
 {
+    if (!list_without_slots()) { printf("FAIL: a list without slots\n"); return 1; }
     unsigned freed = 0, kept = 0;
     for (int round = 0; round < 3000; ++round) {
         if (round == 5) simpleos_reclaim_collect_arm(&heap);
