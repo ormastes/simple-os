@@ -1,0 +1,216 @@
+# @tag: unit, simpleos, driver-runtime, gpu-bridge, baremetal, hardening
+
+use std.spec.{describe, it, expect, step}
+use std.fs.{file_exists, file_read_text}
+use common.gpu.simpleos_host_gpu_protocol.{
+    SIMPLEOS_HOST_GPU_REGION_BYTES,
+    SIMPLEOS_HOST_GPU_STATUS_FAIL,
+    SIMPLEOS_HOST_GPU_REASON_INVALID_REQUEST
+}
+use os.lib.driver_runtime.event_loop.{DriverEventLoop}
+use os.lib.driver_runtime.ipc_service.{ServiceEndpoint}
+use os.lib.gpu_bridge.host_gpu_ivshmem.{HOST_GPU_IVSHMEM_MAX_TIMEOUT_POLLS}
+use os.lib.gpu_bridge.cuda_host_offload_adapter.{CudaHostOffloadAdapter}
+use os.lib.gpu_bridge.vulkan_host_offload_adapter.{VulkanHostOffloadAdapter}
+use os.lib.gpu_bridge.host_gpu_slot_lifecycle.{
+    HostGpuSlotRing,
+    H1NegotiationCaps,
+    H1StageTimingsUs,
+    H1CompletionAck,
+    H1_SLOT_FREE,
+    H1_SLOT_SUBMITTED
+}
+use os.lib.baremetal.string_intern.{count_placeholders, validate_format_string}
+use os.lib.baremetal.riscv.plic.{
+    PLIC_MAX_SOURCES,
+    PLIC_CONTEXT_STRIDE,
+    PlicContext,
+    PlicRegisters
+}
+use os.lib.baremetal.arm.nvic.{
+    NvicRegisters,
+    nvic_enable_irq,
+    nvic_disable_irq,
+    nvic_set_priority,
+    nvic_set_pending,
+    nvic_clear_pending,
+    nvic_is_active
+}
+
+fn _read_os_source(rel: text) -> text:
+    if file_exists(rel):
+        return file_read_text(rel)
+    if rel.starts_with("src/os/"):
+        val stripped = rel.substring(7)
+        if file_exists(stripped):
+            return file_read_text(stripped)
+    ""
+
+fn _zero_timings() -> H1StageTimingsUs:
+    H1StageTimingsUs(serialize_us: 0, upload_us: 0, execute_us: 0, readback_us: 0, present_us: 0)
+
+describe "Driver runtime, GPU bridge, and baremetal hardening":
+    it "rejects zero-interval timers and guards request_count wrap in driver_runtime":
+        step("add_timer(0) fails closed without creating a notification")
+        var ev_loop = DriverEventLoop.new(10u64, 20u64)
+        ev_loop.add_timer(0u64)
+        expect(ev_loop.timer_notif_id).to_equal(0u64)
+
+        step("add_timer does not overwrite an already-allocated timer notification")
+        ev_loop.timer_notif_id = 77u64
+        ev_loop.add_timer(1000u64)
+        expect(ev_loop.timer_notif_id).to_equal(77u64)
+
+        step("ipc_service guards request_count against u64 overflow")
+        val ipc_src = _read_os_source("src/os/lib/driver_runtime/ipc_service.spl")
+        expect(ipc_src).to_contain("self.request_count < 0xFFFFFFFFFFFFFFFFu64")
+        var invalid_ep = ServiceEndpoint(port_handle: 0u64, service_name: "inv", request_count: 0xFFFFFFFFFFFFFFFFu64)
+        expect(invalid_ep.recv_blocking()).to_equal(-1)
+        expect(invalid_ep.recv_poll()).to_equal(-1)
+        expect(invalid_ep.get_request_count()).to_equal(0xFFFFFFFFFFFFFFFFu64)
+
+    it "rejects wrap-around ivshmem bases and excessive timeout_polls in GPU adapters":
+        val wrap_base = 0xFFFFFFFFFFFFFFFFu64 - (SIMPLEOS_HOST_GPU_REGION_BYTES as u64) + 1u64
+        val cuda_wrap = CudaHostOffloadAdapter.create(wrap_base, 100)
+        val cuda_timeout = CudaHostOffloadAdapter.create(0x10000u64, HOST_GPU_IVSHMEM_MAX_TIMEOUT_POLLS + 1)
+        val r_cuda_wrap = cuda_wrap.submit_fill_u32(1, 31, 9, 4, 7u32)
+        val r_cuda_to = cuda_timeout.submit_fill_u32(1, 31, 9, 4, 7u32)
+        expect(r_cuda_wrap.completed).to_equal(false)
+        expect(r_cuda_wrap.status).to_equal(SIMPLEOS_HOST_GPU_STATUS_FAIL)
+        expect(r_cuda_wrap.reason).to_equal(SIMPLEOS_HOST_GPU_REASON_INVALID_REQUEST)
+        expect(r_cuda_to.completed).to_equal(false)
+        expect(r_cuda_to.reason).to_equal(SIMPLEOS_HOST_GPU_REASON_INVALID_REQUEST)
+
+        val vk_wrap = VulkanHostOffloadAdapter.create(wrap_base, 100)
+        val vk_timeout = VulkanHostOffloadAdapter.create(0x10000u64, HOST_GPU_IVSHMEM_MAX_TIMEOUT_POLLS + 1)
+        val r_vk_wrap = vk_wrap.submit_fill_u32(1, 31, 9, 4, 7u32)
+        val r_vk_to = vk_timeout.submit_fill_u32(1, 31, 9, 4, 7u32)
+        expect(r_vk_wrap.completed).to_equal(false)
+        expect(r_vk_wrap.status).to_equal(SIMPLEOS_HOST_GPU_STATUS_FAIL)
+        expect(r_vk_wrap.reason).to_equal(SIMPLEOS_HOST_GPU_REASON_INVALID_REQUEST)
+        expect(r_vk_to.completed).to_equal(false)
+        expect(r_vk_to.reason).to_equal(SIMPLEOS_HOST_GPU_REASON_INVALID_REQUEST)
+
+    it "hardens HostGpuSlotRing caps, empty resource keys, device mismatch, and unnegotiated restart":
+        step("Reject empty/whitespace device_name or format_name during negotiation")
+        var ring = HostGpuSlotRing.new(2, true)
+        val blank_dev = H1NegotiationCaps(protocol_version: 1, device_name: "   ", is_software_driver: false, format_name: "argb8", max_width: 1920, max_height: 1080, venus_active: false)
+        expect(ring.negotiate(blank_dev, true)).to_equal("rejected:invalid-caps")
+        expect(ring.daemon_alive).to_equal(false)
+
+        val blank_fmt = H1NegotiationCaps(protocol_version: 1, device_name: "hw-gpu", is_software_driver: false, format_name: "", max_width: 1920, max_height: 1080, venus_active: false)
+        expect(ring.negotiate(blank_fmt, true)).to_equal("rejected:invalid-caps")
+        expect(ring.daemon_alive).to_equal(false)
+
+        step("Unnegotiated crash/restart does NOT fabricate daemon_alive = true")
+        ring.handle_daemon_crash_and_restart()
+        expect(ring.daemon_alive).to_equal(false)
+        expect(ring.epoch).to_equal(2)
+
+        step("Empty resource keys are never cached as retained delta hits")
+        val good_caps = H1NegotiationCaps(protocol_version: 1, device_name: "hw-gpu", is_software_driver: false, format_name: "argb8", max_width: 1920, max_height: 1080, venus_active: false)
+        expect(ring.negotiate(good_caps, true)).to_start_with("ok:")
+        expect(ring.acquire_and_submit(0, 1u64, 1u64, 1u64, "")).to_equal("ok")
+        expect(ring.acquire_and_submit(1, 2u64, 2u64, 2u64, "")).to_equal("ok")
+        expect(ring.full_ir_uploads).to_equal(2)
+        expect(ring.delta_ir_uploads).to_equal(0)
+        expect(ring.cached_resource_generations.len()).to_equal(0)
+
+        step("Reject mismatched device_name and completions while daemon_alive is false")
+        val wrong_dev_ack = H1CompletionAck(epoch: ring.epoch, frame_id: 1u64, submit_id: 1u64, fence_id: 1u64, changed_pixels: 4, device_name: "llvmpipe", timings: _zero_timings())
+        expect(ring.poll_fence_nonblocking(0, wrong_dev_ack)).to_equal("rejected:device-mismatch")
+        expect(ring.slots[0].state).to_equal(H1_SLOT_SUBMITTED)
+        expect(ring.rejected_stale_completions).to_equal(1)
+
+        ring.daemon_alive = false
+        val good_ack = H1CompletionAck(epoch: ring.epoch, frame_id: 1u64, submit_id: 1u64, fence_id: 1u64, changed_pixels: 4, device_name: "hw-gpu", timings: _zero_timings())
+        expect(ring.poll_fence_nonblocking(0, good_ack)).to_equal("rejected:host-gpu-daemon-absent")
+        expect(ring.rejected_stale_completions).to_equal(2)
+
+        step("Restart after valid negotiation restores daemon_alive and resets slots")
+        ring.handle_daemon_crash_and_restart()
+        expect(ring.daemon_alive).to_equal(true)
+        expect(ring.slots[0].state).to_equal(H1_SLOT_FREE)
+
+    it "skips escaped brace pairs in string_intern count_placeholders":
+        expect(count_placeholders(r"{{}}")).to_equal(0)
+        expect(count_placeholders(r"{{}} {} {{x}} {}")).to_equal(2)
+        expect(count_placeholders(r"{{{}}}")).to_equal(1)
+        expect(count_placeholders(r"a {} b")).to_equal(1)
+        expect(validate_format_string(r"{{}} {}")).to_equal(true)
+        expect(validate_format_string(r"{{{}}}")).to_equal(true)
+        expect(validate_format_string(r"{{}")).to_equal(false)
+
+    it "honors custom base and overflow guards in PlicRegisters and covers ARM NVIC u32 casts":
+        val custom_base: u64 = 0x10000000u64
+        val custom = PlicRegisters(base: custom_base)
+        val m0 = PlicContext.machine(0)
+        val s1 = PlicContext.supervisor(1)
+        expect(custom.priority_addr(10)).to_equal(custom_base + 40u64)
+        expect(custom.pending_addr()).to_equal(custom_base + 0x1000u64)
+        expect(custom.enable_addr(s1)).to_equal(custom_base + 0x2000u64 + (3u64 * 0x80u64))
+        expect(custom.threshold_addr(m0)).to_equal(custom_base + 0x200000u64)
+        expect(custom.claim_addr(s1)).to_equal(custom_base + 0x200004u64 + (3u64 * PLIC_CONTEXT_STRIDE))
+
+        val zero_base = PlicRegisters(base: 0u64)
+        expect(zero_base.priority_addr(1)).to_equal(0u64)
+        expect(zero_base.pending_addr()).to_equal(0u64)
+        expect(zero_base.enable_addr(m0)).to_equal(0u64)
+        expect(zero_base.threshold_addr(m0)).to_equal(0u64)
+        expect(zero_base.claim_addr(m0)).to_equal(0u64)
+
+        val ovf_base = PlicRegisters(base: 0xFFFFFFFFFFFFFF00u64)
+        expect(ovf_base.priority_addr(PLIC_MAX_SOURCES)).to_equal(0u64)
+        expect(ovf_base.pending_addr()).to_equal(0u64)
+        expect(ovf_base.enable_addr(m0)).to_equal(0u64)
+        expect(ovf_base.threshold_addr(m0)).to_equal(0u64)
+        expect(ovf_base.claim_addr(m0)).to_equal(0u64)
+
+        val plic_src = _read_os_source("src/os/lib/baremetal/riscv/plic.spl")
+        expect(plic_src).to_contain("while source <= PLIC_MAX_SOURCES:")
+
+        val nvic = NvicRegisters.default_()
+        expect(nvic.iser_base).to_equal(0xE000E100u32)
+        nvic_enable_irq(239)
+        nvic_disable_irq(239)
+        nvic_set_priority(239, 128)
+        nvic_set_pending(239)
+        nvic_clear_pending(239)
+        expect(nvic_is_active(239)).to_equal(false)
+
+    it "verifies source contracts for baremetal interrupt, semihost_config, runners, x86 idt, and x86 semihost":
+        step("interrupt.spl uses unsigned u32 shifts and validates plic_claim / plic_set_priority")
+        val intr_src = _read_os_source("src/os/lib/baremetal/interrupt.spl")
+        expect(intr_src).to_contain("val mask: u32 = 1u32 << bit_idx")
+        expect(intr_src).to_contain("if irq < 1 or irq > 1023 or priority > 7u8:")
+        expect(intr_src).to_contain("if irq > 1023u32:")
+        expect(intr_src).to_contain("val MASK_BIT: u32 = 1u32 << 16u32")
+
+        step("semihost_config.spl guards uart_base_addr > 0")
+        val cfg_src = _read_os_source("src/os/lib/baremetal/semihost_config.spl")
+        expect(cfg_src).to_contain("if config.uart_base_addr > 0:")
+
+        step("qemu_runner.spl eliminates shell injection and validates timeout")
+        val qemu_src = _read_os_source("src/os/lib/baremetal/qemu_runner.spl")
+        expect(qemu_src).to_contain("fn shell_quote(s: text) -> text:")
+        expect(qemu_src).to_contain("fn parse_timeout_arg(raw: text) -> i64:")
+        expect(qemu_src).to_contain("file -- \" + quoted_binary")
+        expect(qemu_src).to_contain(" -kernel \" + quoted_binary")
+
+        step("ghdl_runner.spl uses mktemp, shell_quote, cleanup on all paths, and saw_exit_code")
+        val ghdl_src = _read_os_source("src/os/lib/baremetal/ghdl_runner.spl")
+        expect(ghdl_src).to_contain("mktemp -d /tmp/ghdl_runner.XXXXXX")
+        expect(ghdl_src).to_contain("fn shell_quote(s: text) -> text:")
+        expect(ghdl_src).to_contain("cleanup_work_dir(tmp_dir)")
+        expect(ghdl_src).to_contain("var saw_exit_code = false")
+        expect(ghdl_src).to_contain("elif saw_exit_code and exit_code == 0:")
+
+        step("x86/idt.spl rejects null GDT descriptor selectors (0..7)")
+        val idt_src = _read_os_source("src/os/lib/baremetal/x86/idt.spl")
+        expect(idt_src).to_contain("(selector & 0xFFF8) == 0")
+
+        step("x86/semihost.spl prevents truncated serial frames and checks block_ptr for op 0x104")
+        val x86_semi_src = _read_os_source("src/os/lib/baremetal/x86/semihost.spl")
+        expect(x86_semi_src).to_contain("elif op == 0x100 or op == 0x101:")
+        expect(x86_semi_src).to_contain("if op != 0x100 and op != 0x101:")
+        expect(x86_semi_src).to_contain("(param_count > 0 or op == 0x104) and block_ptr <= 0")
