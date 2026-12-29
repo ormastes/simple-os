@@ -78,7 +78,7 @@ spl_i64 rt_nil(void) {
 }
 
 spl_i64 rt_value_int(spl_i64 value) {
-    return value << 3;
+    return (spl_i64)((spl_u64)value << 3);
 }
 
 spl_i64 rt_value_bool(spl_i64 value) {
@@ -88,6 +88,9 @@ spl_i64 rt_value_bool(spl_i64 value) {
 spl_i64 rt_string_new(spl_i64 bytes_value, spl_i64 len_value) {
     const spl_u8 *bytes = (const spl_u8 *)(uintptr_t)bytes_value;
     spl_u64 len = len_value < 0 ? 0 : (spl_u64)len_value;
+    if (len > (spl_u64)0xFFFFFFFFU - sizeof(RtString) - 1U) {
+        return rt_nil();
+    }
     RtString *out = (RtString *)rt_alloc((spl_i64)(sizeof(RtString) + len + 1));
     if (!out) {
         return rt_nil();

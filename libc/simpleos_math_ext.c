@@ -490,16 +490,19 @@ double pow(double base, double exponent) {
     /* Integer exponent fast path */
     if (exponent == (double)(long long)exponent) {
         long long n = (long long)exponent;
+        unsigned long long un;
         if (n < 0) {
             base = 1.0 / base;
-            n = -n;
+            un = 0ULL - (unsigned long long)n;
+        } else {
+            un = (unsigned long long)n;
         }
         double result = 1.0;
         double b = base;
-        while (n > 0) {
-            if (n & 1) result *= b;
+        while (un > 0) {
+            if (un & 1ULL) result *= b;
             b *= b;
-            n >>= 1;
+            un >>= 1;
         }
         return result;
     }

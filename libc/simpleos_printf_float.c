@@ -64,6 +64,7 @@ static size_t _fput_frac(char *buf, size_t max, size_t pos, double frac, int pre
     for (int i = 0; i < prec; i++) {
         frac *= 10.0;
         int digit = (int)frac;
+        if (digit < 0) digit = 0;
         if (digit > 9) digit = 9;
         if (pos + n < max) buf[pos + n] = '0' + (char)digit;
         n++;
@@ -75,13 +76,19 @@ static size_t _fput_frac(char *buf, size_t max, size_t pos, double frac, int pre
 /* Round `val` to `prec` decimal places and decompose into integer + fractional */
 static void _decompose(double val, int prec, unsigned long long *int_part,
                         double *frac_part) {
-    /* Compute rounding factor: 0.5 * 10^(-prec) */
+    /* Compute rounding factor: 0.5 * 10^(-prec), stopping once it underflows */
     double round_add = 0.5;
-    for (int i = 0; i < prec; i++) round_add *= 0.1;
+    for (int i = 0; i < prec && round_add != 0.0; i++) round_add *= 0.1;
     val += round_add;
 
+    if (val >= 18446744073709551616.0) {
+        *int_part = 0ULL;
+        *frac_part = 0.0;
+        return;
+    }
     *int_part = (unsigned long long)val;
     *frac_part = val - (double)(*int_part);
+    if (*frac_part < 0.0) *frac_part = 0.0;
 }
 
 /* Count digits in integer */
@@ -152,6 +159,11 @@ int _fmt_float(char *buf, size_t max, double val, char spec, int width, int prec
             prec = g_prec - 1 - exp_val;
             if (prec < 0) prec = 0;
         }
+    }
+
+    if (spec == 'f' && val >= 18446744073709551616.0) {
+        /* Avoid UB casting >= 2^64 to unsigned long long */
+        spec = is_upper ? 'E' : 'e';
     }
 
     if (spec == 'f') {

@@ -17,6 +17,7 @@
  */
 
 #include "include/errno.h"   /* ENOSYS/EINVAL/... were used undeclared: this file never compiled */
+#include "include/limits.h"
 
 /*
  * When cross-compiled (-target x86_64-unknown-none-elf -I include), our
@@ -230,7 +231,9 @@ char *strstr(const char *haystack, const char *needle) {
 }
 
 char *strdup(const char *s) {
-    size_t len = strlen(s) + 1;
+    size_t slen = strlen(s);
+    if (slen == (size_t)-1) { errno = ENOMEM; return NULL; }
+    size_t len = slen + 1;
     char *dup = (char *)malloc(len);
     if (dup) memcpy(dup, s, len);
     return dup;
@@ -250,6 +253,7 @@ void *memcpy(void *dest, const void *src, size_t n) {
 void *memmove(void *dest, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dest;
     const uint8_t *s = (const uint8_t *)src;
+    if (d == s || n == 0) return dest;
     if (d < s) {
         while (n--) *d++ = *s++;
     } else {
@@ -449,10 +453,19 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
         int width = 0;
         if (*fmt == '*') {
             width = va_arg(ap, int);
+            if (width < 0) {
+                left_align = 1;
+                zero_pad = 0;
+                width = (width == INT_MIN) ? INT_MAX : -width;
+            }
             fmt++;
         } else {
             while (*fmt >= '0' && *fmt <= '9') {
-                width = width * 10 + (*fmt - '0');
+                int d = *fmt - '0';
+                if (width <= (INT_MAX - d) / 10)
+                    width = width * 10 + d;
+                else
+                    width = INT_MAX;
                 fmt++;
             }
         }
@@ -464,10 +477,15 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
             prec = 0;
             if (*fmt == '*') {
                 prec = va_arg(ap, int);
+                if (prec < 0) prec = -1;
                 fmt++;
             } else {
                 while (*fmt >= '0' && *fmt <= '9') {
-                    prec = prec * 10 + (*fmt - '0');
+                    int d = *fmt - '0';
+                    if (prec <= (INT_MAX - d) / 10)
+                        prec = prec * 10 + d;
+                    else
+                        prec = INT_MAX;
                     fmt++;
                 }
             }
@@ -505,15 +523,16 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
         case 's': {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
-            int slen = (int)strlen(s);
+            size_t slen = strlen(s);
             /* Precision limits string length for %s */
-            if (prec >= 0 && slen > prec) slen = prec;
+            if (prec >= 0 && slen > (size_t)prec) slen = (size_t)prec;
+            size_t uwidth = width > 0 ? (size_t)width : 0;
             if (!left_align) {
-                for (int i = slen; i < width; i++) fmt_putc(&st, ' ');
+                for (size_t i = slen; i < uwidth; i++) fmt_putc(&st, ' ');
             }
-            for (int i = 0; i < slen; i++) fmt_putc(&st, s[i]);
+            for (size_t i = 0; i < slen; i++) fmt_putc(&st, s[i]);
             if (left_align) {
-                for (int i = slen; i < width; i++) fmt_putc(&st, ' ');
+                for (size_t i = slen; i < uwidth; i++) fmt_putc(&st, ' ');
             }
             break;
         }
@@ -526,6 +545,7 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
             double v = va_arg(ap, double);
             char fbuf[80];
             int flen = _fmt_float(fbuf, sizeof(fbuf), v, *fmt, 0, prec);
+            if (flen < 0) flen = 0;
             if (flen > (int)sizeof(fbuf) - 1) flen = (int)sizeof(fbuf) - 1;
             /* Width padding */
             if (!left_align) {
@@ -543,7 +563,7 @@ int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
             break;
         default:
             fmt_putc(&st, '%');
-            fmt_putc(&st, *fmt);
+            if (*fmt) fmt_putc(&st, *fmt);
             break;
         }
         if (*fmt) fmt++;
@@ -573,7 +593,7 @@ int printf(const char *fmt, ...) {
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (n > 0) write(1, buf, (size_t)(n > 1024 ? 1024 : n));
+    if (n > 0) write(1, buf, (size_t)(n >= (int)sizeof(buf) ? (int)sizeof(buf) - 1 : n));
     return n;
 }
 
@@ -583,7 +603,7 @@ int fprintf(FILE *stream, const char *fmt, ...) {
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (n > 0) write(stream->fd, buf, (size_t)(n > 1024 ? 1024 : n));
+    if (n > 0) write(stream->fd, buf, (size_t)(n >= (int)sizeof(buf) ? (int)sizeof(buf) - 1 : n));
     return n;
 }
 

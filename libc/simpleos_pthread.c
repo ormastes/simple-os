@@ -86,7 +86,8 @@ int pthread_mutexattr_destroy(pthread_mutexattr_t *attr) { (void)attr; return 0;
  * ==================================================================== */
 
 int pthread_once(pthread_once_t *once_control, void (*init_routine)(void)) {
-    if (once_control && *once_control == 0) {
+    if (!once_control || !init_routine) return EINVAL;
+    if (*once_control == 0) {
         *once_control = 1;
         init_routine();
     }
@@ -104,6 +105,7 @@ static void (*_tls_destructors[MAX_KEYS])(void *);
 static int _tls_next_key = 0;
 
 int pthread_key_create(pthread_key_t *key, void (*destructor)(void *)) {
+    if (!key) return EINVAL;
     if (_tls_next_key >= MAX_KEYS) return EAGAIN;
     *key = _tls_next_key;
     _tls_destructors[_tls_next_key] = destructor;

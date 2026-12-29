@@ -135,6 +135,7 @@ char *strpbrk(const char *s, const char *accept) {
  * ==================================================================== */
 
 char *strtok_r(char *str, const char *delim, char **saveptr) {
+    if (!saveptr) return NULL;
     if (str) *saveptr = str;
     if (!*saveptr) return NULL;
 
@@ -174,6 +175,7 @@ size_t strnlen(const char *s, size_t maxlen) {
 
 char *strndup(const char *s, size_t n) {
     size_t len = strnlen(s, n);
+    if (len == (size_t)-1) { errno = ENOMEM; return NULL; }
     char *dup = (char *)malloc(len + 1);
     if (dup) {
         memcpy(dup, s, len);
