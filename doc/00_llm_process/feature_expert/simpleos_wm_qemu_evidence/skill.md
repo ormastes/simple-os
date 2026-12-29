@@ -265,9 +265,15 @@ or QMP evidence, and TODO806 remains the combined runtime blocker.
   `test/01_unit/os/kernel/boot/pixel_blend_test.shs`.
 - `scripts/qemu/x86_64_image.shs --accel` takes KVM when it is there. Figures
   under TCG say nothing about speed.
-- Measured at 1280x800 under KVM: a dragged window p50 16 ms a frame, a key
-  42 to 50 ms, focus p50 62 ms. The first frame of a new application costs most
-  (it lays out a page it has not seen).
+- Measured at 1280x800 under KVM (2026-12-30, glass on): a dragged window p50
+  14.5 ms a frame, a corner resize of a window with a page 108 ms. The first
+  frame of a new application costs most (it lays out a page it has not seen).
+- `scripts/qemu/x86_64_image.shs --simple <checkout>` builds the committed
+  library, not the files in the checkout. Commit before you measure.
+- A partial repaint draws clipped batches with the renderer of the full frame,
+  on every CPU backend. Do not write a second painter for it.
+- `set_wm_theme_glass` must be the same in both compositors, or the host and
+  SimpleOS look different.
 - Memory is given back only when the loop is idle
   (`simpleos_reclaim_collect.h`). A number that looks like an address keeps its
   block, so do not put raw page tables or random data in the root ranges.
