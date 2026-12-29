@@ -2,6 +2,7 @@
  * blocks that can be reached are there, with their contents. */
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "simpleos_reclaim_collect.h"
 
 #define COUNT 400
@@ -89,9 +90,32 @@ static int list_without_slots(void)
     return h.live_bytes == 0;
 }
 
+/* A picture full of numbers that point far into the picture itself. To look for
+ * its start from each of them took most of a pass: here 16 thousand million steps. */
+static int far_words_are_cheap(void)
+{
+    enum { BYTES = 1 << 24 };
+    static _Alignas(16) unsigned char big[BYTES + 4096];
+    static uint64_t big_map[SIMPLEOS_COLLECT_MAP_WORDS(sizeof big)];
+    static SimpleosReclaimHeap h = {big, sizeof big, 0, NULL, {NULL}};
+    simpleos_reclaim_collect_arm(&h);
+    uintptr_t *picture = simpleos_reclaim_alloc(&h, BYTES);
+    void *lost = simpleos_reclaim_alloc(&h, 64);
+    if (!picture || !lost) return 0;
+    for (size_t i = 0; i < BYTES / 8; ++i) picture[i] = (uintptr_t)&picture[i];
+    const SimpleosCollectRoots roots[] = {{&picture, &picture + 1}};
+    clock_t from = clock();
+    size_t gone = simpleos_reclaim_collect(&h, big_map, roots, 1);
+    double seconds = (double)(clock() - from) / CLOCKS_PER_SEC;
+    if (gone != 96 || !simpleos_reclaim_block(&h, picture)) return 0;
+    if (seconds > 1) printf("FAIL: %.1f s for a picture of 16 MB\n", seconds);
+    return seconds <= 1;
+}
+
 int main(void)
 {
     if (!list_without_slots()) { printf("FAIL: a list without slots\n"); return 1; }
+    if (!far_words_are_cheap()) { printf("FAIL: far words\n"); return 1; }
     unsigned freed = 0, kept = 0;
     for (int round = 0; round < 3000; ++round) {
         if (round == 5) simpleos_reclaim_collect_arm(&heap);
