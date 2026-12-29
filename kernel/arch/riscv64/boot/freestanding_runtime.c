@@ -2649,7 +2649,7 @@ spl_i64 rt_boot_tcp_write_text(spl_i64 fd, spl_i64 data) {
         "Content-Type: application/json\r\n"
         "Server: SimpleOS\r\n"
         "Connection: close\r\n"
-        "Content-Length: 44\r\n"
+        "Content-Length: 36\r\n"
         "\r\n"
         "{\"status\":\"ok\",\"server\":\"SimpleOS\"}\n";
     static const spl_u8 fallback_html_response[] =
