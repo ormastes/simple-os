@@ -177,8 +177,9 @@ Open points:
 
 Before every landing on the SSH server, and for every new compiler, run
 `test/03_system/os/sshd_hardening/before_landing.shs <library checkout> <compiler>
-<work folder>`. It builds two programs natively and runs them: are the secrets gone
-from the buffers that owned them (`ssh_wiped_secrets_main.spl`), and does an event
+<work folder>`. It builds three programs natively and runs them (needs clang): are the secrets gone
+from the buffers that owned them (`ssh_wiped_secrets_main.spl`), does signing leave a copy of
+the host key seed in freed memory (`seed_memory.shs`), and does an event
 cost no more once passwords can be checked (`event_cost_main.spl`). The CI of this
 repository runs neither these nor the specs, so nothing else notices.
 
