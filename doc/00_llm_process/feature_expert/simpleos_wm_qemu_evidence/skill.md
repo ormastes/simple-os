@@ -259,7 +259,19 @@ or QMP evidence, and TODO806 remains the combined runtime blocker.
   (window actions, button and grip hits), `compositor/wm_retained_damage.spl`
   (what a frame must repaint), the scene and taskbar in `simple`. Change a rule
   there, not in one of the two compositors. The host reaches its system through
-  `std.sosix` only: `scripts/check/check-hosted-wm-sosix-only.shs`.
+  `std.sosix` only. `scripts/check/check-hosted-wm-sosix-only.shs` reads all of
+  `hosted/`, `compositor/` and `services/theme/` and has a list of allowed import
+  packages; its header names what is left out (SimpleOS hardware files, measuring
+  programs) and what it does not prove. The
+  shared `compositor_engine2d.spl` uses `sosix.env_read` and `sosix.nano_clock`,
+  which the kernel can link; `sosix.host` is for hosted files only.
+- A native build of the hosted window manager, in a test layout
+  (`scripts/test/test_layout.shs`, folder `run`): `SIMPLE_BOOTSTRAP=1
+  SIMPLE_LIB=$PWD/src SIMPLE_NATIVE_BUILD_TARGET=x86_64-unknown-linux-gnu <seed>
+  native-build --source src/os --source src/lib --source src/app --entry-closure
+  --backend cranelift --target x86_64-unknown-linux-gnu --entry
+  src/os/hosted/hosted_entry.spl -o <file>`. Without the target the slow self-hosted
+  route runs. A window needs `SIMPLE_GUI=1`, a display and `libspl_winit`.
 - Pixels: `examples/simple_os/arch/common/pixel_blend.h` has the two blend
   formulas of the host (solid colour, picture). Test:
   `test/01_unit/os/kernel/boot/pixel_blend_test.shs`.
