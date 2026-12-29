@@ -274,6 +274,9 @@ or QMP evidence, and TODO806 remains the combined runtime blocker.
   on every CPU backend. Do not write a second painter for it.
 - `set_wm_theme_glass` must be the same in both compositors, or the host and
   SimpleOS look different.
+- Text of the built-in font (no font disk) has width and height 0; only its hit
+  box has a size. Code that skips text without a size loses it: the clock had no
+  known place, and each tick repainted the screen.
 - Memory is given back only when the loop is idle
   (`simpleos_reclaim_collect.h`). A number that looks like an address keeps its
   block, so do not put raw page tables or random data in the root ranges.
