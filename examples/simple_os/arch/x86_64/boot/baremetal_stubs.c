@@ -18718,23 +18718,11 @@ static inline uint32_t _bm_unbox_pixel(RuntimeValue slot)
     return (uint32_t)(((uint64_t)slot >> 3) & 0xFFFFFFFFULL);
 }
 
-/* Source-over alpha composite, mirroring engine2d_blend_pixel
- * (runtime_simd_dispatch.c:697) operation for operation, including the
- * two early exits -- which are also what keeps out_a >= 1, so the three
- * divisions below can never divide by zero. */
-static uint32_t _bm_blend_pixel(uint32_t sp, uint32_t dp)
+#include "../../common/pixel_blend.h"
+
+static inline uint32_t _bm_blend_pixel(uint32_t sp, uint32_t dp)
 {
-    uint32_t sa = (sp >> 24) & 0xFFu;
-    if (sa == 255u) return sp;
-    if (sa == 0u) return dp;
-    uint32_t da = (dp >> 24) & 0xFFu;
-    uint32_t inv = 255u - sa;
-    uint32_t dst_weight = (da * inv) / 255u;
-    uint32_t out_a = sa + dst_weight;          /* >= sa >= 1 */
-    uint32_t r = (((sp >> 16) & 0xFFu) * sa + ((dp >> 16) & 0xFFu) * dst_weight) / out_a;
-    uint32_t g = (((sp >> 8) & 0xFFu) * sa + ((dp >> 8) & 0xFFu) * dst_weight) / out_a;
-    uint32_t b = ((sp & 0xFFu) * sa + (dp & 0xFFu) * dst_weight) / out_a;
-    return (out_a << 24) | (r << 16) | (g << 8) | b;
+    return simpleos_blend_pixel(sp, dp, 0);
 }
 
 /* rt_engine2d_simd_fill_span_u32: fill dst[offset .. offset+count) with a
@@ -18978,13 +18966,19 @@ RuntimeValue rt_engine2d_simd_blend_const_span_u32(RuntimeValue dst, int64_t off
     if (sa == 0u) return dst;
     for (int64_t i = 0; i < n; i++) {
         uint32_t dp = _bm_unbox_pixel(items[off + i]);
-        items[off + i] = _bm_box_pixel(_bm_blend_pixel(sp, dp));
+        items[off + i] = _bm_box_pixel(simpleos_blend_pixel(sp, dp, 1));
     }
     return dst;
 }
 
 #define SIMPLEOS_DEFINE_RT_GUI_BLEND_SPAN8 1
 #include "direct_lfb_blend_span.h"
+
+RuntimeValue rt_gui_blend_rect8(RuntimeValue framebuffer_addr, RuntimeValue xy, RuntimeValue wh, RuntimeValue color)
+{
+    return simpleos_blend_scanout_rect(g_fb_addr, g_fb_width, g_fb_height, g_fb_pitch,
+        (uint64_t)framebuffer_addr, (uint64_t)xy, (uint64_t)wh, (uint32_t)(uint64_t)color);
+}
 
 /* rt_font_glyph_index is NOT implemented here -- see the report. The
  * freestanding build has no TrueType table parser (glass_render.c's

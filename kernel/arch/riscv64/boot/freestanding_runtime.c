@@ -3469,6 +3469,15 @@ spl_u64 rt_gui_blend_span8(spl_u64 framebuffer_addr, spl_u64 width,
     return 0ULL;
 }
 
+/* As above. */
+spl_u64 rt_gui_blend_rect8(spl_u64 framebuffer_addr, spl_u64 xy, spl_u64 wh, spl_u64 color) {
+    (void)framebuffer_addr;
+    (void)xy;
+    (void)wh;
+    (void)color;
+    return 0ULL;
+}
+
 spl_i64 rt_gui_flush(void) {
     if (!g_rt_display_ready || !g_rt_gpu_fb) {
         return -1;

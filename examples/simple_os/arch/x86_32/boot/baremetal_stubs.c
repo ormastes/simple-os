@@ -1138,6 +1138,12 @@ RuntimeValue rt_gui_blend_span8(uint64_t framebuffer_addr, uint32_t width,
     return 0;
 }
 
+RuntimeValue rt_gui_blend_rect8(uint64_t framebuffer_addr, uint64_t xy, uint64_t wh, uint64_t color)
+{
+    (void)framebuffer_addr; (void)xy; (void)wh; (void)color;
+    return 0;
+}
+
 static int x86_32_initrd_contains_ascii(const char *needle)
 {
     if (x86_32_initrd_start == 0U || x86_32_initrd_end <= x86_32_initrd_start) return 0;

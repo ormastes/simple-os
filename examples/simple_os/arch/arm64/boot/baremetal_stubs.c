@@ -3978,21 +3978,11 @@ static inline uint32_t _arm64_unbox_pixel(RuntimeValue slot)
     return (uint32_t)(uint64_t)rt_value_as_u64(slot);
 }
 
+#include "../../common/pixel_blend.h"
+
 static inline uint32_t _arm64_blend_pixel(uint32_t sp, uint32_t dp)
 {
-    uint32_t sa = (sp >> 24) & 0xFFu;
-    if (sa == 255u) return sp;
-    if (sa == 0u) return dp;
-    uint32_t da = (dp >> 24) & 0xFFu;
-    uint32_t inv = 255u - sa;
-    uint32_t dst_weight = (da * inv + 127u) / 255u;
-    uint32_t out_a = sa + dst_weight;
-    if (out_a == 0u) return 0u;
-    uint32_t half = out_a / 2u;
-    uint32_t r = (((sp >> 16) & 0xFFu) * sa + ((dp >> 16) & 0xFFu) * dst_weight + half) / out_a;
-    uint32_t g = (((sp >> 8) & 0xFFu) * sa + ((dp >> 8) & 0xFFu) * dst_weight + half) / out_a;
-    uint32_t b = ((sp & 0xFFu) * sa + (dp & 0xFFu) * dst_weight + half) / out_a;
-    return (out_a << 24) | (r << 16) | (g << 8) | b;
+    return simpleos_blend_pixel(sp, dp, 0);
 }
 
 RuntimeValue rt_gui_blend_span8(RuntimeValue framebuffer_addr, RuntimeValue width,
@@ -4031,6 +4021,12 @@ RuntimeValue rt_gui_blend_span8(RuntimeValue framebuffer_addr, RuntimeValue widt
         dst[i] = _arm64_blend_pixel(sp, dp);
     }
     return 1;
+}
+
+RuntimeValue rt_gui_blend_rect8(RuntimeValue framebuffer_addr, RuntimeValue xy, RuntimeValue wh, RuntimeValue color)
+{
+    return simpleos_blend_scanout_rect(g_fb_addr, g_fb_w, g_fb_h, g_fb_w * 4u,
+        (uint64_t)framebuffer_addr, (uint64_t)xy, (uint64_t)wh, (uint32_t)(uint64_t)color);
 }
 
 int64_t rt_simpleos_socket_connect_bytes(uint64_t fd, int64_t sockaddr) { (void)fd; (void)sockaddr; return -38; }
@@ -10150,7 +10146,7 @@ int64_t rt_engine2d_simd_blend_const_span_u32(int64_t dst, int64_t offset, int64
     if (a == 255u) return rt_engine2d_simd_fill_span_u32(dst, offset, (int64_t)n, const_color);
     for (uint64_t i = 0; i < n; i++) {
         uint32_t dp = _arm64_unbox_pixel(da->items[(uint64_t)offset + i]);
-        da->items[(uint64_t)offset + i] = ENCODE_INT(_arm64_blend_argb_u32(dp, sp));
+        da->items[(uint64_t)offset + i] = ENCODE_INT(simpleos_blend_pixel(sp, dp, 1));
     }
     g_arm64_neon_simd_hits++;
     return dst;

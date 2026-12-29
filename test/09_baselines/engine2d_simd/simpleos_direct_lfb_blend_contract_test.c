@@ -35,21 +35,8 @@ static RuntimeArray *_bm_pixel_array_from_abi(RuntimeValue value) {
 static uint32_t _bm_unbox_pixel(RuntimeValue value) {
     return (uint32_t)((uint64_t)value >> 3);
 }
-static uint32_t _bm_blend_pixel(uint32_t src, uint32_t dst) {
-    uint32_t sa = src >> 24;
-    if (sa == 255u) return src;
-    if (sa == 0u) return dst;
-    uint32_t da = dst >> 24;
-    uint32_t inv = 255u - sa;
-    uint32_t dw = (da * inv) / 255u;
-    uint32_t oa = sa + dw;
-    uint32_t r = ((((src >> 16) & 255u) * sa) +
-                  (((dst >> 16) & 255u) * dw)) / oa;
-    uint32_t g = ((((src >> 8) & 255u) * sa) +
-                  (((dst >> 8) & 255u) * dw)) / oa;
-    uint32_t b = (((src & 255u) * sa) + ((dst & 255u) * dw)) / oa;
-    return (oa << 24) | (r << 16) | (g << 8) | b;
-}
+#include "pixel_blend.h"
+static uint32_t _bm_blend_pixel(uint32_t src, uint32_t dst) { return simpleos_blend_pixel(src, dst, 0); }
 
 #define SIMPLEOS_DEFINE_RT_GUI_BLEND_SPAN8 1
 #include "direct_lfb_blend_span.h"
