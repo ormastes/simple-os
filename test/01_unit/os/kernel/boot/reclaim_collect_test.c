@@ -1,0 +1,108 @@
+/* simpleos_reclaim_collect() on random object graphs: after each pass exactly the
+ * blocks that can be reached are there, with their contents. */
+#include <stdio.h>
+#include <string.h>
+#include "simpleos_reclaim_collect.h"
+
+#define COUNT 400
+#define SLOTS 6
+static _Alignas(16) unsigned char storage[1 << 20];
+static SimpleosReclaimHeap heap = {storage, sizeof storage, 0, NULL, {NULL}};
+static uint64_t map[SIMPLEOS_COLLECT_MAP_WORDS(sizeof storage)];
+static uintptr_t *block[COUNT];
+static size_t words[COUNT];
+static int link_to[COUNT][SLOTS], old[COUNT], keep[COUNT];
+static uintptr_t root[8];
+static int root_to[8];
+static unsigned seed = 7;
+
+static unsigned dice(unsigned n)
+{
+    seed = seed * 1103515245u + 12345u;
+    return (seed >> 8) % n;
+}
+
+/* One of the ways in which the kernel writes down the address of a block. */
+static uintptr_t written(int to)
+{
+    if (to < 0) return dice(2) ? 0 : ((uintptr_t)0xFF << 24 | dice(1 << 24));   /* a pixel */
+    uintptr_t at = (uintptr_t)block[to];
+    switch (dice(5)) {
+    case 0: return at;
+    case 1: return at | 1;                                      /* tagged */
+    case 2: return at + dice((unsigned)(words[to] * 8));        /* in the middle */
+    case 3: return at << 3;                                     /* boxed integer */
+    default: return at | (uintptr_t)0xFFFFC00000000000u;        /* upper half */
+    }
+}
+
+static void reach(int i)
+{
+    if (i < 0 || keep[i]) return;
+    keep[i] = 1;
+    for (int s = 0; s < SLOTS; ++s) reach(link_to[i][s]);
+}
+
+static int counters_right(void)
+{
+    size_t live = 0, seen = 0;
+    SimpleosHeapBlock *before = NULL;
+    for (unsigned char *at = storage; at < storage + heap.used; before = (SimpleosHeapBlock *)at, at += simpleos_reclaim_span(before)) {
+        SimpleosHeapBlock *b = (SimpleosHeapBlock *)at;
+        if (b->previous != before || (b->span_flags & SIMPLEOS_HEAP_MARK)) return 0;
+        if (before && !((before->span_flags | b->span_flags) & SIMPLEOS_HEAP_LIVE)) return 0;
+        if (b->span_flags & SIMPLEOS_HEAP_LIVE) { live += simpleos_reclaim_span(b); ++seen; if (b->free_next) return 0; }
+    }
+    return live == heap.live_bytes && before == heap.last && seen <= COUNT;
+}
+
+int main(void)
+{
+    unsigned freed = 0, kept = 0;
+    for (int round = 0; round < 3000; ++round) {
+        if (round == 5) simpleos_reclaim_collect_arm(&heap);
+        for (int i = 0; i < COUNT; ++i) {
+            if (block[i] || dice(3)) continue;
+            /* Even: an odd one leaves a word of padding with an old address in
+             * it, and that may keep a block. */
+            words[i] = (SLOTS + 2 + dice(dice(40) ? 30 : 4000)) & ~1u;
+            block[i] = simpleos_reclaim_alloc(&heap, words[i] * 8);
+            if (!block[i]) continue;
+            old[i] = round < 5;
+            for (size_t w = 0; w < words[i]; ++w) block[i][w] = 0;
+            for (int s = 0; s < SLOTS; ++s) link_to[i][s] = -1;
+            block[i][SLOTS] = (uintptr_t)i + 1;
+        }
+        for (int n = 0; n < 300; ++n) {     /* change some links */
+            int i = (int)dice(COUNT), s = (int)dice(SLOTS), to = dice(3) ? -1 : (int)dice(COUNT);
+            if (!block[i] || (to >= 0 && !block[to])) continue;
+            link_to[i][s] = to;
+            block[i][s] = written(to);
+        }
+        for (int r = 0; r < 8; ++r) {
+            root_to[r] = dice(2) ? -1 : (int)dice(COUNT);
+            if (root_to[r] >= 0 && !block[root_to[r]]) root_to[r] = -1;
+            root[r] = written(root_to[r]);
+        }
+        memset(keep, 0, sizeof keep);
+        for (int r = 0; r < 8; ++r) reach(root_to[r]);
+        for (int i = 0; i < COUNT; ++i) if (block[i] && old[i]) reach(i);
+        size_t was = heap.live_bytes;
+        const SimpleosCollectRoots roots[] = {{root, root + 3}, {root + 3, root + 8}};
+        size_t gone = simpleos_reclaim_collect(&heap, map, roots, 2);
+        if (was - heap.live_bytes != gone) { printf("FAIL: round %d count\n", round); return 1; }
+        for (int i = 0; i < COUNT; ++i) {
+            if (!block[i]) continue;
+            int there = simpleos_reclaim_block(&heap, block[i]) != NULL;
+            if (there != keep[i] || (there && block[i][SLOTS] != (uintptr_t)i + 1)) {
+                printf("FAIL: round %d block %d there=%d reachable=%d\n", round, i, there, keep[i]);
+                return 1;
+            }
+            if (there) ++kept; else { ++freed; block[i] = NULL; }
+        }
+        if (!counters_right()) { printf("FAIL: round %d heap\n", round); return 1; }
+    }
+    if (freed < 10000 || kept < 10000) { printf("FAIL: too little happened: %u %u\n", freed, kept); return 1; }
+    printf("PASS: 3000 passes, %u blocks given back, %u kept\n", freed, kept);
+    return 0;
+}

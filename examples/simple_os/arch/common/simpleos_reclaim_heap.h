@@ -4,8 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Single-owner freestanding heap. Explicit free is the ONLY release boundary:
- * retained RuntimeValue objects are never reclaimed by frame-wide rewinding.
+/* Single-owner freestanding heap. A block is released by an explicit free, or by
+ * simpleos_reclaim_collect.h once nothing refers to it: retained RuntimeValue
+ * objects are never reclaimed by frame-wide rewinding.
  * Physical links coalesce neighbours; size bins avoid scanning live objects.
  * The caller supplies 16-byte-aligned storage and serializes access, as it did
  * for the former bump heap. No allocation moves except explicit realloc. */
@@ -23,6 +24,9 @@ struct SimpleosHeapBlock {
 /* The block starts with a HeapHeader. The span is a multiple of 16, so this and
  * three more bits are free. A move keeps it, free drops it. */
 #define SIMPLEOS_HEAP_OBJECT ((size_t)2)
+/* For simpleos_reclaim_collect.h: the block may be collected; it was reached. */
+#define SIMPLEOS_HEAP_COLLECT ((size_t)4)
+#define SIMPLEOS_HEAP_MARK ((size_t)8)
 #define SIMPLEOS_HEAP_FLAGS ((size_t)15)
 
 typedef struct {
@@ -35,6 +39,7 @@ typedef struct {
     size_t live_bytes;
     size_t object_bytes;    /* of these in blocks marked SIMPLEOS_HEAP_OBJECT */
     size_t objects;
+    size_t new_flags;       /* 0, or SIMPLEOS_HEAP_COLLECT for blocks made from now on */
 } SimpleosReclaimHeap;
 
 _Static_assert(sizeof(SimpleosHeapBlock) % SIMPLEOS_HEAP_ALIGNMENT == 0,
@@ -157,13 +162,13 @@ static inline void *simpleos_reclaim_alloc(SimpleosReclaimHeap *heap, size_t byt
             else heap->last = tail;
             simpleos_reclaim_insert(heap, tail);
         }
-        block->span_flags |= SIMPLEOS_HEAP_LIVE;
+        block->span_flags |= SIMPLEOS_HEAP_LIVE | heap->new_flags;
         heap->live_bytes += simpleos_reclaim_span(block);
         return block + 1;
     }
     if (heap->used > heap->capacity || needed > heap->capacity - heap->used) return NULL;
     block = (SimpleosHeapBlock *)(heap->storage + heap->used);
-    block->span_flags = needed | SIMPLEOS_HEAP_LIVE;
+    block->span_flags = needed | SIMPLEOS_HEAP_LIVE | heap->new_flags;
     block->previous = heap->last;
     block->free_next = block->free_previous = NULL;
     heap->last = block;

@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "../../common/x86_64_array_layout.h"
 #include "../../common/simpleos_reclaim_heap.h"
+#include "../../common/simpleos_reclaim_collect.h"
 
 #include "embedded_ssh_host_rsa.h"
 #include "embedded_ssh_host_rsa_crt.h"
@@ -825,6 +826,61 @@ int64_t rt_heap_registry_count(void)
 int64_t rt_heap_aux_live_bytes(void)
 {
     return (int64_t)(_heap_state.live_bytes - _heap_state.object_bytes);
+}
+
+/* Give back what nothing refers to any more, if at least `growth` bytes came
+ * since the last time. The first call only says that the start is over: what was
+ * made until then (drivers, their rings, page tables) is never given back.
+ *
+ * Only for the desktop loop. All addresses are then in .data and .bss, on the
+ * boot stack, in the heap or in these registers: tasks have no kernel stack of
+ * their own (kernel_stack is 0 in every scheduler row; the system call and trap
+ * stacks are in .bss), a second CPU only halts, and the PS/2 interrupt handler
+ * does not use the heap. On any other stack, or with a linker script that does
+ * not name the ranges, nothing is done. */
+extern char __data_start[] __attribute__((weak));
+extern char __bss_end[] __attribute__((weak));
+extern char _stack_bottom[] __attribute__((weak));
+extern char _stack_top[] __attribute__((weak));
+static uint64_t _collect_map[SIMPLEOS_COLLECT_MAP_WORDS(SIMPLEOS_BAREMETAL_HEAP_BYTES)];
+
+__attribute__((noinline)) int64_t rt_x86_64_heap_collect(int64_t growth)
+{
+    static size_t kept;
+    if (!_heap_state.new_flags) {
+        simpleos_reclaim_collect_arm(&_heap_state);
+        kept = _heap_state.live_bytes;
+        return 0;
+    }
+    if (_heap_state.live_bytes < kept) kept = _heap_state.live_bytes;
+    if (growth < 0 || _heap_state.live_bytes - kept < (size_t)growth) return 0;
+    uintptr_t registers[6];     /* the ones a called function must keep */
+    __asm__ volatile("movq %%rbx, 0(%0)\n\tmovq %%rbp, 8(%0)\n\tmovq %%r12, 16(%0)\n\t"
+                     "movq %%r13, 24(%0)\n\tmovq %%r14, 32(%0)\n\tmovq %%r15, 40(%0)"
+                     : : "r"(registers) : "memory");
+    const char *here = (const char *)registers;
+    if (!__data_start || !__bss_end || !_stack_bottom || !_stack_top ||
+        here < _stack_bottom || here >= _stack_top) return 0;
+    /* All of .data and .bss but the heap and the map, whichever comes first. */
+    const char *map = (const char *)_collect_map;
+    int heap_first = (uintptr_t)_heap < (uintptr_t)map;
+    const char *one = heap_first ? _heap : map, *two = heap_first ? map : _heap;
+    const SimpleosCollectRoots roots[] = {
+        {here, _stack_top},     /* the registers above are the start of this */
+        {__data_start, one},
+        {one + (heap_first ? sizeof(_heap) : sizeof(_collect_map)), two},
+        {two + (heap_first ? sizeof(_collect_map) : sizeof(_heap)), __bss_end},
+    };
+    size_t freed = simpleos_reclaim_collect(&_heap_state, _collect_map, roots, 4);
+    kept = _heap_state.live_bytes;
+    serial_puts("[heap] collected freed=");
+    serial_put_hex((uint64_t)freed);
+    serial_puts(" kept=");
+    serial_put_hex((uint64_t)kept);
+    serial_puts(" top=");
+    serial_put_hex((uint64_t)_heap_off);
+    serial_puts("\r\n");
+    return (int64_t)freed;
 }
 
 uint64_t rt_baremetal_heap_reserved_end(void)
