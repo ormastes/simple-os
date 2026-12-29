@@ -252,3 +252,24 @@ convergence are kernel/service details, but they must be included in B's
 post-TODO667 focused retained ledger before WM consumes IPC evidence. They do
 not substitute for authenticated sender PID, PID/liveness, revision, scanout,
 or QMP evidence, and TODO806 remains the combined runtime blocker.
+
+## Speed and sharing of the x86_64 desktop (2026-12-29)
+
+- Shared with the host window manager: `compositor/wm_action_lifecycle.spl`
+  (window actions, button and grip hits), `compositor/wm_retained_damage.spl`
+  (what a frame must repaint), the scene and taskbar in `simple`. Change a rule
+  there, not in one of the two compositors. The host reaches its system through
+  `std.sosix` only: `scripts/check/check-hosted-wm-sosix-only.shs`.
+- Pixels: `examples/simple_os/arch/common/pixel_blend.h` has the two blend
+  formulas of the host (solid colour, picture). Test:
+  `test/01_unit/os/kernel/boot/pixel_blend_test.shs`.
+- `scripts/qemu/x86_64_image.shs --accel` takes KVM when it is there. Figures
+  under TCG say nothing about speed.
+- Measured at 1280x800 under KVM: a dragged window p50 16 ms a frame, a key
+  42 to 50 ms, focus p50 62 ms. The first frame of a new application costs most
+  (it lays out a page it has not seen).
+- Memory is given back only when the loop is idle
+  (`simpleos_reclaim_collect.h`). A number that looks like an address keeps its
+  block, so do not put raw page tables or random data in the root ranges.
+- To compare two kernels, take the same screens and count different pixels. A
+  kernel that fills freed blocks with a pattern shows a block freed too early.
