@@ -1,0 +1,351 @@
+# Focused bounds, smuggling, overflow, cap, and cleanup tests for
+# kernel/net/* and services/netstack/* hardening (Wave 239A).
+use std.spec.*
+use std.io_runtime.{file_read}
+use os.drivers.virtio.virtio_net.{VirtioNetDriver}
+use os.services.netstack.netstack_init.{net_start_with_driver}
+use os.kernel.net.driver_shim_state.{
+    DRIVER_MAX_HANDLES, DRIVER_MAX_PENDING, DRIVER_MAX_COMPLETED,
+    PendingOp, CompletedOp, OP_TYPE_TIMEOUT,
+    driver_create, driver_destroy, driver_get, driver_get_index,
+    driver_has_pending_room, driver_has_completed_room,
+    driver_add_pending, driver_add_completed, g_drivers
+}
+use os.kernel.net.driver_shim.{
+    DRIVER_MAX_TICK,
+    rt_driver_create, rt_driver_destroy,
+    rt_driver_submit_accept, rt_driver_submit_connect, rt_driver_submit_recv,
+    rt_driver_submit_read, rt_driver_submit_open, rt_driver_submit_close,
+    rt_driver_submit_fsync, rt_driver_submit_timeout,
+    rt_driver_poll, rt_driver_poll_id, rt_driver_poll_flags, rt_driver_cancel
+}
+use os.kernel.net.embedded_certs.{
+    get_embedded_cert_der, get_embedded_key_der, has_embedded_certs,
+    _hex_to_bytes, _der_sequence_valid
+}
+use os.kernel.net.event_loop_shim.{
+    EVENT_LOOP_MAX_LOOPS,
+    rt_event_loop_create, rt_event_loop_register, rt_event_loop_deregister,
+    rt_event_loop_poll, rt_event_loop_poll_get_fd, rt_event_loop_close
+}
+use os.kernel.net.http_baremetal.{
+    SIMPLEOS_HTTP_RESPONSE, HTTP_MAX_REQUEST_BYTES, HTTP_MAX_HEADER_BYTES, HTTP_MAX_HEADER_COUNT,
+    http_baremetal_validate_request, http_baremetal_handle_request
+}
+use os.kernel.net.tcp_shim_state.{
+    SHIM_MAX_UNUSED_ENTRIES,
+    shim_add, shim_get, shim_remove, parse_ip_port, address_of, port_of,
+    g_unused_entries
+}
+use os.kernel.net.thread_shim.{
+    SIMPLEOS_CONDVAR_CAPACITY,
+    spl_condvar_create, spl_condvar_wait, spl_condvar_wait_timeout,
+    spl_condvar_signal, spl_condvar_broadcast
+}
+use os.kernel.net.virtio_net_pci_start.{net_port_bar, _pages}
+use os.services.netstack.tcp_connection.{TcpSaid, TCP_SAID_HARD_CAP}
+use os.services.netstack.net_dma.{
+    NET_DMA_MAX_BUFFER_BYTES, NET_DMA_MAX_SRIOV_VFS,
+    NetDmaBuffer, NetDmaPool, SriovCapability, NetAccelReport
+}
+use os.services.netstack.net_test_scaffold.{HttpCapReport, QemuTestPhase, BenchmarkResult}
+
+fn _repeat(s: text, n: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        out = out + s
+        i = i + 1
+    out
+
+describe "driver_shim and driver_shim_state hardening":
+    it "reuses dead slots without reusing stale handles and enforces handle cap":
+        var handles: [i64] = []
+        var i: i64 = 0
+        while i < DRIVER_MAX_HANDLES:
+            val h = rt_driver_create(8)
+            expect(h > 0).to_equal(true)
+            handles.push(h)
+            i = i + 1
+        expect(rt_driver_create(8)).to_equal(-1)
+
+        val first = handles[0]
+        rt_driver_destroy(first)
+        expect(driver_get(first) == nil).to_equal(true)
+        val replacement = rt_driver_create(8)
+        expect(replacement > first).to_equal(true)
+        expect(driver_get(first) == nil).to_equal(true)
+        expect(driver_get(replacement) != nil).to_equal(true)
+        expect(g_drivers.len().to_i64() <= DRIVER_MAX_HANDLES).to_equal(true)
+
+        rt_driver_destroy(replacement)
+        var j: u64 = 1
+        while j < handles.len():
+            rt_driver_destroy(handles[j])
+            j = j + 1
+
+    it "rejects invalid submit arguments and saturates timeout ticks":
+        val h = rt_driver_create(16)
+        expect(h > 0).to_equal(true)
+
+        expect(rt_driver_submit_accept(h, -1)).to_equal(-1)
+        expect(rt_driver_submit_connect(h, -1, "10.0.2.2", 80)).to_equal(-1)
+        expect(rt_driver_submit_connect(h, 3, "10.0.2.2", 0)).to_equal(-1)
+        expect(rt_driver_submit_connect(h, 3, "10.0.2.2", 65536)).to_equal(-1)
+        expect(rt_driver_submit_connect(h, 3, "", 80)).to_equal(-1)
+        expect(rt_driver_submit_connect(h, 3, _repeat("a", 257), 80)).to_equal(-1)
+        expect(rt_driver_submit_recv(h, -1, 16)).to_equal(-1)
+        expect(rt_driver_submit_read(h, -1, 16, 0)).to_equal(-1)
+        expect(rt_driver_submit_read(h, 3, 0, 0)).to_equal(-1)
+        expect(rt_driver_submit_read(h, 3, 16, -1)).to_equal(-1)
+        expect(rt_driver_submit_open(h, "", 0, 0)).to_equal(-1)
+        expect(rt_driver_submit_close(h, -1)).to_equal(-1)
+        expect(rt_driver_submit_fsync(h, -1)).to_equal(-1)
+        expect(rt_driver_submit_timeout(h, -1)).to_equal(-1)
+
+        # Near-max timeout saturates instead of wrapping negative or firing immediately.
+        val t_op = rt_driver_submit_timeout(h, DRIVER_MAX_TICK)
+        expect(t_op > 0).to_equal(true)
+        expect(rt_driver_poll(h, 0, 10)).to_equal(0)
+        expect(rt_driver_poll(h, 8, 10)).to_equal(0)
+        expect(rt_driver_cancel(h, 0)).to_equal(false)
+        expect(rt_driver_cancel(h, 999999)).to_equal(false)
+        expect(rt_driver_cancel(h, t_op)).to_equal(true)
+        expect(rt_driver_cancel(h, t_op)).to_equal(false)
+
+        # Pending queue cap enforced cleanly.
+        var k: i64 = 0
+        while k < DRIVER_MAX_PENDING:
+            expect(rt_driver_submit_timeout(h, 100) > 0).to_equal(true)
+            k = k + 1
+        expect(driver_has_pending_room(h)).to_equal(false)
+        expect(rt_driver_submit_timeout(h, 100)).to_equal(-1)
+        val extra_op = PendingOp(
+            op_id: 99999, op_type: OP_TYPE_TIMEOUT, fd: -1,
+            timeout_target: 100, buf_size: 0, data_text: "", data_len: 0,
+            offset: 0, addr: "", port: 0, flags: 0, mode: 0
+        )
+        driver_add_pending(h, extra_op)
+        val idx = driver_get_index(h)
+        expect(g_drivers[idx.to_u64()].pending.len().to_i64()).to_equal(DRIVER_MAX_PENDING)
+
+        rt_driver_destroy(h)
+
+describe "embedded_certs DER integrity checks":
+    it "accepts valid embedded DER and rejects malformed sequences and hex":
+        expect(has_embedded_certs()).to_equal(true)
+        val cert = get_embedded_cert_der()
+        val key = get_embedded_key_der()
+        expect(_der_sequence_valid(cert)).to_equal(true)
+        expect(_der_sequence_valid(key)).to_equal(true)
+
+        expect(_hex_to_bytes("").len()).to_equal(0)
+        expect(_hex_to_bytes("30a").len()).to_equal(0)
+        expect(_hex_to_bytes("30zz").len()).to_equal(0)
+
+        expect(_der_sequence_valid([])).to_equal(false)
+        expect(_der_sequence_valid([0x31u8, 0x02u8, 0x00u8, 0x00u8])).to_equal(false)
+        expect(_der_sequence_valid([0x30u8, 0x80u8, 0x00u8, 0x00u8])).to_equal(false)
+        expect(_der_sequence_valid([0x30u8, 0x81u8, 0x02u8, 0x00u8, 0x00u8])).to_equal(false)
+        expect(_der_sequence_valid([0x30u8, 0x02u8, 0x00u8, 0x00u8, 0x99u8])).to_equal(false)
+
+describe "event_loop_shim bounds":
+    it "rejects negative timeout below -1, closed loops, and enforces loop cap":
+        net_start_with_driver(VirtioNetDriver.new())
+        var loops: [i64] = []
+        var i: i64 = 0
+        while i < EVENT_LOOP_MAX_LOOPS:
+            val id = rt_event_loop_create()
+            expect(id > 0).to_equal(true)
+            loops.push(id)
+            i = i + 1
+        expect(rt_event_loop_create()).to_equal(-1)
+
+        val l0 = loops[0]
+        expect(rt_event_loop_poll(l0, 8, -2)).to_equal(-1)
+        expect(rt_event_loop_poll_get_fd(0)).to_equal(-1)
+        expect(rt_event_loop_poll(l0, 8, 0)).to_equal(0)
+        expect(rt_event_loop_register(l0, -1, 0, 1, false)).to_equal(false)
+
+        expect(rt_event_loop_close(l0)).to_equal(true)
+        expect(rt_event_loop_deregister(l0, 100)).to_equal(false)
+        var j: u64 = 1
+        while j < loops.len():
+            expect(rt_event_loop_close(loops[j])).to_equal(true)
+            j = j + 1
+
+describe "kernel/net/http_baremetal smuggling and length hardening":
+    it "fixes Content-Length on SIMPLEOS_HTTP_RESPONSE to match exact body bytes":
+        val sep = SIMPLEOS_HTTP_RESPONSE.find("\r\n\r\n")
+        expect(sep >= 0).to_equal(true)
+        val body = SIMPLEOS_HTTP_RESPONSE.slice(sep + 4, SIMPLEOS_HTTP_RESPONSE.len())
+        expect(body.len()).to_equal(36)
+        expect(SIMPLEOS_HTTP_RESPONSE).to_contain("Content-Length: 36\r\n")
+
+    it "accepts valid GET and exact POST requests and routes safely":
+        expect(http_baremetal_handle_request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_equal(SIMPLEOS_HTTP_RESPONSE)
+        expect(http_baremetal_handle_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_equal(SIMPLEOS_HTTP_RESPONSE)
+        expect(http_baremetal_handle_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")).to_start_with("HTTP/1.1 404 Not Found")
+        expect(http_baremetal_validate_request("POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello").is_ok()).to_equal(true)
+
+    it "fails closed on smuggling, CRLF, control bytes, TE, bad CL, and oversized requests":
+        expect(http_baremetal_handle_request("")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("GET / HTTP/1.1\r\nHost: a")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("GET / HTTP/1.1\r\nHost: a\nX: 1\r\n\r\n")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("GET / HTTP/1.1\r\nHost: a\rX: 1\r\n\r\n")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("GET / HTTP/1.1\r\nBad Header: 1\r\n\r\n")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("GET / HTTP/1.1\r\nHost: a\x7f\r\n\r\n")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("POST / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\nhello")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhelloEXTRA")).to_start_with("HTTP/1.1 400 Bad Request")
+        expect(http_baremetal_handle_request("GET / HTTP/1.1\r\nHost: a\r\n\r\nsmuggled")).to_start_with("HTTP/1.1 400 Bad Request")
+
+        val too_many = "GET / HTTP/1.1\r\n" + _repeat("X: 1\r\n", HTTP_MAX_HEADER_COUNT + 1) + "\r\n"
+        expect(http_baremetal_handle_request(too_many)).to_start_with("HTTP/1.1 400 Bad Request")
+
+        val huge_hdr = "GET / HTTP/1.1\r\nX-Big: " + _repeat("a", HTTP_MAX_HEADER_BYTES + 1) + "\r\n\r\n"
+        expect(http_baremetal_handle_request(huge_hdr)).to_start_with("HTTP/1.1 413 Payload Too Large")
+
+describe "tcp_shim_state, thread_shim, virtio_net_pci_start, and TcpSaid bounds":
+    it "guards tcp_shim_state against bad os_fd, oversized addresses, and stale freelist":
+        expect(parse_ip_port("")).to_equal(-1)
+        expect(parse_ip_port("00000000000000000001.0.0.1:80")).to_equal(-1)
+        expect(address_of(-1)).to_equal(0u32)
+        expect(port_of(-1)).to_equal(0u16)
+        expect(shim_add(-1, "", "", false, false)).to_equal(-1)
+        expect(shim_add(0x80000000, "", "", false, false)).to_equal(-1)
+
+        var fds: [i64] = []
+        var i: i64 = 0
+        while i < SHIM_MAX_UNUSED_ENTRIES + 10:
+            val fd = shim_add(i + 1, "10.0.2.15:80", "10.0.2.2:1234", false, false)
+            expect(fd >= 100).to_equal(true)
+            fds.push(fd)
+            i = i + 1
+        var j: u64 = 0
+        while j < fds.len():
+            shim_remove(fds[j])
+            j = j + 1
+        expect(g_unused_entries.len().to_i64() <= SHIM_MAX_UNUSED_ENTRIES).to_equal(true)
+        if g_unused_entries.len() > 0:
+            val cleared = g_unused_entries[g_unused_entries.len() - 1]
+            expect(cleared.os_fd).to_equal(-1i32)
+            expect(cleared.bound_addr).to_equal("")
+            expect(cleared.peer_addr_text).to_equal("")
+
+    it "validates condvar handles and caps condvar capacity":
+        expect(spl_condvar_wait(0, 1)).to_equal(false)
+        expect(spl_condvar_signal(0)).to_equal(false)
+        expect(spl_condvar_broadcast(0)).to_equal(false)
+        expect(spl_condvar_signal(9999)).to_equal(false)
+        val cv = spl_condvar_create()
+        expect(cv > 0).to_equal(true)
+        expect(spl_condvar_wait(cv, 0)).to_equal(false)
+        expect(spl_condvar_wait(cv, 1)).to_equal(true)
+        expect(spl_condvar_wait_timeout(cv, 1, -1)).to_equal(false)
+        expect(spl_condvar_signal(cv)).to_equal(true)
+        expect(spl_condvar_broadcast(cv)).to_equal(true)
+        var n: i64 = 1
+        while n < SIMPLEOS_CONDVAR_CAPACITY:
+            expect(spl_condvar_create() > 0).to_equal(true)
+            n = n + 1
+        expect(spl_condvar_create()).to_equal(0)
+
+    it "rejects invalid PCI BAR0 values and overflowing DMA page counts":
+        expect(net_port_bar(0u32)).to_equal(0u64)
+        expect(net_port_bar(0xFE000000u32)).to_equal(0u64)
+        expect(net_port_bar(0xFFFFFFFFu32)).to_equal(0u64)
+        expect(net_port_bar(0x00010001u32)).to_equal(0u64)
+        expect(net_port_bar(0x0000C001u32)).to_equal(0xC000u64)
+
+        expect(_pages(0u64)).to_equal(0u64)
+        expect(_pages(1u64)).to_equal(1u64)
+        expect(_pages(4096u64)).to_equal(1u64)
+        expect(_pages(4097u64)).to_equal(2u64)
+        expect(_pages(0xFFFFFFFFFFFFF001u64)).to_equal(0u64)
+        expect(_pages(0xFFFFFFFFFFFFFFFFu64)).to_equal(0u64)
+
+    it "bounds TcpSaid growth and handles negative count":
+        var said = TcpSaid.new()
+        said.count = -5
+        val _first = said.next()
+        expect(said.count).to_equal(1)
+        var i: i64 = 0
+        while i < TCP_SAID_HARD_CAP + 20:
+            val _h = said.next()
+            i = i + 1
+        expect(said.headers.len().to_i64()).to_equal(TCP_SAID_HARD_CAP)
+        expect(said.count).to_equal(TCP_SAID_HARD_CAP)
+
+describe "net_dma and net_test_scaffold hardening":
+    it "validates DMA buffers, pools, SR-IOV capabilities, and accel reports":
+        val bad_id = NetDmaBuffer.rx_buffer(-1, 1500, "virtio0")
+        expect(bad_id.buffer_id).to_equal(-1)
+        expect(bad_id.map_dma().is_ready()).to_equal(false)
+
+        val bad_len = NetDmaBuffer.tx_buffer(1, NET_DMA_MAX_BUFFER_BYTES + 1, "virtio0")
+        expect(bad_len.buffer_id).to_equal(-1)
+        expect(bad_len.map_dma().is_ready()).to_equal(false)
+
+        val bad_dev = NetDmaBuffer.rx_buffer(1, 1500, "")
+        expect(bad_dev.map_dma().is_ready()).to_equal(false)
+
+        val good = NetDmaBuffer.rx_buffer(1, 1500, "virtio0").map_dma()
+        expect(good.is_ready()).to_equal(true)
+        expect(good.unmap_dma().is_ready()).to_equal(false)
+
+        val forged_pool = NetDmaPool(
+            b0_id: -1, b0_dir: "rx", b0_mapped: true,
+            b1_id: 1, b1_dir: "tx", b1_mapped: true,
+            b2_id: -1, b2_dir: "tx", b2_mapped: false,
+            b3_id: -1, b3_dir: "", b3_mapped: false,
+            total: 1
+        )
+        expect(forged_pool.mapped_count()).to_equal(1)
+        expect(forged_pool.rx_count()).to_equal(0)
+        expect(forged_pool.tx_count()).to_equal(1)
+
+        expect(SriovCapability.isolated(-1).can_advertise_isolation()).to_equal(false)
+        expect(SriovCapability.isolated(NET_DMA_MAX_SRIOV_VFS + 1).vf_available()).to_equal(false)
+        val forged_sriov = SriovCapability(has_iommu: true, vf_count: 4, isolation_mode: "trusted")
+        expect(forged_sriov.vf_available()).to_equal(false)
+
+        val bogus_report = NetAccelReport.create(-3, -1, "bogus", "bogus")
+        expect(bogus_report.dma_buffers).to_equal(0)
+        expect(bogus_report.sriov_vfs).to_equal(0)
+        expect(bogus_report.isolation_mode).to_equal("none")
+        expect(bogus_report.accel_tier).to_equal("none")
+        expect(bogus_report.is_accelerated()).to_equal(false)
+        expect(NetAccelReport.create(4, 2, "isolated", "accelerated").is_accelerated()).to_equal(true)
+
+    it "clamps negative metrics and fails closed on negative thresholds in net_test_scaffold":
+        val cap = HttpCapReport.create("basic", false, false, -5)
+        expect(cap.max_connections).to_equal(0)
+        val phase = QemuTestPhase.create("init", -10)
+        expect(phase.timeout_ms).to_equal(0)
+        val bench = BenchmarkResult.create("http", -10, -5, -1, "basic")
+        expect(bench.requests_per_sec).to_equal(0)
+        expect(bench.avg_latency_us).to_equal(0)
+        expect(bench.p99_latency_us).to_equal(0)
+        expect(bench.meets_baseline(-1)).to_equal(false)
+        expect(bench.latency_acceptable(-1)).to_equal(false)
+
+describe "socket_ipc_transport and virtio_net_pci_start source contracts":
+    it "enforces x86_64 IPC port/payload guards and PCI BDF/DMA guards":
+        val ipc = file_read("src/os/kernel/net/socket_ipc_transport.spl")
+        expect(ipc).to_contain("SOCKET_IPC_MAX_PAYLOAD_BYTES")
+        expect(ipc).to_contain("if port == 0u64:")
+        expect(ipc).to_contain("-(EMSGSIZE as i64)")
+        expect(ipc).to_contain("if port == 0u64 or max_len <= 0:")
+
+        val pci = file_read("src/os/kernel/net/virtio_net_pci_start.spl")
+        expect(pci).to_contain("MAX_DMA_PAGES")
+        expect(pci).to_contain("bar0 == 0xFFFFFFFFu32")
+        expect(pci).to_contain("invalid PCI BDF from enumerator")
+
+        val drv = file_read("src/os/kernel/net/driver_shim.spl")
+        val sf_body = drv.split("fn rt_driver_submit_sendfile(")[1].split("fn rt_driver_submit_read(")[0]
+        expect(sf_body).to_contain("if not driver_shim_packet_io_ready():\n        return -1")
+        expect(sf_body).to_contain("return -1")
+        expect(sf_body.contains("result_val: len")).to_equal(false)
