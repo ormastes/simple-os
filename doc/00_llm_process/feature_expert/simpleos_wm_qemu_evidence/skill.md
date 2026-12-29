@@ -292,6 +292,9 @@ or QMP evidence, and TODO806 remains the combined runtime blocker.
 - Memory is given back only when the loop is idle
   (`simpleos_reclaim_collect.h`). A number that looks like an address keeps its
   block, so do not put raw page tables or random data in the root ranges.
+- A time from QEMU depends on the host's cores. This one has two kinds: the same
+  kernel needs 1.7 times as long for a frame, and about twice for a collection, on
+  the slow ones. To compare two kernels, start both with `taskset -c` on one kind.
 - To compare two kernels, take the same screens and count different pixels. A
   kernel that fills freed blocks with a pattern shows a block freed too early.
 - The idle x86_64 desktop sleeps (`x86_idle_wait` in `compositor/ps2_interrupt.spl`,

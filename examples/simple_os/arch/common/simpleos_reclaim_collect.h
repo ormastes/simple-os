@@ -46,7 +46,12 @@ static inline void simpleos_collect_note(SimpleosCollector *c, uintptr_t address
     if (at >= c->heap->used) return;
     size_t bit = at / 16, word = bit / 64;
     uint64_t seen = c->starts[word] & (~(uint64_t)0 >> (63 - bit % 64));
-    while (!seen) seen = c->starts[--word];     /* bit 0 of the map is always set */
+    while (!seen) {     /* bit 0 of the map is always set */
+        /* The start is before this map word, so further away than `inside`. Without
+         * this, the numbers in a picture walked back through all of it. */
+        if (at - word * 1024 >= inside) return;
+        seen = c->starts[--word];
+    }
     size_t start = word * 64 + 63 - (size_t)__builtin_clzll(seen);
     SimpleosHeapBlock *block = (SimpleosHeapBlock *)(c->heap->storage + start * 16);
     if (at - start * 16 > inside) return;
@@ -61,6 +66,7 @@ static inline void simpleos_collect_read(SimpleosCollector *c, const void *from,
     const uintptr_t *p = (const uintptr_t *)(((uintptr_t)from + 7) & ~(uintptr_t)7);
     uintptr_t low = (uintptr_t)c->heap->storage, used = c->heap->used;
     for (; (uintptr_t)(p + 1) <= (uintptr_t)to; ++p) {
+        if (*p < low) continue;     /* too small for either form; most words are */
         uintptr_t direct = *p & SIMPLEOS_COLLECT_ADDRESS_BITS, boxed = *p >> 3;
         if (direct - low < used) simpleos_collect_note(c, direct, SIZE_MAX);
         if (boxed - low < used) simpleos_collect_note(c, boxed, SIZE_MAX);
@@ -72,6 +78,7 @@ static inline void simpleos_collect_read_block(SimpleosCollector *c, SimpleosHea
     const uintptr_t *p = (const uintptr_t *)(b + 1), *end = (const uintptr_t *)((unsigned char *)b + simpleos_reclaim_span(b));
     uintptr_t low = (uintptr_t)c->heap->storage, used = c->heap->used;
     for (; p < end; ++p) {
+        if (*p < low) continue;
         uintptr_t direct = *p & SIMPLEOS_COLLECT_ADDRESS_BITS, boxed = *p >> 3;
         if (direct - low < used) simpleos_collect_note(c, direct, SIMPLEOS_COLLECT_INSIDE);
         /* Payloads start 16-byte aligned, right behind the block header. */
