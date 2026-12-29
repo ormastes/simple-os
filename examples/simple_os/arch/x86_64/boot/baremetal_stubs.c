@@ -8663,6 +8663,19 @@ RuntimeValue rt_gui_set_fb(RuntimeValue addr, RuntimeValue w)
     return 0;
 }
 
+/* A scanout that its owner already programmed, of any adapter: nothing here asks
+ * the VGA ports what is shown, for bochs-display and virtio-gpu have none. */
+RuntimeValue rt_gui_set_fb_size(RuntimeValue addr, RuntimeValue w, RuntimeValue h)
+{
+    g_fb_addr = (uint64_t)addr;
+    g_fb_w = (uint64_t)w;
+    g_fb_h = (uint64_t)h;
+    g_fb_width = (uint32_t)g_fb_w;
+    g_fb_height = (uint32_t)g_fb_h;
+    g_fb_pitch = g_fb_width * 4u;
+    return 0;
+}
+
 static inline void mmio_fill_span_u32(uint64_t base, uint64_t count, uint32_t c)
 {
     if (count > 0ULL && (base & 7ULL) != 0ULL) {
