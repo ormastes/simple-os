@@ -1,6 +1,12 @@
 # host_gui_event_router_spec: two cases red under the seed runner
 
-Status: OPEN. P3 (a test that cannot say anything, not a fault of the router).
+Status: FIXED 2026-12-29. The red cases came from the spec: `find_widget`
+returns `WidgetNode?` and the two cases called `get_prop` on the Option. With
+`unwrap()` they run. The second case also expected a key press to insert its
+character; the key and its text come as two events and only the text inserts
+(`handle_normal_key` in the library's `common/ui/event.spl`), so it now checks
+both. The wrong position in the message (line 662 of a 214 line file) is a
+defect of the seed and stays open there. The text below is the first report.
 
 `test/01_unit/os/compositor/host_gui_event_router_spec.spl`: 5 cases, 3 pass.
 Red on main 9ed0831f and on 6950a506, with the same text for both cases
