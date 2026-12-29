@@ -61,7 +61,7 @@ RuntimeValue rt_value_to_string(RuntimeValue value)
 {
     if (IS_HEAP(value)) {
         HeapHeader *hdr = (HeapHeader *)DECODE_PTR(value);
-        if (hdr && hdr->type == HEAP_STRING) return value;
+        if (hdr && hdr->type == HEAP_STRING) return text_shared(value);
         if (hdr && hdr->type == HEAP_ARRAY) return rt_string_from_cstr("<array>");
         return rt_string_from_cstr("<object>");
     }

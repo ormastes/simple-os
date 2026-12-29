@@ -2,9 +2,9 @@ RuntimeValue rt_string_to_upper(RuntimeValue str)
 {
     if (!IS_HEAP(str)) return str;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s || s->hdr.type != HEAP_STRING) return str;
+    if (!s || s->hdr.type != HEAP_STRING) return text_shared(str);
     RuntimeString *out = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + s->len + 1U);
-    if (!out) return str;
+    if (!out) return text_shared(str);
     out->hdr.type = HEAP_STRING;
     out->hdr.size = (uint32_t)(sizeof(RuntimeString) + s->len + 1U);
     out->len = s->len;
@@ -20,9 +20,9 @@ RuntimeValue rt_string_to_lower(RuntimeValue str)
 {
     if (!IS_HEAP(str)) return str;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s || s->hdr.type != HEAP_STRING) return str;
+    if (!s || s->hdr.type != HEAP_STRING) return text_shared(str);
     RuntimeString *out = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + s->len + 1U);
-    if (!out) return str;
+    if (!out) return text_shared(str);
     out->hdr.type = HEAP_STRING;
     out->hdr.size = (uint32_t)(sizeof(RuntimeString) + s->len + 1U);
     out->len = s->len;
@@ -43,7 +43,7 @@ RuntimeValue rt_string_trim(RuntimeValue str)
 {
     if (!IS_HEAP(str)) return str;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s || s->hdr.type != HEAP_STRING || s->len == 0) return str;
+    if (!s || s->hdr.type != HEAP_STRING || s->len == 0) return text_shared(str);
 
     uint32_t start = 0;
     while (start < s->len && rt_is_ascii_whitespace(s->data[start])) start++;
@@ -53,7 +53,7 @@ RuntimeValue rt_string_trim(RuntimeValue str)
 
     uint32_t out_len = end - start;
     RuntimeString *out = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + out_len + 1U);
-    if (!out) return str;
+    if (!out) return text_shared(str);
     out->hdr.type = HEAP_STRING;
     out->hdr.size = (uint32_t)(sizeof(RuntimeString) + out_len + 1U);
     out->len = out_len;

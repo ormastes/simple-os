@@ -29,7 +29,10 @@ struct SimpleosHeapBlock {
 /* For simpleos_reclaim_collect.h: the block may be collected; it was reached. */
 #define SIMPLEOS_HEAP_COLLECT ((size_t)4)
 #define SIMPLEOS_HEAP_MARK ((size_t)8)
-#define SIMPLEOS_HEAP_FLAGS ((size_t)15)
+/* A text that someone else may hold too: rt_string_free refuses it. The lowest bits are
+ * taken, and no heap is large enough to need the highest one for a span. */
+#define SIMPLEOS_HEAP_SHARED (~(SIZE_MAX >> 1))
+#define SIMPLEOS_HEAP_FLAGS (SIMPLEOS_HEAP_SHARED | (size_t)15)
 
 typedef struct {
     unsigned char *storage;

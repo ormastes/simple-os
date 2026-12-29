@@ -154,6 +154,17 @@ void rv64_stack_guard_check(void);
 #define RV_ALLOC_GUARD_CHECK() rv64_stack_guard_check()
 #include "../../common/baremetal_bump_heap.h"
 
+/* The compiler releases a text that a runtime function made, and counts on
+ * rt_string_free to refuse one that has another holder. Whoever hands out its own
+ * argument, or a literal, passes it through here: nothing that exists now is ever
+ * released. That loses little, since only the newest block can be. */
+static uintptr_t g_text_floor = 0;
+static RuntimeValue text_shared(RuntimeValue text)
+{
+    g_text_floor = g_heap_off;
+    return text;
+}
+
 /* Width-independent helpers shared with riscv32 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
@@ -471,7 +482,7 @@ RuntimeValue rt_string_replace_all(RuntimeValue str, RuntimeValue old_val, Runti
     if (!s || !o || !n || s->hdr.type != HEAP_STRING || o->hdr.type != HEAP_STRING || n->hdr.type != HEAP_STRING) {
         return NIL_VALUE;
     }
-    if (o->len == 0 || o->len > s->len) return str;
+    if (o->len == 0 || o->len > s->len) return text_shared(str);
 
     uint32_t count = 0;
     for (uint32_t i = 0; o->len <= s->len - i;) {
@@ -484,14 +495,14 @@ RuntimeValue rt_string_replace_all(RuntimeValue str, RuntimeValue old_val, Runti
             i++;
         }
     }
-    if (count == 0) return str;
+    if (count == 0) return text_shared(str);
 
     uint64_t out_len_wide =
         (uint64_t)s->len - (uint64_t)count * o->len + (uint64_t)count * n->len;
-    if (out_len_wide > (uint64_t)UINT32_MAX - sizeof(RuntimeString) - 1U) return str;
+    if (out_len_wide > (uint64_t)UINT32_MAX - sizeof(RuntimeString) - 1U) return text_shared(str);
     uint32_t out_len = (uint32_t)out_len_wide;
     RuntimeString *out = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + out_len + 1U);
-    if (!out) return str;
+    if (!out) return text_shared(str);
     out->hdr.type = HEAP_STRING;
     out->hdr.size = (uint32_t)(sizeof(RuntimeString) + out_len + 1U);
     out->len = out_len;

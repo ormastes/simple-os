@@ -344,9 +344,11 @@ void negative_index_wrong(const char *what, i64 index)
 #if defined(__riscv)
 /* The riscv64 runtimes take their heap, a third each, from the linker script and read bytes only
  * there. Array and text are at its end, which nothing here fills. */
+#ifndef OWN_HEAP
 __asm__(".bss\n.balign 16\n.globl __heap_start\n__heap_start: .space 98304\n.globl __heap_end\n__heap_end:\n.text\n");
-extern unsigned char __heap_end[];
 void rv64_stack_guard_check(void) { } /* in boot_entry.c, which is not linked here */
+#endif
+extern unsigned char __heap_end[];
 #define PLACE (__heap_end - 512)
 #else
 static __attribute__((aligned(16))) unsigned char place[512];
@@ -560,6 +562,66 @@ static int letters(void)
     return 0;
 }
 void check_letters(void) { leave(letters()); }
+
+#ifdef RELEASE
+extern i64 rt_string_free(i64 text), rt_string_unscoped(i64 text), rt_string_release_fresh(i64 text, i64 unscoped);
+extern i64 rt_string_new_literal(i64 bytes, i64 len), rt_value_to_string(i64 value), rt_string_trim(i64 text);
+extern i64 rt_string_split(i64 text, i64 separator) __attribute__((weak));
+extern i64 rt_string_repeat(i64 text, i64 count), rt_string_replace(i64 text, i64 old, i64 with), rt_string_to_lower(i64 text);
+extern i64 rt_strcat_tagged(i64 a, i64 b), rt_string_concat(i64 a, i64 b), rt_array_join_any(i64 array, i64 separator);
+/* What a release gives back is handed out again, so it may only be a text that nobody
+ * else holds. 1 = given back, 0 = refused and unchanged. */
+static int release(void)
+{
+    static const struct { unsigned type, size; u64 len; char data[8]; } outside __attribute__((aligned(16))) = { 1, 21, 4, "none" };
+    int step = 0;
+    i64 kept = text_of("kept"), gone = text_of("gone");
+    WANT(rt_string_unscoped(gone) == 1 && rt_string_unscoped(3) == 0);
+    WANT(rt_string_release_fresh(gone, 0) == 0 && is_text(gone, "gone", 4));
+    WANT(rt_string_free(gone + 16) == 0 && rt_string_free(gone - 1) == 0 && is_text(gone, "gone", 4));
+    WANT(rt_string_release_fresh(gone, 1) == 1 && rt_string_free(gone) == 0);
+    WANT(text_of("next") == gone && is_text(gone, "next", 4) && is_text(kept, "kept", 4));
+    WANT(rt_string_free(0) == 0 && rt_string_free(3) == 0 && rt_string_free(letter('A')) == 0);
+    WANT(rt_string_free((i64)(__SIZE_TYPE__)&outside | 1) == 0 && rt_string_free(new_array()) == 0);
+    /* Texts with a second holder. */
+    i64 literal = rt_string_new_literal((i64)(__SIZE_TYPE__)"literal", 7);
+    WANT(rt_string_free(literal) == 0 && is_text(literal, "literal", 7));
+    i64 same = text_of("same");
+    WANT(rt_string_free(rt_value_to_string(same)) == 0 && is_text(same, "same", 4));
+    i64 empty = text_of(""), trimmed = rt_string_trim(empty);
+    WANT(trimmed != empty || rt_string_free(trimmed) == 0);
+    if (rt_string_split) {
+        i64 whole = text_of("ab"), part = slots(rt_string_split(whole, text_of("long")))[0];
+        WANT(is_text(part, "ab", 2) && (part != whole || rt_string_free(part) == 0) && is_text(whole, "ab", 2));
+    }
+    /* A result is the argument itself, which stays, or a text of its own, which goes. */
+    i64 whole = text_of("a b"), none = text_of(""), absent = text_of("zz"), one = rt_array_new_with_cap(INT(1));
+    rt_array_push(one, whole);
+    for (int i = 0; i < 9; i++) {
+        i64 result = i == 0 ? rt_string_repeat(whole, 1) : i == 1 ? rt_string_replace(whole, absent, none)
+            : i == 2 ? rt_strcat_tagged(whole, none) : i == 3 ? rt_strcat_tagged(none, whole)
+            : i == 4 ? rt_string_concat(whole, none) : i == 5 ? rt_array_join_any(one, none)
+            : i == 6 ? rt_string_to_lower(whole) : i == 7 ? rt_string_trim(whole) : rt_string_replace(whole, none, absent);
+        if (!is_text(result, "a b", 3) || rt_string_free(result) != (result != whole)) return 30 + i;
+        text_of("new"); text_of("");
+        if (!is_text(whole, "a b", 3) || !is_text(none, "", 0)) return 40 + i;
+    }
+    i64 last = text_of("last"); /* the newest block, which a bump heap could take back */
+    WANT(rt_string_free(rt_string_replace(last, absent, none)) == 0 && is_text(last, "last", 4));
+    /* A bump heap can take back its newest block only. */
+    i64 under = text_of("under"), top = text_of("top");
+#ifdef __riscv
+    WANT(rt_string_free(under) == 0 && is_text(under, "under", 5) && is_text(top, "top", 3));
+#else
+    WANT(rt_string_free(under) == 1 && is_text(top, "top", 3));
+#endif
+    i64 first = text_of("a text for each round");
+    WANT(rt_string_free(first) == 1);
+    for (int i = 0; i < 10000; i++) if (text_of("a text for each round") != first || rt_string_free(first) != 1) return 90;
+    return 0;
+}
+void check_release(void) { leave(release()); }
+#endif
 /* Whoever writes into one is stopped. */
 void check_letter_write(void)
 {
