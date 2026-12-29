@@ -1,6 +1,6 @@
 /* The 256 texts of one byte, shared by everyone, as in the hosted runtime.
  *
- * These heaps never reclaim a text. Scanners cut one letter after the other, and each
+ * A text is rarely given back. Scanners cut one letter after the other, and each
  * cut left 64 bytes behind: 213 of the 419 MB of the first desktop picture. The table
  * is constant: complete before the first instruction, on every CPU, and no part of the
  * heap, so nothing can free it and a write to it is a fault of the writer.

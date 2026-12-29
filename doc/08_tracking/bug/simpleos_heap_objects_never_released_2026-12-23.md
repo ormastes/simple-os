@@ -25,14 +25,22 @@ bytes a request leaks was not measured.
 | Runtime | Freed | Not freed |
 |---|---|---|
 | x86_64 | C `free()` joins and reuses blocks (`x86_64/boot/baremetal_stubs.c:856`, `common/simpleos_reclaim_heap.h`); `rt_free` uses it | `rt_dealloc` (`baremetal_stubs.c:909`), `rt_string_free` (`:1416`), old arrays of a growing map (`:14059`) |
-| arm64 | `free()` reuses blocks of 4096 bytes or more, without joining them (`arm64/boot/baremetal_stubs.c:391`); `rt_array_free` uses it (`:9195`) | smaller blocks, `rt_free` (`:9365`), `rt_dealloc` (`:476`), `rt_string_free` (`:8882`) |
-| riscv64 | nothing | `free` (`baremetal_stubs.c:235`, `baremetal_runtime_core.inc.c:180`, `ghdl_boot_info_runtime.c:123`), `rt_array_free` (`baremetal_runtime_core.inc.c:2150`), `rt_string_free` (`baremetal_stubs.c:2776`) |
+| arm64 | `free()` reuses blocks of 4096 bytes or more, without joining them (`arm64/boot/baremetal_stubs.c:391`); `rt_array_free` uses it (`:9195`) | smaller blocks, `rt_free` (`:9365`), `rt_dealloc` (`:476`) |
+| riscv64 | nothing | `free` (`baremetal_stubs.c:235`, `baremetal_runtime_core.inc.c:180`, `ghdl_boot_info_runtime.c:123`), `rt_array_free` (`baremetal_runtime_core.inc.c:2150`) |
 | arm32 | nothing | `free` (`:164`), `rt_dealloc` (`:205`) |
 | x86_32 | nothing | `free` (`:251`), `rt_dealloc` (`:315`) |
 | aarch64 and riscv64 freestanding | nothing | `rt_free` (`aarch64/boot/freestanding_runtime.c:150`, `kernel/arch/riscv64/boot/freestanding_runtime.c:150`) |
 
 On riscv64 `rt_transient_array_scope_begin` answers 1 (yes) although nothing is
 released at the end (`baremetal_runtime_core.inc.c:2177`). x86_64 answers 0.
+
+Since 2026-12-30 `rt_string_free` works on arm64 and riscv64. arm64 frees any
+text of its heap, which joins free blocks as x86_64 does. riscv64 has a bump heap
+and takes back the newest block only. Both refuse a text that may have a second
+holder: a literal, and an argument that a text function hands back unchanged
+(`text_shared`), such as `rt_string_repeat` once or a `replace` that finds
+nothing. A new function that does so must mark it too. Test:
+`test/03_system/os/runtime_array/runtime_array.shs`, `check_release`.
 
 ## A way out for x86_64
 

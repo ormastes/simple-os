@@ -794,6 +794,16 @@ RuntimeValue rt_string_slice(RuntimeValue str, RuntimeValue start, RuntimeValue 
     return ENCODE_PTR(r);
 }
 
+/* The compiler releases a text that a runtime function made, and counts on
+ * rt_string_free to refuse one that has another holder. Whoever hands out its own
+ * argument, or keeps the text it hands out, passes it through here. */
+static RuntimeValue text_shared(RuntimeValue text)
+{
+    SimpleosHeapBlock *block = IS_HEAP(text) ? simpleos_reclaim_block(&_heap_state, DECODE_PTR(text)) : NULL;
+    if (block) block->span_flags |= SIMPLEOS_HEAP_SHARED;
+    return text;
+}
+
 RuntimeValue rt_value_to_string(RuntimeValue val)
 {
     if (IS_INT(val)) {
@@ -822,7 +832,7 @@ RuntimeValue rt_value_to_string(RuntimeValue val)
     }
     if (IS_HEAP(val)) {
         HeapHeader *h = (HeapHeader *)DECODE_PTR(val);
-        if (h && h->type == HEAP_STRING) return val;
+        if (h && h->type == HEAP_STRING) return text_shared(val);
         if (h && h->type == HEAP_ARRAY) return rt_string_from_cstr("<array>");
         if (h && h->type == HEAP_MAP) return rt_string_from_cstr("<map>");
         return rt_string_from_cstr("<object>");
@@ -2231,7 +2241,7 @@ RuntimeValue rt_string_split(RuntimeValue str, RuntimeValue delim) {
         } return arr;
     }
     if (dl > sl) {
-        RuntimeValue whole = IS_HEAP(str) ? str : rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)sl);
+        RuntimeValue whole = IS_HEAP(str) ? text_shared(str) : rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)sl);
         return rt_array_push(arr, whole);
     }
     uint64_t start = 0;
@@ -2250,37 +2260,37 @@ static int is_whitespace(char c) { return c == ' ' || c == '\t' || c == '\n' || 
 
 RuntimeValue rt_string_trim(RuntimeValue str) {
     const char *sp = (const char *)0; uint64_t sl = 0;
-    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return str;
+    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return text_shared(str);
     uint64_t start = 0; while (start < sl && is_whitespace(sp[start])) start++;
     uint64_t end = sl; while (end > start && is_whitespace(sp[end-1])) end--;
     return rt_string_new((RuntimeValue)(uintptr_t)(sp + start), (RuntimeValue)(end - start));
 }
 RuntimeValue rt_string_trim_start(RuntimeValue str) {
     const char *sp = (const char *)0; uint64_t sl = 0;
-    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return str;
+    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return text_shared(str);
     uint64_t start = 0; while (start < sl && is_whitespace(sp[start])) start++;
     return rt_string_new((RuntimeValue)(uintptr_t)(sp + start), (RuntimeValue)(sl - start));
 }
 RuntimeValue rt_string_trim_end(RuntimeValue str) {
     const char *sp = (const char *)0; uint64_t sl = 0;
-    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return str;
+    if (!_rt_str_view(str, &sp, &sl) || sl == 0) return text_shared(str);
     uint64_t end = sl; while (end > 0 && is_whitespace(sp[end-1])) end--;
     return rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)end);
 }
 
 RuntimeValue rt_string_to_upper(RuntimeValue str) {
     const char *sp = (const char *)0; uint64_t sl = 0;
-    if (!_rt_str_view(str, &sp, &sl)) return str;
+    if (!_rt_str_view(str, &sp, &sl)) return text_shared(str);
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + sl + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + sl + 1); r->len = (uint32_t)sl;
+    if (!r) return text_shared(str); r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + sl + 1); r->len = (uint32_t)sl;
     for (uint64_t i = 0; i < sl; i++) { char c = sp[i]; r->data[i] = (c >= 'a' && c <= 'z') ? (char)(c-32) : c; }
     r->data[sl] = '\0'; return ENCODE_PTR(r);
 }
 RuntimeValue rt_string_to_lower(RuntimeValue str) {
     const char *sp = (const char *)0; uint64_t sl = 0;
-    if (!_rt_str_view(str, &sp, &sl)) return str;
+    if (!_rt_str_view(str, &sp, &sl)) return text_shared(str);
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + sl + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + sl + 1); r->len = (uint32_t)sl;
+    if (!r) return text_shared(str); r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + sl + 1); r->len = (uint32_t)sl;
     for (uint64_t i = 0; i < sl; i++) { char c = sp[i]; r->data[i] = (c >= 'A' && c <= 'Z') ? (char)(c+32) : c; }
     r->data[sl] = '\0'; return ENCODE_PTR(r);
 }
@@ -2288,20 +2298,20 @@ RuntimeValue rt_string_to_lower(RuntimeValue str) {
 RuntimeValue rt_string_replace_all(RuntimeValue str, RuntimeValue old_val, RuntimeValue new_val) {
     const char *sp = (const char *)0, *op = (const char *)0, *np = (const char *)0;
     uint64_t sl = 0, ol = 0, nl = 0;
-    if (!_rt_str_view(str, &sp, &sl) || !_rt_str_view(old_val, &op, &ol) || ol == 0) return str;
+    if (!_rt_str_view(str, &sp, &sl) || !_rt_str_view(old_val, &op, &ol) || ol == 0) return text_shared(str);
     if (!_rt_str_view(new_val, &np, &nl)) { np = ""; nl = 0; }
     uint64_t count = 0;
     for (uint64_t i = 0; i + ol <= sl; ) {
         uint64_t j; for (j = 0; j < ol; j++) { if (sp[i+j] != op[j]) break; }
         if (j == ol) { count++; i += ol; } else { i++; }
     }
-    if (count == 0) return IS_HEAP(str) ? str : rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)sl);
+    if (count == 0) return IS_HEAP(str) ? text_shared(str) : rt_string_new((RuntimeValue)(uintptr_t)sp, (RuntimeValue)sl);
     uint64_t rem_len = sl - count * ol;
-    if (nl > 0 && count > (0x0FFFFFFFULL - rem_len) / nl) return str;
+    if (nl > 0 && count > (0x0FFFFFFFULL - rem_len) / nl) return text_shared(str);
     uint64_t result_len = rem_len + count * nl;
-    if (result_len > 0x0FFFFFFFULL) return str;
+    if (result_len > 0x0FFFFFFFULL) return text_shared(str);
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + (size_t)result_len + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1); r->len = result_len;
+    if (!r) return text_shared(str); r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1); r->len = result_len;
     uint64_t out = 0;
     for (uint64_t i = 0; i < sl; ) {
         if (i + ol <= sl) {
@@ -2319,40 +2329,40 @@ RuntimeValue rt_string_replace(RuntimeValue str, RuntimeValue old_val, RuntimeVa
 }
 
 RuntimeValue rt_string_repeat(RuntimeValue str, RuntimeValue count_val) {
-    RuntimeString *s = decode_string(str); if (!s || s->len == 0) return str;
-    int64_t count = count_val; /* raw, as compiled code passes it */ if (count <= 0) return rt_string_from_cstr(""); if (count == 1) return str;
+    RuntimeString *s = decode_string(str); if (!s || s->len == 0) return text_shared(str);
+    int64_t count = count_val; /* raw, as compiled code passes it */ if (count <= 0) return rt_string_from_cstr(""); if (count == 1) return text_shared(str);
     if ((uint64_t)count > sizeof(_heap) / s->len) rt_heap_exhausted((size_t)-1);
     size_t result_len = s->len * (size_t)count;
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + result_len + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1); r->len = result_len;
+    if (!r) return text_shared(str); r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + result_len + 1); r->len = result_len;
     for (int64_t i = 0; i < count; i++) __builtin_memcpy(r->data + i * s->len, s->data, s->len);
     r->data[result_len] = '\0'; return ENCODE_PTR(r);
 }
 
 RuntimeValue rt_string_pad_start(RuntimeValue str, RuntimeValue width_val) {
-    RuntimeString *s = decode_string(str); if (!s) return str;
-    int64_t width = DECODE_INT(width_val); if (width <= 0 || (uint32_t)width <= s->len) return str;
+    RuntimeString *s = decode_string(str); if (!s) return text_shared(str);
+    int64_t width = DECODE_INT(width_val); if (width <= 0 || (uint32_t)width <= s->len) return text_shared(str);
     uint32_t pad = (uint32_t)width - s->len;
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + (uint32_t)width + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + (uint32_t)width + 1); r->len = (uint32_t)width;
+    if (!r) return text_shared(str); r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + (uint32_t)width + 1); r->len = (uint32_t)width;
     __builtin_memset(r->data, ' ', pad); __builtin_memcpy(r->data + pad, s->data, s->len);
     r->data[(uint32_t)width] = '\0'; return ENCODE_PTR(r);
 }
 
 RuntimeValue rt_string_pad_end(RuntimeValue str, RuntimeValue width_val) {
-    RuntimeString *s = decode_string(str); if (!s) return str;
-    int64_t width = DECODE_INT(width_val); if (width <= 0 || (uint32_t)width <= s->len) return str;
+    RuntimeString *s = decode_string(str); if (!s) return text_shared(str);
+    int64_t width = DECODE_INT(width_val); if (width <= 0 || (uint32_t)width <= s->len) return text_shared(str);
     uint32_t pad = (uint32_t)width - s->len;
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + (uint32_t)width + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + (uint32_t)width + 1); r->len = (uint32_t)width;
+    if (!r) return text_shared(str); r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + (uint32_t)width + 1); r->len = (uint32_t)width;
     __builtin_memcpy(r->data, s->data, s->len); __builtin_memset(r->data + s->len, ' ', pad);
     r->data[(uint32_t)width] = '\0'; return ENCODE_PTR(r);
 }
 
 RuntimeValue rt_string_reverse(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); if (!s || s->len <= 1) return str;
+    RuntimeString *s = decode_string(str); if (!s || s->len <= 1) return text_shared(str);
     RuntimeString *r = (RuntimeString *)malloc(sizeof(RuntimeString) + s->len + 1);
-    if (!r) return str; r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + s->len + 1); r->len = s->len;
+    if (!r) return text_shared(str); r->hdr.type = HEAP_STRING; r->hdr.size = (uint32_t)(sizeof(RuntimeString) + s->len + 1); r->len = s->len;
     for (uint32_t i = 0; i < s->len; i++) r->data[i] = s->data[s->len - 1 - i];
     r->data[s->len] = '\0'; return ENCODE_PTR(r);
 }
@@ -8568,7 +8578,7 @@ RuntimeValue rt_simd_str_last_index_of(RuntimeValue haystack, RuntimeValue needl
 RuntimeValue rt_text_to_lower_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
-    if (!_rt_str_view(value, &p, &n)) return value;
+    if (!_rt_str_view(value, &p, &n)) return text_shared(value);
     RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
@@ -8582,7 +8592,7 @@ RuntimeValue rt_text_to_lower_ascii(RuntimeValue value)
 RuntimeValue rt_text_to_upper_ascii(RuntimeValue value)
 {
     const char *p; uint64_t n;
-    if (!_rt_str_view(value, &p, &n)) return value;
+    if (!_rt_str_view(value, &p, &n)) return text_shared(value);
     RuntimeValue out = rt_string_new(0, (RuntimeValue)n); /* its own: a letter is shared */
     RuntimeString *s = decode_string(out);
     if (s) {
@@ -8798,20 +8808,20 @@ RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
                     return g_arm64_strlit_cache[slot].interned;
                 }
             } else {
-                RuntimeValue v = rt_string_new(data, len_val);
+                RuntimeValue v = text_shared(rt_string_new(data, len_val));
                 g_arm64_strlit_cache[slot].data_ptr = ptr;
                 g_arm64_strlit_cache[slot].len = len;
                 g_arm64_strlit_cache[slot].interned = v;
                 return v;
             }
         }
-        RuntimeValue v = rt_string_new(data, len_val);
+        RuntimeValue v = text_shared(rt_string_new(data, len_val));
         g_arm64_strlit_cache[idx].data_ptr = ptr;
         g_arm64_strlit_cache[idx].len = len;
         g_arm64_strlit_cache[idx].interned = v;
         return v;
     }
-    return rt_string_new(data, len_val);
+    return text_shared(rt_string_new(data, len_val));
 }
 
 /* rt_any_lt and rt_any_gt are owned by value_runtime_owner.c. */
@@ -9413,8 +9423,18 @@ int64_t rt_text_eq_any(int64_t left, int64_t right)
     return 1;
 }
 
-__attribute__((weak))
-void rt_string_free(int64_t s) { (void)s; }
+/* 1 = the memory is free again, 0 = refused: no text, a letter, released before, or
+ * shared. Like malloc and free it needs one caller at a time; every interrupt taken
+ * in the kernel ends it (crt0.S), so no handler allocates in between. */
+int64_t rt_string_free(RuntimeValue value)
+{
+    RuntimeString *text = decode_string(value);
+    SimpleosHeapBlock *block = simpleos_reclaim_block(&_heap_state, text);
+    if (!block || (block->span_flags & SIMPLEOS_HEAP_SHARED)) return 0;
+    text->hdr.type = 0;
+    free(text);
+    return 1;
+}
 
 int64_t rt_string_unscoped(RuntimeValue value)
 {
@@ -9423,8 +9443,7 @@ int64_t rt_string_unscoped(RuntimeValue value)
 
 int64_t rt_string_release_fresh(RuntimeValue value, int64_t unscoped)
 {
-    if (unscoped == 1) rt_string_free(value);
-    return 0;
+    return unscoped == 1 ? rt_string_free(value) : 0;
 }
 
 uint8_t mmio_read8(uint64_t addr)

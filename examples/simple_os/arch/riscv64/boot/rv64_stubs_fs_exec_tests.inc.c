@@ -260,19 +260,40 @@ RuntimeValue rt_riscv_simple_hello_probe(void)
 /* Interned string-literal ctor: codegen emits rt_string_new_literal for every
  * multi-byte literal (hosted interns by data ptr for perf). The freestanding
  * kernel has no intern table, so forward to rt_string_new — functionally
- * identical (a fresh heap string per call). Matches the riscv32 stub. */
+ * identical (a fresh heap string per call). Matches the riscv32 stub.
+ * The compiler may store one literal in many places and then release each. */
 RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len_val);
 RuntimeValue rt_string_new_literal(RuntimeValue data, RuntimeValue len_val)
 {
-    return rt_string_new(data, len_val);
+    return text_shared(rt_string_new(data, len_val));
 }
 
-/* Drop-glue string release (i64 -> i64: 1 = reclaimed, 0 = refused). The
- * freestanding boot heap is a bump allocator so memory is not reclaimed. */
-RuntimeValue rt_string_free(RuntimeValue value)
+/* 1 = the memory is free again, 0 = refused. A bump heap can take back its newest
+ * block only: a text of this heap that ends where the next block would start, and
+ * that nobody shares. The bytes are cleared, so a second release finds no text. Like
+ * rv_alloc it needs one caller at a time; every trap ends the kernel
+ * (boot_entry.c), so no handler allocates in between. */
+int64_t rt_string_free(RuntimeValue value)
 {
-    (void)value;
-    return 0;
+    uintptr_t at = (uintptr_t)value - TAG_HEAP - (uintptr_t)RV_HEAP_BASE;
+    if ((at & 15U) || at < g_text_floor || at >= g_heap_off) return 0;
+    RuntimeString *text = (RuntimeString *)DECODE_PTR(value);
+    size_t size = 0;
+    if (text->hdr.type != HEAP_STRING || text->len >= g_heap_off - at ||
+        !rv_size_align16(sizeof(*text) + text->len + 1U, &size) || size != g_heap_off - at) return 0;
+    rv_memzero(text, size);
+    g_heap_off = at;
+    return 1;
+}
+
+int64_t rt_string_unscoped(RuntimeValue value)
+{
+    return riscv_heap_string(value) ? 1 : 0;
+}
+
+int64_t rt_string_release_fresh(RuntimeValue value, int64_t unscoped)
+{
+    return unscoped == 1 ? rt_string_free(value) : 0;
 }
 
 /* Pure-Simple driver ABI adapters. Hardware ownership remains in the shared
