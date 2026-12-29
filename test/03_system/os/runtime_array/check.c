@@ -285,6 +285,10 @@ static int extend(void)
     WANT(rt_array_extend_i64(bytes, more, 300) && rt_array_extend_i64(bytes, from, 5));
     WANT(rt_array_len(bytes) == 305 && rt_array_get(bytes, 299) == 200 && rt_array_get(bytes, 304) == 5);
     WANT(rt_array_extend_i64(from, more, 300) && rt_array_len(from) == 305 && slots(from)[304] == INT(200));
+    /* A negative count means all of them: what compiled a.extend(b) passes. */
+    i64 all = rt_bytes_alloc_packed(0);
+    WANT(rt_array_extend_i64(all, more, -1) && rt_array_len(all) == 300 && rt_array_get(all, 299) == 200);
+    WANT(rt_array_extend_i64(all, all, -1) && rt_array_len(all) == 600 && !rt_array_extend_i64(all, 0, -1));
     i64 dict = rt_dict_new(8), copy;
     for (i64 i = 1; i <= 40; i++) rt_dict_set(dict, INT(i), INT(i * 2));
     copy = rt_dict_copy(dict);
