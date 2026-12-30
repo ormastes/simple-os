@@ -1667,4 +1667,81 @@ RuntimeValue rt_text_count_codepoints(RuntimeValue value) { return rt_string_len
 RuntimeValue rt_utf8_count_codepoints(RuntimeValue value) { return rt_string_len(value); }
 #include "../../common/boot/text_codepoint_runtime.h"
 
+/* Stage-2 Simple v1.0.2 runtime helpers for x86_64 freestanding kernels. */
+extern RuntimeValue rt_string_data(RuntimeValue str);
+extern int64_t rt_string_char_count(RuntimeValue value);
+extern RuntimeValue rt_panic(RuntimeValue msg);
+extern RuntimeValue simpleos_word_value(uint64_t word);
+
+#define SIMPLEOS_RT_VALUE_HEAP_UNIT 0x554E5431U
+
+static uint32_t _simpleos_utf8_decode_lossy(const uint8_t *p, int64_t i, int64_t n) {
+    uint8_t b0 = p[i];
+    if (b0 < 0x80u) return b0;
+    if ((b0 & 0xE0u) == 0xC0u && i + 1 < n)
+        return ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu);
+    if ((b0 & 0xF0u) == 0xE0u && i + 2 < n)
+        return ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu);
+    if ((b0 & 0xF8u) == 0xF0u && i + 3 < n)
+        return ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3Fu) << 12) | ((uint32_t)(p[i + 2] & 0x3Fu) << 6) | (uint32_t)(p[i + 3] & 0x3Fu);
+    return 0xFFFDu;
+}
+
+int64_t rt_string_index_char(int64_t string, int64_t index) {
+    int64_t len = (int64_t)rt_string_len((RuntimeValue)string);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)rt_string_data((RuntimeValue)string);
+    if (!p || len < 0) return NIL_VALUE;
+    int64_t count = rt_string_char_count((RuntimeValue)string);
+    int64_t want = index < 0 ? count + index : index;
+    if (want < 0 || want >= count) {
+        rt_panic(rt_string_from_cstr("error: string index out of bounds"));
+        return NIL_VALUE;
+    }
+    int64_t cp = -1;
+    for (int64_t i = 0; i < len; i++) {
+        if ((p[i] & 0xC0u) == 0x80u) continue;
+        if (++cp == want) {
+            uint32_t code = _simpleos_utf8_decode_lossy(p, i, len);
+            return (int64_t)((((1ULL << 40) | ((uint64_t)code & 0x1FFFFFULL)) << 3) | TAG_SPECIAL);
+        }
+    }
+    return NIL_VALUE;
+}
+
+int64_t rt_raw_bool_to_string(int64_t raw) {
+    return (int64_t)rt_string_from_cstr(raw != 0 ? "true" : "false");
+}
+
+int64_t rt_value_u64_compact(int64_t bits) {
+    return (int64_t)simpleos_word_value((uint64_t)bits);
+}
+
+typedef struct {
+    uint32_t kind;
+    uint32_t transient_scope_id;
+    uint64_t unit_type_id;
+    int64_t inner_tagged_val;
+} SimpleosCoreUnit;
+
+static const SimpleosCoreUnit *_simpleos_as_heap_unit(int64_t value) {
+    if (!IS_HEAP(value)) return (const SimpleosCoreUnit *)0;
+    uintptr_t raw = (uintptr_t)DECODE_PTR(value);
+    if (raw < 0x10000ULL) return (const SimpleosCoreUnit *)0;
+    const SimpleosCoreUnit *u = (const SimpleosCoreUnit *)raw;
+    return u->kind == SIMPLEOS_RT_VALUE_HEAP_UNIT ? u : (const SimpleosCoreUnit *)0;
+}
+
+int8_t rt_value_is_unit(int64_t value) {
+    return _simpleos_as_heap_unit(value) != (const SimpleosCoreUnit *)0 ? 1 : 0;
+}
+
+int64_t rt_unit_inner(int64_t value) {
+    const SimpleosCoreUnit *u = _simpleos_as_heap_unit(value);
+    return u ? u->inner_tagged_val : NIL_VALUE;
+}
+
+/* Freestanding kernels do not run numeric-box RC reclamation (same contract as rt_free). */
+int64_t rt_num_box_rc_retain(int64_t value) { (void)value; return 0; }
+int64_t rt_num_box_rc_release(int64_t value) { (void)value; return 0; }
+
 /* End of rt_extras.c */
