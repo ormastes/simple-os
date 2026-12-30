@@ -117,6 +117,7 @@ static RuntimeValue *runtime_array_items(RuntimeArray *a) { return a->items ? a-
 static uint64_t simpleos_raw_or_encoded_int(RuntimeValue v) { return ((v & 7LL) == 0) ? (uint64_t)((int64_t)v >> 3) : (uint64_t)v; }
 static void rt_heap_exhausted(size_t n) { (void)n; g_exhaust_caught = 1; longjmp(g_exhaust_jmp, 1); }
 static void *rv_alloc(size_t n) { g_alloc_calls++; return malloc(n ? n : 1); }
+static RuntimeArray *simpleos_array_from_handle(RuntimeValue v) { return IS_HEAP(v) && ((HeapHeader *)DECODE_PTR(v))->type == HEAP_ARRAY ? (RuntimeArray *)DECODE_PTR(v) : NULL; }
 static RuntimeValue rt_string_new(RuntimeValue data, RuntimeValue len) {
     uint32_t n = (uint32_t)len;
     RuntimeString *s = (RuntimeString *)rv_alloc(sizeof(RuntimeString) + n + 1);
@@ -308,6 +309,26 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < 32; i++) if (arr_get(cc, 64 + i) != arr_get(b, i)) return 1;
         arr_set(cc, 0, 0x56780);
         if (arr_get(a, 0) == 0x56780) return 1;
+        /* Self-hosted compilers copy a [u8] with rt_array_clone. */
+        const size_t clone_sizes[] = { 0, 1, 64, 4096, (1u << 20) + 1 };
+        for (size_t s = 0; s < sizeof clone_sizes / sizeof *clone_sizes; s++) {
+            size_t n = clone_sizes[s];
+            int64_t src = make_filled(n), dup = rt_array_clone(src);
+            int same = dup != 3 && arr_len(dup) == n && arr_buf(dup) != arr_buf(src);
+            for (size_t i = 0; same && i < n; i++) same = arr_get(dup, i) == arr_get(src, i);
+            if (same && n) {
+                arr_set(dup, n - 1, 0x56780);
+                same = arr_get(src, n - 1) != 0x56780;
+            }
+            if (!same) {
+                fprintf(stderr, "FAIL: clone of %zu elements\n", n);
+                return 1;
+            }
+        }
+        if (rt_array_clone(3) != 3) {
+            fprintf(stderr, "FAIL: clone of nil\n");
+            return 1;
+        }
         if (test_extra() != 0) {
             fprintf(stderr, "FAIL: test_extra\n");
             return 1;
