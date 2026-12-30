@@ -218,7 +218,7 @@ extern i64 byte_at(i64 text, i64 index) __asm__("str.byte_at");
 #define NO_CODE -1
 #endif
 extern i64 rt_string_substr(i64 text, i64 start), rt_string_char_code_at(i64 text, i64 index);
-extern i64 __simple_rt_string_char_code_at(i64 text, i64 index);
+extern i64 __simple_rt_string_char_code_at(i64 text, i64 index), rt_find(i64 receiver, i64 value);
 #endif
 extern i64 rt_string_char_at(i64 text, i64 index);
 #if defined(__x86_64__)
@@ -242,6 +242,12 @@ static int text(void)
     i64 words = rt_string_from_cstr("h\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80P");
     for (int i = 0; i < 6; i++) WANT(__simple_rt_string_char_code_at(words, i) == codes[i]);
     WANT(__simple_rt_string_char_code_at(words, -1) == 0);
+    /* `.find` on a receiver of unknown type: the position in a text and in an array. */
+    i64 list = rt_array_new_with_cap(2);
+    rt_array_push(list, INT(3));
+    rt_array_push(list, INT(4));
+    WANT(rt_find(t, rt_string_from_cstr("lo")) == 3 && rt_find(t, rt_string_from_cstr("x")) == -1);
+    WANT(rt_find(list, INT(4)) == 1 && rt_find(list, INT(5)) == -1);
 #endif
     for (int i = 0; i < 3; i++) {
         i64 at = outside[i];
@@ -695,6 +701,61 @@ void check_letter_write(void)
     data[0] = 'B';
     leave(1);
 }
+#endif
+
+/* The same for the riscv64 runtime of kernel/arch, which has few text functions and no
+ * shared letters: a text of one byte is its own there. A hash follows the length. */
+#ifdef RELEASE_FREESTANDING
+extern i64 rt_string_free(i64 text), rt_string_unscoped(i64 text), rt_string_release_fresh(i64 text, i64 unscoped);
+extern i64 rt_string_new(i64 bytes, i64 len), rt_string_concat(i64 a, i64 b), rt_string_trim(i64 text);
+extern i64 rt_to_string(i64 value), rt_value_to_string(i64 value), rt_string_split(i64 text, i64 separator);
+extern i64 rt_array_get(i64 array, i64 index), rt_array_new(i64 capacity);
+static i64 own_text(const char *text) { i64 n = 0; while (text[n]) n++; return rt_string_new((i64)text, n); }
+static int reads(i64 text, const char *want)
+{
+    const unsigned char *t = (const unsigned char *)(u64)(text & ~7LL);
+    u64 n = 0;
+    while (want[n]) n++;
+    if ((text & 7) != 1 || t[0] != 1 || *(const u64 *)(t + 8) != n) return 0;
+    for (u64 i = 0; i <= n; i++) if (t[TEXT_DATA + i] != (unsigned char)want[i]) return 0;
+    return 1;
+}
+static int release_freestanding(void)
+{
+    static const struct { unsigned type, size; u64 len, hash; char data[8]; } outside __attribute__((aligned(8))) = { 1, 28, 4, 0, "none" };
+    int step = 0;
+    map_heap();
+    i64 kept = own_text("kept"), gone = own_text("gone");
+    WANT(rt_string_unscoped(gone) == 1 && rt_string_unscoped(3) == 0);
+    WANT(rt_string_release_fresh(gone, 0) == 0 && reads(gone, "gone"));
+    WANT(rt_string_free(gone + 8) == 0 && rt_string_free(gone - 1) == 0 && rt_string_free(kept) == 0);
+    WANT(reads(gone, "gone") && reads(kept, "kept"));
+    WANT(rt_string_release_fresh(gone, 1) == 1 && rt_string_free(gone) == 0);
+    WANT(own_text("next") == gone && reads(gone, "next") && reads(kept, "kept"));
+    WANT(rt_string_free(0) == 0 && rt_string_free(3) == 0 && rt_string_free(9) == 0 && rt_string_free(-7) == 0);
+    WANT(rt_string_free((i64)&outside | 1) == 0 && rt_string_free(rt_array_new(4)) == 0);
+    /* The newest text, handed back unchanged or kept in an array: it has a second holder. */
+    i64 same = own_text("same");
+    WANT(rt_to_string(same) == same && rt_string_free(same) == 0 && reads(same, "same"));
+    same = own_text("again");
+    WANT(rt_value_to_string(same) == same && rt_string_free(same) == 0 && reads(same, "again"));
+    i64 none = own_text("");
+    i64 parts = rt_string_split(own_text("part"), none), part = rt_array_get(parts, 0);
+    WANT(rt_string_free(part) == 0 && reads(part, "part"));
+    /* Every length gives its whole block back, and a new text is not its argument. */
+    static const char *const words[] = { "", "1", "1234567", "12345678", "123456789" };
+    for (int i = 0; i < 5; i++) {
+        i64 word = own_text(words[i]), copy = rt_string_trim(word), more = rt_string_concat(word, none);
+        WANT(copy != word && more != word && reads(more, words[i]));
+        WANT(rt_string_free(more) == 1 && rt_string_free(more) == 0 && reads(word, words[i]) && reads(copy, words[i]));
+        WANT(own_text(words[i]) == more);
+    }
+    i64 first = own_text("a text for each round");
+    WANT(rt_string_free(first) == 1);
+    for (int i = 0; i < 10000; i++) if (own_text("a text for each round") != first || rt_string_free(first) != 1) return 90;
+    return 0;
+}
+void check_release_freestanding(void) { leave(release_freestanding()); }
 #endif
 
 #if defined(JOINS) || defined(JOIN_ARRAY)

@@ -10014,6 +10014,15 @@ RuntimeValue rt_index_of(RuntimeValue receiver, RuntimeValue needle)
     return -1;
 }
 
+/* `.find(x)` where the compiler does not know the type of the receiver: the same position
+ * as rt_index_of, as on x86_64. An array searched with a function answers the element
+ * instead; rt_array_find, which is not written yet, says so and stops. */
+RuntimeValue rt_find(RuntimeValue receiver, RuntimeValue needle)
+{
+    if (rt_is_array(receiver) && rt_closure_func_ptr(needle)) return rt_array_find(receiver, needle);
+    return rt_index_of(receiver, needle);
+}
+
 RuntimeValue rt_value_is_array(RuntimeValue v) { return rt_is_array(v); }
 
 /* -1 for a value that is no tuple, as in runtime_native.c. */

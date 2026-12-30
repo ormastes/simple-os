@@ -41,6 +41,10 @@ holder: a literal, and an argument that a text function hands back unchanged
 (`text_shared`), such as `rt_string_repeat` once or a `replace` that finds
 nothing. A new function that does so must mark it too. Test:
 `test/03_system/os/runtime_array/runtime_array.shs`, `check_release`.
+The riscv64 kernels on `kernel/arch/riscv64/boot/freestanding_runtime.c` do the same:
+both bump heaps share `arch/common/baremetal_bump_text_release.h`. riscv32 includes
+that runtime too and still releases nothing, because its literals are made in Simple
+and cannot be marked. `aarch64/boot/freestanding_runtime.c` releases nothing either.
 
 ## A way out for x86_64
 

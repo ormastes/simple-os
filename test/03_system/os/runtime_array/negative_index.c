@@ -46,7 +46,27 @@ static int len; /* of the array: 5 or 0 */
 /* The smallest number has no tagged form; its bits are the smallest tagged number. */
 static i64 tagged(i64 i) { return i == SMALLEST ? i : INT(i); }
 static i64 get_index(Array a, i64 i) { return rt_index_get(a, tagged(i)); }
+#ifdef STOPS_OUTSIDE
+/* This runtime stops the kernel at a write outside an array. The function below takes the
+ * place of its stop and goes back to set_index: the stop must come for every index outside
+ * and for no other one, and the table then looks whether something was written before it. */
+static void *before_stop[5];
+static volatile int stops;
+i64 __simple_intrinsic_bounds_check(i64 index, i64 length)
+{
+    if (index >= 0 && index < length) return 0;
+    stops++;
+    __builtin_longjmp(before_stop, 1);
+}
+static void set_index(Array a, i64 i, i64 v)
+{
+    stops = 0;
+    if (!__builtin_setjmp(before_stop)) rt_index_set(a, tagged(i), v);
+    if (stops != (i < -len || i >= len)) negative_index_wrong("rt_index_set, stop", i);
+}
+#else
 static void set_index(Array a, i64 i, i64 v) { rt_index_set(a, tagged(i), v); }
+#endif
 __attribute__((noinline)) static i64 get_f64(Array a, i64 i)
 {
     union { double number; i64 bits; } f = { rt_typed_f64_at(a, i) };
