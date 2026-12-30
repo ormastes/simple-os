@@ -1892,6 +1892,7 @@ static spl_u8 g_rt_net_mac[6];
 static spl_i64 g_boot_tcp_bound = 0;
 static spl_i64 g_boot_tcp_client_ready = 0;
 static spl_i64 g_boot_tcp_client_open = 0;
+static spl_i64 g_boot_tcp_peer_ended = 0;   /* no more bytes come from the client */
 static spl_i64 g_boot_tcp_client_announced = 0;
 static spl_u16 g_boot_tcp_listen_port = 8080U;
 static spl_u8 g_boot_tcp_peer_mac[6];
@@ -2201,11 +2202,18 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
         uart_line("BTCP SYN");
         g_boot_tcp_recv_next = seq + 1U;
         g_boot_tcp_client_open = 1;
+        g_boot_tcp_peer_ended = 0;
         g_boot_tcp_client_announced = 0;
         rt_send_tcp_packet(0x12U, (const spl_u8 *)0, 0);
         return;
     }
     if (!g_boot_tcp_client_open) {
+        return;
+    }
+    if (flags & 0x04U) {
+        if (seq == g_boot_tcp_recv_next) {
+            g_boot_tcp_peer_ended = 1;
+        }
         return;
     }
     if (payload_len > 0) {
@@ -2247,9 +2255,14 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
         g_boot_tcp_rx_len = g_boot_tcp_rx_len + payload_len;
         g_boot_tcp_recv_next = seq + (spl_u32)payload_len;
         g_boot_tcp_client_ready = 1;
-        rt_send_tcp_packet(0x10U, (const spl_u8 *)0, 0);
-    } else if (flags & 0x01U) {
+        seq = g_boot_tcp_recv_next;
+    }
+    /* The end counts only behind the last byte; before it the peer repeats it. */
+    if ((flags & 0x01U) && seq == g_boot_tcp_recv_next && !g_boot_tcp_peer_ended) {
         g_boot_tcp_recv_next = seq + 1U;
+        g_boot_tcp_peer_ended = 1;
+    }
+    if (payload_len > 0 || (flags & 0x01U)) {
         rt_send_tcp_packet(0x10U, (const spl_u8 *)0, 0);
     }
 }
@@ -3216,6 +3229,14 @@ spl_i64 rt_boot_tcp_registry_read_bytes(spl_i64 client_fd, spl_i64 max_len) {
         g_boot_tcp_rx_off = 0ULL;
     }
     return out;
+}
+
+spl_i64 rt_boot_tcp_registry_read_ended(spl_i64 client_fd) {
+    RtBootTcpRegistryEntry *client = rt_boot_tcp_registry_lookup(client_fd, 0);
+    if (!client || client->kind != RT_BOOT_TCP_REGISTRY_CLIENT || !g_boot_tcp_client_open) {
+        return 1;
+    }
+    return g_boot_tcp_peer_ended && g_boot_tcp_rx_off >= g_boot_tcp_rx_len;
 }
 
 spl_i64 rt_boot_tcp_registry_close(spl_i64 fd) {

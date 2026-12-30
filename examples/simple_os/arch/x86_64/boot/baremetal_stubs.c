@@ -5452,6 +5452,15 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
         break;
 
     case TCP_ESTABLISHED:
+    case TCP_CLOSE_WAIT:
+        if (flags & TCP_RST) {
+            if (seg_seq == s->rcv_nxt) s->state = TCP_CLOSED;
+            break;
+        }
+        if (s->state == TCP_CLOSE_WAIT) {
+            if (flags & TCP_FIN) _tcp_send_segment(sid, TCP_ACK, NULL, 0);  /* it did not hear the answer */
+            break;
+        }
         /* Handle incoming data */
         if (tcp_data_len > 0) {
             uint16_t preview = tcp_data_len < 8 ? tcp_data_len : 8;
@@ -5464,7 +5473,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
         }
         /* Also an old, empty segment: that is how a peer asks whether a
          * closed window is open again. */
-        if (tcp_data_len > 0 || (flags & TCP_FIN) || ((int32_t)(s->rcv_nxt - seg_seq) > 0 && !(flags & TCP_RST))) {
+        if (tcp_data_len > 0 || (flags & TCP_FIN) || (int32_t)(s->rcv_nxt - seg_seq) > 0) {
             /* Store what continues the stream and has room. The rest is not
              * acknowledged, so that the peer sends it again. */
             uint32_t have = s->rcv_nxt - seg_seq;   /* more than the length: a gap before it, or all old */
@@ -7942,6 +7951,15 @@ RuntimeValue rt_ipc_recv_bytes(uint64_t port, int64_t max_len)
     }
     free(buf);
     return ENCODE_PTR(a);
+}
+
+/* 1 when nothing more can come from the peer and all that came was read. An
+ * empty answer of rt_net_recv_bytes does not tell this from "nothing yet". */
+int64_t rt_net_read_ended(int64_t sock_fd)
+{
+    if (sock_fd < 0 || sock_fd >= MAX_SOCKETS || !_sockets[sock_fd].in_use) return 1;
+    return (_sockets[sock_fd].state == TCP_CLOSE_WAIT || _sockets[sock_fd].state == TCP_CLOSED)
+        && _tcp_rx_available((int)sock_fd) == 0;
 }
 
 int64_t rt_net_socket(int64_t proto)

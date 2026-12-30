@@ -120,7 +120,17 @@ static int stream(void)
     if (!same(at + 100, all - 100)) return 19;
     if (segments != 1 || acked != at + all || window != all) return 20;             /* there is room again */
     segment(at + all, 109, TCP_FIN);
+    if (rt_net_read_ended(0)) return 25;                    /* 109 bytes are still unread */
     if (acked != at + 8301 || _sockets[0].state != TCP_CLOSE_WAIT || !same(at + all, 109)) return 21;
+    if (!rt_net_read_ended(0)) return 26;
+    segment(at + all, 109, TCP_FIN);                        /* our answer was lost */
+    if (segments != 1 || acked != at + 8301 || !rt_net_read_ended(0)) return 27;
+    _sockets[0].state = TCP_ESTABLISHED;
+    if (rt_net_read_ended(0)) return 28;                    /* silent, not gone */
+    segment(at, 0, TCP_RST);                                /* a reset that is not from this stream */
+    if (_sockets[0].state != TCP_ESTABLISHED) return 29;
+    segment(at + 8301, 0, TCP_RST);
+    if (!rt_net_read_ended(0)) return 30;
     return 0;
 }
 
