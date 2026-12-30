@@ -384,8 +384,6 @@ static void sse_checks(void)
     probe_check(185, got_seven, seven);
 }
 #endif
-int64_t rt_value_as_int_wide(int64_t v) { return v >> 3; }
-int64_t rt_value_int_wide(int64_t v) { return v << 3; }
 int64_t rt_array_free(uint32_t a) { (void)a; return 0; }
 /* The compiler of 2026-12-24 calls neither function for an integer array. */
 int8_t rt_array_insert(uint64_t a, int64_t i, uint64_t v);
