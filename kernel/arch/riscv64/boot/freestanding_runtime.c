@@ -1293,6 +1293,10 @@ static void uart_put_byte(spl_u8 byte) {
 #endif
 }
 
+/* Weak so linking alongside examples/simple_os/arch/riscv64/boot/rv64_display_backend.c
+ * lets that canonical shared backend win with zero duplicate symbols, while
+ * standalone display_smoke/host_gpu_probe links keep working unchanged. */
+__attribute__((weak))
 void rt_riscv_uart_put(spl_u64 byte) {
     uart_put_byte((spl_u8)byte);
 }
@@ -2326,6 +2330,7 @@ static void rt_pci_scan_qemu_virt(void) {
     }
 }
 
+__attribute__((weak))
 spl_i64 rt_pci_device_count(void) {
     if (g_rt_pci_count < 0) {
         rt_pci_scan_qemu_virt();
@@ -2333,6 +2338,7 @@ spl_i64 rt_pci_device_count(void) {
     return g_rt_pci_count;
 }
 
+__attribute__((weak))
 spl_i64 rt_pci_get_field(spl_i64 index, spl_i64 field) {
     RtPciDevice *dev;
     if (g_rt_pci_count < 0) {
@@ -3478,6 +3484,7 @@ static void rt_gpu_fill_wm_anchor_scene(void) {
 /* The RISC-V virtio scanout does not expose the generic direct-LFB array ABI
  * yet. Returning zero keeps FramebufferDriver on its exact portable fallback
  * instead of falsely claiming that a row was presented. */
+__attribute__((weak))
 spl_u64 rt_gui_blend_span8(spl_u64 framebuffer_addr, spl_u64 width,
                            spl_u64 height, spl_u64 pitch, spl_u64 xy,
                            spl_u64 src, spl_u64 src_offset, spl_u64 count) {
@@ -3493,6 +3500,7 @@ spl_u64 rt_gui_blend_span8(spl_u64 framebuffer_addr, spl_u64 width,
 }
 
 /* As above. */
+__attribute__((weak))
 spl_u64 rt_gui_blend_rect8(spl_u64 framebuffer_addr, spl_u64 xy, spl_u64 wh, spl_u64 color) {
     (void)framebuffer_addr;
     (void)xy;
@@ -3501,6 +3509,7 @@ spl_u64 rt_gui_blend_rect8(spl_u64 framebuffer_addr, spl_u64 xy, spl_u64 wh, spl
     return 0ULL;
 }
 
+__attribute__((weak))
 spl_i64 rt_gui_flush(void) {
     if (!g_rt_display_ready || !g_rt_gpu_fb) {
         return -1;
@@ -3520,6 +3529,7 @@ static void rt_gpu_fill_wm_scene(void) {
     }
 }
 
+__attribute__((weak))
 spl_i64 rt_display_init(void) {
     spl_i64 count = rt_pci_device_count();
     for (spl_i64 i = 0; i < count; i = i + 1) {
@@ -3601,10 +3611,12 @@ spl_i64 rt_display_flush_test(void) {
     return rt_gpu_cmd_transfer_flush();
 }
 
+__attribute__((weak))
 spl_i64 rt_display_width(void) {
     return g_rt_display_ready ? RT_GPU_WIDTH : 0;
 }
 
+__attribute__((weak))
 spl_i64 rt_display_height(void) {
     return g_rt_display_ready ? RT_GPU_HEIGHT : 0;
 }

@@ -105,6 +105,49 @@ int64_t rt_value_as_int_wide(RuntimeValue value)
     return value;
 }
 
+/* Full-width u64 boxing for erased slots. Values that fit the 61-bit tagged
+ * int lane stay tagged; larger ones are boxed so no high bits are lost. */
+#define HEAP_WIDE_UINT 21U
+typedef struct {
+    HeapHeader hdr;
+    uint64_t value;
+} RuntimeWideUInt;
+
+RuntimeValue rt_value_u64(RuntimeValue bits)
+{
+    uint64_t value = (uint64_t)bits;
+    if (value <= (uint64_t)(INT64_MAX >> 3)) return ENCODE_INT((int64_t)value);
+    RuntimeWideUInt *u = (RuntimeWideUInt *)rv_alloc(sizeof(RuntimeWideUInt));
+    if (!u) return ENCODE_INT((int64_t)value);
+    u->hdr.type = HEAP_WIDE_UINT;
+    u->hdr.size = (uint32_t)sizeof(RuntimeWideUInt);
+    u->value = value;
+    return ENCODE_PTR(u);
+}
+
+RuntimeValue rt_value_as_u64(RuntimeValue value)
+{
+    if (IS_HEAP(value)) {
+        uintptr_t p = (uintptr_t)DECODE_PTR(value);
+        if (p >= (uintptr_t)__heap_start && p <= (uintptr_t)__heap_end - sizeof(RuntimeWideUInt)) {
+            HeapHeader *h = (HeapHeader *)p;
+            if (h->type == HEAP_WIDE_UINT && h->size == sizeof(RuntimeWideUInt))
+                return (RuntimeValue)((RuntimeWideUInt *)h)->value;
+        }
+    }
+    if (IS_INT(value)) return (RuntimeValue)((uint64_t)value >> 3);
+    return value;
+}
+
+/* Fast-path u64 Dynamic/Any box: TAG_INT immediate for u < 2^60 (zero
+ * allocation), HEAP_WIDE_UINT box for u >= 2^60 (matching x86_64/host). */
+int64_t rt_value_u64_compact(int64_t bits)
+{
+    uint64_t value = (uint64_t)bits;
+    if (value <= (uint64_t)(INT64_MAX >> 3)) return (int64_t)ENCODE_INT((int64_t)value);
+    return (int64_t)rt_value_u64((RuntimeValue)bits);
+}
+
 int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len)
 {
     if (index >= 0 && index < len) return 0;

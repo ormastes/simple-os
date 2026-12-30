@@ -258,32 +258,9 @@ int64_t rt_to_int_dynamic(int64_t value)
     return value;
 }
 
-/* Full-width u64 boxing for erased slots. Values that fit the 61-bit tagged
- * int lane stay tagged; larger ones are boxed so no high bits are lost. */
-#define HEAP_WIDE_UINT 21U
-typedef struct { HeapHeader hdr; uint64_t value; } RuntimeWideUInt;
-
-RuntimeValue rt_value_u64(RuntimeValue bits)
-{
-    uint64_t value = (uint64_t)bits;
-    if (value <= (uint64_t)(INT64_MAX >> 3)) return ENCODE_INT((int64_t)value);
-    RuntimeWideUInt *u = (RuntimeWideUInt *)rv_alloc(sizeof(RuntimeWideUInt));
-    if (!u) return ENCODE_INT((int64_t)value);
-    u->hdr.type = HEAP_WIDE_UINT;
-    u->hdr.size = (uint32_t)sizeof(RuntimeWideUInt);
-    u->value = value;
-    return ENCODE_PTR(u);
-}
-
-RuntimeValue rt_value_as_u64(RuntimeValue value)
-{
-    if (IS_HEAP(value)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(value);
-        if (h && h->type == HEAP_WIDE_UINT) return (RuntimeValue)((RuntimeWideUInt *)h)->value;
-    }
-    if (IS_INT(value)) return (RuntimeValue)((uint64_t)value >> 3);
-    return value;
-}
+/* Full-width u64 boxing (rt_value_u64, rt_value_as_u64, rt_value_u64_compact)
+ * is defined in rv64_value_abi.inc.h included above so both RV64 boot TUs
+ * share a single definition. */
 
 RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx)
 {
