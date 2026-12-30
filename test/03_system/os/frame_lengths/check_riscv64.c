@@ -80,6 +80,9 @@ static int check(void)
     }
     segment(5096, 50, 0x18U);
     if (g_boot_tcp_recv_next != 5146U) return 18;                                       /* the client goes on */
+    g_boot_tcp_recv_next = 0x10U;                                                       /* the numbers have started again at 0 */
+    segment(0xFFFFFFF0U, 100, 0x18U);                                                   /* 32 old bytes, 68 new */
+    if (g_boot_tcp_recv_next != 0x54U) return 19;
     if (g_boot_tcp_end_sent || rt_boot_tcp_registry_close(fd) != 0 || !g_boot_tcp_end_sent) return 15; /* closing tells the client */
     return 0;
 }

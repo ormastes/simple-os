@@ -2226,7 +2226,7 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
     }
     if (payload_len > 0) {
         if (seq != g_boot_tcp_recv_next) {
-            if (seq < g_boot_tcp_recv_next) {
+            if ((int)(g_boot_tcp_recv_next - seq) > 0) {
                 spl_u32 overlap = g_boot_tcp_recv_next - seq;
                 if ((spl_u64)overlap >= payload_len) {
                     rt_send_tcp_packet(0x10U, (const spl_u8 *)0, 0);
