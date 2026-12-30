@@ -8211,43 +8211,18 @@ RuntimeValue rt_net_recv_bytes(int64_t sock_fd, int64_t max_len)
         timeout++;
         for (volatile int d = 0; d < 1000; d++) {}
     }
-    uint32_t avail = _tcp_rx_available(fd);
-    if (avail == 0) {
-        /* Return empty array */
-        RuntimeArray *a = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray));
-        if (!a) return NIL_VALUE;
-        a->hdr.type = HEAP_ARRAY;
-        a->hdr.size = sizeof(RuntimeArray);
-        a->len = 0;
-        a->cap = 0;
-        a->items = runtime_array_inline_items(a);
-        return ENCODE_PTR(a);
-    }
-    uint32_t read_len = avail;
-    if ((int64_t)read_len > max_len) read_len = (uint32_t)max_len;
-
-    /* Read data from socket rx buffer */
-    RuntimeArray *a = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + read_len * sizeof(RuntimeValue));
-    if (!a) return NIL_VALUE;
-    a->hdr.type = HEAP_ARRAY;
-    a->hdr.size = sizeof(RuntimeArray) + read_len * sizeof(RuntimeValue);
-    a->len = read_len;
-    a->cap = read_len;
-    a->items = runtime_array_inline_items(a);
-
-    struct tcp_socket *s = &_sockets[fd];
-    for (uint32_t i = 0; i < read_len; i++) {
-        uint8_t byte = s->rxbuf[s->rx_tail];
-        s->rx_tail = (s->rx_tail + 1) % TCP_RXBUF_SIZE;
-        a->items[i] = ENCODE_INT(byte);
-    }
-    _tcp_rx_taken(fd);
+    /* One byte per element, not a tagged value of eight. */
+    uint32_t read_len = _tcp_rx_available(fd);
+    if ((int64_t)read_len > max_len) read_len = max_len > 0 ? (uint32_t)max_len : 0;
+    RuntimeValue out = _rt_bytes_new(NULL, read_len);
+    if (read_len == 0) return out;
+    _tcp_rx_read(fd, (uint8_t *)runtime_array_items((RuntimeArray *)(uintptr_t)DECODE_PTR(out)), read_len);
     serial_puts("[tcp-recv] read ");
     serial_put_dec(read_len);
     serial_puts(" bytes from fd=");
     serial_put_dec(fd);
     serial_puts("\r\n");
-    return ENCODE_PTR(a);
+    return out;
 }
 
 RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
@@ -10694,6 +10669,26 @@ static void _rt_array_push_grow_failed(RuntimeArray *a, uint64_t want)
     for (;;) __asm__ volatile("cli; hlt");
 }
 
+/* Makes room in a packed byte array for `new_cap` bytes, which is more than it has. */
+static void _rt_bytes_grow(RuntimeArray *a, uint32_t new_cap)
+{
+    if (new_cap < 128) new_cap = 128;
+    uint8_t *data = (uint8_t *)runtime_array_items(a), *new_data;
+    if (data == (uint8_t *)runtime_array_inline_items(a)) {
+        /* Storage is inline in the RuntimeArray allocation and cannot be
+         * grown in place, so copy out. */
+        new_data = (uint8_t *)malloc((size_t)new_cap);
+        if (new_data) __builtin_memcpy(new_data, data, a->len);
+    } else {
+        /* Extends the latest allocation in place; otherwise it copies and
+         * releases the old buffer. */
+        new_data = (uint8_t *)simpleos_heap_realloc_last(data, (size_t)a->cap, (size_t)new_cap);
+    }
+    if (!new_data) _rt_array_push_grow_failed(a, (uint64_t)new_cap);
+    a->items = (RuntimeValue *)new_data;
+    a->cap = new_cap;
+}
+
 static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
 {
     RuntimeArray *a = runtime_array_from_abi(arr);
@@ -10704,30 +10699,8 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue val)
         uint8_t byte = _rv_byte(val);
         uint8_t *data = (uint8_t *)runtime_array_items(a);
         if (a->len >= a->cap) {
-            uint32_t old_cap = a->cap;
-            uint32_t new_cap = old_cap * 2;
-            if (new_cap < 128) new_cap = 128;
-            uint8_t *new_data;
-            if (data == (uint8_t *)runtime_array_inline_items(a)) {
-                /* Storage is inline in the RuntimeArray allocation and cannot be
-                 * grown in place, so copy out. */
-                new_data = (uint8_t *)malloc((size_t)new_cap);
-                if (!new_data) _rt_array_push_grow_failed(a, (uint64_t)new_cap);
-                for (uint32_t i = 0; i < a->len; i++) new_data[i] = data[i];
-            } else {
-                /* Reallocate through the unique auxiliary-storage owner.
-                 * simpleos_heap_realloc_last extends the latest allocation in
-                 * place; otherwise it copies and releases the old buffer. The
-                 * value-array branch below has always done this; the packed byte
-                 * branch did not. Same realloc-instead-of-reuse defect fixed in
-                 * _reset_font_atlas (font_renderer.spl). */
-                new_data = (uint8_t *)simpleos_heap_realloc_last(
-                    data, (size_t)old_cap, (size_t)new_cap);
-                if (!new_data) _rt_array_push_grow_failed(a, (uint64_t)new_cap);
-            }
-            a->items = (RuntimeValue *)new_data;
-            a->cap = new_cap;
-            data = new_data;
+            _rt_bytes_grow(a, a->cap * 2);
+            data = (uint8_t *)runtime_array_items(a);
         }
         data[a->len] = byte;
         a->len++;
@@ -13071,6 +13044,11 @@ int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
     RuntimeArray *s = runtime_array_from_abi(src);
     if (s && count < 0) count = (int64_t)s->len;
     if (!s || (uint64_t)count > s->len || !runtime_array_from_abi(dst)) return 0;
+    RuntimeArray *d = runtime_array_from_abi(dst);
+    uint64_t need = (uint64_t)d->len + (uint64_t)count;
+    /* Bytes: room for all of them at once, not one doubling after the other. */
+    if (d->hdr.gc_flags & s->hdr.gc_flags & BYTE_PACKED && need > d->cap && need <= INT32_MAX)
+        _rt_bytes_grow(d, need > (uint64_t)d->cap * 2 ? (uint32_t)need : d->cap * 2);
     if (simpleos_array_append_block(dst, src, 0, (uint64_t)count)) return 1;
     for (uint64_t i = 0; i < (uint64_t)count; i++) _array_append(dst, s, i);
     return 1;
