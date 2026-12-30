@@ -92,10 +92,34 @@ void rt_panic(i64 message) { stopped(); }
 void rt_print_char(i64 value) { stopped(); }
 #endif
 
+/* a.extend(b) passes count -1: all of b. x86_64 has its own check below. */
+#if defined(BYTE_READS) || defined(JOIN_TEXTS_ONLY) || (defined(__aarch64__) && defined(HEAP_AT))
+extern signed char rt_array_extend_i64(i64 to, i64 from, i64 count);
+extern i64 rt_array_len(i64 array);
+static int extends_all(void)
+{
+    i64 a = new_array();
+    if (!rt_array_set_len_known(a, 4) || !rt_array_extend_i64(a, a, -1) || rt_array_len(a) != 8) return 0;
+    for (int i = 0; i < 8; i++) if (slots(a)[i] != INT(i % 4 + 1)) return 0;
+#if defined(INLINE_SLOTS) && defined(BUILT_ARRAY)
+    /* The count is a plain number: 8 is not a boxed 1. */
+    static __attribute__((aligned(8))) unsigned char room[160] = { 2 };
+    i64 b = (i64)room | 1;
+    *(unsigned *)(room + 12) = 16;
+    if (!rt_array_extend_i64(b, a, 8) || rt_array_len(b) != 8 || slots(b)[7] != INT(4)) return 0;
+#endif
+    return !rt_array_extend_i64(a, 3, -1);
+}
+#else
+static int extends_all(void) { return 1; }
+#endif
+
 static int count(void)
 {
     int step = 0;
     i64 a = new_array();
+    WANT(extends_all());
+    a = new_array();
     WANT(same(a, 1, 2, 3, 4, 5));
     WANT(rt_array_fill_span(a, 1, 3, 0) == 3);
     WANT(rt_array_fill_span(a, 0, 5, 0) == 5);
@@ -285,6 +309,10 @@ static int extend(void)
     WANT(rt_array_extend_i64(bytes, more, 300) && rt_array_extend_i64(bytes, from, 5));
     WANT(rt_array_len(bytes) == 305 && rt_array_get(bytes, 299) == 200 && rt_array_get(bytes, 304) == 5);
     WANT(rt_array_extend_i64(from, more, 300) && rt_array_len(from) == 305 && slots(from)[304] == INT(200));
+    /* A negative count means all of them: what compiled a.extend(b) passes. */
+    i64 all = rt_bytes_alloc_packed(0);
+    WANT(rt_array_extend_i64(all, more, -1) && rt_array_len(all) == 300 && rt_array_get(all, 299) == 200);
+    WANT(rt_array_extend_i64(all, all, -1) && rt_array_len(all) == 600 && !rt_array_extend_i64(all, 0, -1));
     i64 dict = rt_dict_new(8), copy;
     for (i64 i = 1; i <= 40; i++) rt_dict_set(dict, INT(i), INT(i * 2));
     copy = rt_dict_copy(dict);

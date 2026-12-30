@@ -12975,11 +12975,13 @@ int simpleos_array_append_block(RuntimeValue dst, RuntimeValue src, uint64_t sta
 }
 
 /* a.merge(b), a.extend(b), and the array a `mut` parameter hands back: the first
- * `count` elements of `src` behind those of `dst`, converted to its storage. */
+ * `count` elements of `src` behind those of `dst`, converted to its storage. A
+ * negative count means all (runtime.h): what compiled extend and merge pass. */
 int8_t rt_array_extend_i64(RuntimeValue dst, RuntimeValue src, int64_t count)
 {
-    if (count <= 0) return 1;
+    if (count == 0) return 1;
     RuntimeArray *s = runtime_array_from_abi(src);
+    if (s && count < 0) count = (int64_t)s->len;
     if (!s || (uint64_t)count > s->len || !runtime_array_from_abi(dst)) return 0;
     if (simpleos_array_append_block(dst, src, 0, (uint64_t)count)) return 1;
     for (uint64_t i = 0; i < (uint64_t)count; i++) _array_append(dst, s, i);

@@ -11,7 +11,8 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count)
 {
     RuntimeArray *d = simpleos_array_from_handle((RuntimeValue)dst);
     RuntimeArray *s = simpleos_array_from_handle((RuntimeValue)src);
-    if (!d || !s || count < 0) return 0;
+    if (!d || !s) return 0;
+    if (count < 0) count = (int64_t)s->len; /* all of src: what a.extend(b) passes */
     if ((uint64_t)count > s->len) return 0;
     RuntimeValue *si = runtime_array_items(s);
     RuntimeValue handle = (RuntimeValue)dst;
