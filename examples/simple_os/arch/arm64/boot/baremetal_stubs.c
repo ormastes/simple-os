@@ -3483,20 +3483,6 @@ RuntimeValue rt_debug_dump(RuntimeValue val) {
 }
 RuntimeValue rt_debug_break(void) { serial_puts("[BREAK] debug break\r\n"); return NIL_VALUE; }
 
-RuntimeValue rt_panic(RuntimeValue msg) {
-    void *lr = __builtin_return_address(0);
-    serial_puts("[PANIC] ");
-    if (IS_HEAP(msg)) { HeapHeader *h = (HeapHeader *)DECODE_PTR(msg);
-        if (h && h->type == HEAP_STRING) { RuntimeString *s = (RuntimeString *)h; for (uint32_t i = 0; i < s->len; i++) serial_putchar(s->data[i]); }
-        else serial_puts("<non-string>");
-    } else if ((uint64_t)msg >= 0x40000000ULL && (uint64_t)msg < 0x80000000ULL) {
-        const char *cs = (const char *)(uintptr_t)msg;
-        for (int i = 0; i < 256 && cs[i] >= 0x20 && cs[i] < 0x7f; i++) serial_putchar(cs[i]);
-    } else serial_put_hex((uint64_t)msg);
-    serial_puts(" lr="); serial_put_hex((uint64_t)(uintptr_t)lr);
-    serial_puts("\r\n"); for (;;) __asm__ volatile("wfe"); return NIL_VALUE;
-}
-
 RuntimeValue rt_function_not_found(RuntimeValue name_ptr, RuntimeValue name_len) {
     serial_puts("[WARN] unresolved fn: ");
     if (name_ptr) { const char *p = (const char *)(uintptr_t)name_ptr; int64_t len = (int64_t)name_len;
@@ -9727,6 +9713,32 @@ int64_t rt_is_interpreter_runtime(void) { return 0; }
 
 #include "../../common/boot/baremetal_index_stop.h"
 
+/* Address and length: so compiled code passes a text to this function in every kernel.
+ * A tagged text goes through panic(). Both numbers can be wrong when a kernel stops, so at
+ * most 4096 bytes are read, and only from the memory of the kernel image, which has the heap. */
+__attribute__((noreturn)) void rt_panic(const char *text, int64_t len)
+{
+    uintptr_t from = (uintptr_t)text, end = (uintptr_t)_kernel_end;
+    panic_begin("[PANIC] ");
+    if (from >= (uintptr_t)_start && from < end) {
+        uint64_t count = len < 0 ? 0 : (uint64_t)len;
+        if (count > 4096) count = 4096;
+        if (count > end - from) count = end - from;
+        for (uint64_t i = 0; i < count; i++) serial_putchar(text[i]);
+    } else {
+        serial_puts("no text at "); serial_put_hex(from);
+    }
+    panic_halt();
+}
+#define PANIC_WITH(text) rt_panic(text, (int64_t)sizeof(text) - 1)
+
+void panic(RuntimeValue message)
+{
+    RuntimeString *s = IS_HEAP(message) ? (RuntimeString *)DECODE_PTR(message) : NULL;
+    if (s && s->hdr.type == HEAP_STRING) rt_panic(s->data, (int64_t)s->len);
+    PANIC_WITH("<non-string>");
+}
+
 int64_t __simple_rt_string_byte_at(int64_t str, int64_t index)
 {
     return rt_string_byte_at(str, index); /* tagged or raw C string */
@@ -10037,7 +10049,7 @@ int64_t rt_tuple_len(int64_t tuple)
 int64_t rt_value_not_callable(RuntimeValue callee)
 {
     (void)callee;
-    rt_panic(rt_string_from_cstr("call of a value that is not a function"));
+    PANIC_WITH("call of a value that is not a function");
     return 0;
 }
 
