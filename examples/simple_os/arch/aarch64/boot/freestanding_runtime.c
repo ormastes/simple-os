@@ -3069,7 +3069,8 @@ spl_i64 rt_bytes_to_text(spl_i64 array_value) {
     return value;
 }
 
-/* Bulk i64 copy: dst[0..count) <- src[0..count). Returns 1 on a full copy, 0
+/* Appends the first count slots of src to dst, all of them for a negative count
+ * (what a.extend(b) passes). count is a plain number. Returns 1 on a full copy, 0
  * when either side is not an array or is too short — never a partial success
  * reported as success. Elements are copied as RAW SLOTS (already-tagged
  * values), which is what the declaring comment at
@@ -3078,9 +3079,12 @@ spl_i64 rt_bytes_to_text(spl_i64 array_value) {
 spl_i64 rt_array_extend_i64(spl_i64 dst_value, spl_i64 src_value, spl_i64 count_value) {
     RtArray *dst = rt_as_array(dst_value);
     RtArray *src = rt_as_array(src_value);
-    spl_i64 count = rt_index_arg(count_value);
-    if (!dst || !src || count < 0) {
+    spl_i64 count = count_value;
+    if (!dst || !src) {
         return 0;
+    }
+    if (count < 0) {
+        count = (spl_i64)src->len;
     }
     if ((spl_u64)count > src->len) {
         return 0;
