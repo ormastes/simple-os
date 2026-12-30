@@ -5091,7 +5091,7 @@ struct tcp_socket {
     uint32_t snd_nxt;       /* next send sequence number */
     uint32_t snd_una;       /* unacknowledged */
     uint32_t rcv_nxt;       /* next expected receive seq */
-    uint16_t rcv_wnd;       /* receive window */
+    uint32_t rcv_wnd;       /* receive window that the peer was told last */
     /* Receive ring buffer */
     uint8_t  rxbuf[TCP_RXBUF_SIZE];
     uint32_t rx_head;
@@ -5138,6 +5138,21 @@ static uint16_t _tcp_checksum(const uint8_t *src_ip, const uint8_t *dst_ip,
     return _net_htons((uint16_t)~sum);
 }
 
+/* Available bytes in socket receive buffer */
+static uint32_t _tcp_rx_available(int sid)
+{
+    struct tcp_socket *s = &_sockets[sid];
+    return (s->rx_head >= s->rx_tail)
+        ? s->rx_head - s->rx_tail
+        : TCP_RXBUF_SIZE - s->rx_tail + s->rx_head;
+}
+
+/* Bytes that the receive buffer still takes: the window (one place stays empty). */
+static uint32_t _tcp_rx_room(int sid)
+{
+    return TCP_RXBUF_SIZE - 1 - _tcp_rx_available(sid);
+}
+
 /* Send a TCP segment */
 static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t data_len)
 {
@@ -5174,7 +5189,8 @@ static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t
     tcp->ack_num = _net_htonl(s->rcv_nxt);
     tcp->data_off = 0x50;  /* 5 * 4 = 20 bytes, no options */
     tcp->flags = flags;
-    tcp->window = _net_htons(TCP_RXBUF_SIZE);
+    s->rcv_wnd = _tcp_rx_room(sid);
+    tcp->window = _net_htons((uint16_t)s->rcv_wnd);
     tcp->checksum = 0;
     tcp->urgent = 0;
 
@@ -5208,6 +5224,15 @@ static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t
     /* Advance sequence number */
     s->snd_nxt += data_len;
     if (flags & (TCP_SYN | TCP_FIN)) s->snd_nxt += 1;
+}
+
+/* To be called after reading from the receive buffer: tells a peer that waits for
+ * room. Only when half the buffer has become free, not for every few bytes. */
+static void _tcp_rx_taken(int sid)
+{
+    struct tcp_socket *s = &_sockets[sid];
+    if (s->state == TCP_ESTABLISHED && _tcp_rx_room(sid) >= s->rcv_wnd + TCP_RXBUF_SIZE / 2)
+        _tcp_send_segment(sid, TCP_ACK, NULL, 0);
 }
 
 /* Does this socket listen on the port and address that a packet was sent to? */
@@ -5365,27 +5390,30 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
                 serial_put_hex(tcp_data[j]);
             }
             serial_puts("\r\n");
-            /* Store in receive buffer */
-            for (uint16_t i = 0; i < tcp_data_len; i++) {
-                uint32_t next = (s->rx_head + 1) % TCP_RXBUF_SIZE;
-                if (next == s->rx_tail) break;  /* Buffer full */
-                s->rxbuf[s->rx_head] = tcp_data[i];
-                s->rx_head = next;
+        }
+        if (tcp_data_len > 0 || (flags & TCP_FIN)) {
+            /* Store what continues the stream and has room. The rest is not
+             * acknowledged, so that the peer sends it again. */
+            uint32_t have = s->rcv_nxt - seg_seq;   /* more than the length: a gap before it, or all old */
+            if (have <= tcp_data_len) {
+                uint32_t count = tcp_data_len - have, room = _tcp_rx_room(sid);
+                if (count > room) count = room;
+                for (uint32_t i = 0; i < count; i++) {
+                    s->rxbuf[s->rx_head] = tcp_data[have + i];
+                    s->rx_head = (s->rx_head + 1) % TCP_RXBUF_SIZE;
+                }
+                s->rcv_nxt += count;
+                if ((flags & TCP_FIN) && have + count == tcp_data_len) {
+                    s->rcv_nxt += 1;
+                    s->state = TCP_CLOSE_WAIT;
+                    serial_puts("[tcp] FIN received, connection closing\r\n");
+                }
             }
-            s->rcv_nxt = seg_seq + tcp_data_len;
-            /* Send ACK */
             _tcp_send_segment(sid, TCP_ACK, NULL, 0);
         }
         /* Handle ACK */
         if (flags & TCP_ACK) {
             s->snd_una = seg_ack;
-        }
-        /* Handle FIN */
-        if (flags & TCP_FIN) {
-            s->rcv_nxt = seg_seq + tcp_data_len + 1;
-            s->state = TCP_CLOSE_WAIT;
-            _tcp_send_segment(sid, TCP_ACK, NULL, 0);
-            serial_puts("[tcp] FIN received, connection closing\r\n");
         }
         break;
 
@@ -5444,15 +5472,6 @@ static struct {
     int      length;    /* 4 when there is no value: the end of a stream has no data */
 } _ipc_reply;
 
-/* Available bytes in socket receive buffer */
-static uint32_t _tcp_rx_available(int sid)
-{
-    struct tcp_socket *s = &_sockets[sid];
-    return (s->rx_head >= s->rx_tail)
-        ? s->rx_head - s->rx_tail
-        : TCP_RXBUF_SIZE - s->rx_tail + s->rx_head;
-}
-
 /* Read from socket receive buffer */
 static uint32_t _tcp_rx_read(int sid, uint8_t *buf, uint32_t max_len)
 {
@@ -5462,6 +5481,7 @@ static uint32_t _tcp_rx_read(int sid, uint8_t *buf, uint32_t max_len)
         buf[copied++] = s->rxbuf[s->rx_tail];
         s->rx_tail = (s->rx_tail + 1) % TCP_RXBUF_SIZE;
     }
+    _tcp_rx_taken(sid);
     return copied;
 }
 
@@ -8159,6 +8179,7 @@ RuntimeValue rt_net_recv_bytes(int64_t sock_fd, int64_t max_len)
         s->rx_tail = (s->rx_tail + 1) % TCP_RXBUF_SIZE;
         a->items[i] = ENCODE_INT(byte);
     }
+    _tcp_rx_taken(fd);
     serial_puts("[tcp-recv] read ");
     serial_put_dec(read_len);
     serial_puts(" bytes from fd=");
@@ -8197,6 +8218,7 @@ RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
         buf[copied++] = (char)byte;
     }
     buf[copied] = '\0';
+    _tcp_rx_taken(fd);
 
     serial_puts("[tcp-recv-version] text=");
     serial_puts(buf);
@@ -8288,6 +8310,7 @@ RuntimeValue rt_net_recv_ssh_plain_packet_payload(int64_t sock_fd)
     for (uint32_t i = 0; i < padding_length; i++) {
         s->rx_tail = (s->rx_tail + 1U) % TCP_RXBUF_SIZE;
     }
+    _tcp_rx_taken(fd);
 
     serial_puts("[tcp-ssh-plain] payload-len=");
     serial_put_dec(payload_length);
@@ -8366,6 +8389,7 @@ RuntimeValue rt_tls13_recv_record(int64_t sock_fd)
             s->rx_tail = (s->rx_tail + 1) % TCP_RXBUF_SIZE;
             got++;
         }
+        _tcp_rx_taken(fd);
         if (got < payload_len) {
             _virtio_net_poll();
             timeout++;
