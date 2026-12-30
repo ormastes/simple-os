@@ -4620,6 +4620,9 @@ static void _vnet_handle_frame(const uint8_t *frame, uint16_t frame_len)
  *
  * Returns: number of frames processed (0 if none available)
  * ----------------------------------------------------------- */
+static void _tcp_check_handshakes(void);
+static uint64_t _bm_uptime_us(void);
+
 static int _virtio_net_poll(void)
 {
     if (!_vnet.initialized) return -19;
@@ -4689,6 +4692,7 @@ static int _virtio_net_poll(void)
         rt_store_barrier();
         _vnet_wr16(0x10, 0);
     }
+    _tcp_check_handshakes();        /* after the frames: the missing segment may be among them */
 
     return processed;
 }
@@ -4950,6 +4954,9 @@ static int _virtio_net_init(void)
         serial_puts("\r\n");
     }
 
+    /* A machine without a clock stops here, at boot, and not at the first frame that
+     * needs the time: nothing is received before this. */
+    (void)_bm_uptime_us();
     _vnet.initialized = 1;
     _vnet.rx_count = 0;
     _vnet.tx_count = 0;
@@ -5102,6 +5109,9 @@ struct tcp_socket {
     int      aq_tail;
     int      aq_count;
     int      backlog;
+    /* Of a connection that waits for the last segment of its handshake */
+    uint64_t begun_us;
+    int      answers;       /* how often it was answered by the clock */
     /* IPC reply buffer */
     int      has_reply;
     int32_t  reply_status;
@@ -5243,6 +5253,51 @@ static int _tcp_listens(const struct tcp_socket *s, const uint8_t ip[4], uint16_
            (__builtin_memcmp(s->local_ip, all, 4) == 0 || __builtin_memcmp(s->local_ip, ip, 4) == 0);
 }
 
+int64_t rt_net_close(int64_t sock_fd);
+
+/* A connection whose handshake is not finished is answered again after 1, 3, 7
+ * and 15 seconds, and given up after 31. */
+#define TCP_HANDSHAKE_ANSWERS 4
+
+static void _tcp_answer_syn(int sid)
+{
+    _sockets[sid].snd_nxt = _sockets[sid].snd_una;      /* the same number each time */
+    _tcp_send_segment(sid, TCP_SYN | TCP_ACK, NULL, 0);
+}
+
+static void _tcp_check_handshakes(void)
+{
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        struct tcp_socket *s = &_sockets[i];
+        if (!s->in_use || s->state != TCP_SYN_RECEIVED) continue;
+        if (_bm_uptime_us() - s->begun_us < ((2ULL << s->answers) - 1) * 1000000ULL) continue;
+        if (s->answers == TCP_HANDSHAKE_ANSWERS) {
+            s->in_use = 0;
+            s->state = TCP_CLOSED;
+        } else {
+            s->answers++;
+            _tcp_answer_syn(i);
+        }
+    }
+}
+
+/* An empty socket for a program or a new connection, or -1. When all are in use, the
+ * oldest connection whose handshake is not finished gives its socket. */
+static int _tcp_take_socket(void)
+{
+    int sid = -1;
+    for (int i = 0; i < MAX_SOCKETS; i++) {
+        if (!_sockets[i].in_use) { sid = i; break; }
+        if (_sockets[i].state == TCP_SYN_RECEIVED && (sid < 0 || _sockets[i].begun_us < _sockets[sid].begun_us)) sid = i;
+    }
+    if (sid < 0) return -1;
+    __builtin_memset(&_sockets[sid], 0, sizeof(_sockets[sid]));
+    _sockets[sid].in_use = 1;
+    _sockets[sid].state = TCP_CLOSED;
+    _sockets[sid].rcv_wnd = TCP_RXBUF_SIZE;
+    return sid;
+}
+
 /* Handle incoming TCP segment */
 static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 {
@@ -5272,7 +5327,8 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
         if (!_sockets[i].in_use) continue;
         if (_sockets[i].state >= TCP_SYN_SENT &&
             _sockets[i].local_port == dst_port &&
-            _sockets[i].remote_port == src_port) {
+            _sockets[i].remote_port == src_port &&
+            __builtin_memcmp(_sockets[i].remote_ip, ip->src_ip, 4) == 0) {
             sid = i;
             break;
         }
@@ -5296,28 +5352,19 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 
     /* Handle SYN on listening socket → create new connection */
     if (listen_sid >= 0 && (flags & TCP_SYN) && !(flags & TCP_ACK)) {
-        /* Find free socket for the new connection */
-        int new_sid = -1;
-        for (int i = 0; i < MAX_SOCKETS; i++) {
-            if (!_sockets[i].in_use) { new_sid = i; break; }
-        }
+        int new_sid = _tcp_take_socket();
         if (new_sid < 0) return;  /* No free sockets */
 
         struct tcp_socket *ns = &_sockets[new_sid];
-        __builtin_memset(ns, 0, sizeof(*ns));
-        ns->in_use = 1;
         ns->state = TCP_SYN_RECEIVED;
         ns->local_port = dst_port;
         ns->remote_port = src_port;
         __builtin_memcpy(ns->remote_ip, ip->src_ip, 4);
         __builtin_memcpy(ns->remote_mac, eth->src, 6);
         ns->rcv_nxt = seg_seq + 1;
-        ns->snd_nxt = _tcp_isn++;
-        ns->snd_una = ns->snd_nxt;
-        ns->rcv_wnd = TCP_RXBUF_SIZE;
-
-        /* Send SYN+ACK */
-        _tcp_send_segment(new_sid, TCP_SYN | TCP_ACK, NULL, 0);
+        ns->snd_una = _tcp_isn++;
+        ns->begun_us = _bm_uptime_us();
+        _tcp_answer_syn(new_sid);
 
         serial_puts("[tcp] SYN received on port ");
         serial_put_dec(dst_port);
@@ -5358,14 +5405,16 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
         break;
 
     case TCP_SYN_RECEIVED:
-        if (flags & TCP_ACK) {
-            s->snd_una = seg_ack;
-            s->state = TCP_ESTABLISHED;
-            serial_puts("[tcp] Connection established on port ");
-            serial_put_dec(s->local_port);
-            serial_puts("\r\n");
-
-            /* Add to listening socket's accept queue */
+        if (flags & TCP_RST) {
+            if (seg_seq == s->rcv_nxt) {
+                s->in_use = 0;
+                s->state = TCP_CLOSED;
+            }
+        } else if (flags & TCP_SYN) {
+            _tcp_answer_syn(sid);       /* the peer did not hear the answer */
+        } else if ((flags & TCP_ACK) && seg_ack == s->snd_nxt) {
+            /* Established only with a place in the queue of its listener: else
+             * no program would ever take it, and it waits for one. */
             for (int i = 0; i < MAX_SOCKETS; i++) {
                 if (_tcp_listens(&_sockets[i], ip->dst_ip, s->local_port)) {
                     struct tcp_socket *ls = &_sockets[i];
@@ -5373,6 +5422,11 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
                         ls->accept_queue[ls->aq_tail] = sid;
                         ls->aq_tail = (ls->aq_tail + 1) % TCP_ACCEPT_QUEUE;
                         ls->aq_count++;
+                        s->snd_una = seg_ack;
+                        s->state = TCP_ESTABLISHED;
+                        serial_puts("[tcp] Connection established on port ");
+                        serial_put_dec(s->local_port);
+                        serial_puts("\r\n");
                     }
                     break;
                 }
@@ -5532,18 +5586,11 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
 
     switch (ipc_method) {
     case 1: { /* NET_SOCKET: payload = [method(4)] + [proto_byte(1)] */
-        int sid = -1;
-        for (int i = 0; i < MAX_SOCKETS; i++) {
-            if (!_sockets[i].in_use) { sid = i; break; }
-        }
+        int sid = _tcp_take_socket();
         if (sid < 0) {
             _ipc_reply.status = -24; /* EMFILE */
             break;
         }
-        __builtin_memset(&_sockets[sid], 0, sizeof(_sockets[sid]));
-        _sockets[sid].in_use = 1;
-        _sockets[sid].state = TCP_CLOSED;
-        _sockets[sid].rcv_wnd = TCP_RXBUF_SIZE;
         _ipc_reply.status = 0;
         _ipc_reply.value = sid;
         break;
@@ -5704,8 +5751,7 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
                 for (volatile int d = 0; d < 100; d++) {}
             }
         }
-        _sockets[fd].in_use = 0;
-        _sockets[fd].state = TCP_CLOSED;
+        rt_net_close(fd);
         _ipc_reply.status = 0;
         break;
     }
@@ -7883,16 +7929,8 @@ RuntimeValue rt_ipc_recv_bytes(uint64_t port, int64_t max_len)
 
 int64_t rt_net_socket(int64_t proto)
 {
-    /* Find free socket */
-    int sid = -1;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        if (!_sockets[i].in_use) { sid = i; break; }
-    }
+    int sid = _tcp_take_socket();
     if (sid < 0) return ENCODE_INT(-24); /* EMFILE */
-    __builtin_memset(&_sockets[sid], 0, sizeof(_sockets[sid]));
-    _sockets[sid].in_use = 1;
-    _sockets[sid].state = TCP_CLOSED;
-    _sockets[sid].rcv_wnd = TCP_RXBUF_SIZE;
     serial_puts("[tcp] Created socket ");
     serial_put_dec(sid);
     serial_puts("\r\n");
@@ -8075,6 +8113,11 @@ int64_t rt_net_close(int64_t sock_fd)
     if (fd < 0 || fd >= MAX_SOCKETS || !_sockets[fd].in_use) return ENCODE_INT(-9);
     if (_sockets[fd].state == TCP_ESTABLISHED) {
         _tcp_send_segment(fd, TCP_FIN | TCP_ACK, NULL, 0);
+    }
+    /* Connections that no program has taken end with their listener. */
+    for (; _sockets[fd].aq_count > 0; _sockets[fd].aq_count--) {
+        rt_net_close(_sockets[fd].accept_queue[_sockets[fd].aq_head]);
+        _sockets[fd].aq_head = (_sockets[fd].aq_head + 1) % TCP_ACCEPT_QUEUE;
     }
     _sockets[fd].in_use = 0;
     _sockets[fd].state = TCP_CLOSED;
