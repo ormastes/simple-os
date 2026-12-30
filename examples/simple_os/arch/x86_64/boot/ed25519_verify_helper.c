@@ -74,12 +74,8 @@ static RuntimeArray *_ed_array_alloc(uint32_t cap)
 #define rt_sha512_H tls13_ed25519_helper_rt_sha512_H
 #define rt_sha256_K tls13_ed25519_helper_rt_sha256_K
 #define rt_sha256_H tls13_ed25519_helper_rt_sha256_H
-#define rt_aes_sbox tls13_ed25519_helper_rt_aes_sbox
-#define rt_aes_inv_sbox tls13_ed25519_helper_rt_aes_inv_sbox
-#define rt_aes_rcon tls13_ed25519_helper_rt_aes_rcon
 #define rt_sha512_hash tls13_ed25519_helper_rt_sha512_hash
 #define rt_sha512_byte tls13_ed25519_helper_rt_sha512_byte
-#define rt_aes128_encrypt_block_into tls13_ed25519_helper_rt_aes128_encrypt_block_into
 #define rt_ed25519_keypair tls13_ed25519_helper_rt_ed25519_keypair
 #define rt_ed25519_sign tls13_ed25519_helper_rt_ed25519_sign
 #define rt_ed25519_verify tls13_ed25519_helper_rt_ed25519_verify
@@ -91,12 +87,8 @@ static RuntimeArray *_ed_array_alloc(uint32_t cap)
 #undef rt_sha512_H
 #undef rt_sha256_K
 #undef rt_sha256_H
-#undef rt_aes_sbox
-#undef rt_aes_inv_sbox
-#undef rt_aes_rcon
 #undef rt_sha512_hash
 #undef rt_sha512_byte
-#undef rt_aes128_encrypt_block_into
 #undef rt_ed25519_keypair
 #undef rt_ed25519_sign
 #undef rt_ed25519_verify

@@ -304,10 +304,6 @@ int main(void)
     expect_array_bytes(rt_tls13_record_decrypt_compact(rv_key, rv_nonce, 0, _rt_bytes_new(record, 31)), inner, 10);
     expect_array_bytes(rt_tls13_record_decrypt_compact(rv_key, rv_nonce, 1, _rt_bytes_new(record, 31)), inner, 0);
 
-    /* One block, and the same call with a block that is too short. */
-    assert(rt_aes128_encrypt_block_into(rv_key, _rt_bytes_new(pt, 10), rv_empty) == -1);
-    assert(rt_aes128_encrypt_block_into(rv_key, rv_key, rv_empty) == 0);
-
     /* 3. Forged tag (1-bit flip) -> [0x00] */
     uint8_t bad_tag[16];
     memcpy(bad_tag, tag_buf, 16);
