@@ -138,14 +138,14 @@ int64_t rt_tls13_ed25519_verify(RuntimeValue msg_rv, RuntimeValue pk_rv, Runtime
     uint8_t *msg = _ed_rv_to_bytes(msg_rv, &msg_len);
     uint8_t *pk = _ed_rv_to_bytes(pk_rv, &pk_len);
     uint8_t *sig = _ed_rv_to_bytes(sig_rv, &sig_len);
-    if (!pk || pk_len != 32 || !sig || sig_len != 64) {
+    if (!msg || !pk || pk_len != 32 || !sig || sig_len != 64) {
         if (msg) free(msg);
         if (pk) free(pk);
         if (sig) free(sig);
         return -1;
     }
-    int64_t rc = rt_tls13_ed25519_verify_raw(msg ? msg : (const uint8_t *)"", msg_len, pk, sig);
-    if (msg) free(msg);
+    int64_t rc = rt_tls13_ed25519_verify_raw(msg, msg_len, pk, sig);
+    free(msg);
     free(pk);
     free(sig);
     return rc;

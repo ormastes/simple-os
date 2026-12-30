@@ -53,4 +53,10 @@ static spl_i64 rt_empty_bytes(void) {
     return rt_byte_array_new_len(0);
 }
 
+/* Clear secrets through a volatile pointer, so the stores stay. */
+static inline void rt_crypto_wipe(void *p, spl_u64 n) {
+    volatile spl_u8 *v = (volatile spl_u8 *)p;
+    while (n--) *v++ = 0;
+}
+
 #endif

@@ -15,6 +15,27 @@ int ring_core_0_17_14__CRYPTO_memcmp(const void *a, const void *b, size_t n)
 
 #include "../../../../../src/compiler_rust/vendor/ring/crypto/curve25519/curve25519.c"
 
+/* Clear secrets through a volatile pointer, so the stores stay. */
+static void _ring_wipe(void *p, size_t n)
+{
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n--) *v++ = 0;
+}
+
+static void _ring_wipe_free(void *p, size_t n)
+{
+    _ring_wipe(p, n);
+    free(p);
+}
+
+/* The curve and hash code keeps digits of the scalar and message words in its own
+ * frames. Call this from the function that called it: this frame covers those. */
+static __attribute__((noinline)) void _ring_wipe_stack(void)
+{
+    uint8_t frames[4096];
+    _ring_wipe(frames, sizeof(frames));
+}
+
 static const uint64_t _tls_sha512_K[80] = {
     0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
     0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
@@ -78,17 +99,15 @@ static void _tls_sha512_process_block(const uint8_t *block, uint64_t h[8])
     h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
 }
 
-static void _tls_sha512_hash(const uint8_t *msg, uint32_t msg_len, uint8_t out[64])
+/* False when there is no memory: the caller stops then. */
+static int _tls_sha512_hash(const uint8_t *msg, uint32_t msg_len, uint8_t out[64])
 {
     uint64_t bit_len_lo = ((uint64_t)msg_len) * 8ULL;
     uint32_t pad_len = 1 + 16;
     while (((msg_len + pad_len) % 128) != 0) pad_len++;
     uint32_t total_len = msg_len + pad_len;
     uint8_t *padded = (uint8_t *)malloc(total_len ? total_len : 1);
-    if (!padded) {
-        for (int i = 0; i < 64; i++) out[i] = 0;
-        return;
-    }
+    if (!padded) return 0;
     for (uint32_t i = 0; i < msg_len; i++) padded[i] = msg[i];
     padded[msg_len] = 0x80;
     for (uint32_t i = msg_len + 1; i < total_len - 16; i++) padded[i] = 0;
@@ -98,10 +117,12 @@ static void _tls_sha512_hash(const uint8_t *msg, uint32_t msg_len, uint8_t out[6
     uint64_t h[8];
     for (int i = 0; i < 8; i++) h[i] = _tls_sha512_H[i];
     for (uint32_t off = 0; off < total_len; off += 128) _tls_sha512_process_block(padded + off, h);
-    free(padded);
+    _ring_wipe_free(padded, total_len);
     for (int i = 0; i < 8; i++) {
         for (int b = 0; b < 8; b++) out[i * 8 + b] = (uint8_t)(h[i] >> (56 - b * 8));
     }
+    _ring_wipe(h, sizeof(h));
+    return 1;
 }
 
 int64_t rt_tls13_ring_ed25519_verify_raw(const uint8_t *msg, uint32_t msg_len,
@@ -127,8 +148,9 @@ int64_t rt_tls13_ring_ed25519_verify_raw(const uint8_t *msg, uint32_t msg_len,
     for (uint32_t i = 0; i < msg_len; i++) hram_input[64 + i] = msg[i];
 
     uint8_t hram[64];
-    _tls_sha512_hash(hram_input, total, hram);
+    int hashed = _tls_sha512_hash(hram_input, total, hram);
     free(hram_input);
+    if (!hashed) return -1;
     x25519_sc_reduce(hram);
 
     ge_p2 Rcheck;
@@ -152,7 +174,7 @@ int64_t rt_tls13_ring_ed25519_keypair_raw(const uint8_t seed[32], uint8_t pk[32]
     if (!seed || !pk || !sk) return -1;
 
     uint8_t h[64];
-    _tls_sha512_hash(seed, 32, h);
+    if (!_tls_sha512_hash(seed, 32, h)) return -1;
     x25519_sc_mask(h);
 
     ge_p3 A;
@@ -170,6 +192,11 @@ int64_t rt_tls13_ring_ed25519_keypair_raw(const uint8_t seed[32], uint8_t pk[32]
         sk[i] = seed[i];
         sk[32 + i] = pk[i];
     }
+    /* The point as well: its Z belongs to the scalar. */
+    _ring_wipe(h, sizeof(h));
+    _ring_wipe(&A, sizeof(A));
+    _ring_wipe(&recip, sizeof(recip));
+    _ring_wipe_stack();
     return 0;
 }
 
@@ -178,25 +205,25 @@ int64_t rt_tls13_ring_ed25519_sign_raw(const uint8_t *msg, uint32_t msg_len,
 {
     if (!sk || !sig) return -1;
 
-    uint8_t h[64];
-    _tls_sha512_hash(sk, 32, h);
-    uint8_t a_scalar[32];
+    int64_t result = -1;
+    uint8_t h[64], a_scalar[32], nonce[64], hram[64];
+    ge_p3 R;
+    fe recip;
+    if (!_tls_sha512_hash(sk, 32, h)) goto done;
     for (uint32_t i = 0; i < 32; i++) a_scalar[i] = h[i];
     x25519_sc_mask(a_scalar);
 
     uint32_t nonce_input_len = 32u + msg_len;
     uint8_t *nonce_input = (uint8_t *)malloc(nonce_input_len ? nonce_input_len : 1);
-    if (!nonce_input) return -1;
+    if (!nonce_input) goto done;
     for (uint32_t i = 0; i < 32; i++) nonce_input[i] = h[32 + i];
     for (uint32_t i = 0; i < msg_len; i++) nonce_input[32 + i] = msg ? msg[i] : 0;
-    uint8_t nonce[64];
-    _tls_sha512_hash(nonce_input, nonce_input_len, nonce);
-    free(nonce_input);
+    int hashed = _tls_sha512_hash(nonce_input, nonce_input_len, nonce);
+    _ring_wipe_free(nonce_input, nonce_input_len);
+    if (!hashed) goto done;
     x25519_sc_reduce(nonce);
 
-    ge_p3 R;
     x25519_ge_scalarmult_base(&R, nonce, 0);
-    fe recip;
     fe x;
     fe y;
     fe_invert(&recip, &R.Z);
@@ -207,17 +234,26 @@ int64_t rt_tls13_ring_ed25519_sign_raw(const uint8_t *msg, uint32_t msg_len,
 
     uint32_t hram_input_len = 64u + msg_len;
     uint8_t *hram_input = (uint8_t *)malloc(hram_input_len ? hram_input_len : 1);
-    if (!hram_input) return -1;
+    if (!hram_input) goto done;
     for (uint32_t i = 0; i < 32; i++) hram_input[i] = sig[i];
     for (uint32_t i = 0; i < 32; i++) hram_input[32 + i] = sk[32 + i];
     for (uint32_t i = 0; i < msg_len; i++) hram_input[64 + i] = msg ? msg[i] : 0;
-    uint8_t hram[64];
-    _tls_sha512_hash(hram_input, hram_input_len, hram);
+    hashed = _tls_sha512_hash(hram_input, hram_input_len, hram);
     free(hram_input);
+    if (!hashed) goto done;
     x25519_sc_reduce(hram);
 
     x25519_sc_muladd(sig + 32, hram, a_scalar, nonce);
-    return 0;
+    result = 0;
+done:
+    /* The point as well: its Z belongs to the scalar. */
+    _ring_wipe(h, sizeof(h));
+    _ring_wipe(a_scalar, sizeof(a_scalar));
+    _ring_wipe(nonce, sizeof(nonce));
+    _ring_wipe(&R, sizeof(R));
+    _ring_wipe(&recip, sizeof(recip));
+    _ring_wipe_stack();
+    return result;
 }
 
 int64_t rt_tls13_ring_x25519_shared_secret_into_raw(const uint8_t scalar[32],

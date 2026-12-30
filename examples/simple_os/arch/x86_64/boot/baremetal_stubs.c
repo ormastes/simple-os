@@ -7158,21 +7158,23 @@ __attribute__((weak)) int64_t rt_tls13_ring_x25519_shared_secret_into_raw(const 
 
 /* ---------- Ed25519 high-level API ---------- */
 
-static void _ed25519_create_keypair(const uint8_t seed[32], uint8_t pk[32], uint8_t sk[64])
+static int _ed25519_create_keypair(const uint8_t seed[32], uint8_t pk[32], uint8_t sk[64])
 {
     extern int64_t rt_tls13_ring_ed25519_keypair_raw(const uint8_t seed[32], uint8_t pk[32], uint8_t sk[64]);
-    if (rt_tls13_ring_ed25519_keypair_raw(seed, pk, sk) == 0) return;
+    if (rt_tls13_ring_ed25519_keypair_raw(seed, pk, sk) == 0) return 0;
     for (int i = 0; i < 32; i++) pk[i] = 0;
     for (int i = 0; i < 64; i++) sk[i] = 0;
+    return -1;
 }
 
-static void _ed25519_sign(const uint8_t *msg, uint32_t msg_len,
+static int _ed25519_sign(const uint8_t *msg, uint32_t msg_len,
                            const uint8_t sk[64], uint8_t sig[64])
 {
     extern int64_t rt_tls13_ring_ed25519_sign_raw(const uint8_t *msg, uint32_t msg_len,
                                                   const uint8_t sk[64], uint8_t sig[64]);
-    if (rt_tls13_ring_ed25519_sign_raw(msg, msg_len, sk, sig) == 0) return;
+    if (rt_tls13_ring_ed25519_sign_raw(msg, msg_len, sk, sig) == 0) return 0;
     for (int i = 0; i < 64; i++) sig[i] = 0;
+    return -1;
 }
 
 static int _ed25519_verify(const uint8_t *msg, uint32_t msg_len,
@@ -7185,6 +7187,9 @@ static int _ed25519_verify(const uint8_t *msg, uint32_t msg_len,
 
 /* ---------- RuntimeValue API wrappers ---------- */
 
+static void _tls_wipe(void *p, size_t n);
+static void _tls_free(void *p); /* wipes the block first */
+
 static uint8_t *_ed_rv_to_bytes(int64_t rv, uint32_t *out_len)
 {
     if (!HAS_HEADER(rv)) return (void*)0;
@@ -7192,7 +7197,7 @@ static uint8_t *_ed_rv_to_bytes(int64_t rv, uint32_t *out_len)
     if (!hdr || hdr->object_type != HEAP_ARRAY) return (void*)0;
     RuntimeArray *arr = (RuntimeArray *)hdr;
     uint32_t len = arr->len;
-    uint8_t *buf = (uint8_t *)malloc(len);
+    uint8_t *buf = (uint8_t *)malloc(len ? len : 1);
     if (!buf) return (void*)0;
     for (uint32_t i = 0; i < len; i++)
         buf[i] = _rt_bytes_get(arr, i);
@@ -7222,10 +7227,12 @@ int64_t rt_ed25519_keypair(int64_t seed_rv, int64_t pk_rv)
 {
     uint32_t seed_len = 0;
     uint8_t *seed = _ed_rv_to_bytes(seed_rv, &seed_len);
-    if (!seed || seed_len != 32) { if (seed) free(seed); return -1; }
+    if (!seed || seed_len != 32) { _tls_free(seed); return -1; }
     uint8_t pk[32], sk[64];
-    _ed25519_create_keypair(seed, pk, sk);
-    free(seed);
+    int result = _ed25519_create_keypair(seed, pk, sk);
+    _tls_free(seed);
+    _tls_wipe(sk, sizeof(sk));
+    if (result != 0) return -1;
     if (_ed_bytes_to_rv(pk, 32, pk_rv) != 0) return -1;
     return 0;
 }
@@ -7235,10 +7242,12 @@ int64_t rt_ed25519_sign(int64_t msg_rv, int64_t sk_rv, int64_t sig_rv)
     uint32_t msg_len = 0, sk_len = 0;
     uint8_t *msg = _ed_rv_to_bytes(msg_rv, &msg_len);
     uint8_t *sk = _ed_rv_to_bytes(sk_rv, &sk_len);
-    if (!sk || sk_len != 64) { if (msg) free(msg); if (sk) free(sk); return -1; }
+    if (!msg || !sk || sk_len != 64) { if (msg) free(msg); _tls_free(sk); return -1; }
     uint8_t sig[64];
-    _ed25519_sign(msg ? msg : (const uint8_t*)"", msg_len, sk, sig);
-    if (msg) free(msg); free(sk);
+    int result = _ed25519_sign(msg, msg_len, sk, sig);
+    free(msg);
+    _tls_free(sk);
+    if (result != 0) return -1;
     if (_ed_bytes_to_rv(sig, 64, sig_rv) != 0) return -1;
     return 0;
 }
@@ -7248,16 +7257,18 @@ RuntimeValue rt_ed25519_sign_seed(RuntimeValue seed_rv, RuntimeValue msg_rv)
     uint32_t seed_len = 0, msg_len = 0;
     uint8_t *seed = _ed_rv_to_bytes(seed_rv, &seed_len);
     uint8_t *msg = _ed_rv_to_bytes(msg_rv, &msg_len);
-    if (!seed || seed_len != 32) {
-        if (seed) free(seed);
+    if (!msg || !seed || seed_len != 32) {
+        _tls_free(seed);
         if (msg) free(msg);
         return NIL_VALUE;
     }
     uint8_t pk[32], sk[64], sig[64];
-    _ed25519_create_keypair(seed, pk, sk);
-    _ed25519_sign(msg ? msg : (const uint8_t*)"", msg_len, sk, sig);
-    free(seed);
-    if (msg) free(msg);
+    int result = _ed25519_create_keypair(seed, pk, sk);
+    if (result == 0) result = _ed25519_sign(msg, msg_len, sk, sig);
+    _tls_free(seed);
+    _tls_wipe(sk, sizeof(sk));
+    free(msg);
+    if (result != 0) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + 64 * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY; a->hdr.size = sizeof(RuntimeArray) + 64 * sizeof(RuntimeValue);
@@ -7273,12 +7284,12 @@ int64_t rt_ed25519_verify(int64_t msg_rv, int64_t pk_rv, int64_t sig_rv)
     uint8_t *msg = _ed_rv_to_bytes(msg_rv, &msg_len);
     uint8_t *pk = _ed_rv_to_bytes(pk_rv, &pk_len);
     uint8_t *sig = _ed_rv_to_bytes(sig_rv, &sig_len);
-    if (!pk || pk_len != 32 || !sig || sig_len != 64) {
+    if (!msg || !pk || pk_len != 32 || !sig || sig_len != 64) {
         if (msg) free(msg); if (pk) free(pk); if (sig) free(sig);
         return -1;
     }
-    int result = _ed25519_verify(msg ? msg : (const uint8_t*)"", msg_len, pk, sig);
-    if (msg) free(msg); free(pk); free(sig);
+    int result = _ed25519_verify(msg, msg_len, pk, sig);
+    free(msg); free(pk); free(sig);
     return result == 0 ? 1 : 0;
 }
 
@@ -7758,10 +7769,12 @@ RuntimeValue rt_ed25519_keypair_pk(RuntimeValue seed_rv)
 {
     uint32_t slen = 0;
     uint8_t *seed = _ed_rv_to_bytes(seed_rv, &slen);
-    if (!seed || slen != 32) { if (seed) free(seed); return NIL_VALUE; }
+    if (!seed || slen != 32) { _tls_free(seed); return NIL_VALUE; }
     uint8_t pk[32], sk[64];
-    _ed25519_create_keypair(seed, pk, sk);
-    free(seed);
+    int result = _ed25519_create_keypair(seed, pk, sk);
+    _tls_free(seed);
+    _tls_wipe(sk, sizeof(sk));
+    if (result != 0) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + 32 * sizeof(RuntimeValue));
     if (!a) return NIL_VALUE;
     a->hdr.type = HEAP_ARRAY; a->hdr.size = sizeof(RuntimeArray) + 32 * sizeof(RuntimeValue);
@@ -7776,14 +7789,14 @@ RuntimeValue rt_ed25519_keypair_sk(RuntimeValue seed_rv)
 {
     uint32_t slen = 0;
     uint8_t *seed = _ed_rv_to_bytes(seed_rv, &slen);
-    if (!seed || slen != 32) { if (seed) free(seed); return NIL_VALUE; }
+    if (!seed || slen != 32) { _tls_free(seed); return NIL_VALUE; }
     RuntimeArray *a = (RuntimeArray *)rt_object_alloc(sizeof(RuntimeArray) + 32 * sizeof(RuntimeValue));
-    if (!a) { free(seed); return NIL_VALUE; }
+    if (!a) { _tls_free(seed); return NIL_VALUE; }
     a->hdr.type = HEAP_ARRAY; a->hdr.size = sizeof(RuntimeArray) + 32 * sizeof(RuntimeValue);
     a->len = 32; a->cap = 32;
     a->items = runtime_array_inline_items(a);
     for (int i = 0; i < 32; i++) a->items[i] = ENCODE_INT(seed[i]);
-    free(seed);
+    _tls_free(seed);
     return ENCODE_PTR(a);
 }
 
@@ -7793,11 +7806,12 @@ int64_t rt_ed25519_keys_differ(RuntimeValue seed1_rv, RuntimeValue seed2_rv)
     uint32_t l1 = 0, l2 = 0;
     uint8_t *s1 = _ed_rv_to_bytes(seed1_rv, &l1);
     uint8_t *s2 = _ed_rv_to_bytes(seed2_rv, &l2);
-    if (!s1 || !s2 || l1 != 32 || l2 != 32) { free(s1); free(s2); return 0; }
+    if (!s1 || !s2 || l1 != 32 || l2 != 32) { _tls_free(s1); _tls_free(s2); return 0; }
     uint8_t pk1[32], pk2[32], sk[64];
-    _ed25519_create_keypair(s1, pk1, sk);
-    _ed25519_create_keypair(s2, pk2, sk);
-    free(s1); free(s2);
+    int made = _ed25519_create_keypair(s1, pk1, sk) == 0 && _ed25519_create_keypair(s2, pk2, sk) == 0;
+    _tls_free(s1); _tls_free(s2);
+    _tls_wipe(sk, sizeof(sk));
+    if (!made) return 0;
     for (int i = 0; i < 32; i++) if (pk1[i] != pk2[i]) return 1;
     return 0;
 }
