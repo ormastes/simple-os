@@ -52,8 +52,8 @@ static struct vring_desc sent_desc[8];
 static uint8_t sent_avail[64], sent_used[128];
 static uint32_t segments;           /* sent since the last look */
 
-/* The last segment sent: its acknowledgement and its window. */
-static uint32_t acked, window;
+/* The last segment sent: its acknowledgement, its window and its flags. */
+static uint32_t acked, window, sent_flags;
 static void look(void)
 {
     segments = (uint16_t)(_vnet.tx_avail->idx - _vnet.tx_used->idx);
@@ -62,6 +62,7 @@ static void look(void)
     const uint8_t *tcp = sent + (size_t)((_vnet.tx_avail->idx - 1) % 8) * VIRTIO_NET_BUF_SIZE + VIRTIO_NET_HDR_SIZE + 34;
     acked = _net_ntohl(*(const uint32_t *)(tcp + 8));
     window = _net_ntohs(*(const uint16_t *)(tcp + 14));
+    sent_flags = tcp[13];
 }
 
 /* Byte n of the stream is n * 7. Its number is also its sequence number. */
@@ -120,7 +121,22 @@ static int stream(void)
     if (!same(at + 100, all - 100)) return 19;
     if (segments != 1 || acked != at + all || window != all) return 20;             /* there is room again */
     segment(at + all, 109, TCP_FIN);
+    if (rt_net_read_ended(0)) return 25;                    /* 109 bytes are still unread */
     if (acked != at + 8301 || _sockets[0].state != TCP_CLOSE_WAIT || !same(at + all, 109)) return 21;
+    if (!rt_net_read_ended(0)) return 26;
+    segment(at + all, 109, TCP_FIN);                        /* our answer was lost */
+    if (segments != 1 || acked != at + 8301 || !rt_net_read_ended(0)) return 27;
+    _sockets[0].state = TCP_ESTABLISHED;
+    if (rt_net_read_ended(0)) return 28;                    /* silent, not gone */
+    segment(at, 0, TCP_RST);                                /* a reset that is not from this stream */
+    if (_sockets[0].state != TCP_ESTABLISHED) return 29;
+    segment(at + 8301, 0, TCP_RST);
+    if (!rt_net_read_ended(0)) return 30;
+    rt_net_close(0); look();
+    if (segments != 0) return 31;                           /* nobody is there to hear it */
+    _sockets[0].in_use = 1; _sockets[0].state = TCP_CLOSE_WAIT;
+    rt_net_close(0); look();
+    if (segments != 1 || !(sent_flags & TCP_FIN)) return 32;    /* the peer that ended first waits for our end */
     return 0;
 }
 
@@ -159,6 +175,24 @@ static void wait_ms(uint32_t ms)
 {
     for (; ms >= 100; ms -= 100) { now_us += 100000; _virtio_net_poll(); }
     look();
+}
+
+/* A connection that this host opens, from port 22 to port 80 of 10.0.2.2. */
+static int opened(void)
+{
+    __builtin_memset(_sockets, 0, sizeof _sockets);
+    struct tcp_socket *s = &_sockets[0];
+    s->in_use = 1; s->state = TCP_SYN_SENT; s->local_port = 22; s->remote_port = 80; __builtin_memcpy(s->remote_ip, "\12\0\2\2", 4);
+    s->snd_una = 0xFFFFFFFF; s->snd_nxt = 0;                /* the start number is the last one there is */
+    from(2, 80, TCP_SYN | TCP_ACK, 500, 1); from(2, 80, TCP_SYN | TCP_ACK, 500, 0xFFFFFFFF);
+    if (s->state != TCP_SYN_SENT || s->rcv_nxt != 0 || segments != 0) return 33;        /* not the answer to what was sent */
+    from(2, 80, TCP_RST | TCP_ACK, 0, 1); from(2, 80, TCP_RST, 0, 0);
+    if (s->state != TCP_SYN_SENT) return 34;
+    from(2, 80, TCP_SYN | TCP_ACK, 0xFFFFFFFF, 0);
+    if (s->state != TCP_ESTABLISHED || s->rcv_nxt != 0 || segments != 1) return 35;
+    s->state = TCP_SYN_SENT;
+    from(2, 80, TCP_RST | TCP_ACK, 0, 0);
+    return s->state == TCP_CLOSED ? 0 : 36;                 /* refused */
 }
 
 static int unfinished(void)
@@ -238,6 +272,7 @@ static int check(void)
     if (answered(60, 1400) != 0) return 10;
     if (answered(60, 24) != 0) return 11;
     int rc = stream();
+    if (rc == 0) rc = opened();
     return rc != 0 ? rc : unfinished();
 }
 

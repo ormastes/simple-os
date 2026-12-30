@@ -319,6 +319,12 @@ static int extend(void)
     i64 all = rt_bytes_alloc_packed(0);
     WANT(rt_array_extend_i64(all, more, -1) && rt_array_len(all) == 300 && rt_array_get(all, 299) == 200);
     WANT(rt_array_extend_i64(all, all, -1) && rt_array_len(all) == 600 && !rt_array_extend_i64(all, 0, -1));
+    /* Many bytes behind few get their room at once, not in doublings that stay behind. */
+    more = rt_bytes_alloc_packed(5001);
+    i64 few = rt_bytes_alloc_packed(0), next;
+    WANT(rt_array_extend_i64(few, more, -1) && rt_array_len(few) == 5001);
+    next = rt_bytes_alloc_packed(0);
+    WANT(next - few > 5000 && next - few < 6000);
     i64 dict = rt_dict_new(8), copy;
     for (i64 i = 1; i <= 40; i++) rt_dict_set(dict, INT(i), INT(i * 2));
     copy = rt_dict_copy(dict);
