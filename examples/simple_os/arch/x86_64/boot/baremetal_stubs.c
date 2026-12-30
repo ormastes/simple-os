@@ -894,11 +894,11 @@ __attribute__((noinline)) int64_t rt_x86_64_heap_collect(int64_t growth)
     const char *tables = (const char *)boot_pml4, *map = (const char *)_collect_map;
     if ((uintptr_t)tables > (uintptr_t)_heap || (uintptr_t)_heap > (uintptr_t)map) return 0;
     const SimpleosCollectRoots roots[] = {
-        {here, _stack_top},     /* the registers above are the start of this */
-        {__data_start, tables},
-        {boot_page_tables_end, _heap},
-        {_heap + sizeof(_heap), map},
-        {map + sizeof(_collect_map), __bss_end},
+        {here, _stack_top, SIZE_MAX},   /* the registers above are the start of this */
+        {__data_start, tables, SIMPLEOS_COLLECT_INSIDE},
+        {boot_page_tables_end, _heap, SIMPLEOS_COLLECT_INSIDE},
+        {_heap + sizeof(_heap), map, SIMPLEOS_COLLECT_INSIDE},
+        {map + sizeof(_collect_map), __bss_end, SIMPLEOS_COLLECT_INSIDE},
     };
     size_t freed = simpleos_reclaim_collect(&_heap_state, _collect_map, roots, 5);
     kept = _heap_state.live_bytes;
