@@ -12,7 +12,7 @@ RuntimeValue rt_text_to_bytes(RuntimeValue str)
 int8_t rt_typed_words_u64_set(RuntimeValue arr, int64_t idx, int64_t val)
 {
     /* riscv64 rt_array_set takes a RAW index (see rt_index_set). */
-    rt_array_set(arr, (RuntimeValue)idx, ENCODE_INT(val));
+    rt_array_set(arr, (RuntimeValue)idx, (RuntimeValue)rt_value_u64_compact(val));
     return 1;
 }
 
