@@ -8234,7 +8234,7 @@ RuntimeValue rt_net_recv_bytes(int64_t sock_fd, int64_t max_len)
     uint32_t read_len = _tcp_rx_available(fd);
     if ((int64_t)read_len > max_len) read_len = max_len > 0 ? (uint32_t)max_len : 0;
     RuntimeValue out = _rt_bytes_new(NULL, read_len);
-    if (read_len == 0) return out;
+    if (read_len == 0 || out == NIL_VALUE) return out;     /* no memory: the bytes stay for the next call */
     _tcp_rx_read(fd, (uint8_t *)runtime_array_items((RuntimeArray *)(uintptr_t)DECODE_PTR(out)), read_len);
     serial_puts("[tcp-recv] read ");
     serial_put_dec(read_len);
