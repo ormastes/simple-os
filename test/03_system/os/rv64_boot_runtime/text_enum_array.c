@@ -8,6 +8,13 @@ extern i64 rt_enum_new(i64, i64, i64), rt_enum_id(i64), rt_enum_discriminant(i64
 extern i64 rt_array_repeat(i64, i64), rt_array_len(i64), rt_array_get(i64, i64), rt_bytes_u8_at(i64, i64);
 extern int8_t rt_array_set(i64, i64, i64);
 extern void rt_free(void *);
+extern i64 rt_string_to_int(i64), rt_typed_words_u64_at(i64, i64);
+extern i64 rt_native_eq(i64, i64), rt_text_eq_any(i64, i64);
+extern i64 rt_array_write_span(i64, i64, i64, i64, i64), rt_array_fill_span(i64, i64, i64, i64);
+/* Each of these is in one of the two runtimes. */
+#define WEAK __attribute__((weak))
+extern i64 rt_to_int_dynamic(i64) WEAK, rt_any_to_int(i64) WEAK;
+extern int8_t rt_array_set_len_known(i64, i64) WEAK;
 #define NIL 3
 #define INT(n) ((i64)(n) << 3)
 #define RAW(s) ((i64)(uintptr_t)(s))
@@ -81,9 +88,35 @@ static int arrays(void)
     return 0;
 }
 
+/* A number whose low bits are those of a heap object is no text and no array.
+ * No kernel object is at these addresses, and reading most of them is a trap. */
+static int words(void)
+{
+    static const i64 numbers[] = {1, 0x7ffffff1, 0x4000000001, INT64_MAX - 6, INT64_MIN + 1, -7};
+    i64 list = rt_array_repeat(INT(7), 2), word = TEXT(" -42x");
+    for (int i = 0; i < 6; i++) {
+        i64 n = numbers[i];
+        CHECK(rt_string_to_int(n) == 0 && rt_typed_words_u64_at(n, 0) == 0);
+        CHECK(rt_array_write_span(n, list, 0, 0, 1) == -1 && rt_array_write_span(list, n, 0, 0, 1) == -1);
+        CHECK(rt_array_fill_span(n, 0, 1, 0) == -1);
+        if (rt_to_int_dynamic) CHECK(rt_to_int_dynamic(n) == n);
+        if (rt_any_to_int) CHECK(rt_any_to_int(n) == n);
+        CHECK(!rt_native_eq(n, word) && !rt_text_eq_any(n, word));
+        if (rt_array_set_len_known) CHECK(!rt_array_set_len_known(n, 0));
+    }
+    /* The text and the array themselves still answer. */
+    CHECK(rt_string_to_int(word) == -42);
+    if (rt_to_int_dynamic) CHECK(rt_to_int_dynamic(word) == -42 && rt_to_int_dynamic(5) == 5);
+    if (rt_any_to_int) CHECK(rt_any_to_int(word) == -42);
+    CHECK(rt_array_fill_span(list, 0, 1, 3) == 1 && rt_array_write_span(list, list, 1, 0, 1) == 1);
+    CHECK(rt_typed_words_u64_at(list, 1) == 3 && rt_array_len(list) == 2);
+    if (rt_array_set_len_known) CHECK(rt_array_set_len_known(list, 1) && rt_array_len(list) == 1);
+    return 0;
+}
+
 i64 spl_start(void)
 {
-    if (texts() || enums() || arrays()) return 1;
+    if (texts() || enums() || arrays() || words()) return 1;
     serial_println("RV64_CALLS_OK");
     /* Longer than the heap: this must stop and not come back. */
     rt_array_repeat(INT(7), 1LL << 61);

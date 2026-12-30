@@ -3,11 +3,26 @@
 
 /* Functions that compiled programs call, shared by the two RV64 runtime files:
  * a kernel is linked with one of them. */
+/* A word can carry the heap tag by chance, so the object and its elements must
+ * lie in the kernel image, which holds the heap, before they are used. */
 static RuntimeArray *simpleos_as_array(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return 0;
-    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(v);
-    return (a && a->hdr.type == HEAP_ARRAY) ? a : 0;
+    const uintptr_t start = (uintptr_t)_start, end = (uintptr_t)_kernel_end;
+    uintptr_t addr = (uintptr_t)DECODE_PTR(v);
+    if (!IS_HEAP(v) || addr < start || addr > end - sizeof(RuntimeArray)) return 0;
+    RuntimeArray *a = (RuntimeArray *)addr;
+    if (a->hdr.type != HEAP_ARRAY || a->len > a->cap) return 0;
+    uintptr_t items = (uintptr_t)runtime_array_items(a);
+    if (items < start || items > end || items % _Alignof(RuntimeValue) ||
+        a->cap > (end - items) / sizeof(RuntimeValue)) return 0;
+    return a;
+}
+
+/* The same for a text. */
+static const RuntimeString *simpleos_checked_string(RuntimeValue v)
+{
+    const RuntimeString *s = riscv_heap_string(v);
+    return s && s->len <= (uintptr_t)_kernel_end - (uintptr_t)s->data ? s : 0;
 }
 
 RuntimeValue rt_raw_i64_to_string(RuntimeValue raw)
@@ -43,9 +58,8 @@ void rt_panic(RuntimeValue msg_ptr, uint64_t msg_len)
  * Non-numeric input yields 0, matching the hosted rt_string_to_int. */
 RuntimeValue rt_string_to_int(RuntimeValue value)
 {
-    if (!IS_HEAP(value)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
-    if (!s || s->hdr.type != HEAP_STRING) return 0;
+    const RuntimeString *s = simpleos_checked_string(value);
+    if (!s) return 0;
 
     uint32_t i = 0;
     while (i < s->len && (s->data[i] == ' ' || s->data[i] == '\t' ||

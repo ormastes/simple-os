@@ -447,16 +447,14 @@ RuntimeValue rt_stdout_write(RuntimeValue data)
 
 static RuntimeString *simpleos_as_string(RuntimeValue v)
 {
-    if (!IS_HEAP(v)) return 0;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(v);
-    return (s && s->hdr.type == HEAP_STRING) ? s : 0;
+    return (RuntimeString *)simpleos_checked_string(v);
 }
 
 int64_t rt_any_to_int(int64_t value)
 {
     if (simpleos_as_string(value)) return (int64_t)rt_string_to_int(value);
     if (((uintptr_t)value & TAG_MASK) == TAG_FLOAT) return (int64_t)rt_value_as_float(value);
-    if (IS_HEAP(value) && DECODE_PTR(value) && ((HeapHeader *)DECODE_PTR(value))->type == HEAP_FLOAT) return (int64_t)rt_value_as_float(value);
+    if (riscv_plausible_heap_ref(value) && ((HeapHeader *)DECODE_PTR(value))->type == HEAP_FLOAT) return (int64_t)rt_value_as_float(value);
     return (int64_t)rt_value_unbox_int(value);
 }
 
