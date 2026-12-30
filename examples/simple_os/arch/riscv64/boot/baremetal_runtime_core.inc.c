@@ -19,6 +19,7 @@ static RuntimeValue rt_array_push_handle(RuntimeValue arr, RuntimeValue value)
     return arr;
 }
 
+/* Every element is an 8 byte slot, also of a [u8]: the span functions rely on it. */
 RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
     uint64_t cap = simpleos_raw_or_encoded_int(cap_val);

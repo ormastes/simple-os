@@ -2419,6 +2419,7 @@ RuntimeValue rt_value_format_string(RuntimeValue val, RuntimeValue fmt_ptr_rv, R
     return rt_value_to_string(val);
 }
 
+/* Every element is an 8 byte slot, also of a [u8]: the span functions rely on it. */
 static RuntimeArray *_arm64_array_alloc(size_t cap) {
     if (cap > sizeof(_heap) / sizeof(RuntimeValue)) rt_heap_exhausted((size_t)-1);
 #ifdef SIMPLEOS_ARM64_HOSTED_ARRAY_ABI

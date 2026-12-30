@@ -2238,7 +2238,7 @@ S2(rt_array_map) S2(rt_array_filter) S3(rt_array_reduce)
 S2(rt_array_for_each) S2(rt_array_find) S2(rt_array_find_index)
 S2(rt_array_every) S2(rt_array_some) S2(rt_array_join)
 S2(rt_array_concat) S1(rt_array_clear) S1(rt_array_flatten)
-S2(rt_array_fill) S1(rt_array_clone) S2(rt_array_zip)
+S2(rt_array_fill) S2(rt_array_zip)
 S1(rt_array_uniq) S1(rt_array_compact)
 
 /* --- Map / Dictionary --- */
