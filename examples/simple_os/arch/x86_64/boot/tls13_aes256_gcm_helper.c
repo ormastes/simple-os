@@ -102,4 +102,6 @@ static void x86_aes_out_set(spl_i64 array_value, uint64_t index, uint8_t value)
 #define rt_crypto_out_new x86_aes_out_new
 #define rt_crypto_out_set x86_aes_out_set
 
+#define AES128_GCM_ELSEWHERE
+
 #include "../../riscv64/boot/tls13_aes256_gcm_helper.c"
