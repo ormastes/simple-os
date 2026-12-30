@@ -114,9 +114,79 @@ static int words(void)
     return 0;
 }
 
+extern unsigned char _kernel_end[];
+
+typedef struct {
+    uint32_t type;
+    uint32_t size;
+    uint64_t len;
+    uint64_t cap;
+    i64 *items;
+} TestArray;
+_Static_assert(sizeof(TestArray) == 32, "TestArray must match RuntimeArray");
+
+/* Regular RuntimeValue array bounds in simpleos_as_array: alignment and
+ * cap <= (end - items) / sizeof(RuntimeValue). */
+static int array_bounds(void)
+{
+    static i64 buf[4] __attribute__((aligned(8)));
+    static TestArray arr __attribute__((aligned(8)));
+    buf[0] = INT(11);
+    buf[1] = INT(22);
+    buf[2] = INT(33);
+    buf[3] = INT(44);
+    i64 h = (i64)((uintptr_t)&arr | 1U);
+
+    /* Aligned, fitting array is accepted. */
+    arr.type = 2U;
+    arr.size = (uint32_t)sizeof(arr);
+    arr.len = 2;
+    arr.cap = 4;
+    arr.items = buf;
+    CHECK(rt_typed_words_u64_at(h, 0) == 11 && rt_typed_words_u64_at(h, 1) == 22);
+    CHECK(rt_array_fill_span(h, 0, 1, 55) == 1 && rt_typed_words_u64_at(h, 0) == 55);
+    CHECK(rt_array_write_span(h, h, 1, 0, 1) == 1 && rt_typed_words_u64_at(h, 1) == 55);
+    if (rt_array_set_len_known) CHECK(rt_array_set_len_known(h, 3) && rt_array_len(h) == 3);
+
+    /* Unaligned items pointer is rejected. */
+    arr.len = 1;
+    arr.cap = 1;
+    arr.items = (i64 *)((unsigned char *)buf + 1);
+    CHECK(rt_typed_words_u64_at(h, 0) == 0);
+    CHECK(rt_array_fill_span(h, 0, 1, 99) == -1);
+    CHECK(rt_array_write_span(h, h, 0, 0, 1) == -1);
+    if (rt_array_set_len_known) CHECK(!rt_array_set_len_known(h, 1));
+    CHECK(buf[0] == INT(55));
+
+    /* Near _kernel_end: cap in bytes fits (4 <= 24), but cap in RuntimeValue
+     * slots exceeds remaining space (4 > 24 / 8) -> rejected; 3 -> accepted. */
+    i64 *tail = (i64 *)(_kernel_end - 24);
+    tail[0] = INT(77);
+    arr.items = tail;
+    arr.len = 1;
+    arr.cap = 4;
+    CHECK(rt_typed_words_u64_at(h, 0) == 0);
+    CHECK(rt_array_fill_span(h, 0, 1, 99) == -1);
+    CHECK(rt_array_write_span(h, h, 0, 0, 1) == -1);
+    if (rt_array_set_len_known) CHECK(!rt_array_set_len_known(h, 1));
+    arr.cap = 3;
+    CHECK(rt_typed_words_u64_at(h, 0) == 77);
+    CHECK(rt_array_fill_span(h, 0, 1, 88) == 1 && rt_typed_words_u64_at(h, 0) == 88);
+    if (rt_array_set_len_known) CHECK(rt_array_set_len_known(h, 2) && rt_array_len(h) == 2);
+
+    /* len > cap is rejected even when aligned and fitting. */
+    arr.items = buf;
+    arr.len = 3;
+    arr.cap = 2;
+    CHECK(rt_typed_words_u64_at(h, 0) == 0);
+    CHECK(rt_array_fill_span(h, 0, 1, 99) == -1);
+    if (rt_array_set_len_known) CHECK(!rt_array_set_len_known(h, 1));
+    return 0;
+}
+
 i64 spl_start(void)
 {
-    if (texts() || enums() || arrays() || words()) return 1;
+    if (texts() || enums() || arrays() || words() || array_bounds()) return 1;
     serial_println("RV64_CALLS_OK");
     /* Longer than the heap: this must stop and not come back. */
     rt_array_repeat(INT(7), 1LL << 61);

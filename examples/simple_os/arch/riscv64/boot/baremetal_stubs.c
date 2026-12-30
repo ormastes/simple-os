@@ -361,6 +361,20 @@ __attribute__((weak)) RuntimeValue rt_dma_alloc(RuntimeValue size, RuntimeValue 
 }
 
 #include "rv64_stubs_serial_string.inc.c"
+
+/* Strong definition so linking with weak rt_riscv_uart_put in
+ * rv64_display_backend.c keeps rt_riscv_uart_put strongly bound (T).
+ * Mirrors rv64_display_backend.c and freestanding_runtime.c
+ * (ormastes/simple#22475 commit d2f88069ac44). */
+void rt_riscv_uart_put(uint64_t byte)
+{
+    if (rv64_console_putc) {
+        rv64_console_putc((char)byte);
+        return;
+    }
+    *(volatile uint8_t *)UART_BASE = (uint8_t)byte;
+}
+
 #include "../../common/boot/text_codepoint_runtime.h"
 
 #include "rv64_stubs_string_array_core.inc.c"
