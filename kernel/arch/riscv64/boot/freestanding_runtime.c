@@ -1892,6 +1892,7 @@ static spl_u8 g_rt_net_mac[6];
 static spl_i64 g_boot_tcp_bound = 0;
 static spl_i64 g_boot_tcp_client_ready = 0;
 static spl_i64 g_boot_tcp_client_open = 0;
+static spl_u32 g_boot_tcp_told_end = 0;     /* up to here the client may send */
 static spl_i64 g_boot_tcp_peer_ended = 0;   /* no more bytes come from the client */
 static spl_i64 g_boot_tcp_client_announced = 0;
 static spl_u16 g_boot_tcp_listen_port = 8080U;
@@ -2130,7 +2131,8 @@ static void rt_send_tcp_packet(spl_u8 flags, const spl_u8 *payload, spl_u16 payl
     rt_put_be32(frame + 42, g_boot_tcp_recv_next);
     frame[46] = 0x50U;
     frame[47] = flags;
-    rt_put_be16(frame + 48, rt_boot_tcp_rx_window());
+    g_boot_tcp_told_end = g_boot_tcp_recv_next + rt_boot_tcp_rx_window();
+    rt_put_be16(frame + 48, (spl_u16)(g_boot_tcp_told_end - g_boot_tcp_recv_next));
     if (payload_len > 0) {
         for (spl_u64 i = 0; i < payload_len; i = i + 1) {
             frame[54 + i] = payload[i];
@@ -2262,7 +2264,9 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
         g_boot_tcp_recv_next = seq + 1U;
         g_boot_tcp_peer_ended = 1;
     }
-    if (payload_len > 0 || (flags & 0x01U)) {
+    /* An old, empty segment asks whether there is room again. One ahead of the
+     * stream gets no answer: two such hosts would answer each other for ever. */
+    if (payload_len > 0 || (flags & 0x01U) || (int)(g_boot_tcp_recv_next - seq) > 0) {
         rt_send_tcp_packet(0x10U, (const spl_u8 *)0, 0);
     }
 }
@@ -3227,6 +3231,10 @@ spl_i64 rt_boot_tcp_registry_read_bytes(spl_i64 client_fd, spl_i64 max_len) {
     if (g_boot_tcp_rx_off >= g_boot_tcp_rx_len) {
         g_boot_tcp_rx_len = 0ULL;
         g_boot_tcp_rx_off = 0ULL;
+    }
+    /* A client that was told of little room waits to hear that there is more. */
+    if (g_boot_tcp_recv_next + rt_boot_tcp_rx_window() - g_boot_tcp_told_end >= 2048U && !g_boot_tcp_peer_ended) {
+        rt_send_tcp_packet(0x10U, (const spl_u8 *)0, 0);
     }
     return out;
 }

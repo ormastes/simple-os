@@ -1,5 +1,6 @@
 /* The TCP of the riscv64 boot runtime tells a client that has left from one that is
- * silent. Runs as a user program: the serial port is plain memory, nothing is sent. */
+ * silent, and a client that filled the buffer hears when there is room again. Runs as
+ * a user program: the serial port is plain memory, nothing is sent. */
 #include SOURCE
 
 /* In a kernel these come from kernel/arch/riscv64/freestanding_policy.spl. */
@@ -51,6 +52,21 @@ static int check(void)
     if (rt_boot_tcp_registry_read_ended(fd)) return 8;
     segment(300, 0, 0x04U);
     if (!rt_boot_tcp_registry_read_ended(fd)) return 9;
+    g_boot_tcp_client_open = 0;
+    segment(999, 0, 0x02U);
+    segment(1000, 1460, 0x10U); segment(2460, 1460, 0x10U); segment(3920, 1176, 0x10U);
+    if (g_boot_tcp_rx_len != 4096ULL || g_boot_tcp_told_end != 5096U) return 10;        /* full, and the client knows */
+    rt_boot_tcp_registry_read_bytes(fd, 100);
+    if (g_boot_tcp_told_end != 5096U) return 11;                                        /* no segment for a little room */
+    rt_boot_tcp_registry_read_bytes(fd, 4096);
+    if (g_boot_tcp_told_end != 5096U + 4096U) return 12;                                /* there is room again */
+    g_boot_tcp_told_end = 0;
+    segment(5095, 0, 0x10U);                                                            /* that was lost: the client asks */
+    if (g_boot_tcp_told_end != 5096U + 4096U) return 13;
+    g_boot_tcp_told_end = 0;
+    segment(5096, 0, 0x10U);
+    segment(5196, 0, 0x10U);
+    if (g_boot_tcp_told_end != 0U) return 14;                                           /* no answer to an acknowledgement, nor to one ahead */
     return 0;
 }
 
@@ -58,7 +74,9 @@ void check_start(void)
 {
     spl_u8 *port = (spl_u8 *)RT_RISCV_UART_BASE;
     int rc = 99;
-    if (call(222, (spl_i64)port, 4096, 3, 0x32, -1) == (spl_i64)port) {   /* mmap, fixed */
+    /* mmap at a fixed place: the serial port and the start of the heap. */
+    if (call(222, (spl_i64)port, 4096, 3, 0x32, -1) == (spl_i64)port &&
+        call(222, 0x87000000, 1 << 20, 3, 0x32, -1) == 0x87000000) {
         for (int i = 0; i < 16; i++) port[i] = 0xff;
         rc = check();
     }
