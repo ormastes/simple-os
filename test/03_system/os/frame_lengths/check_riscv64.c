@@ -1,6 +1,6 @@
 /* The TCP of the riscv64 boot runtime tells a client that has left from one that is
- * silent, and a client that filled the buffer hears when there is room again. Runs as
- * a user program: the serial port is plain memory, nothing is sent. */
+ * silent, a client that filled the buffer hears when there is room again, and nobody else
+ * takes part in its connection. Runs as a user program: the serial port is plain memory, nothing is sent. */
 #include SOURCE
 
 /* In a kernel these come from kernel/arch/riscv64/freestanding_policy.spl. */
@@ -19,12 +19,16 @@ static spl_i64 call(spl_i64 number, spl_i64 a, spl_i64 b, spl_i64 c, spl_i64 d, 
     return a0;
 }
 
-/* The client sends `length` bytes from `from` on. */
+static spl_u32 host = 0x0a000202U;
+static int port_of_host = 4000;
+
+/* The client, or another host, sends `length` bytes from `from` on. */
 static void segment(spl_u32 from, int length, spl_u8 flags)
 {
     static spl_u8 frame[1600];
     frame[12] = 8; frame[14] = 0x45; rt_put_be16(frame + 16, (spl_u16)(40 + length)); frame[23] = 6;
-    rt_put_be16(frame + 34, 4000); rt_put_be16(frame + 36, 22); rt_put_be32(frame + 38, from);
+    rt_put_be32(frame + 26, host); frame[11] = (spl_u8)host;
+    rt_put_be16(frame + 34, (spl_u16)port_of_host); rt_put_be16(frame + 36, 22); rt_put_be32(frame + 38, from);
     frame[46] = 0x50; frame[47] = flags;
     rt_process_rx_frame(frame, 54ULL + (spl_u64)length);
 }
@@ -67,6 +71,15 @@ static int check(void)
     segment(5096, 0, 0x10U);
     segment(5196, 0, 0x10U);
     if (g_boot_tcp_told_end != 0U) return 14;                                           /* no answer to an acknowledgement, nor to one ahead */
+    for (int other = 0; other < 2; other++) {                                           /* another host, another port */
+        if (other == 0) host = 0x0a000209U; else port_of_host = 4001;
+        segment(5096, 0, 0x10U); segment(5096, 50, 0x18U); segment(5096, 0, 0x11U); segment(5096, 0, 0x04U);
+        if (g_boot_tcp_peer_ip != 0x0a000202U || g_boot_tcp_peer_port != 4000 || g_boot_tcp_peer_mac[5] != 2) return 16;
+        if (g_boot_tcp_recv_next != 5096U || g_boot_tcp_rx_len != 0ULL || rt_boot_tcp_registry_read_ended(fd)) return 17;
+        host = 0x0a000202U; port_of_host = 4000;
+    }
+    segment(5096, 50, 0x18U);
+    if (g_boot_tcp_recv_next != 5146U) return 18;                                       /* the client goes on */
     if (g_boot_tcp_end_sent || rt_boot_tcp_registry_close(fd) != 0 || !g_boot_tcp_end_sent) return 15; /* closing tells the client */
     return 0;
 }
