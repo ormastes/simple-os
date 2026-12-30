@@ -25,7 +25,7 @@ static unsigned dice(unsigned n)
 
 /* One of the ways in which the kernel writes down the address of a block, in
  * another block or in a root. */
-static uintptr_t written(int to, int in_block)
+static uintptr_t written(int to, int near)
 {
     if (to < 0) return dice(2) ? 0 : ((uintptr_t)0xFF << 24 | dice(1 << 24));   /* a pixel */
     uintptr_t at = (uintptr_t)block[to];
@@ -34,7 +34,7 @@ static uintptr_t written(int to, int in_block)
     case 1: return at | 1;                                      /* tagged */
     case 2: {                                                   /* in the middle */
         size_t bytes = words[to] * 8, most = SIMPLEOS_COLLECT_INSIDE - sizeof(SimpleosHeapBlock);
-        return at + dice((unsigned)(in_block && bytes > most ? most : bytes));
+        return at + dice((unsigned)(near && bytes > most ? most : bytes));
     }
     case 3: return at << 3;                                     /* boxed integer */
     default: return at | (uintptr_t)0xFFFFC00000000000u;        /* upper half */
@@ -80,7 +80,7 @@ static int list_without_slots(void)
         lists[i][3] = (uintptr_t)(lists[i] + 4);
     }
     uintptr_t names[2] = {(uintptr_t)lists[0] | 1, (uintptr_t)lists[1] | 1};
-    const SimpleosCollectRoots all = {names, names + 2};
+    const SimpleosCollectRoots all = {names, names + 2, SIZE_MAX};
     size_t gone = simpleos_reclaim_collect(&h, bits, &all, 1);
     for (int i = 0; i < 2; ++i)
         if (!simpleos_reclaim_block(&h, lists[i]) || lists[i][0] != 11 || lists[i][3] != (uintptr_t)(lists[i] + 4)) return 0;
@@ -88,6 +88,34 @@ static int list_without_slots(void)
     names[0] = names[1] = 0;
     simpleos_reclaim_collect(&h, bits, &all, 1);
     return h.live_bytes == 0;
+}
+
+/* The heap's own `last` is no user of the last block. A number in a global that
+ * falls somewhere into a picture is none either; the same number on the stack
+ * may be an address that a loop counts up. */
+static int globals_that_are_no_users(void)
+{
+    enum { BYTES = 1 << 20 };
+    static _Alignas(16) unsigned char place[4 * BYTES];
+    static uint64_t bits[SIMPLEOS_COLLECT_MAP_WORDS(sizeof place)];
+    static struct { SimpleosReclaimHeap heap; uintptr_t number; } data = {{place, sizeof place, 0, NULL, {NULL}}, 0};
+    const SimpleosCollectRoots globals = {&data, &data + 1, SIMPLEOS_COLLECT_INSIDE};
+    const SimpleosCollectRoots stack = {&data.number, &data.number + 1, SIZE_MAX};
+    simpleos_reclaim_collect_arm(&data.heap);
+    for (int i = 0; i < 6; ++i) {
+        uintptr_t at = (uintptr_t)simpleos_reclaim_alloc(&data.heap, BYTES);
+        if (!at) return 0;
+        memset((void *)at, 0, BYTES);
+        uintptr_t near = at + 4096, far = at + BYTES / 2;
+        data.number = i == 0 ? 0 : i == 1 || i == 4 ? far : i == 2 || i == 5 ? far << 3 : near;
+        int stays = i == 3 || i == 4;
+        simpleos_reclaim_collect(&data.heap, bits, i < 4 ? &globals : &stack, 1);
+        if ((simpleos_reclaim_block(&data.heap, (void *)at) != NULL) != stays) { printf("FAIL: number %d\n", i); return 0; }
+        data.number = 0;
+        simpleos_reclaim_collect(&data.heap, bits, &globals, 1);
+        if (data.heap.live_bytes) return 0;
+    }
+    return 1;
 }
 
 /* A picture full of numbers that point far into the picture itself. To look for
@@ -103,7 +131,7 @@ static int far_words_are_cheap(void)
     void *lost = simpleos_reclaim_alloc(&h, 64);
     if (!picture || !lost) return 0;
     for (size_t i = 0; i < BYTES / 8; ++i) picture[i] = (uintptr_t)&picture[i];
-    const SimpleosCollectRoots roots[] = {{&picture, &picture + 1}};
+    const SimpleosCollectRoots roots[] = {{&picture, &picture + 1, SIZE_MAX}};
     clock_t from = clock();
     size_t gone = simpleos_reclaim_collect(&h, big_map, roots, 1);
     double seconds = (double)(clock() - from) / CLOCKS_PER_SEC;
@@ -115,6 +143,7 @@ static int far_words_are_cheap(void)
 int main(void)
 {
     if (!list_without_slots()) { printf("FAIL: a list without slots\n"); return 1; }
+    if (!globals_that_are_no_users()) { printf("FAIL: globals\n"); return 1; }
     if (!far_words_are_cheap()) { printf("FAIL: far words\n"); return 1; }
     unsigned freed = 0, kept = 0;
     for (int round = 0; round < 3000; ++round) {
@@ -140,7 +169,7 @@ int main(void)
         for (int r = 0; r < 8; ++r) {
             root_to[r] = dice(2) ? -1 : (int)dice(COUNT);
             if (root_to[r] >= 0 && !block[root_to[r]]) root_to[r] = -1;
-            root[r] = written(root_to[r], 0);
+            root[r] = written(root_to[r], r >= 3);
         }
         /* Every block has a number that looks like an address, but is none. */
         for (int i = 0; i < COUNT; ++i) {
@@ -152,7 +181,7 @@ int main(void)
         for (int r = 0; r < 8; ++r) reach(root_to[r]);
         for (int i = 0; i < COUNT; ++i) if (block[i] && old[i]) reach(i);
         size_t was = heap.live_bytes;
-        const SimpleosCollectRoots roots[] = {{root, root + 3}, {root + 3, root + 8}};
+        const SimpleosCollectRoots roots[] = {{root, root + 3, SIZE_MAX}, {root + 3, root + 8, SIMPLEOS_COLLECT_INSIDE}};
         size_t gone = simpleos_reclaim_collect(&heap, map, roots, 2);
         if (was - heap.live_bytes != gone) { printf("FAIL: round %d count\n", round); return 1; }
         for (int i = 0; i < COUNT; ++i) {

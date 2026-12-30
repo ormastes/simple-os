@@ -16,7 +16,10 @@
  * that look like addresses (an opaque pixel divided by 8 is one in this heap):
  * as a boxed integer it has to be the exact address of a block, and otherwise it
  * has to lie within SIMPLEOS_COLLECT_INSIDE bytes of the start of one. That is
- * enough for a buffer that was aligned to a page by hand.
+ * enough for a buffer that was aligned to a page by hand. A word of a global
+ * counts as little: a step limit of 300,000,000 is one, and it kept a picture of
+ * 7.6 MB for ever. Only a stack has addresses that a loop counts up.
+ * The heap's own state is not read: its `last` would keep the last block.
  * The caller names ALL memory that can hold an address, its registers and stack
  * too, and lets nothing else use the heap meanwhile. */
 #define SIMPLEOS_COLLECT_ADDRESS_BITS (((uintptr_t)1 << 46) - 1)
@@ -25,6 +28,7 @@
 typedef struct {
     const void *from;
     const void *to;
+    size_t inside;      /* SIZE_MAX for a stack, else SIMPLEOS_COLLECT_INSIDE */
 } SimpleosCollectRoots;
 
 typedef struct {
@@ -61,15 +65,16 @@ static inline void simpleos_collect_note(SimpleosCollector *c, uintptr_t address
     c->pending = block;
 }
 
-static inline void simpleos_collect_read(SimpleosCollector *c, const void *from, const void *to)
+static inline void simpleos_collect_read(SimpleosCollector *c, const void *from, const void *to, size_t inside)
 {
     const uintptr_t *p = (const uintptr_t *)(((uintptr_t)from + 7) & ~(uintptr_t)7);
     uintptr_t low = (uintptr_t)c->heap->storage, used = c->heap->used;
     for (; (uintptr_t)(p + 1) <= (uintptr_t)to; ++p) {
         if (*p < low) continue;     /* too small for either form; most words are */
+        if ((const void *)p >= (const void *)c->heap && (const void *)p < (const void *)(c->heap + 1)) continue;
         uintptr_t direct = *p & SIMPLEOS_COLLECT_ADDRESS_BITS, boxed = *p >> 3;
-        if (direct - low < used) simpleos_collect_note(c, direct, SIZE_MAX);
-        if (boxed - low < used) simpleos_collect_note(c, boxed, SIZE_MAX);
+        if (direct - low < used) simpleos_collect_note(c, direct, inside);
+        if (boxed - low < used) simpleos_collect_note(c, boxed, SIMPLEOS_COLLECT_INSIDE);
     }
 }
 
@@ -107,7 +112,7 @@ static inline size_t simpleos_reclaim_collect(SimpleosReclaimHeap *heap, uint64_
             c.pending = b;
         }
     }
-    for (size_t i = 0; i < count; ++i) simpleos_collect_read(&c, roots[i].from, roots[i].to);
+    for (size_t i = 0; i < count; ++i) simpleos_collect_read(&c, roots[i].from, roots[i].to, roots[i].inside);
     while (c.pending) {
         SimpleosHeapBlock *b = c.pending;
         c.pending = b->free_next;
