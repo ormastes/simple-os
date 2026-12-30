@@ -251,11 +251,7 @@ RuntimeValue rt_string_to_int(RuntimeValue value);
 int64_t rt_to_int_dynamic(int64_t value)
 {
     RuntimeValue v = (RuntimeValue)value;
-    if (IS_HEAP(v)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(v);
-        if (h && h->type == HEAP_STRING) return (int64_t)rt_string_to_int(v);
-    }
-    return value;
+    return riscv_heap_string(v) ? (int64_t)rt_string_to_int(v) : value;
 }
 
 /* Full-width u64 boxing (rt_value_u64, rt_value_as_u64, rt_value_u64_compact)

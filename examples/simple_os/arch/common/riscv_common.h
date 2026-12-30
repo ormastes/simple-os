@@ -553,7 +553,7 @@ static int riscv_plausible_heap_ref(RuntimeValue v)
 {
     if (!IS_HEAP(v)) return 0;
     uintptr_t p = (uintptr_t)DECODE_PTR(v);
-    return p >= (uintptr_t)_start && p + 16U <= (uintptr_t)_kernel_end;
+    return p >= (uintptr_t)_start && p <= (uintptr_t)_kernel_end - 16U; /* p + 16U can wrap */
 }
 
 /* Raw (untagged) char* literals live in the image's .rodata; anything outside
