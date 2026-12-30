@@ -5,6 +5,7 @@ extern int64_t rt_enum_new_none(int64_t, int64_t, int64_t);
 extern int8_t rt_is_none(int64_t), rt_is_none_variant(int64_t), rt_is_some(int64_t);
 extern int64_t rt_unwrap_or_self(int64_t);
 extern int64_t rt_value_int_wide(int64_t), rt_value_as_int_wide(int64_t);
+extern int64_t rt_value_u64_compact(int64_t), rt_value_as_u64(int64_t);
 extern int64_t __simple_intrinsic_bounds_check(int64_t, int64_t);
 extern int64_t rt_dict_new(int64_t), rt_dict_get(int64_t, int64_t), rt_dict_len(int64_t);
 extern int8_t rt_dict_set(int64_t, int64_t, int64_t);
@@ -44,6 +45,13 @@ int64_t spl_start(void)
         int64_t tagged = rt_value_int_wide(cases[i]);
         if (rt_value_as_int_wide(tagged) != cases[i]) return 2;
         if ((tagged & 7) != (cases[i] < -limit || cases[i] >= limit)) return 3;
+    }
+    const uint64_t unsigned_cases[] = {0, 42, (uint64_t)limit - 1, (uint64_t)limit, INT64_MAX, UINT64_C(1) << 63, UINT64_MAX};
+    for (int i = 0; i < 7; ++i) {
+        int64_t tagged = rt_value_u64_compact((int64_t)unsigned_cases[i]);
+        if ((uint64_t)rt_value_as_u64(tagged) != unsigned_cases[i]) return 9;
+        /* A number below 2^60 stays in the word; a larger one is a heap box. */
+        if ((tagged & 7) != (unsigned_cases[i] >= (uint64_t)limit)) return 10;
     }
     if (__simple_intrinsic_bounds_check(0, 1)) return 4;
     int64_t text = rt_raw_i64_to_string(INT64_MIN);
