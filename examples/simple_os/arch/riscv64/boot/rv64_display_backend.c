@@ -34,16 +34,14 @@ spl_u64 spl_riscv_noalloc_alloc_page(void);
  * without boot_entry.c keeps the historical byte store. */
 void rv64_console_putc(char c) __attribute__((weak));
 
-static void uart_put_byte(spl_u8 byte) {
+/* Weak: freestanding_runtime.c knows the UART of its board (the StarFive build
+ * needs 32-bit accesses), so in a link with both files its definition is used. */
+__attribute__((weak)) void rt_riscv_uart_put(spl_u64 byte) {
     if (rv64_console_putc) {
         rv64_console_putc((char)byte);
         return;
     }
-    *(volatile spl_u8 *)RT_RISCV_UART_BASE = byte;
-}
-
-void rt_riscv_uart_put(spl_u64 byte) {
-    uart_put_byte((spl_u8)byte);
+    *(volatile spl_u8 *)RT_RISCV_UART_BASE = (spl_u8)byte;
 }
 
 #include "../../../../../../src/os/kernel/arch/riscv64/boot/rv64_display_backend.inc.c"

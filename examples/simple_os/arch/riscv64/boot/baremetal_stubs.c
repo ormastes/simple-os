@@ -166,18 +166,6 @@ void rv64_stack_guard_check(void);
 /* Width-independent helpers shared with riscv32 (rv_memzero, rv_fence, le/rd
  * helpers, virtio-blk driver, FAT32 driver, SMF/ELF loaders, serial_println,
  * rt_qemu_exit_success, rt_native_eq/neq, rt_riscv_nvfs_probe). */
-/* The LLVM C ABI passes a borrowed pointer for an extern text argument.
- * rt_string_new allocates one trailing NUL and the bump heap is stable.
- * Defined unconditionally (matching arm32/arm64/x86_32/x86_64); serial_println
- * in riscv_common.h remains gated on SIMPLE_LLVM_CSTR_ABI. */
-const char *rt_interp_cstr(RuntimeValue value)
-{
-    if (!IS_HEAP(value)) return NULL;
-    RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
-    if (!s || s->hdr.type != HEAP_STRING) return NULL;
-    return s->data;
-}
-
 #include "../../common/riscv_common.h"
 
 /* Raw UART printers, defined further down; declared here because the
@@ -243,9 +231,9 @@ static uint64_t simpleos_raw_or_encoded_int(RuntimeValue v)
  * the riscv64 build-and-run row's failure read for a whole session. One line,
  * emitted once, turns that into a diagnosis. It does not change the return
  * value: callers still see NULL and fail exactly as before. */
-/* serial_puts is defined below and writes the UART directly. It is the only
- * printer usable here: serial_println() takes a RuntimeValue and would have to
- * ALLOCATE a RuntimeString to report that allocation just failed. */
+/* serial_puts is defined below and writes the UART directly. It takes a
+ * C string in every build and allocates nothing, so it can report that an
+ * allocation just failed. */
 
 void *malloc(size_t size)
 {
@@ -437,6 +425,15 @@ int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue value)
 }
 
 #include "rv64_stubs_mmio_enum_value.inc.c"
+
+/* The LLVM C ABI passes a borrowed pointer for an extern text argument.
+ * rt_string_new allocates one trailing NUL and the bump heap is stable.
+ * A literal is a C string already and is returned as it is, as on arm64 and
+ * in the hosted runtime; NULL for a word that is no text. */
+const char *rt_interp_cstr(RuntimeValue value)
+{
+    return rv64_text_view(value).data;
+}
 /* `n.chr()`: the codegen passes a RAW scalar value (runtime_sffi.rs registers
  * rt_char_from_code(I64) -> I64; hosted twin runtime_native.c). It must NOT be
  * tag-decoded: '0' (48) and '8' (56) have zero low bits and would otherwise be

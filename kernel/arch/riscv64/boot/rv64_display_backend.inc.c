@@ -870,6 +870,14 @@ spl_i64 rt_display_init(void) {
     return -1;
 }
 
+spl_i64 rt_display_flush_test(void) {
+    if (!g_rt_display_ready || !g_rt_gpu_fb) {
+        return -1;
+    }
+    rt_gpu_fill_wm_scene();
+    return rt_gpu_present();
+}
+
 spl_i64 rt_display_width(void) {
     return g_rt_display_ready ? (spl_i64)g_rt_gpu_width : 0;
 }

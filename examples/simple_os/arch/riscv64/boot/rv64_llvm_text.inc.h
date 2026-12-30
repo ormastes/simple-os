@@ -19,6 +19,11 @@ static Rv64TextView rv64_text_view(RuntimeValue value)
     if (addr < (uintptr_t)_start || addr >= end) return empty;
 
     const RuntimeString *s = riscv_heap_string(value);
+    /* Outside the heap the only text objects are constants (the letter table), and
+     * their size is exact. Any other word there is a literal at an odd address
+     * whose neighbour bytes happen to look like a header. */
+    if (s && (uintptr_t)s < (uintptr_t)__heap_start && s->hdr.size != sizeof(*s) + s->len + 1)
+        s = NULL;
     if (!s && addr >= (uintptr_t)__heap_start + sizeof(RuntimeString) &&
         addr < (uintptr_t)__heap_end && addr % _Alignof(RuntimeString) == 0) {
         const RuntimeString *owner = (const RuntimeString *)(addr - sizeof(RuntimeString));
@@ -38,6 +43,14 @@ static Rv64TextView rv64_text_view(RuntimeValue value)
     while (len < end - addr && raw[len]) ++len;
     if (len == end - addr) return empty;
     return (Rv64TextView){raw, len};
+}
+
+/* serial_println without SIMPLE_LLVM_CSTR_ABI (riscv_common.h). A word that is no
+ * text, or an address outside the kernel image, is never read. */
+static __attribute__((unused)) void rv64_serial_text(RuntimeValue value)
+{
+    Rv64TextView text = rv64_text_view(value);
+    for (size_t i = 0; i < text.len; i++) uart_putc(text.data[i]);
 }
 
 int64_t rt_string_char_count(int64_t value)

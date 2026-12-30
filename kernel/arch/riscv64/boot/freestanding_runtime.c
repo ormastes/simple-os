@@ -1293,10 +1293,9 @@ static void uart_put_byte(spl_u8 byte) {
 #endif
 }
 
-/* Weak so linking alongside examples/simple_os/arch/riscv64/boot/rv64_display_backend.c
- * lets that canonical shared backend win with zero duplicate symbols, while
- * standalone display_smoke/host_gpu_probe links keep working unchanged. */
-__attribute__((weak))
+/* Strong, unlike the display and PCI functions below: rv64_display_backend.c has a
+ * weak one, so a link with both files writes to the UART that this build selects
+ * (RT_RISCV_UART_MMIO32), not to the one that boot_entry.c finds in the FDT. */
 void rt_riscv_uart_put(spl_u64 byte) {
     uart_put_byte((spl_u8)byte);
 }
@@ -2330,6 +2329,9 @@ static void rt_pci_scan_qemu_virt(void) {
     }
 }
 
+/* This and the other weak display and PCI functions of this file give way to
+ * examples/simple_os/arch/riscv64/boot/rv64_display_backend.c in a link with both;
+ * display_smoke and host_gpu_probe link this file alone and use these. */
 __attribute__((weak))
 spl_i64 rt_pci_device_count(void) {
     if (g_rt_pci_count < 0) {
@@ -3603,6 +3605,7 @@ spl_i64 rt_display_init(void) {
     return -1;
 }
 
+__attribute__((weak))
 spl_i64 rt_display_flush_test(void) {
     if (!g_rt_display_ready || !g_rt_gpu_fb) {
         return -1;

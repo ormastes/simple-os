@@ -497,14 +497,22 @@ RuntimeValue serial_println(const char *value)
 {
     if (value) uart_puts(value);
 #else
+#if __riscv_xlen == 64
+static void rv64_serial_text(RuntimeValue value); /* rv64_llvm_text.inc.h */
+#endif
 RuntimeValue serial_println(RuntimeValue value)
 {
+#if __riscv_xlen == 64
+    /* LLVM code passes a C string here, other code a tagged text. */
+    rv64_serial_text(value);
+#else
     if (IS_HEAP(value)) {
         RuntimeString *s = (RuntimeString *)DECODE_PTR(value);
         if (s && s->hdr.type == HEAP_STRING && s->len < 4096U) {
             for (uint32_t i = 0; i < s->len; i++) uart_putc(s->data[i]);
         }
     }
+#endif
 #endif
     uart_putc('\r');
     uart_putc('\n');
