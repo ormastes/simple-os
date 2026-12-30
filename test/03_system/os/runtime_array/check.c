@@ -218,7 +218,7 @@ extern i64 byte_at(i64 text, i64 index) __asm__("str.byte_at");
 #define NO_CODE -1
 #endif
 extern i64 rt_string_substr(i64 text, i64 start), rt_string_char_code_at(i64 text, i64 index);
-extern i64 __simple_rt_string_char_code_at(i64 text, i64 index);
+extern i64 __simple_rt_string_char_code_at(i64 text, i64 index), rt_find(i64 receiver, i64 value);
 #endif
 extern i64 rt_string_char_at(i64 text, i64 index);
 #if defined(__x86_64__)
@@ -242,6 +242,12 @@ static int text(void)
     i64 words = rt_string_from_cstr("h\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80P");
     for (int i = 0; i < 6; i++) WANT(__simple_rt_string_char_code_at(words, i) == codes[i]);
     WANT(__simple_rt_string_char_code_at(words, -1) == 0);
+    /* `.find` on a receiver of unknown type: the position in a text and in an array. */
+    i64 list = rt_array_new_with_cap(2);
+    rt_array_push(list, INT(3));
+    rt_array_push(list, INT(4));
+    WANT(rt_find(t, rt_string_from_cstr("lo")) == 3 && rt_find(t, rt_string_from_cstr("x")) == -1);
+    WANT(rt_find(list, INT(4)) == 1 && rt_find(list, INT(5)) == -1);
 #endif
     for (int i = 0; i < 3; i++) {
         i64 at = outside[i];
