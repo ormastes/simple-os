@@ -8146,7 +8146,8 @@ int64_t rt_net_close(int64_t sock_fd)
 {
     int fd = (int)sock_fd;
     if (fd < 0 || fd >= MAX_SOCKETS || !_sockets[fd].in_use) return ENCODE_INT(-9);
-    if (_sockets[fd].state == TCP_ESTABLISHED) {
+    /* Also behind a peer that has ended: it waits for our end. */
+    if (_sockets[fd].state == TCP_ESTABLISHED || _sockets[fd].state == TCP_CLOSE_WAIT) {
         _tcp_send_segment(fd, TCP_FIN | TCP_ACK, NULL, 0);
     }
     /* Connections that no program has taken end with their listener. */

@@ -1893,6 +1893,7 @@ static spl_i64 g_boot_tcp_bound = 0;
 static spl_i64 g_boot_tcp_client_ready = 0;
 static spl_i64 g_boot_tcp_client_open = 0;
 static spl_u32 g_boot_tcp_told_end = 0;     /* up to here the client may send */
+static spl_i64 g_boot_tcp_end_sent = 0;     /* the client was told that we have ended */
 static spl_i64 g_boot_tcp_peer_ended = 0;   /* no more bytes come from the client */
 static spl_i64 g_boot_tcp_client_announced = 0;
 static spl_u16 g_boot_tcp_listen_port = 8080U;
@@ -2114,6 +2115,9 @@ static void rt_send_tcp_packet(spl_u8 flags, const spl_u8 *payload, spl_u16 payl
     if (14U + ip_len > sizeof(frame)) {
         return;
     }
+    if (flags & 0x01U) {
+        g_boot_tcp_end_sent = 1;
+    }
     rt_memzero(frame, sizeof(frame));
     rt_build_eth(frame, g_boot_tcp_peer_mac, 0x0800U);
     frame[14] = 0x45U;
@@ -2204,6 +2208,7 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
         uart_line("BTCP SYN");
         g_boot_tcp_recv_next = seq + 1U;
         g_boot_tcp_client_open = 1;
+        g_boot_tcp_end_sent = 0;
         g_boot_tcp_peer_ended = 0;
         g_boot_tcp_client_announced = 0;
         rt_send_tcp_packet(0x12U, (const spl_u8 *)0, 0);
@@ -2963,6 +2968,10 @@ spl_i64 rt_boot_tcp_take_version_bytes(spl_i64 fd) {
 
 spl_i64 rt_boot_tcp_close(spl_i64 fd) {
     if (fd == 200) {
+        /* Without this the client waits for ever, also one that has ended itself. */
+        if (g_boot_tcp_client_open && !g_boot_tcp_end_sent) {
+            rt_send_tcp_packet(0x11U, (const spl_u8 *)0, 0);
+        }
         g_boot_tcp_client_open = 0;
         g_boot_tcp_client_announced = 0;
         g_boot_tcp_rx_len = 0;

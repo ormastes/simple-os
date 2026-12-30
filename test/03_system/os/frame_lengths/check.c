@@ -52,8 +52,8 @@ static struct vring_desc sent_desc[8];
 static uint8_t sent_avail[64], sent_used[128];
 static uint32_t segments;           /* sent since the last look */
 
-/* The last segment sent: its acknowledgement and its window. */
-static uint32_t acked, window;
+/* The last segment sent: its acknowledgement, its window and its flags. */
+static uint32_t acked, window, sent_flags;
 static void look(void)
 {
     segments = (uint16_t)(_vnet.tx_avail->idx - _vnet.tx_used->idx);
@@ -62,6 +62,7 @@ static void look(void)
     const uint8_t *tcp = sent + (size_t)((_vnet.tx_avail->idx - 1) % 8) * VIRTIO_NET_BUF_SIZE + VIRTIO_NET_HDR_SIZE + 34;
     acked = _net_ntohl(*(const uint32_t *)(tcp + 8));
     window = _net_ntohs(*(const uint16_t *)(tcp + 14));
+    sent_flags = tcp[13];
 }
 
 /* Byte n of the stream is n * 7. Its number is also its sequence number. */
@@ -131,6 +132,11 @@ static int stream(void)
     if (_sockets[0].state != TCP_ESTABLISHED) return 29;
     segment(at + 8301, 0, TCP_RST);
     if (!rt_net_read_ended(0)) return 30;
+    rt_net_close(0); look();
+    if (segments != 0) return 31;                           /* nobody is there to hear it */
+    _sockets[0].in_use = 1; _sockets[0].state = TCP_CLOSE_WAIT;
+    rt_net_close(0); look();
+    if (segments != 1 || !(sent_flags & TCP_FIN)) return 32;    /* the peer that ended first waits for our end */
     return 0;
 }
 

@@ -67,6 +67,7 @@ static int check(void)
     segment(5096, 0, 0x10U);
     segment(5196, 0, 0x10U);
     if (g_boot_tcp_told_end != 0U) return 14;                                           /* no answer to an acknowledgement, nor to one ahead */
+    if (g_boot_tcp_end_sent || rt_boot_tcp_registry_close(fd) != 0 || !g_boot_tcp_end_sent) return 15; /* closing tells the client */
     return 0;
 }
 
