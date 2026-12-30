@@ -385,9 +385,9 @@ int main(void)
         rt_tls13_aes128_gcm_decrypt(rv_zero_key_packed, rv_zero_nonce_packed, rv_empty, rv_empty, rv_tc1_tag),
         expected_tc1, 1
     );
-    /* Invalid plaintext_rv to encrypt fails closed with NIL_VALUE */
-    assert(rt_tls13_aes128_gcm_encrypt(rv_key, rv_nonce, NIL_VALUE, rv_aad) == NIL_VALUE);
-    assert(rt_tls13_aes128_gcm_encrypt(rv_key, rv_nonce, ENCODE_PTR(&wrap_len_obj), rv_aad) == NIL_VALUE);
+    /* Invalid plaintext_rv to encrypt fails closed with an empty array */
+    expect_array_bytes(rt_tls13_aes128_gcm_encrypt(rv_key, rv_nonce, NIL_VALUE, rv_aad), key, 0);
+    expect_array_bytes(rt_tls13_aes128_gcm_encrypt(rv_key, rv_nonce, ENCODE_PTR(&wrap_len_obj), rv_aad), key, 0);
 
     assert(freed > 100);
     printf("PASS rt_tls13_aes128_gcm_decrypt host C harness (8 test groups), %d freed blocks without a secret\n", freed);

@@ -1,4 +1,4 @@
-/* Freestanding RV64 AES-256-GCM helper for SSH/TLS live paths. */
+/* Freestanding RV64 AES-GCM helper for SSH/TLS live paths, AES-128 and AES-256. */
 
 #include <stdint.h>
 #include <stddef.h>
@@ -73,7 +73,7 @@ static void gcm_hash_array(AesGcm *st, spl_i64 array_value, spl_u64 len) {
 }
 
 /* ciphertext || tag, or an empty array when an argument is refused. */
-spl_i64 rt_tls13_aes256_gcm_encrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 plaintext_value, spl_i64 aad_value) {
+static spl_i64 gcm_seal_array(spl_u64 key_want, spl_i64 key_value, spl_i64 nonce_value, spl_i64 plaintext_value, spl_i64 aad_value) {
     spl_u8 key[32], nonce[12], tag[16], piece[AES_GCM_BATCH];
     spl_u64 key_len = 0ULL, nonce_len = 0ULL;
     spl_u64 pt_len = (spl_u64)rt_array_len(plaintext_value);
@@ -82,12 +82,12 @@ spl_i64 rt_tls13_aes256_gcm_encrypt(spl_i64 key_value, spl_i64 nonce_value, spl_
     spl_i64 out = 0;
     if (rt_copy_bytes_in(key_value, key, 32ULL, &key_len) &&
         rt_copy_bytes_in(nonce_value, nonce, 12ULL, &nonce_len) &&
-        key_len == 32ULL && nonce_len == 12ULL &&
+        key_len == key_want && nonce_len == 12ULL &&
         pt_len <= AES256_GCM_MAX_INPUT && aad_len <= AES256_GCM_MAX_INPUT) {
         out = rt_crypto_out_new(pt_len + 16ULL);
     }
     if (out) {
-        aes_gcm_start(&st, key, 256U, nonce);
+        aes_gcm_start(&st, key, (uint32_t)key_want * 8U, nonce);
         gcm_hash_array(&st, aad_value, aad_len);
         for (spl_u64 off = 0ULL; off < pt_len; off = off + AES_GCM_BATCH) {
             spl_u64 take = rt_load_piece(plaintext_value, off, pt_len, piece, AES_GCM_BATCH);
@@ -109,7 +109,7 @@ spl_i64 rt_tls13_aes256_gcm_encrypt(spl_i64 key_value, spl_i64 nonce_value, spl_
 
 /* [1] || plaintext, [0] when the tag is wrong, or an empty array when an
  * argument is refused. Nothing is decrypted before the tag is accepted. */
-spl_i64 rt_tls13_aes256_gcm_decrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 ciphertext_value, spl_i64 aad_value, spl_i64 tag_value) {
+static spl_i64 gcm_open_array(spl_u64 key_want, spl_i64 key_value, spl_i64 nonce_value, spl_i64 ciphertext_value, spl_i64 aad_value, spl_i64 tag_value) {
     spl_u8 key[32], nonce[12], tag[16], expected[16], piece[AES_GCM_BATCH];
     spl_u64 key_len = 0ULL, nonce_len = 0ULL, tag_len = 0ULL;
     spl_u64 ct_len = (spl_u64)rt_array_len(ciphertext_value);
@@ -119,9 +119,9 @@ spl_i64 rt_tls13_aes256_gcm_decrypt(spl_i64 key_value, spl_i64 nonce_value, spl_
     if (rt_copy_bytes_in(key_value, key, 32ULL, &key_len) &&
         rt_copy_bytes_in(nonce_value, nonce, 12ULL, &nonce_len) &&
         rt_copy_bytes_in(tag_value, tag, 16ULL, &tag_len) &&
-        key_len == 32ULL && nonce_len == 12ULL && tag_len == 16ULL &&
+        key_len == key_want && nonce_len == 12ULL && tag_len == 16ULL &&
         ct_len <= AES256_GCM_MAX_INPUT && aad_len <= AES256_GCM_MAX_INPUT) {
-        aes_gcm_start(&st, key, 256U, nonce);
+        aes_gcm_start(&st, key, (uint32_t)key_want * 8U, nonce);
         gcm_hash_array(&st, aad_value, aad_len);
         gcm_hash_array(&st, ciphertext_value, ct_len);
         aes_gcm_tag(&st, aad_len, ct_len, expected);
@@ -144,3 +144,21 @@ spl_i64 rt_tls13_aes256_gcm_decrypt(spl_i64 key_value, spl_i64 nonce_value, spl_
     aes_gcm_end(&st);
     return out ? out : rt_empty_bytes();
 }
+
+spl_i64 rt_tls13_aes256_gcm_encrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 plaintext_value, spl_i64 aad_value) {
+    return gcm_seal_array(32ULL, key_value, nonce_value, plaintext_value, aad_value);
+}
+
+spl_i64 rt_tls13_aes256_gcm_decrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 ciphertext_value, spl_i64 aad_value, spl_i64 tag_value) {
+    return gcm_open_array(32ULL, key_value, nonce_value, ciphertext_value, aad_value, tag_value);
+}
+
+#ifndef AES128_GCM_ELSEWHERE /* the x86_64 boot file has its own */
+spl_i64 rt_tls13_aes128_gcm_encrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 plaintext_value, spl_i64 aad_value) {
+    return gcm_seal_array(16ULL, key_value, nonce_value, plaintext_value, aad_value);
+}
+
+spl_i64 rt_tls13_aes128_gcm_decrypt(spl_i64 key_value, spl_i64 nonce_value, spl_i64 ciphertext_value, spl_i64 aad_value, spl_i64 tag_value) {
+    return gcm_open_array(16ULL, key_value, nonce_value, ciphertext_value, aad_value, tag_value);
+}
+#endif

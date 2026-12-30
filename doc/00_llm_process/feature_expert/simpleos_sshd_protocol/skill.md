@@ -188,6 +188,15 @@ against the ssh and sftp clients of the host, without QEMU and without the
 SimpleOS VFS; `host_build.shs` beside it builds the server natively. `sshd_accounts_entry.spl` (x86_64) is the image for the exit test
 `sshd_hardening_exit.shs`; it reads the accounts from the disk.
 
+### Which AES-GCM code runs
+
+`crypto/aes_gcm_c.spl` decides, for both key sizes; sshd and TLS ask nowhere else.
+x86_64 and riscv64 kernels run the C of `examples/simple_os/arch/shared/aes_gcm.h`,
+other builds the Simple AES-128. `test/03_system/os/aes_gcm` boots both kernels and
+prints the time of an SSH packet of 32768 bytes. sshd and the SSH
+client offer only `aes256-gcm@openssh.com`; the AES-128 packet functions are there
+but no login reaches them.
+
 ### Folder layout for the specs
 
 The specs need this repository as `src/os` beside the library, in one real tree.

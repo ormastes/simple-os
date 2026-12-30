@@ -12318,7 +12318,7 @@ cleanup:
     _tls_free(plaintext);
     _tls_free(aad);
     _tls_free(ciphertext);
-    return out;
+    return out != NIL_VALUE ? out : _tls_runtime_array_from_bytes((const uint8_t *)"", 0U);
 }
 
 RuntimeValue rt_tls13_record_encrypt(RuntimeValue key_rv, RuntimeValue iv_rv,
