@@ -110,6 +110,12 @@ static int stream(void)
     segment(at + 6840, 1460, TCP_FIN);                      /* 1351 fit */
     if (acked != at + all || window != 0) return 16;        /* only what is stored */
     if (_sockets[0].state != TCP_ESTABLISHED) return 17;    /* its end is not here yet */
+    segment(at + all - 1, 0, 0);                            /* Linux asks a closed window with an old, empty segment */
+    if (segments != 1 || acked != at + all || window != 0) return 22;
+    segment(at + all - 1, 0, TCP_RST);                      /* a reset gets no answer */
+    if (segments != 0) return 23;
+    segment(at + all + 500, 0, 0);                          /* nor an empty one ahead of the stream: two such hosts would answer each other for ever */
+    if (segments != 0) return 24;
     if (!same(at, 100) || segments != 0) return 18;         /* no segment for a little room */
     if (!same(at + 100, all - 100)) return 19;
     if (segments != 1 || acked != at + all || window != all) return 20;             /* there is room again */

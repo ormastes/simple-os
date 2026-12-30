@@ -5391,7 +5391,9 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
             }
             serial_puts("\r\n");
         }
-        if (tcp_data_len > 0 || (flags & TCP_FIN)) {
+        /* Also an old, empty segment: that is how a peer asks whether a
+         * closed window is open again. */
+        if (tcp_data_len > 0 || (flags & TCP_FIN) || ((int32_t)(s->rcv_nxt - seg_seq) > 0 && !(flags & TCP_RST))) {
             /* Store what continues the stream and has room. The rest is not
              * acknowledged, so that the peer sends it again. */
             uint32_t have = s->rcv_nxt - seg_seq;   /* more than the length: a gap before it, or all old */
