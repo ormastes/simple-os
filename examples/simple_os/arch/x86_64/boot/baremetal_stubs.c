@@ -8809,7 +8809,8 @@ RuntimeValue rt_gui_render_desktop(RuntimeValue unused1, RuntimeValue unused2)
 
 /* A dict is a map. Answers as in the hosted runtime: a missing key is nil, set
  * and clear answer 1 or 0, len is raw. */
-RuntimeValue rt_panic(RuntimeValue msg);
+__attribute__((noreturn)) void rt_panic(const char *text, int64_t len);
+#define PANIC_WITH(text) rt_panic(text, (int64_t)sizeof(text) - 1)
 RuntimeValue rt_map_has(RuntimeValue map, RuntimeValue key);
 RuntimeValue rt_map_remove(RuntimeValue map, RuntimeValue key);
 RuntimeValue rt_map_keys(RuntimeValue map);
@@ -13535,7 +13536,7 @@ static void map_grow(RuntimeMap *m)
     if (new_cap < 16) new_cap = 16;
     RuntimeValue *nk = (RuntimeValue *)malloc(new_cap * sizeof(RuntimeValue));
     RuntimeValue *nv = (RuntimeValue *)malloc(new_cap * sizeof(RuntimeValue));
-    if (!nk || !nv) rt_panic(rt_string_from_cstr("no memory for a dict"));
+    if (!nk || !nv) PANIC_WITH("no memory for a dict");
     for (uint32_t i = 0; i < m->len; i++) {
         nk[i] = m->keys[i];
         nv[i] = m->values[i];
@@ -14060,24 +14061,23 @@ RuntimeValue rt_debug_break(void)
     return NIL_VALUE;
 }
 
-RuntimeValue rt_panic(RuntimeValue msg)
+/* Address and length: so compiled code passes a text to this function in every kernel.
+ * A tagged text goes through panic(). Both numbers can be wrong when a kernel stops, so at
+ * most 4096 bytes are read, and only from the memory of the kernel image, which has the heap. */
+__attribute__((noreturn)) void rt_panic(const char *text, int64_t len)
 {
+    uintptr_t from = (uintptr_t)text, end = (uintptr_t)_kernel_end;
     serial_puts("[PANIC] ");
-    if (HAS_HEADER(msg)) {
-        HeapHeader *h = (HeapHeader *)DECODE_PTR(msg);
-        if (h && h->object_type == HEAP_STRING) {
-            RuntimeString *s = (RuntimeString *)h;
-            for (uint32_t i = 0; i < s->len; i++) serial_putchar(s->data[i]);
-        } else {
-            serial_puts("<non-string>");
-        }
+    if (from >= (uintptr_t)_kernel_start && from < end) {
+        uint64_t count = len < 0 ? 0 : (uint64_t)len;
+        if (count > 4096) count = 4096;
+        if (count > end - from) count = end - from;
+        for (uint64_t i = 0; i < count; i++) serial_putchar(text[i]);
     } else {
-        serial_put_hex((uint64_t)msg);
+        serial_puts("no text at "); serial_put_hex(from);
     }
     serial_puts("\r\n");
-    /* Halt the system */
-    for (;;) __asm__ volatile("hlt");
-    return NIL_VALUE; /* unreachable */
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 /* rt_function_not_found — called when cross-module method resolution fails.
@@ -18819,7 +18819,7 @@ int64_t rt_any_cast_int(RuntimeValue value)
  * reading a wrong storage flag. */
 void rt_typed_f64_store_type_trap(void)
 {
-    rt_panic(rt_string_from_cstr("f64 array store: the value is not a float"));
+    PANIC_WITH("f64 array store: the value is not a float");
 }
 
 /* Return the value through a barrier the optimiser cannot see through.
@@ -18994,7 +18994,12 @@ int64_t clock_ms(void) { return (int64_t)rt_time_now_unix_micros() / 1000; }
 int64_t current_time_micros(void) { return (int64_t)rt_time_now_unix_micros(); }
 /* The kernel has no environment, so every variable has its default. */
 int64_t rt_env_get_i64(RuntimeValue key, int64_t fallback) { (void)key; return fallback; }
-void panic(RuntimeValue message) { rt_panic(message); }
+void panic(RuntimeValue message)
+{
+    RuntimeString *s = HAS_HEADER(message) ? (RuntimeString *)DECODE_PTR(message) : NULL;
+    if (s && s->hdr.object_type == HEAP_STRING) rt_panic(s->data, (int64_t)s->len);
+    PANIC_WITH("<non-string>");
+}
 
 /* ---- not available in this kernel ----
  * These once answered nil, 0 or true, which a caller could take for success (a
@@ -19070,13 +19075,13 @@ _Bool rt_is_jit_runtime(void) { return 0; }
 
 void rt_typed_words_byte_write_trap(void)
 {
-    rt_panic(rt_string_from_cstr("a [u8] array was written through a word-typed array parameter"));
+    PANIC_WITH("a [u8] array was written through a word-typed array parameter");
 }
 
 int64_t rt_value_not_callable(RuntimeValue callee)
 {
     (void)callee;
-    rt_panic(rt_string_from_cstr("call of a value that is not a function"));
+    PANIC_WITH("call of a value that is not a function");
     return 0;
 }
 

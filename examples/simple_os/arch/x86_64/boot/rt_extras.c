@@ -1670,7 +1670,7 @@ RuntimeValue rt_utf8_count_codepoints(RuntimeValue value) { return rt_string_len
 /* Stage-2 Simple v1.0.2 runtime helpers for x86_64 freestanding kernels. */
 extern RuntimeValue rt_string_data(RuntimeValue str);
 extern int64_t rt_string_char_count(RuntimeValue value);
-extern RuntimeValue rt_panic(RuntimeValue msg);
+extern __attribute__((noreturn)) void rt_panic(const char *text, int64_t len);
 extern RuntimeValue simpleos_word_value(uint64_t word);
 
 #define SIMPLEOS_RT_VALUE_HEAP_UNIT 0x554E5431U
@@ -1694,8 +1694,7 @@ int64_t rt_string_index_char(int64_t string, int64_t index) {
     int64_t count = rt_string_char_count((RuntimeValue)string);
     int64_t want = index < 0 ? count + index : index;
     if (want < 0 || want >= count) {
-        rt_panic(rt_string_from_cstr("error: string index out of bounds"));
-        return NIL_VALUE;
+        rt_panic("error: string index out of bounds", 33);
     }
     int64_t cp = -1;
     for (int64_t i = 0; i < len; i++) {
