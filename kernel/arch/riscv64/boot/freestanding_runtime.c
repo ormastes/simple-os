@@ -2206,13 +2206,13 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
         uart_line("BTCP SYN");
         return;
     }
-    for (spl_u64 i = 0; i < 6; i = i + 1) {
-        g_boot_tcp_peer_mac[i] = frame[6 + i];
-    }
-    g_boot_tcp_peer_ip = rt_be32(ip + 12);
-    g_boot_tcp_peer_port = src_port;
     if (flags & 0x02U) {
         uart_line("BTCP SYN");
+        for (spl_u64 i = 0; i < 6; i = i + 1) {
+            g_boot_tcp_peer_mac[i] = frame[6 + i];
+        }
+        g_boot_tcp_peer_ip = rt_be32(ip + 12);
+        g_boot_tcp_peer_port = src_port;
         g_boot_tcp_recv_next = seq + 1U;
         g_boot_tcp_client_open = 1;
         g_boot_tcp_end_sent = 0;
@@ -2221,7 +2221,8 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
         rt_send_tcp_packet(0x12U, (const spl_u8 *)0, 0);
         return;
     }
-    if (!g_boot_tcp_client_open) {
+    /* Only the client of the connection takes part in it. */
+    if (!g_boot_tcp_client_open || rt_be32(ip + 12) != g_boot_tcp_peer_ip || src_port != g_boot_tcp_peer_port) {
         return;
     }
     if (flags & 0x04U) {
@@ -2232,7 +2233,7 @@ static void rt_process_tcp(const spl_u8 *frame, spl_u64 len) {
     }
     if (payload_len > 0) {
         if (seq != g_boot_tcp_recv_next) {
-            if (seq < g_boot_tcp_recv_next) {
+            if ((int)(g_boot_tcp_recv_next - seq) > 0) {
                 spl_u32 overlap = g_boot_tcp_recv_next - seq;
                 if ((spl_u64)overlap >= payload_len) {
                     rt_send_tcp_packet(0x10U, (const spl_u8 *)0, 0);
