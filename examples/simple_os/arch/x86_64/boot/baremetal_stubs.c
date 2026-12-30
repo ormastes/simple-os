@@ -5409,7 +5409,10 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 
     switch (s->state) {
     case TCP_SYN_SENT:
-        if ((flags & TCP_SYN) && (flags & TCP_ACK)) {
+        if (!(flags & TCP_ACK) || seg_ack != s->snd_nxt) break;     /* not the answer to what was sent */
+        if (flags & TCP_RST) {
+            s->state = TCP_CLOSED;      /* refused */
+        } else if (flags & TCP_SYN) {
             __builtin_memcpy(s->remote_mac, eth->src, ETH_ALEN);
             s->rcv_nxt = seg_seq + 1;
             s->snd_una = seg_ack;
@@ -8065,6 +8068,7 @@ int64_t rt_net_connect(int64_t sock_fd, int64_t ip_addr_raw, int64_t port_num)
             serial_puts("[tcp-connect] established\r\n");
             return ENCODE_INT(0);
         }
+        if (s->state == TCP_CLOSED) return ENCODE_INT(-111); /* ECONNREFUSED */
         for (volatile int d = 0; d < 1000; d++) {}
     }
     serial_puts("[tcp-connect] handshake timeout state=");

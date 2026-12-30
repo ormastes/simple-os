@@ -177,6 +177,24 @@ static void wait_ms(uint32_t ms)
     look();
 }
 
+/* A connection that this host opens, from port 22 to port 80 of 10.0.2.2. */
+static int opened(void)
+{
+    __builtin_memset(_sockets, 0, sizeof _sockets);
+    struct tcp_socket *s = &_sockets[0];
+    s->in_use = 1; s->state = TCP_SYN_SENT; s->local_port = 22; s->remote_port = 80; __builtin_memcpy(s->remote_ip, "\12\0\2\2", 4);
+    s->snd_una = 0xFFFFFFFF; s->snd_nxt = 0;                /* the start number is the last one there is */
+    from(2, 80, TCP_SYN | TCP_ACK, 500, 1); from(2, 80, TCP_SYN | TCP_ACK, 500, 0xFFFFFFFF);
+    if (s->state != TCP_SYN_SENT || s->rcv_nxt != 0 || segments != 0) return 33;        /* not the answer to what was sent */
+    from(2, 80, TCP_RST | TCP_ACK, 0, 1); from(2, 80, TCP_RST, 0, 0);
+    if (s->state != TCP_SYN_SENT) return 34;
+    from(2, 80, TCP_SYN | TCP_ACK, 0xFFFFFFFF, 0);
+    if (s->state != TCP_ESTABLISHED || s->rcv_nxt != 0 || segments != 1) return 35;
+    s->state = TCP_SYN_SENT;
+    from(2, 80, TCP_RST | TCP_ACK, 0, 0);
+    return s->state == TCP_CLOSED ? 0 : 36;                 /* refused */
+}
+
 static int unfinished(void)
 {
     static uint8_t arrived[256], free_buffers[256];
@@ -254,6 +272,7 @@ static int check(void)
     if (answered(60, 1400) != 0) return 10;
     if (answered(60, 24) != 0) return 11;
     int rc = stream();
+    if (rc == 0) rc = opened();
     return rc != 0 ? rc : unfinished();
 }
 
