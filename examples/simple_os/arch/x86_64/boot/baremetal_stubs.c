@@ -12257,7 +12257,7 @@ RuntimeValue rt_tls13_aes128_gcm_decrypt(RuntimeValue key_rv, RuntimeValue nonce
      *   []           -> invalid input
      *   [0x00]       -> tag mismatch (authentication failure)
      *   [0x01, ..pt] -> authenticated plaintext (pt may be empty) */
-    RuntimeValue out = _tls_runtime_array_from_bytes((const uint8_t *)"", 0U);
+    RuntimeValue out = NIL_VALUE;
 
     if (!key || !nonce || !ciphertext || !aad || !tag ||
         key_len != 16U || nonce_len != 12U || tag_len != 16U ||
@@ -12283,7 +12283,7 @@ cleanup:
     _tls_free(aad);
     _tls_free(tag);
     _tls_free(framed);
-    return out;
+    return out != NIL_VALUE ? out : _tls_runtime_array_from_bytes((const uint8_t *)"", 0U);
 }
 
 RuntimeValue rt_tls13_aes128_gcm_encrypt(RuntimeValue key_rv, RuntimeValue nonce_rv,
@@ -12298,7 +12298,8 @@ RuntimeValue rt_tls13_aes128_gcm_encrypt(RuntimeValue key_rv, RuntimeValue nonce
     RuntimeValue out = NIL_VALUE;
 
     if (!key || !nonce || !plaintext || !aad ||
-        key_len != 16U || nonce_len != 12U) {
+        key_len != 16U || nonce_len != 12U ||
+        pt_len > UINT32_MAX - 16U) {
         goto cleanup;
     }
 
