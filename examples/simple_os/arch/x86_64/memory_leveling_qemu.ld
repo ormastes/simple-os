@@ -24,6 +24,10 @@ SECTIONS
     .data ALIGN(4K) :
     {
         *(.data)
+        /* The variables of Simple modules, 8 bytes each, which the compiler aligns
+         * to 1. The heap collector reads aligned words only. */
+        . = ALIGN(8);
+        *(.data.subsection)
         *(.data.*)
     }
 
@@ -32,6 +36,8 @@ SECTIONS
         __bss_start = .;
         *(COMMON)
         *(.bss)
+        . = ALIGN(8);
+        *(.bss.subsection)
         *(.bss.*)
         __bss_end = .;
     }
