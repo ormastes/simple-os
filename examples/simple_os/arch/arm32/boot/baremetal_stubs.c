@@ -1222,6 +1222,10 @@ int64_t rt_value_as_int_wide(int64_t value)
     return value;
 }
 
+#define VALUE_ALLOC malloc
+#define VALUE_FREE free
+#include "../../common/boot/baremetal_value_calls.h"
+
 
 RuntimeValue rt_mmio_read_u8_real(RuntimeValue addr)
 {

@@ -201,12 +201,13 @@ int8_t rt_array_set_len_known(RuntimeValue array, int64_t len)
     return 1;
 }
 
-/* Store a plain word encoded as a tagged int, matching rt_typed_words_u64_set/at. */
+/* Store a plain word: in place, or in a box from 2^60 on. */
+int64_t rt_value_u64_compact(int64_t bits);
 int8_t rt_typed_words_u64_push(uintptr_t arr, int64_t val)
 {
     RuntimeArray *a = array_ptr(arr);
     if (!a) return 0;
-    array_append(a, (RuntimeValue)((uint64_t)val << 3));
+    array_append(a, (RuntimeValue)rt_value_u64_compact(val));
     return 1;
 }
 
@@ -446,6 +447,10 @@ int64_t rt_value_as_int_wide(int64_t value)
     if (rv == FALSE_VALUE) return 0;
     return value;
 }
+
+#define VALUE_ALLOC rv_alloc
+#define VALUE_FREE rv_free
+#include "../../common/boot/baremetal_value_calls.h"
 
 RuntimeValue rt_string_new(uintptr_t data, RuntimeValue len_val)
 {

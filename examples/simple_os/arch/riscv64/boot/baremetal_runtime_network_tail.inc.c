@@ -330,7 +330,7 @@ RuntimeValue rt_typed_words_u32_push(RuntimeValue array, RuntimeValue value)
 
 int8_t rt_typed_words_u64_push(RuntimeValue array, int64_t value)
 {
-    return rt_array_push(array, ENCODE_INT(value)) ? 1 : 0;
+    return rt_array_push(array, (RuntimeValue)rt_value_u64_compact(value)) ? 1 : 0;
 }
 
 RuntimeValue rt_raw_u64_to_string(RuntimeValue raw)

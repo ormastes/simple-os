@@ -10447,3 +10447,5 @@ RuntimeValue rt_random_hex(RuntimeValue len_rv)
     free(text);
     return result;
 }
+
+#include "../../common/boot/baremetal_value_calls.h"

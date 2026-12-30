@@ -86,7 +86,9 @@ static int64_t simpleos_typed_word_at(int64_t arr, int64_t idx)
     if (!a) return 0;
     if (idx < 0) idx += (int64_t)a->len;
     if (idx < 0 || (uint64_t)idx >= a->len) return 0;
-    return (int64_t)simpleos_raw_or_encoded_int(runtime_array_items(a)[idx]);
+    /* A u64 of 2^60 or more is kept in a box (rt_value_u64_compact). */
+    RuntimeValue item = runtime_array_items(a)[idx];
+    return (int64_t)(IS_HEAP(item) ? rt_value_as_u64(item) : simpleos_raw_or_encoded_int(item));
 }
 
 int64_t rt_typed_words_u32_at(int64_t a, int64_t idx) { return simpleos_typed_word_at(a, idx) & 0xffffffffLL; }

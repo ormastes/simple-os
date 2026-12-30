@@ -60,6 +60,9 @@ static void byte_checks(void);
 static void index_checks(void);
 #endif
 static void negative_checks(void);
+static void value_checks(void);
+int64_t rt_any_cast_int_checked(int64_t value, int64_t target);
+int64_t rt_string_index_char(int64_t text, int64_t index);
 static void clock_checks(void);
 #if defined(__i386__)
 static void sse_checks(void);
@@ -76,6 +79,7 @@ void probe_check(int64_t id, int64_t got, int64_t want)
         index_checks();
 #endif
         negative_checks();
+        value_checks();
         clock_checks();
 #if defined(__i386__)
         sse_checks();
@@ -154,10 +158,15 @@ void probe_c_stop(int64_t id)
     if (id == 10) rt_assert_ne(24, 24);
     for (uint32_t i = 0; i < sizeof(zeros); i++) zeros[i] = '0';
     if (id == 12) rt_panic(zeros, (int64_t)(((uint64_t)0xdeadbeefu << 32) | 9u));
+    if (id == 13) rt_string_index_char(rt_string_new((uint32_t)(uintptr_t)"h\xc3\xa9", 3), 2);
+    static const struct { uint32_t type, size, id, which; } option __attribute__((aligned(8))) = { 7, 24, 1, 0 };
+    if (id == 14) rt_any_cast_int_checked(3, 64);
+    if (id == 15) rt_any_cast_int_checked(rt_string_new((uint32_t)(uintptr_t)"12", 2), 64);
+    if (id == 16) rt_any_cast_int_checked((int64_t)((uint32_t)(uintptr_t)&option | 1u), 64);
 #if !defined(__riscv)
-    if (id == 13) rt_map_new();
+    if (id == 17) rt_map_new();
 #endif
-    if (id == 14) { start_ticks(); rt_panic(zeros, 4000); }
+    if (id == 18) { start_ticks(); rt_panic(zeros, 4000); }
 }
 void probe_went_on(void) { line("[core] went on"); line("[core] end"); for (;;) { } }
 
@@ -431,4 +440,35 @@ static void negative_checks(void)
 #endif
     probe_check(166, negative_index_table(HANDLE(five), five.items, letters), rows);
     probe_check(167, wrong_indexes, 0);
+}
+
+/* A character of a text comes back as (2^40 | code) in a word with tag 3. */
+int8_t rt_value_is_unit(int64_t value);
+int64_t rt_alloc(int64_t size);
+void rt_free(int64_t place);
+int64_t rt_object_unscoped(int64_t value);
+int64_t rt_object_release_ok(int64_t token);
+static void value_checks(void)
+{
+    static const struct { uint32_t type, size, len; char data[9]; } word __attribute__((aligned(8))) = { 1, 21, 7, "h\xc3\xa9\xe2\x82\xacP" };
+    static const uint32_t unit[2] __attribute__((aligned(8))) = { 0x554E5431u, 8 };
+    int64_t text = (int64_t)((uint32_t)(uintptr_t)&word | 1u);
+    probe_check(128, rt_string_index_char(text, 0), (((int64_t)1 << 40 | 'h') << 3) | 3);
+    probe_check(129, rt_string_index_char(text, 1), (((int64_t)1 << 40 | 0xe9) << 3) | 3);
+    probe_check(130, rt_string_index_char(text, 2), (((int64_t)1 << 40 | 0x20ac) << 3) | 3);
+    probe_check(131, rt_string_index_char(text, -1), (((int64_t)1 << 40 | 'P') << 3) | 3);
+    probe_check(132, rt_value_is_unit(text) + rt_value_is_unit(3) + rt_value_is_unit(9), 0);
+    probe_check(133, rt_value_is_unit((int64_t)((uint32_t)(uintptr_t)unit | 1u)), 1);
+    probe_check(135, rt_object_release_ok(rt_object_unscoped(text)), 1);
+    probe_check(136, rt_object_release_ok(rt_object_unscoped(8)), 0);
+    probe_check(137, rt_any_cast_int_checked((int64_t)0xC004000000000000ll | 2, 64), -2); /* -2.5 */
+    probe_check(138, rt_any_cast_int_checked(0x43E0000000000000ll | 2, -64), (int64_t)0x8000000000000000ull); /* 2^63 */
+    probe_check(139, rt_any_cast_int_checked((((int64_t)1 << 40 | 0x20ac) << 3) | 3, 64), 0x20ac);
+    probe_check(140, rt_any_cast_int_checked(rt_string_new((uint32_t)(uintptr_t)"\xe2\x82\xac", 3), 64), 0x20ac);
+    probe_check(141, rt_any_cast_int_checked(11, 64), 1);
+    /* These heaps take nothing back; a freed block must stay as it is. */
+    int64_t *place = (int64_t *)(uintptr_t)rt_alloc(40);
+    place[0] = 7;
+    rt_free((int64_t)(uintptr_t)place);
+    probe_check(134, rt_alloc(40) != (int64_t)(uintptr_t)place && place[0] == 7, 1);
 }
