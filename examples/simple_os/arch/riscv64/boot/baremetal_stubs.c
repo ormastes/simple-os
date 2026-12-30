@@ -378,6 +378,7 @@ void rt_riscv_uart_put(uint64_t byte)
 #include "../../common/boot/text_codepoint_runtime.h"
 
 #include "rv64_stubs_string_array_core.inc.c"
+/* Every element is an 8 byte slot, also of a [u8]: the span functions rely on it. */
 RuntimeValue rt_array_new(RuntimeValue cap_val)
 {
     uint64_t cap = simpleos_raw_or_encoded_int(cap_val);
@@ -403,6 +404,22 @@ RuntimeValue rt_array_new_with_cap(int64_t cap)
 int8_t rt_array_push(RuntimeValue arr, RuntimeValue value)
 {
     return rt_array_push_handle(arr, value) != NIL_VALUE;
+}
+
+/* A new array of the used elements, nil for anything but an array. Self-hosted compilers
+ * from 2026-12-27 on copy a [u8] with this. */
+RuntimeValue rt_array_clone(RuntimeValue arr)
+{
+    if (!IS_HEAP(arr)) return NIL_VALUE;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
+    RuntimeValue out = rt_array_new(ENCODE_INT((int64_t)a->len));
+    if (out == NIL_VALUE) return NIL_VALUE;
+    RuntimeArray *copy = (RuntimeArray *)DECODE_PTR(out);
+    RuntimeValue *from = runtime_array_items(a);
+    for (uint64_t i = 0; i < a->len; i++) copy->items[i] = from[i];
+    copy->len = a->len;
+    return out;
 }
 
 RuntimeValue rt_array_pop(RuntimeValue arr)

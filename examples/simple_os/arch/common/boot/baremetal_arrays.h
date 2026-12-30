@@ -60,6 +60,7 @@ static RuntimeValue *array_items_new(RuntimeArray *owner, uint32_t cap)
     return items;
 }
 
+/* Every element is an 8 byte slot, also of a [u8]: the span functions rely on it. */
 static RuntimeArray *array_new(uint32_t cap)
 {
     RuntimeArray *a = (RuntimeArray *)ARRAY_ALLOC(sizeof(RuntimeArray));
@@ -93,6 +94,18 @@ RuntimeValue rt_array_new(RuntimeValue cap_val)
     if (cap < 0 || cap > 0x0FFFFFFF) rt_heap_exhausted((size_t)-1);
     return ENCODE_PTR(array_new(cap < (int64_t)ARRAY_MIN_CAP ? (uint32_t)ARRAY_MIN_CAP : (uint32_t)cap));
 }
+
+#ifndef __arm__ /* arm32 has it in kernel/arch/arm32/runtime_array_shims.spl */
+/* A [u8] of `len` zeros; the length is plain. A copy of an empty [u8] is made with it. */
+RuntimeValue rt_byte_array_new_len(int64_t len)
+{
+    if (len < 0 || len > 0x0FFFFFFF) rt_heap_exhausted((size_t)-1);
+    RuntimeArray *a = array_new(len < (int64_t)ARRAY_MIN_CAP ? (uint32_t)ARRAY_MIN_CAP : (uint32_t)len);
+    a->len = (uint32_t)len;
+    for (uint32_t i = 0; i < a->len; i++) a->items[i] = 0; /* the integer 0 is all zero bits */
+    return ENCODE_PTR(a);
+}
+#endif
 
 /* The array itself, which the caller can keep or ignore. */
 RuntimeValue rt_array_push(uintptr_t arr, RuntimeValue val)
@@ -165,6 +178,13 @@ RuntimeValue simpleos_array_slice(RuntimeValue arr, RuntimeValue start, RuntimeV
         from += by;
     }
     return ENCODE_PTR(out);
+}
+
+/* A new array of the used elements, nil for anything but an array. Self-hosted compilers
+ * from 2026-12-27 on copy a [u8] with this. */
+RuntimeValue rt_array_clone(uintptr_t arr)
+{
+    return simpleos_array_slice((RuntimeValue)arr, 0, INT64_MAX, 1);
 }
 
 #ifdef ARRAY_EQUAL

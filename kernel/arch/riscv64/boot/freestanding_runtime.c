@@ -423,6 +423,7 @@ spl_i64 rt_len(spl_i64 value) {
     return 0;
 }
 
+/* Every element is an 8 byte slot, also of a [u8]: the span functions rely on it. */
 spl_i64 rt_array_new(spl_i64 capacity_value) {
     if (capacity_value < 0) rt_heap_exhausted((spl_u64)capacity_value);
     spl_u64 capacity = capacity_value <= 4 ? 4 : (spl_u64)capacity_value;
@@ -531,6 +532,12 @@ spl_i64 rt_array_concat(spl_i64 left_value, spl_i64 right_value) {
     if (right_len > 0) rt_copy_slots(dst->data + left_len, right->data, right_len);
     dst->len = total;
     return out;
+}
+
+/* A new array of the used elements, nil for anything but an array. Self-hosted compilers
+ * from 2026-12-27 on copy a [u8] with this. */
+spl_i64 rt_array_clone(spl_i64 array_value) {
+    return rt_as_array(array_value) ? rt_array_concat(array_value, rt_nil()) : rt_nil();
 }
 
 spl_i64 rt_index_get(spl_i64 collection, spl_i64 index_value) {
