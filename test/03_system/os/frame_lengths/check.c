@@ -212,6 +212,12 @@ static int unfinished(void)
     if (l->aq_count != TCP_ACCEPT_QUEUE) return 55;
     wait_ms(40000);
     if (used() != 1 + TCP_ACCEPT_QUEUE) return 56;          /* none that nobody will ever accept */
+    uint32_t starts[8];
+    for (int i = 0; i < 8; i++) {                           /* one start number says nothing about the next */
+        now_us += 1000; from(5, 7000 + i, TCP_SYN, 700, 0); starts[i] = number();
+        for (int k = 0; k < i; k++) if (starts[i] - starts[k] + 1000 < 2000) return 59;
+    }
+    wait_ms(40000);
     rt_net_close(listener);
     if (used() != 0) return 57;                             /* nor behind a closed listener */
     return 0;

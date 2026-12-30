@@ -4622,6 +4622,7 @@ static void _vnet_handle_frame(const uint8_t *frame, uint16_t frame_len)
  * ----------------------------------------------------------- */
 static void _tcp_check_handshakes(void);
 static uint64_t _bm_uptime_us(void);
+int simpleos_entropy_read(uint8_t *out, uint64_t count);
 
 static int _virtio_net_poll(void)
 {
@@ -4957,6 +4958,9 @@ static int _virtio_net_init(void)
     /* A machine without a clock stops here, at boot, and not at the first frame that
      * needs the time: nothing is received before this. */
     (void)_bm_uptime_us();
+    uint32_t probe;
+    if (!simpleos_entropy_read((uint8_t *)&probe, sizeof(probe)))
+        serial_puts("[net] WARNING: no random source (RDSEED, RDRAND): TCP start numbers can be guessed\r\n");
     _vnet.initialized = 1;
     _vnet.rx_count = 0;
     _vnet.tx_count = 0;
@@ -5121,7 +5125,7 @@ struct tcp_socket {
 };
 
 static struct tcp_socket _sockets[MAX_SOCKETS];
-static uint32_t _tcp_isn = 0x10000;  /* initial sequence number counter */
+static uint32_t _tcp_begun = 0x10000;  /* counts the connections */
 static uint16_t _tcp_ephemeral_port = 49152;
 
 /* TCP pseudo-header checksum */
@@ -5182,7 +5186,7 @@ static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t
     ip->ver_ihl = 0x45;
     ip->tos = 0;
     ip->total_len = _net_htons(ip_len);
-    ip->id = _net_htons((uint16_t)(_tcp_isn & 0xFFFF));
+    ip->id = _net_htons((uint16_t)(_tcp_begun & 0xFFFF));
     ip->frag_off = 0;
     ip->ttl = 64;
     ip->protocol = 6;  /* TCP */
@@ -5258,6 +5262,19 @@ int64_t rt_net_close(int64_t sock_fd);
 /* A connection whose handshake is not finished is answered again after 1, 3, 7
  * and 15 seconds, and given up after 31. */
 #define TCP_HANDSHAKE_ANSWERS 4
+
+/* The start number of a new connection: random, so that nobody can take part in a
+ * connection whose segments they do not see. A processor without a random source
+ * takes its clock and the count, which can be guessed; the log says so when the
+ * network starts. */
+static uint32_t _tcp_start_number(void)
+{
+    uint32_t number;
+    _tcp_begun++;
+    if (!simpleos_entropy_read((uint8_t *)&number, sizeof(number)))
+        number = _tcp_begun + (uint32_t)__builtin_ia32_rdtsc();
+    return number;
+}
 
 static void _tcp_answer_syn(int sid)
 {
@@ -5362,7 +5379,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
         __builtin_memcpy(ns->remote_ip, ip->src_ip, 4);
         __builtin_memcpy(ns->remote_mac, eth->src, 6);
         ns->rcv_nxt = seg_seq + 1;
-        ns->snd_una = _tcp_isn++;
+        ns->snd_una = _tcp_start_number();
         ns->begun_us = _bm_uptime_us();
         _tcp_answer_syn(new_sid);
 
@@ -8017,7 +8034,7 @@ int64_t rt_net_connect(int64_t sock_fd, int64_t ip_addr_raw, int64_t port_num)
     }
 
     __builtin_memcpy(s->remote_mac, _vnet.gateway_mac, ETH_ALEN);
-    s->snd_nxt = _tcp_isn++;
+    s->snd_nxt = _tcp_start_number();
     s->snd_una = s->snd_nxt;
     s->rcv_nxt = 0;
     s->state = TCP_SYN_SENT;
