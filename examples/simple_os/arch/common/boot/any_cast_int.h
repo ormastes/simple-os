@@ -23,6 +23,7 @@ static int64_t simpleos_float_word_to_int(uint64_t bits, int is_unsigned)
     int shift = (int)((bits >> 52) & 0x7FF) - 1075, negative = (int)(bits >> 63);
     uint64_t number = (bits & 0xFFFFFFFFFFFFFULL) | 0x10000000000000ULL;
     if (shift <= -53) return 0;
+    if (shift == 0x7FF - 1075 && (bits & 0xFFFFFFFFFFFFFULL)) return 0; /* not a number */
     if (shift > 10) {
         if (shift == 11 && is_unsigned && !negative) return (int64_t)(number << 11);
         return negative ? (int64_t)0x8000000000000000ULL : is_unsigned ? -1 : 0x7FFFFFFFFFFFFFFFLL;

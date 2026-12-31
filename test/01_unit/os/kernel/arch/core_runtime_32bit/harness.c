@@ -466,6 +466,9 @@ static void value_checks(void)
     probe_check(139, rt_any_cast_int_checked((((int64_t)1 << 40 | 0x20ac) << 3) | 3, 64), 0x20ac);
     probe_check(140, rt_any_cast_int_checked(rt_string_new((uint32_t)(uintptr_t)"\xe2\x82\xac", 3), 64), 0x20ac);
     probe_check(141, rt_any_cast_int_checked(11, 64), 1);
+    probe_check(142, rt_any_cast_int_checked(0x7FF8000000000000ll | 2, 64), 0); /* NaN */
+    probe_check(143, rt_any_cast_int_checked((int64_t)0xFFF8000000000000ull | 2, 64), 0);
+    probe_check(144, rt_any_cast_int_checked(0x7FF0000000000000ll | 2, 64), 0x7FFFFFFFFFFFFFFFll); /* infinity */
     /* These heaps take nothing back; a freed block must stay as it is. */
     int64_t *place = (int64_t *)(uintptr_t)rt_alloc(40);
     place[0] = 7;

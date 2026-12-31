@@ -539,6 +539,13 @@ void check_count(void) { leave(count()); }
 void check_value(void) { leave(value()); }
 void check_packed(void) { leave(packed()); }
 void check_cast(void) { leave(cast()); }
+extern i64 rt_string_to_byte_array(i64 text) __attribute__((weak));
+void check_to_bytes(void)
+{
+    if (!rt_string_to_byte_array) leave(1);
+    i64 array = rt_string_to_byte_array(rt_string_from_cstr("a\xc3\xa9"));
+    leave(slots(array)[0] == INT('a') && slots(array)[1] == INT(0xc3) && slots(array)[2] == INT(0xa9) ? 0 : 2);
+}
 /* The last step must stop: length shrank to 2, so [1, 3) is outside. */
 void check_length(void) { leave(length()); }
 static void range(i64 off, i64 n) { ranged = new_array(); rt_array_fill_span(ranged, off, n, 9); leave(1); }
