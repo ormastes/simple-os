@@ -612,6 +612,9 @@ static int riscv_load_elf_process(const unsigned char *elf, uint32_t elf_size, u
 #include "rv64_stubs_fs_exec_tests.inc.c"
 /* --- network stack runtime symbols (object/bool/enum/virtq/dma) ----------- */
 
+/* 1: no scope will free the object, so compiled code gives it to rt_free. True because the
+ * rt_transient_array_scope_* functions of this kernel own nothing; whoever gives them real
+ * scopes changes these two as well. */
 int64_t rt_object_unscoped(RuntimeValue value)
 {
     return IS_HEAP(value) ? 1 : 0;
