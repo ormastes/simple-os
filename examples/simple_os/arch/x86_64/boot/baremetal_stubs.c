@@ -19122,7 +19122,9 @@ void rt_array_free(RuntimeValue array)
     free(a);
 }
 
-/* 1: no scope owns the object, so its creator may release it. */
+/* 1: no scope will free the object, so compiled code gives it to rt_free. True because the
+ * rt_transient_array_scope_* functions of this kernel own nothing; whoever gives them real
+ * scopes changes these two as well. */
 int64_t rt_object_unscoped(RuntimeValue value) { return ((uint64_t)value & TAG_MASK) == TAG_HEAP; }
 int64_t rt_object_release_ok(int64_t token) { return token == 1; }
 
