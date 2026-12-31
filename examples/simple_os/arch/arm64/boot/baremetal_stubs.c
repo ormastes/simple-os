@@ -9971,7 +9971,8 @@ int64_t rt_write_u32s_to_raw(int64_t addr, int64_t arr, int64_t count)
     return n;
 }
 
-void rt_free(int64_t p) { (void)p; }
+/* free() leaves an address alone that starts no live block, as rt_free of x86_64 does. */
+void rt_free(int64_t p) { free((void *)(uintptr_t)p); }
 void rt_sleep_nanos(int64_t ns) { (void)ns; __asm__ volatile("yield" ::: "memory"); }
 int64_t rt_time_now_micros(void)
 {
@@ -10218,6 +10219,9 @@ void rt_enum_register_name(int32_t enum_id, int32_t discriminant, const uint8_t 
     (void)arity;
 }
 
+/* 1: no scope will free the object, so compiled code gives it to rt_free. True because the
+ * rt_transient_array_scope_* functions of this kernel own nothing; whoever gives them real
+ * scopes changes these two as well. */
 int64_t rt_object_unscoped(RuntimeValue value)
 {
     return IS_HEAP(value) ? 1 : 0;

@@ -161,8 +161,8 @@ int64_t rt_array_fill_span(int64_t dst, int64_t off, int64_t count, int64_t valu
     return count;
 }
 
-/* The boot heap takes nothing back. */
-void rt_free(void *ptr) { (void)ptr; }
+/* free() of this boot heap takes nothing back yet. */
+void rt_free(void *ptr) { free(ptr); }
 
 #include "rv64_llvm_text.inc.h"
 #endif
