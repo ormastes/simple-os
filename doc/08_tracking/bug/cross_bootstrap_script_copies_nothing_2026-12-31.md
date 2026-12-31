@@ -30,6 +30,9 @@ a copy.
    - `_is_safe_path` is not imported in `cross_bootstrap_pipeline.spl`. It is in
      `scripts/check/private_names_unresolved.txt`.
 
+**2026-12-31, later:** fault 1 is repaired. The five copies go through `copy_or_report`, which
+ends the stage and names both paths when a copy fails. Fault 2 is open.
+
 ## Proposal
 
 - the two `text?` places: `if val output_dir = parent_dir(output):`. A path without

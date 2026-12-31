@@ -75,6 +75,7 @@ RuntimeValue rt_unwrap_or_self(RuntimeValue value)
 /* A signed tagged integer has 61 payload bits. Preserve full-width values
  * in the same heap kind as the hosted runtime when those bits do not fit. */
 #define RV64_WIDE_INT_KIND 0x494e5431U
+#define HEAP_WIDE_UINT 21U /* the same box, made by rt_value_u64 */
 typedef struct {
     HeapHeader hdr;
     int64_t value;
@@ -98,7 +99,7 @@ int64_t rt_value_as_int_wide(RuntimeValue value)
     uintptr_t p = (uintptr_t)DECODE_PTR(value);
     if (p >= (uintptr_t)__heap_start && p <= (uintptr_t)__heap_end - sizeof(Rv64WideInt)) {
         Rv64WideInt *box = (Rv64WideInt *)p;
-        if (box->hdr.type == RV64_WIDE_INT_KIND && box->hdr.size == sizeof(*box))
+        if ((box->hdr.type == RV64_WIDE_INT_KIND || box->hdr.type == HEAP_WIDE_UINT) && box->hdr.size == sizeof(*box))
             return box->value;
     }
     /* Erased container elements can also be opaque heap handles. */
@@ -107,7 +108,6 @@ int64_t rt_value_as_int_wide(RuntimeValue value)
 
 /* Full-width u64 boxing for erased slots. Values that fit the 61-bit tagged
  * int lane stay tagged; larger ones are boxed so no high bits are lost. */
-#define HEAP_WIDE_UINT 21U
 typedef struct {
     HeapHeader hdr;
     uint64_t value;
@@ -131,7 +131,7 @@ RuntimeValue rt_value_as_u64(RuntimeValue value)
         uintptr_t p = (uintptr_t)DECODE_PTR(value);
         if (p >= (uintptr_t)__heap_start && p <= (uintptr_t)__heap_end - sizeof(RuntimeWideUInt)) {
             HeapHeader *h = (HeapHeader *)p;
-            if (h->type == HEAP_WIDE_UINT && h->size == sizeof(RuntimeWideUInt))
+            if ((h->type == HEAP_WIDE_UINT || h->type == RV64_WIDE_INT_KIND) && h->size == sizeof(RuntimeWideUInt))
                 return (RuntimeValue)((RuntimeWideUInt *)h)->value;
         }
     }

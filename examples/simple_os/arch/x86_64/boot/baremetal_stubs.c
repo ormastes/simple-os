@@ -19211,3 +19211,7 @@ __attribute__((noreturn)) void simpleos_fault(const uint64_t *frame, uint64_t rb
     _serial_puts_impl("\r\n");
     for (;;) __asm__ volatile("cli; hlt");
 }
+
+extern RuntimeValue rt_value_as_int_wide(RuntimeValue value);
+#define VALUE_KIND(place) (((const HeapHeader *)(place))->object_type)
+#include "../../common/boot/any_cast_int.h"

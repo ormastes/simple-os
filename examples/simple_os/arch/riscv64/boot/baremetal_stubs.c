@@ -687,3 +687,16 @@ RuntimeValue rt_dma_bytes_to_array(RuntimeValue addr, RuntimeValue len_val)
     a->len = len;
     return arr;
 }
+
+/* A float in an `any`: its bits with the tag in the lowest three. */
+RuntimeValue rt_value_float(double value)
+{
+    uint64_t bits;
+    __builtin_memcpy(&bits, &value, sizeof bits);
+    return (RuntimeValue)((bits & ~(uint64_t)TAG_MASK) | TAG_FLOAT);
+}
+
+/* The heap takes nothing back. */
+void rt_array_free(RuntimeValue array) { (void)array; }
+
+#include "../../common/boot/baremetal_value_calls.h"
