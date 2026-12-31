@@ -33,6 +33,9 @@ Missing in all kernels, for the next change: `rt_any_cast_float_checked`; and `r
 `exp`, `log`, `log2`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`,
 `tanh`, `pow`, `atan2` and `hypot`, which ordinary code can call after ormastes/simple #22591.
 
+`rt_any_cast_int_checked`: a unit value (`5_km`) inside `any` gives its number in the hosted runtime; here it
+gives the address of the object. A NaN gives 0 in both.
+
 No kernel has `rt_rc_release_value`, `rt_rc_retain` or the other `rt_rc_*` functions. They are
 called only with `SIMPLE_NATIVE_TEXT_RC=3`, which is off by default. The check must also report
 every `rt_rc_*` name that appears, so that a changed default is seen.

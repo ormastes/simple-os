@@ -2391,6 +2391,8 @@ RuntimeValue rt_string_bytes(RuntimeValue str) {
     return arr;
 }
 
+RuntimeValue rt_string_to_byte_array(RuntimeValue str) { return rt_string_bytes(str); }
+
 RuntimeValue rt_string_is_empty(RuntimeValue str) {
     const char *p = (const char *)0; uint64_t n = 0;
     if (!_rt_str_view(str, &p, &n)) return 1;
