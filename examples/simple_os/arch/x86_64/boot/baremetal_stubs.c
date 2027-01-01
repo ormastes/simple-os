@@ -4353,21 +4353,8 @@ static int _vnet_reclaim_tx(void)
     rt_load_barrier();   /* the entries were written before the index */
 
     while (_vnet.tx_last_used != used_idx) {
-        uint16_t slot = _vnet.tx_last_used % _vnet.tx_qsize;
-        uint32_t desc_id = _vnet.tx_used->ring[slot].id;
-        uint32_t used_len = _vnet.tx_used->ring[slot].len;
         _vnet.tx_last_used++;
         reclaimed++;
-
-        serial_puts("[net-tx] complete desc=");
-        serial_put_dec(desc_id);
-        serial_puts(" len=");
-        serial_put_dec(used_len);
-        serial_puts(" used.idx=");
-        serial_put_dec(used_idx);
-        serial_puts(" last_used=");
-        serial_put_dec(_vnet.tx_last_used);
-        serial_puts("\r\n");
     }
 
     return reclaimed;
@@ -4423,16 +4410,6 @@ static int _vnet_send_frame(const void *frame, uint16_t frame_len)
     _vnet_wr16(0x10, 1);
     _vnet.tx_count++;
 
-    serial_puts("[net-tx] submit desc=");
-    serial_put_dec(di);
-    serial_puts(" len=");
-    serial_put_dec(total_len);
-    serial_puts(" avail.idx=");
-    serial_put_dec(_vnet.tx_avail->idx);
-    serial_puts(" used.idx=");
-    serial_put_dec(_vnet.tx_used->idx);
-    serial_puts("\r\n");
-
     return 0;
 }
 
@@ -4466,12 +4443,6 @@ static void _vnet_handle_arp(const uint8_t *frame, uint16_t frame_len)
     /* Check if target IP is ours */
     if (__builtin_memcmp(arp->target_ip, _vnet.our_ip, 4) != 0) return;
 
-    serial_puts("[net] ARP request for ");
-    _net_print_ip(arp->target_ip);
-    serial_puts(" from ");
-    _net_print_mac(arp->sender_mac);
-    serial_puts("\r\n");
-
     /* Build ARP reply */
     uint8_t reply[ETH_HLEN + sizeof(struct arp_pkt)];
     struct eth_hdr *reth = (struct eth_hdr *)reply;
@@ -4495,8 +4466,6 @@ static void _vnet_handle_arp(const uint8_t *frame, uint16_t frame_len)
 
     _vnet_send_frame(reply, sizeof(reply));
     _vnet.arp_replies++;
-
-    serial_puts("[net] ARP reply sent\r\n");
 }
 
 /* -----------------------------------------------------------
@@ -4529,14 +4498,6 @@ static void _vnet_handle_icmp(const uint8_t *frame, uint16_t frame_len)
     uint16_t ip_total = _net_ntohs(ip->total_len);
     if (ip_total < ihl + sizeof(struct icmp_hdr)) return;
     uint16_t icmp_len = (uint16_t)(ip_total - ihl);
-
-    serial_puts("[net] ICMP echo request from ");
-    _net_print_ip(ip->src_ip);
-    serial_puts(" id=");
-    serial_put_dec(_net_ntohs(icmp->id));
-    serial_puts(" seq=");
-    serial_put_dec(_net_ntohs(icmp->seq));
-    serial_puts("\r\n");
 
     /* Build ICMP echo reply — same frame with swapped addresses and type=0 */
     uint16_t reply_len = ETH_HLEN + ip_total;
@@ -4571,8 +4532,6 @@ static void _vnet_handle_icmp(const uint8_t *frame, uint16_t frame_len)
 
     _vnet_send_frame(reply, reply_len);
     _vnet.icmp_replies++;
-
-    serial_puts("[net] ICMP echo reply sent\r\n");
 }
 
 /* -----------------------------------------------------------
@@ -4586,21 +4545,6 @@ static void _vnet_handle_frame(const uint8_t *frame, uint16_t frame_len)
 
     const struct eth_hdr *eth = (const struct eth_hdr *)frame;
     uint16_t ethertype = _net_ntohs(eth->ethertype);
-
-    serial_puts("[net-rx] frame len=");
-    serial_put_dec(frame_len);
-    serial_puts(" type=0x");
-    serial_put_hex(ethertype);
-    if (ethertype == ETH_P_IP && frame_len >= ETH_HLEN + 20) {
-        const struct ipv4_hdr *ip = (const struct ipv4_hdr *)(frame + ETH_HLEN);
-        serial_puts(" proto=");
-        serial_put_dec(ip->protocol);
-        serial_puts(" ");
-        _net_print_ip(ip->src_ip);
-        serial_puts("->");
-        _net_print_ip(ip->dst_ip);
-    }
-    serial_puts("\r\n");
 
     switch (ethertype) {
         case ETH_P_ARP:
@@ -4630,21 +4574,6 @@ static int _virtio_net_poll(void)
 
     int processed = 0;
     _vnet_reclaim_tx();
-
-    /* Periodic diagnostic: dump RX queue state every 10000 calls */
-    static int _poll_count = 0;
-    _poll_count++;
-    if (_poll_count == 1 || _poll_count % 50000 == 0) {
-        serial_puts("[net-poll] avail.idx=");
-        serial_put_dec(_vnet.rx_avail->idx);
-        serial_puts(" used.idx=");
-        serial_put_dec(_vnet.rx_used->idx);
-        serial_puts(" last_used=");
-        serial_put_dec(_vnet.rx_last_used);
-        serial_puts(" poll#=");
-        serial_put_dec(_poll_count);
-        serial_puts("\r\n");
-    }
 
     while (1) {
         /* Read used ring idx (device updates this) */
@@ -4726,11 +4655,7 @@ static void _vnet_send_gratuitous_arp(void)
     __builtin_memset(arp->target_mac, 0x00, ETH_ALEN);
     __builtin_memcpy(arp->target_ip, _vnet.our_ip, 4);
 
-    int arp_rc = _vnet_send_frame(frame, sizeof(frame));
-    serial_puts("[net] Gratuitous ARP sent\r\n");
-    serial_puts("[net] Gratuitous ARP rc=");
-    serial_put_dec(arp_rc);
-    serial_puts("\r\n");
+    _vnet_send_frame(frame, sizeof(frame));
 }
 
 /* -----------------------------------------------------------
@@ -4756,12 +4681,7 @@ static void _vnet_send_arp_request(const uint8_t *target_ip)
     __builtin_memset(arp->target_mac, 0x00, ETH_ALEN);
     __builtin_memcpy(arp->target_ip, target_ip, 4);
 
-    int arp_rc = _vnet_send_frame(frame, sizeof(frame));
-    serial_puts("[net] ARP request sent for ");
-    _net_print_ip(target_ip);
-    serial_puts(" rc=");
-    serial_put_dec(arp_rc);
-    serial_puts("\r\n");
+    _vnet_send_frame(frame, sizeof(frame));
 }
 
 /* -----------------------------------------------------------
@@ -5217,23 +5137,7 @@ static void _tcp_send_segment(int sid, uint8_t flags, const void *data, uint16_t
     tcp->checksum = _tcp_checksum(_vnet.our_ip, s->remote_ip, tcp, tcp_len);
 
     /* Send */
-    serial_puts("[tcp-tx] sid=");
-    serial_put_dec(sid);
-    serial_puts(" flags=0x");
-    serial_put_hex(flags);
-    serial_puts(" src=");
-    serial_put_dec(s->local_port);
-    serial_puts(" dst=");
-    serial_put_dec(s->remote_port);
-    serial_puts(" ip=");
-    _net_print_ip(s->remote_ip);
-    serial_puts(" mac=");
-    _net_print_mac(s->remote_mac);
-    serial_puts("\r\n");
-    int tx_rc = _vnet_send_frame(pkt, ETH_HLEN + ip_len);
-    serial_puts("[tcp-tx] frame rc=");
-    serial_put_dec(tx_rc);
-    serial_puts("\r\n");
+    _vnet_send_frame(pkt, ETH_HLEN + ip_len);
 
     /* Advance sequence number */
     s->snd_nxt += data_len;
@@ -5395,17 +5299,6 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
 
     if (sid < 0) return;
     struct tcp_socket *s = &_sockets[sid];
-    serial_puts("[tcp] rx sid=");
-    serial_put_dec(sid);
-    serial_puts(" state=");
-    serial_put_dec(s->state);
-    serial_puts(" flags=0x");
-    serial_put_hex(flags);
-    serial_puts(" src_port=");
-    serial_put_dec(src_port);
-    serial_puts(" dst_port=");
-    serial_put_dec(dst_port);
-    serial_puts("\r\n");
 
     switch (s->state) {
     case TCP_SYN_SENT:
@@ -5464,17 +5357,7 @@ static void _tcp_handle_segment(const uint8_t *frame, uint16_t frame_len)
             if (flags & TCP_FIN) _tcp_send_segment(sid, TCP_ACK, NULL, 0);  /* it did not hear the answer */
             break;
         }
-        /* Handle incoming data */
-        if (tcp_data_len > 0) {
-            uint16_t preview = tcp_data_len < 8 ? tcp_data_len : 8;
-            serial_puts("[tcp-rx] first-bytes=");
-            for (uint16_t j = 0; j < preview; j++) {
-                if (j) serial_puts(" ");
-                serial_put_hex(tcp_data[j]);
-            }
-            serial_puts("\r\n");
-        }
-        /* Also an old, empty segment: that is how a peer asks whether a
+        /* Handle incoming data. Also an old, empty segment: that is how a peer asks whether a
          * closed window is open again. */
         if (tcp_data_len > 0 || (flags & TCP_FIN) || (int32_t)(s->rcv_nxt - seg_seq) > 0) {
             /* Store what continues the stream and has room. The rest is not
@@ -5660,43 +5543,24 @@ static int64_t _ipc_send_handler(uint64_t port, uint64_t method,
     }
     case 5: { /* NET_ACCEPT: payload = [method(4)] + [fd(4)] */
         int32_t fd = _read_i32(payload, 4);
-        serial_puts("[tcp-accept] fd=");
-        serial_put_dec(fd);
         if (fd < 0 || fd >= MAX_SOCKETS || !_sockets[fd].in_use ||
             _sockets[fd].state != TCP_LISTEN) {
-            serial_puts(" EBADF\r\n");
+            serial_puts("[tcp-accept] EBADF fd=");
+            serial_put_dec(fd);
+            serial_puts("\r\n");
             _ipc_reply.status = -9;
             break;
         }
         /* Poll for incoming connections */
         struct tcp_socket *ls = &_sockets[fd];
-        serial_puts(" aq_head=");
-        serial_put_dec(ls->aq_head);
-        serial_puts(" aq_tail=");
-        serial_put_dec(ls->aq_tail);
-        serial_puts(" aq_count=");
-        serial_put_dec(ls->aq_count);
-        serial_puts(" port=");
-        serial_put_dec(ls->local_port);
-        serial_puts("\r\n");
         int timeout = 0;
         while (ls->aq_count == 0 && timeout < 100000) {
             _virtio_net_poll();
             timeout++;
             for (volatile int d = 0; d < 1000; d++) {}
         }
-        serial_puts("[tcp-accept] poll done, timeout=");
-        serial_put_dec(timeout);
-        serial_puts(" aq_head=");
-        serial_put_dec(ls->aq_head);
-        serial_puts(" aq_tail=");
-        serial_put_dec(ls->aq_tail);
-        serial_puts(" aq_count=");
-        serial_put_dec(ls->aq_count);
-        serial_puts("\r\n");
         if (ls->aq_count == 0) {
             _ipc_reply.status = -11; /* EAGAIN — no connections */
-            serial_puts("[tcp-accept] EAGAIN\r\n");
             break;
         }
         int accepted_sid = ls->accept_queue[ls->aq_head];
@@ -8093,48 +7957,21 @@ int64_t rt_net_accept(int64_t sock_fd)
         return ENCODE_INT(-9);
     }
     struct tcp_socket *ls = &_sockets[fd];
-    serial_puts("[tcp-accept] fd=");
-    serial_put_dec(fd);
-    serial_puts(" aq=");
-    serial_put_dec(ls->aq_head);
-    serial_puts("/");
-    serial_put_dec(ls->aq_tail);
-    serial_puts(" count=");
-    serial_put_dec(ls->aq_count);
-    serial_puts(" port=");
-    serial_put_dec(ls->local_port);
-    serial_puts("\r\n");
 
     /* Send a gratuitous ARP to provoke network traffic */
     if (ls->aq_count == 0) {
         _vnet_send_gratuitous_arp();
-        /* Also check ISR status */
-        uint8_t isr = _vnet_rd8(0x13);
-        serial_puts("[tcp-accept] ISR=0x");
-        serial_put_hex(isr);
-        serial_puts(" RX avail.flags=");
-        serial_put_dec(_vnet.rx_avail->flags);
-        serial_puts(" used.flags=");
-        serial_put_dec(_vnet.rx_used->flags);
-        serial_puts("\r\n");
+        (void)_vnet_rd8(0x13);          /* reading the ISR register takes the interrupt back */
     }
 
     /* Poll for incoming connections (~2s per accept call) */
     int timeout = 0;
     while (ls->aq_count == 0 && timeout < 20000) {
-        int rc = _virtio_net_poll();
-        if (rc > 0) {
-            serial_puts("[tcp-accept] poll got ");
-            serial_put_dec(rc);
-            serial_puts(" frames!\r\n");
-        }
+        _virtio_net_poll();
         timeout++;
         for (volatile int d = 0; d < 1000; d++) {}
     }
     if (ls->aq_count == 0) {
-        serial_puts("[tcp-accept] EAGAIN (timeout=");
-        serial_put_dec(timeout);
-        serial_puts(")\r\n");
         return ENCODE_INT(-11); /* EAGAIN */
     }
     int accepted_sid = ls->accept_queue[ls->aq_head];
@@ -8205,11 +8042,6 @@ int64_t rt_net_send_bytes(int64_t sock_fd, RuntimeValue data_rv)
         sent += chunk;
     }
     free(buf);
-    serial_puts("[tcp-send] sent ");
-    serial_put_dec(sent);
-    serial_puts(" bytes on fd=");
-    serial_put_dec(fd);
-    serial_puts("\r\n");
     return ENCODE_INT((int64_t)sent);
 }
 
@@ -8240,11 +8072,6 @@ RuntimeValue rt_net_recv_bytes(int64_t sock_fd, int64_t max_len)
     RuntimeValue out = _rt_bytes_new(NULL, read_len);
     if (read_len == 0 || out == NIL_VALUE) return out;     /* no memory: the bytes stay for the next call */
     _tcp_rx_read(fd, (uint8_t *)runtime_array_items((RuntimeArray *)(uintptr_t)DECODE_PTR(out)), read_len);
-    serial_puts("[tcp-recv] read ");
-    serial_put_dec(read_len);
-    serial_puts(" bytes from fd=");
-    serial_put_dec(fd);
-    serial_puts("\r\n");
     return out;
 }
 
@@ -8374,12 +8201,6 @@ RuntimeValue rt_net_recv_ssh_plain_packet_payload(int64_t sock_fd)
 
     serial_puts("[tcp-ssh-plain] payload-len=");
     serial_put_dec(payload_length);
-    serial_puts(" first-byte=");
-    if (payload_length > 0U) {
-        serial_put_hex(payload[0]);
-    } else {
-        serial_put_hex(0);
-    }
     serial_puts("\r\n");
     RuntimeValue out = _tls_runtime_array_from_bytes(payload, payload_length);
     free(payload);
