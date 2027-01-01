@@ -3413,7 +3413,11 @@ static void _fat32_make_8_3_name(const char *name, char out[11]) {
     }
 }
 
-static int _fat32_find_in_dir(uint32_t dir_cluster, const char *name,
+#include "../../common/boot/fat32_reserved_name.h"
+
+/* Without `walk` it looks for the folder that is called `name` by its long or short
+ * name. Returns -1 when there is none and -2 when the directory cannot be read. */
+static int _fat32_find_in_dir(uint32_t dir_cluster, const char *name, Fat32ReservedWalk *walk,
                               uint32_t *out_cluster, uint32_t *out_size,
                               uint8_t *out_attr) {
     char name83[11];
@@ -3421,14 +3425,16 @@ static int _fat32_find_in_dir(uint32_t dir_cluster, const char *name,
 
     uint32_t cluster_bytes = _fat32.sectors_per_cluster * 512;
     uint8_t *dir_buf = (uint8_t *)nvme_alloc_aligned(cluster_bytes, 512);
-    if (!dir_buf) return -1;
+    if (!dir_buf) return -2;
 
     uint32_t cluster = dir_cluster;
+    uint8_t slot[32];
+    int has_slot = 0;   /* the entry before was a long-name slot, kept in `slot` */
 
     while (cluster >= 2 && cluster < 0x0FFFFFF8) {
         if (_fat32_read_cluster(cluster, dir_buf) != 0) {
             nvme_free_aligned(dir_buf);
-            return -1;
+            return -2;
         }
 
         int entries_per_cluster = (int)(cluster_bytes / 32);
@@ -3439,10 +3445,22 @@ static int _fat32_find_in_dir(uint32_t dir_cluster, const char *name,
                 nvme_free_aligned(dir_buf);
                 return -1; /* end of directory */
             }
+            int after_slot = has_slot;
+            has_slot = 0;
             if (entry[0] == 0xE5) continue;  /* deleted entry */
-            if ((entry[11] & 0x0F) == 0x0F) continue; /* LFN entry, skip */
+            if ((entry[11] & 0x0F) == 0x0F) {   /* long name: only the reserved folders need it */
+                __builtin_memcpy(slot, entry, 32);
+                has_slot = 1;
+                continue;
+            }
 
-            if (memcmp(entry, name83, 11) == 0) {
+            if (walk ? memcmp(entry, name83, 11) == 0 : (entry[11] & 0x10) != 0 &&
+                    fat32_reserved_called(entry, after_slot ? slot : (const uint8_t *)0, name)) {
+                if (walk && !fat32_reserved_step(walk, dir_cluster, entry, after_slot ? slot : (const uint8_t *)0,
+                                         name, (uint32_t)strlen(name))) {
+                    nvme_free_aligned(dir_buf);
+                    return -1;
+                }
                 /* Found: extract first cluster (high word at offset 20, low at 26) and size */
                 uint32_t lo = (uint32_t)entry[26] | ((uint32_t)entry[27] << 8);
                 uint32_t hi = (uint32_t)entry[20] | ((uint32_t)entry[21] << 8);
@@ -3460,6 +3478,12 @@ static int _fat32_find_in_dir(uint32_t dir_cluster, const char *name,
     return -1; /* not found */
 }
 
+static uint32_t _fat32_named_folder(uint32_t dir_cluster, const char *name) {
+    uint32_t cluster = 0, size = 0;
+    int found = _fat32_find_in_dir(dir_cluster, name, (Fat32ReservedWalk *)0, &cluster, &size, (uint8_t *)0);
+    return found == 0 ? cluster : found == -2 ? FAT32_NAMED_UNREAD : 0U;
+}
+
 static int _fat32_find_path(const char *name, uint32_t *out_cluster,
                             uint32_t *out_size, uint8_t *out_attr) {
     const char *root_name = _fat32_root_name(name);
@@ -3468,6 +3492,7 @@ static int _fat32_find_path(const char *name, uint32_t *out_cluster,
     uint32_t dir_cluster = _fat32.root_cluster;
     const char *p = root_name;
     char segment[64];
+    Fat32ReservedWalk walk = { _fat32.root_cluster, 0, 0, _fat32_named_folder };
 
     while (*p) {
         while (*p == '/') p++;
@@ -3484,7 +3509,7 @@ static int _fat32_find_path(const char *name, uint32_t *out_cluster,
         uint32_t found_cluster = 0;
         uint32_t found_size = 0;
         uint8_t attr = 0;
-        if (_fat32_find_in_dir(dir_cluster, segment, &found_cluster, &found_size, &attr) != 0)
+        if (_fat32_find_in_dir(dir_cluster, segment, &walk, &found_cluster, &found_size, &attr) != 0)
             return -1;
 
         p += seg_len;
