@@ -40,11 +40,11 @@ with tempfile.TemporaryDirectory() as folder:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         host = f"https://127.0.0.1:{server.server_port}"
 
-        def check(code, url, name="test file", sha=digest, trust=True):
-            env = {"PATH": "/usr/bin:/bin"}
+        def check(code, url, name="test file", sha=digest, trust=True, via_path=False):
+            env = {"PATH": f"{root}:{tool.parent}:/usr/bin:/bin"}
             if trust:
                 env["SSL_CERT_FILE"] = str(cert)
-            result = subprocess.run([tool, url, name, sha], cwd=root, env=env, timeout=15)
+            result = subprocess.run([tool.name if via_path else tool, url, name, sha], cwd=root, env=env, timeout=15)
             if result.returncode != code or list(root.glob(".download-*")):
                 raise RuntimeError((url, name, code, result.returncode))
 
@@ -59,7 +59,9 @@ with tempfile.TemporaryDirectory() as folder:
         dest = root / "test file"
         if dest.exists():
             raise RuntimeError("published failed transfer")
-        check(0, url)
+        # A malicious helper earlier on PATH must never intercept a download.
+        (root / (tool.name + ".https")).symlink_to("/usr/bin/false")
+        check(0, url, via_path=True)
         if dest.read_bytes() != payload or dest.stat().st_mode & 0o077:
             raise RuntimeError("content or permissions")
         dest.write_bytes(b"original")

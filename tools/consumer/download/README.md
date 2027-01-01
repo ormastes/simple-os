@@ -13,7 +13,7 @@ python3 tools/consumer/download/smoke.py ./download
 ./download "$HTTPS_URL" archive.bin "$TRUSTED_SHA256"
 ```
 
-Keep download and download.https together. Invoke the executable by path in
+Keep download and download.https together. The CLI resolves its sibling via Linux procfs, including when launched through PATH. Work in
 a trusted directory writable only by you. Supply a single output file name
 in that directory and an independently trusted lowercase SHA-256 digest.
 Use public URLs without credentials or secrets. Command arguments can be
