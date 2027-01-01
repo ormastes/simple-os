@@ -17,6 +17,12 @@ int8_t rt_value_is_unit(int64_t value)
     return IS_HEAP(value) && place >= 0x10000U && ((const HeapHeader *)place)->type == 0x554E5431U;
 }
 
+/* The value in that box, nil for anything else. It follows the kind, a scope and the unit's id. */
+int64_t rt_unit_inner(int64_t value)
+{
+    return rt_value_is_unit(value) ? *(const int64_t *)((uintptr_t)DECODE_PTR(value) + 16) : NIL_VALUE;
+}
+
 int8_t rt_value_is_nil(int64_t value) { return value == NIL_VALUE; }
 
 /* text[index]: a word with tag 3 that holds 2^40 | code. A negative index counts from the end. */
