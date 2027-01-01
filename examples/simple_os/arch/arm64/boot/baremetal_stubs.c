@@ -9217,6 +9217,15 @@ int8_t spl_mutex_lock(int64_t handle)
         __asm__ volatile("yield");
     return 1;
 }
+/* One attempt, as on x86_64 (kernel/net/thread_shim.spl): false while the mutex is
+ * held and for a handle that spl_mutex_create did not give. An interrupt handler
+ * may only use this one: spl_mutex_lock would wait for the code it interrupted. */
+int8_t spl_mutex_try_lock(int64_t handle)
+{
+    if (handle <= 0 || (uint64_t)handle >= ARM64_MUTEX_HANDLE_MAX) return 0;
+    if ((uint64_t)handle >= __atomic_load_n(&arm64_mutex_next, __ATOMIC_RELAXED)) return 0;
+    return __atomic_test_and_set(&arm64_mutex_owned[handle], __ATOMIC_ACQUIRE) ? 0 : 1;
+}
 int8_t spl_mutex_unlock(int64_t handle)
 {
     if (handle <= 0 || (uint64_t)handle >= ARM64_MUTEX_HANDLE_MAX) return 0;
