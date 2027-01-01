@@ -100,11 +100,20 @@ that keeps a host key, account file or token store from other programs.
   loading, boot disk), `resolve_path` of the kernel's FAT32, and
   `common/boot/fat32_reserved_name.h` for the C walkers of x86_64 and arm64. New code that
   walks a FAT32 path needs it too.
+- The kernel's own sshd runs as no task and has no grant. It reaches its files by
+  `vfs_state_secret_open`, `_remove` and `_rename` in `vfs_boot_state.spl`: a service and a
+  file name, never a path, on a FAT32 root volume only. It loads the host key and the
+  accounts and calls `vfs_state_secret_seal` before it listens; from then on the road is
+  closed until the next start. Only `apps/sshd/host_key_loader.spl` names these functions
+  (`secret_road_callers_spec.spl`). There is no ambient set beside a stored secret: once the
+  road was asked for, `spawn_authority_check_ambient` refuses everybody, and after an
+  ambient spawn the road refuses.
 - The VFS service sees only a client's port, so it serves the tree to nobody.
   It follows links itself (at most 40) and refuses a link it cannot read.
 
-Some secrets do not live in the tree yet: `/srv/data`, `/etc/accounts.sdn`,
-`/etc/hostseed`, `/SYS/SRVDB.KEY` and `/SYS/SRVDB.PK8`. `path_is_private` in
+Some secrets do not live in the tree yet: `/srv/data`, `/SYS/SRVDB.KEY` and
+`/SYS/SRVDB.PK8`. sshd moves its two, `/etc/accounts.sdn` and `/etc/hostseed`, into the
+tree at its first start; they stay in the list for disks where that has not happened. `path_is_private` in
 `capability_types.spl` is the one list of them, next to the rule for the tree. A view
 of the whole disk, such as the desktop's `/`, hides them and answers "missing", and so does the check
 before a program start. That is a barrier for today: a broad file grant still opens them in the file system calls, and

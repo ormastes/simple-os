@@ -64,9 +64,13 @@ because the old protocol runs a command. Not supported: two sessions over one
 shared connection (ControlMaster) and environment variables.
 
 The host key must be readable by sshd alone. A failed chmod always refuses the
-start, whatever the error says. A volume without modes (FAT32) needs a rule of
-the file service (lane L29); `ssh_host_seed_reserved` is where sshd asks for it
-and says no until then.
+start, whatever the error says. On a FAT32 root the key and the accounts lie in
+`/SYS/SECRET/SSHD` (`HOSTSEED`, `ACCOUNTS.SDN`); `ssh_host_seed_reserved` asks for
+that place before anything is written. An entry loads both, calls
+`vfs_state_secret_seal` and only then starts the daemon. A file is written as
+`.NEW`, flushed, read back and renamed: the specs `*_power_cut_spec.spl` fail every
+single write (minutes). Files in `/etc` move once; later ones are removed unread.
+To change the accounts, write the file into the tree on another system.
 
 Compiled code frees nothing it drops. A signature leaves megabytes, so each
 crypto step runs between `ssh_scratch_begin` and `transient_scope_end`: results
