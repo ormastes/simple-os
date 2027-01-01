@@ -45,3 +45,28 @@ integer pid, ppid, uid, elapsed_s and rss_kib fields. Check exit status
 before accepting the snapshot. PIDs can be reused, so these records are
 for observation only. Run `python3 tools/consumer/test_monitor.py ./consumer`
 with pexpect to exercise the terminal and NDJSON routes.
+
+## Bounded storage inspection
+
+Build with a C compiler and Linux openat2 headers. Keep the resulting
+`consumer.scan` Linux filesystem adapter beside the Simple executable.
+Run `./consumer scan ROOT` or `./consumer scan ROOT --ndjson`. Interrupt
+with Ctrl-C. The inspector reads regular-file metadata only and highlights
+the largest file by allocated bytes. Paths are relative to ROOT and
+percent-encoded bytewise. An empty path means there were no regular files.
+
+Use a stable tree. The scan rejects symlinks in ROOT and skips child links,
+nested mounts and special files. It counts multiple links to an inode once.
+Directory metadata is excluded from both totals, unlike du. Concurrent
+renames, writes or link changes can affect observations. Never treat these
+totals as a deletion preview or guaranteed recoverable space.
+
+The descriptor-relative walk allows one million entries, 64 directory levels
+below ROOT and 4095 bytes per relative path. The inode table uses a fixed
+16 MiB address range and at most 256 probes per key. No partial summary is
+emitted on a read error (exit 3), limit or overflow (4), or unavailable
+openat2 syscall (5). NDJSON mode reports failure through status alone.
+
+Run `python3 tools/consumer/test_scan.py ./consumer`. Add `--million`
+to exercise cancellation and the entry limit on a temporary filesystem
+with sufficient free space and hard-link support.
