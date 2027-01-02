@@ -109,9 +109,9 @@ A successful active control request means accepted. Poll status for completion.
 The worker exits 7 on pause and 8 on cancellation. A busy lock returns 6.
 Repeat the pending control after a worker crash. Verification closes the
 control window. Cancellation discards staging and checkpoint files on a
-best-effort basis. A pause retains a usable strong-validator checkpoint
-when possible. Otherwise the next run restarts from zero or the last
-valid prefix. The optional positive decimal receive limit (up to ten
+best-effort basis. A pause retains an HTTPS checkpoint with a strong ETag
+or a provisional FTPS/SFTP prefix when possible. Otherwise the next
+run restarts from zero or the last usable prefix. The optional positive decimal receive limit (up to ten
 digits) applies to this run only. Rate-limited runs use a 60-second
 low-speed timeout instead of the ordinary total deadline.
 
@@ -158,8 +158,8 @@ WAN throughput, concurrent job capacity or performance on other systems.
 
 Queued jobs also support passive anonymous FTP and implicit FTPS, plus SFTP
 through a running SSH agent. Supply a trusted SHA-256 for every file.
-The same run, pause, cancel, resume and retry commands apply. These three
-transports restart at byte zero. Only HTTPS reuses a validated prefix.
+The same run, pause, cancel, resume and retry commands apply. Plain FTP
+restarts at byte zero. FTPS and SFTP can resume queued transfers.
 Use a direct connection. HTTP gateways and credentials in URLs are rejected
 or bypassed. Plain FTP exposes both file contents and paths on the network.
 
@@ -183,6 +183,46 @@ Run `python3 protocol_smoke.py /absolute/download` as an unprivileged user
 with pyftpdlib, pyOpenSSL, OpenSSL, OpenSSH server and client installed.
 The isolated loopback test checks arbitrary binary bytes, wrong digests,
 untrusted certificates, SSH agent access and missing or changed host keys.
+
+### Resume FTPS and SFTP jobs
+
+For an active transfer run `download pause "$JOB_ID"`, wait for paused
+status, then use `download resume "$JOB_ID"` and `download run "$JOB_ID"`.
+After a failure use retry instead of resume. This applies to queued jobs.
+The one-shot --resume command remains HTTPS-only.
+
+An incomplete response with a known total can preserve a private prefix
+in the job directory. This requires Linux user xattrs. A new checkpoint
+atomically replaces the previous one only after its bytes and metadata
+have been synced. The xattr records the total, account name and URL.
+Do not include secrets in URLs. Keep the SFTP account unchanged. Without
+a checkpoint, retries start from zero. A killed worker can only recover
+a checkpoint that was already saved.
+
+On retry the provider locks the prefix, checks ownership, URL, account,
+size and link count, then copies it into fresh staging. Allow enough space
+for the prefix and staging file together. Authentication runs again.
+The transfer requests an FTPS REST or SFTP read offset and checks the
+returned length and final file length. Neither protocol supplies an HTTP
+strong ETag. The prefix remains untrusted until the entire staged file
+matches the expected SHA-256. A mismatch fails without publication.
+After a mismatch the next retry starts at zero.
+
+Run the following tests from this directory. In addition to the protocol
+smoke dependencies, SFTP offset checks use the read-only OpenSSH server
+at /usr/lib/openssh/sftp-server with logging in the disposable directory.
+
+```sh
+python3 protocol_smoke.py /absolute/download --resume-only
+python3 protocol_smoke.py /absolute/download --resume-only --negative
+```
+
+On Linux x86-64, both isolated loopback servers observed an offset of
+131,072 bytes after two pauses on a 1,048,832-byte binary fixture. Each
+worker retained the checkpoint on trust failure and recovered exact
+bytes after trust was restored. Both rejected a corrupted prefix before
+publication, restarted cleanly on retry and removed a cancelled checkpoint.
+This evidence covers anonymous implicit FTPS and SFTP using an SSH agent.
 
 ## Download Manager
 

@@ -32,6 +32,8 @@ static int interrupted(void *path, curl_off_t total, curl_off_t received,
     return n != sizeof line || memcmp(line, active, sizeof line);
 }
 
+#include "remote_resume.h"
+
 static int known_host(CURL *handle, const struct curl_khkey *known,
                       const struct curl_khkey *found, enum curl_khmatch match,
                       void *context) {
@@ -60,6 +62,8 @@ int main(int argc, char **argv) {
     int ftps = argc == 6 && !strncmp(argv[1], "ftps://", 7);
     int sftp = argc == 6 && !strncmp(argv[1], "sftp://", 7);
     int remote_file = ftp || ftps || sftp;
+    int secure_file = sftp || ftps;
+    const char *account = sftp ? getenv("SIMPLE_SFTP_USER") : "anonymous";
     SET(CURLOPT_PROTOCOLS_STR, ftp ? "ftp" : ftps ? "ftps" : sftp ? "sftp" : "https");
     if (remote_file) {
         // No HTTP gateway translation or server-directed PASV host changes.
@@ -68,9 +72,8 @@ int main(int argc, char **argv) {
         if (ftps) SET(CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
         if (sftp) {
             const char *hosts = getenv("SIMPLE_SFTP_KNOWN_HOSTS");
-            const char *user = getenv("SIMPLE_SFTP_USER");
-            if (!hosts || hosts[0] != '/' || !user || !*user) goto done;
-            SET(CURLOPT_USERNAME, user);
+            if (!hosts || hosts[0] != '/' || !account || !*account || strpbrk(account, "\r\n")) goto done;
+            SET(CURLOPT_USERNAME, account);
             SET(CURLOPT_SSH_AUTH_TYPES, CURLSSH_AUTH_AGENT);
             SET(CURLOPT_SSH_KNOWNHOSTS, hosts);
             SET(CURLOPT_SSH_KEYFUNCTION, known_host);
@@ -104,7 +107,10 @@ int main(int argc, char **argv) {
     SET(CURLOPT_WRITEFUNCTION, write_body);
     SET(CURLOPT_WRITEDATA, &r);
     if (!remote_file && argc >= 4 && !load_prefix(&r, argv[3], argv[1])) goto done;
-    if (r.offset) {
+    if (secure_file) {
+        if (!open_remote_prefix(&r, argv[3], argv[1], account, argv[4])) goto done;
+        if (r.offset) SET(CURLOPT_RESUME_FROM_LARGE, (curl_off_t)r.offset);
+    } else if (r.offset) {
         char condition[280], range[32];
         snprintf(condition, sizeof condition, "If-Range: %s", r.tag);
         snprintf(range, sizeof range, "%lld-", (long long)r.offset);
@@ -115,14 +121,27 @@ int main(int argc, char **argv) {
     }
     CURLcode result = curl_easy_perform(handle);
     if (curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status)) goto done;
+    int can_checkpoint = result == CURLE_ABORTED_BY_CALLBACK || result == CURLE_PARTIAL_FILE ||
+                         result == CURLE_RECV_ERROR || result == CURLE_OPERATION_TIMEDOUT;
+    if (secure_file && r.offset && (result == CURLE_OK || result == CURLE_BAD_DOWNLOAD_RESUME ||
+                                    result == CURLE_RANGE_ERROR || result == CURLE_FTP_COULDNT_USE_REST)) {
+        // Retire a rejected or completed offset so retry can restart cleanly.
+        if (!same_checkpoint(&r, argv[3]) || unlink(argv[3])) goto done;
+        curl_off_t transferred;
+        if (result != CURLE_OK ||
+            curl_easy_getinfo(handle, CURLINFO_SIZE_DOWNLOAD_T, &transferred) ||
+            transferred != r.total - r.offset || lseek(fd, 0, SEEK_CUR) != r.total) goto done;
+    }
     if (result == CURLE_OK && (remote_file || status == 200 ||
         (status == 206 && r.offset && lseek(fd, 0, SEEK_CUR) == r.total)) &&
         !fsync(fd)) {
         failed = 0;
-        if (r.offset) unlink(argv[3]);
+        if (!remote_file && r.offset) unlink(argv[3]);
+    } else if (secure_file && can_checkpoint &&
+               save_remote_prefix(&r, argv[2], argv[3], argv[1], account)) {
+        failed = 6;
     } else if (!remote_file && argc >= 4 && !r.offset && status == 200 &&
-               (result == CURLE_ABORTED_BY_CALLBACK || result == CURLE_PARTIAL_FILE || result == CURLE_RECV_ERROR ||
-                result == CURLE_OPERATION_TIMEDOUT) &&
+               can_checkpoint &&
                checkpoint(&r, argv[1], argv[2], argv[3])) {
         failed = 6;
     }
