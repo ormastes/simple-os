@@ -70,3 +70,19 @@ openat2 syscall (5). NDJSON mode reports failure through status alone.
 Run `python3 tools/consumer/test_scan.py ./consumer`. Add `--million`
 to exercise cancellation and the entry limit on a temporary filesystem
 with sufficient free space and hard-link support.
+
+## Desktop monitor
+
+Run `./consumer --gui` on Linux with Zenity 4 and an active graphical
+session. The table shows up to 200 local processes. Select CPU or Memory
+to reorder, Refresh for a new sample, or Storage to inspect a directory.
+A relative path is resolved from the launch directory. The summary uses
+the same bounded metadata scan as the CLI and waits for it to finish.
+The session is read-only. No process command lines are displayed.
+
+With Xvfb, xdotool and dbus-run-session installed, run the graphical check
+from the package root in a test account.
+
+```sh
+xvfb-run -a -s '-screen 0 1024x768x24' dbus-run-session -- sh tools/consumer/test_gui.sh ./consumer
+```
