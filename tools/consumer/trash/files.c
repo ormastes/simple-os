@@ -139,7 +139,13 @@ static int inspect_bucket(int store, const char *id, int restoring) {
     return 0;
 }
 
-static int browse(void) {
+static int browse(int system_trash);
+#include "desktop.h"
+
+static int browse(int system_trash) {
+#ifndef WITH_DESKTOP
+    if (system_trash) return 9;
+#endif
     DIR *dir = fdopendir(root);
     if (!dir) return 3;
     int visited = 0, shown = 0;
@@ -154,13 +160,15 @@ static int browse(void) {
         if (file < 0) continue;
         if (++shown > 200) return 8;
         char id[65];
-        token(&s, entry->d_name, id);
+#ifdef WITH_DESKTOP
+        if (system_trash) desktop_id(&s, entry->d_name, id);
+        else
+#endif
+            token(&s, entry->d_name, id);
         show(id, &s, entry->d_name);
         close(file);
     }
 }
-
-#include "desktop.h"
 
 int main(int argc, char **argv) {
     int selected = argc >= 4 && !strcmp(argv[1], "--root");
@@ -175,14 +183,17 @@ int main(int argc, char **argv) {
     }
     if (argc < 2 || !stat_fd(root, &base) || (base.stx_mode & 07777) != 0700) return 3;
     if (flock(root, LOCK_EX | LOCK_NB)) return 7;
-    if (!selected && !strncmp(argv[1], "desktop-", 8)) {
+    if (!strncmp(argv[1], "desktop-", 8)) {
 #ifdef WITH_DESKTOP
+        // Bind GIO relative paths and original-path comparisons to the
+        // already validated, no-follow directory selected by the GUI.
+        if (selected && fchdir(root)) return 3;
         return desktop(argc, argv);
 #else
         return 9;
 #endif
     }
-    if (argc == 2 && !strcmp(argv[1], "browse")) return browse();
+    if (argc == 2 && !strcmp(argv[1], "browse")) return browse(0);
     int moving = !strcmp(argv[1], "move") && argc == 4 && id_ok(argv[3]);
     int listing = !strcmp(argv[1], "list") && argc == 2;
     if (moving || (!strcmp(argv[1], "preview") && argc == 3)) {

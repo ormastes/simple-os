@@ -114,8 +114,9 @@ static int desktop(int argc, char **argv) {
     if (!strcmp(argv[1], "desktop-list") && argc == 2) return locate(NULL, NULL, NULL);
     if (!strcmp(argv[1], "desktop-restore") && argc == 3 && id_ok(argv[2]))
         return locate(argv[2], NULL, NULL);
+    int browsing = !strcmp(argv[1], "desktop-browse") && argc == 2;
     int preview = !strcmp(argv[1], "desktop-preview") && argc == 3;
-    if (!preview && (strcmp(argv[1], "desktop-move") || argc != 4 || !id_ok(argv[3]))) return 2;
+    if (!browsing && !preview && (strcmp(argv[1], "desktop-move") || argc != 4 || !id_ok(argv[3]))) return 2;
     GFileEnumerator *available = enumerate();
     if (!available) return 9;
     GError *error = NULL;
@@ -127,6 +128,7 @@ static int desktop(int argc, char **argv) {
     }
     if (error) return 9;
     g_object_unref(available);
+    if (browsing) return browse(1);
     const char *name = argv[2];
     struct statx s;
     int fd = get_file(root, name, &s);

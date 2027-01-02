@@ -72,9 +72,22 @@ the selected root was preserved. This covers the hosted desktop only.
 
 ## Opt in to desktop Trash with GIO
 
-The desktop commands use the desktop's own Trash. The private commands
-and GUI continue using the directory-local store. Desktop retention and
-emptying policies can remove your trashed file. Keep separate backups.
+The GUI always starts in Private Recovery. Choose **Desktop Trash** in
+the Files or Recovery table to request access to the shared desktop store.
+Review the selected directory and retention warning. The dialog defaults
+to Cancel. Selecting **Use Desktop Trash** authorizes only the current view.
+The desktop adapter is first invoked after this choice.
+
+In **Desktop files**, choose Review and confirm **Move to Desktop Trash**.
+In **Desktop Trash**, choose Review and confirm **Restore from Desktop Trash**.
+The review shows the selected store, directory, original name, size, owner
+and identity and again defaults to Cancel. Selecting **Private files**
+leaves the desktop view. Switching back requires renewed consent. Switching
+stores never transfers a file. If the provider is unavailable, the desktop
+action stops without substituting a private move.
+
+Desktop retention and emptying policies can remove your trashed file.
+Keep separate backups.
 
 Install GIO development files (pkg-config module gio-2.0) before building
 and run in a GVfs desktop session with the trash backend available.
@@ -115,6 +128,19 @@ Linux x86-64 passed provider refusal, symlink denial, stale identity,
 desktop listing, root isolation, occupied destination, exact inode and byte
 recovery, and refusal to replay a completed restore. This is a local
 provider test. Other volumes and desktop implementations remain unverified.
+
+The separate desktop GUI fixture uses an isolated X display, temporary
+HOME and XDG directories, and a fresh session bus. Run it with the
+GIO-enabled build and the same Xvfb dependencies as the private test.
+
+```sh
+xvfb-run -a -s '-screen 0 1024x768x24' python3 -B tools/consumer/trash/test_desktop_gui.py ./consumer-trash
+```
+
+The test checks consent, review cancellation, the real GIO trash payload,
+an occupied restore destination, inode and byte recovery, switching stores,
+renewed consent and unavailable-provider behavior. It does not access the
+account's normal desktop Trash.
 
 ## Safety boundary
 
