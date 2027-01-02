@@ -11,6 +11,7 @@ cd "$HOME/packages/simple-os"
 sh tools/consumer/download/build.sh
 python3 tools/consumer/download/smoke.py ./download
 python3 tools/consumer/download/smoke.py ./download --resume-only
+python3 -B tools/consumer/download/smoke.py ./download --queue-only
 ./download "$HTTPS_URL" archive.bin "$TRUSTED_SHA256"
 ```
 
@@ -35,7 +36,8 @@ that a transfer is no longer running before cleaning it up.
 | 2 | Invalid arguments |
 | 3 | Provider, TLS, network, response or write failure |
 | 4 | Digest check failed |
-| 5 | Staging or publication failed |
+| 5 | Staging, publication or queue storage failed |
+| 6 | Another worker holds the job |
 
 The smoke test needs Python 3 and OpenSSL. It serves a 16,777,472-byte
 binary fixture over local TLS, compares every byte, and checks rejection of
@@ -70,5 +72,47 @@ all jobs using it. A normal invocation ignores any existing checkpoint.
 
 The resume fixture verifies request headers, exact bytes, replacement via
 200, changed ETag, wrong offset, weak ETag, wrong digest and a symlink.
-Durable queueing, Browser and SimpleOS wget integration, and the 10 GiB
-resource benchmark remain open.
+
+## Persistent queue
+
+Use a shared, trusted downloads directory on a local Linux filesystem.
+Install both binaries together and use the absolute path to the CLI.
+
+```sh
+tool="$HOME/packages/simple-os/download"
+cd "$HOME/Downloads"
+job=$("$tool" submit "$HTTPS_URL" archive.bin "$TRUSTED_SHA256")
+"$tool" status "$job"
+"$tool" run "$job"
+"$tool" status "$job"
+```
+
+Each successful submit returns a new 32-character lowercase hexadecimal
+ID. Save the ID. Browser and CLI callers must use the same working directory
+and pass arguments separately. Use status and run on the existing ID when
+reconnecting. Submitting again creates another job. Public URLs and output
+file names are stored in plaintext in a private SDN record. Never submit
+credentials, cookies, signed links or secret query parameters. The queue
+rejects userinfo, @, quotes, backslashes, line breaks and reserved names.
+
+| Command | Behavior |
+| --- | --- |
+| submit URL FILE SHA256 | Persist a queued request and print its ID. |
+| status ID | Print queued, transferring, verifying, published or failed. |
+| run ID | Process a queued request synchronously. Published jobs return success without another network request. |
+| retry ID | Requeue a failed or interrupted job. If publication already linked the verified payload, recover the published state instead. |
+
+After failure or worker termination, run `"$tool" retry "$job"` and then
+`"$tool" run "$job"`. Resume is automatic when the provider retained a
+valid prefix. A worker holds an exclusive nonblocking job lock. Readers
+can observe status during the transfer. An interrupted job keeps its last
+durable state until retry. Published describes the original result even if
+someone later removes or changes the file.
+
+Each private `.simple-downloads/ID/job.sdn` snapshot is synced and atomically
+replaced. The job stores its own partial data, separate from one-shot
+downloads. A job ID selects a single transfer. No background scheduler or
+automatic retry loop runs. The queue test covers separate CLI processes,
+a 200 interruption and 206 retry, exclusion during a live transfer, worker
+termination, a simulated crash after publication and a conflicting file.
+The 10 GiB resource benchmark and SimpleOS guest qualification remain open.
