@@ -183,3 +183,25 @@ Run `python3 protocol_smoke.py /absolute/download` as an unprivileged user
 with pyftpdlib, pyOpenSSL, OpenSSL, OpenSSH server and client installed.
 The isolated loopback test checks arbitrary binary bytes, wrong digests,
 untrusted certificates, SSH agent access and missing or changed host keys.
+
+## Download Manager
+
+Run `download --gui` on a Zenity 4 desktop or `download --tui` in a
+terminal. Both open the private queue in the working directory. Choose
+Add for HTTPS, FTPS or SFTP. Select a row and Actions in the GUI or
+enter `run JOB_ID`, `pause JOB_ID`, `resume JOB_ID`, `retry JOB_ID` or
+`cancel JOB_ID` in the terminal. Resume requeues a paused transfer.
+Cancellation is final. Views show 40 jobs per page, suppress URLs and
+replace names outside a small display alphabet with a generic label.
+
+Use `download list` to inspect all jobs. Run `download drain` in a second
+terminal for a sequential pass, oldest directory modification time first.
+This checks each job when reached, skips nonqueued jobs and leaves new
+submissions for the next pass. Per-job locks still exclude concurrent
+writers. Run and drain wait for completion. Use another view to control
+a running job and Refresh to read the latest state. There is no daemon
+or live byte counter.
+
+Test the terminal and batch worker with `python3 smoke.py ./download --manager`.
+Run `python3 smoke.py ./download --manager-gui` under a private Xvfb display
+with Zenity 4 and xdotool to exercise selection and pause.

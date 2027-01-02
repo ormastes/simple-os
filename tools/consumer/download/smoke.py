@@ -73,7 +73,10 @@ with tempfile.TemporaryDirectory() as folder:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         host = f"https://127.0.0.1:{server.server_port}"
 
-        if "--queue-only" in sys.argv:
+        if "--manager" in sys.argv or "--manager-gui" in sys.argv:
+            from manager_smoke import exercise
+            exercise(tool, root, cert, host, payload, digest, "--manager-gui" in sys.argv)
+        elif "--queue-only" in sys.argv:
             from queue_smoke import exercise
             exercise(server, tool, root, cert, host, payload, digest)
         elif "--resume-only" in sys.argv:
