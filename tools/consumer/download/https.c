@@ -1,4 +1,5 @@
 // Narrow Linux transfer adapter. All policy after transfer belongs to main.spl.
+#define _GNU_SOURCE
 #include <curl/curl.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <time.h>
 #include <sys/prctl.h>
 #include "resume.h"
+#include "detach.h"
 
 #define SET(opt, value) do { if (curl_easy_setopt(handle, opt, value) != CURLE_OK) goto done; } while (0)
 
@@ -39,6 +41,7 @@ static int known_host(CURL *handle, const struct curl_khkey *known,
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--background")) return launch_session(argc, argv);
     // A killed queue worker must not leave a provider writing into a future retry.
     pid_t owner = getppid();
     if (owner <= 1 || prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != owner) return 1;
