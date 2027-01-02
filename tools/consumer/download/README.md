@@ -201,8 +201,25 @@ submissions for the next pass. Per-job locks still exclude concurrent
 writers. Run and drain wait for completion. Only one drain pass can run
 at a time. Use Refresh to read the latest state.
 
+Both drain and background accept a worker count from 1 through 4 and an
+optional decimal receive budget in bytes per second. With no arguments
+a pass uses one worker and no explicit rate limit. For example,
+`download drain 2 16777216` runs at most two jobs, each with an 8 MiB/s
+libcurl limit. Use `download background 4` for four detached slots.
+
+The supervisor divides the budget by the configured slot count, rounding
+down. The budget must give every slot at least one byte per second.
+Limits are per pass and allow short bursts. Spare bandwidth stays unused
+when a slot is idle. Separately launched jobs are outside the pass.
+The next queued job can start as soon as any slot finishes. A job failure
+does not stop the pass. Foreground output includes worker diagnostics and
+one job ID and exit status per completed child. Inspect individual job
+states after any nonzero result. A pass does not retry failed jobs.
+An interrupted supervisor can leave running jobs behind. Their per-job
+locks still prevent duplicate writers.
+
 Use `download start JOB_ID` for one queued job or `download background`
-for a detached sequential pass over an existing queue. On Linux with
+for a detached pass over an existing queue. On Linux with
 glibc 2.34 or newer these commands start an independent session with
 standard descriptors redirected to /dev/null. Start in the GUI or TUI
 also returns to the list. Success means the worker executable started.
@@ -224,3 +241,8 @@ Run `python3 smoke.py ./download --manager-gui` under a private Xvfb display
 with Zenity 4 and xdotool to exercise selection, pause and background start.
 Run `python3 smoke.py ./download --background` for detached CLI and terminal
 workers, live byte counts, batch exclusion and interrupted checkpoints.
+
+Use `python3 smoke.py ./download --parallel` to exercise concurrent gated
+HTTPS responses, slot refill, batch exclusion, a queued pause and a shared
+rate limit. Use `python3 smoke.py ./download --batch-failure` for default
+ordering and a digest failure followed by successful publication.
