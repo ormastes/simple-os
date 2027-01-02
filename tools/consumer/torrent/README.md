@@ -1,0 +1,50 @@
+# Inspect a torrent offline or receive a single authorized loopback file
+
+Install the SimpleOS sources with SPM. On Linux, use a self-hosted Simple
+compiler on PATH, a Simple release/1.0.0 checkout in SIMPLE_PROJECT_ROOT,
+a C++17 compiler, pkg-config, Boost headers, OpenSSL, libtorrent-rasterbar
+2.x development files and coreutils. The test peer needs Python 3 and
+python3-libtorrent 2.x.
+
+```sh
+spm install simple-os --source --install-dir="$HOME/packages"
+cd "$HOME/packages/simple-os"
+sh tools/consumer/torrent/build.sh
+/usr/bin/python3 tools/consumer/torrent/smoke.py ./torrent
+./torrent inspect "$META"
+./torrent receive "$META" "$LOCAL_TCP_PORT" output.bin "$TRUSTED_SHA256"
+```
+
+Keep torrent and torrent.peer together. Use a trusted working directory
+writable only by your account and an independently obtained lowercase
+SHA-256. Offline inspect creates no session. It reports available v1 and
+v2 info hashes, payload size and the private bit. The identifiers describe
+metainfo and do not establish publisher identity.
+
+Receive explicitly selects a local TCP peer at 127.0.0.1 on port 1024
+through 65535. Use only a peer you are authorized to contact. The provider
+filters addresses to this host, disables incoming transfers, DHT, PEX, LSD,
+uTP and automatic port mapping, and drops tracker and web seed hints for
+private and public torrents alike. It ends the session at completion or
+after a 30-second polling deadline. No background seeding session runs.
+
+The provider accepts single-file v1, v2 and hybrid metainfo up to 2 MiB
+and limits decode depth to 24, tokens to 4096, pieces to 65536 and payload
+to 1 GiB. It rejects nested paths and maps the payload to a fixed private
+staging name. A v2 virtual pad does not count toward the payload size.
+Simple checks the whole-file digest before publishing by no-clobber hard
+link. The filesystem must support hard links. On interruption check for
+a leftover private .torrent-* directory.
+
+Exit 0 indicates success, 2 invalid arguments, 3 invalid metainfo or
+transfer failure, 4 digest mismatch and 5 staging or publication failure.
+
+The Linux x86-64 fixture used libtorrent 2.0.12, rc.85 and Simple runtime
+source 69a8847290c0c4dccd97c0367067a2ec9939378a. A separate seed using
+the stock Python bindings served a generated 262,400-byte private file
+in all three formats. Tests checked exact bytes, incorrect digest, bad
+port, malformed or unsafe metadata, conflicting output and a local tracker
+and web-seed canary. The canary saw no connection. Both peers use the same
+protocol library. Independent implementation qualification, magnets,
+multiple files, public swarms, seeding policy, resume and durable queue
+integration remain open.
