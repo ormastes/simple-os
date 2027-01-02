@@ -31,13 +31,14 @@ provider failure codes. This hosted build does not target a SimpleOS guest.
 ## Interactive monitoring
 
 Use `./consumer watch` in an ANSI terminal with at least 80 columns and
-20 rows. Each page shows up to 15 processes. The view waits one second
-between samples or refreshes on input. Type a key and press Enter.
+20 rows. Each page shows up to 15 processes. Sampling targets 1 Hz including
+collection and redraw. Keyboard input also requests a refresh. Type a key and press Enter.
 
 | Key | Action |
 | --- | --- |
 | c / m | Sort by lifetime CPU percentage or resident memory and return to page one |
 | n / p | Next or previous page. Advancing past the end wraps to page one |
+| f / l | First or last page |
 | q | Quit |
 
 Use `./consumer snapshot --ndjson` for one JSON object per process with
@@ -45,6 +46,37 @@ integer pid, ppid, uid, elapsed_s and rss_kib fields. Check exit status
 before accepting the snapshot. PIDs can be reused, so these records are
 for observation only. Run `python3 tools/consumer/test_monitor.py ./consumer`
 with pexpect to exercise the terminal and NDJSON routes.
+
+### Replay and refresh timing
+
+`./consumer watch --replay PATH` reads a trusted local process sample
+from a file or FIFO instead of running ps. The header labels replay.
+Supply one space-separated row per process in this order.
+
+```text
+PID PPID UID ELAPSED_SECONDS RSS_KIB CPU_PERCENT COMMAND
+```
+
+Omit the column header. Supply numeric fields with a decimal point for
+fractional CPU. A FIFO producer must open, write and close for each frame.
+Watch waits for that frame before accepting keys. Use Ctrl-C to interrupt
+a blocked producer. Keep samples bounded since the collector buffers each
+frame. The replay adapter uses system sort with the C locale and redirects
+the input once to support sort implementations that reopen file arguments.
+
+Run `python3 tools/consumer/test_monitor_10k.py ./consumer` with pexpect.
+It writes 21 changing samples of 10,000 rows. The largest RSS is last in
+the unsorted input and its PID changes each frame. The test checks that
+PID and the row count, then computes the nearest-rank p95 from the start
+of each FIFO write through arrival of the terminal footer. It includes
+sorting, page projection and PTY output. The targets are at most 250 ms
+and 0.95–1.05 samples per second without keyboard input.
+
+On Linux x86-64 7.0.0-56-generic, Ryzen AI Max+ PRO 495, uutils sort
+0.10.0, rc.85 and Simple runtime 69a8847290c0c4dccd97c0367067a2ec9939378a,
+the run measured 0.999 Hz, p50 9.63 ms, p95 12.34 ms and maximum 13.19 ms.
+This synthetic result excludes live OS enumeration and physical display
+latency. The separate live PTY test covered NDJSON, sorting and page keys.
 
 ## Bounded storage inspection
 
@@ -74,8 +106,11 @@ with sufficient free space and hard-link support.
 ## Desktop monitor
 
 Run `./consumer --gui` on Linux with Zenity 4 and an active graphical
-session. The table shows up to 200 local processes. Select CPU or Memory
-to reorder, Refresh for a new sample, or Storage to inspect a directory.
+session. The table shows 200 local processes per page. Use Next and
+Previous to navigate, CPU or Memory to reorder from page one, Refresh for
+a new sample or Storage to inspect a directory. The caption shows the
+total process count, page number, page count and active sort. Each action
+takes a new snapshot. As processes change, rows can move between pages.
 A relative path is resolved from the launch directory. The summary uses
 the same bounded metadata scan as the CLI and waits for it to finish.
 The session is read-only. No process command lines are displayed.

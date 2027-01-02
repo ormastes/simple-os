@@ -25,6 +25,11 @@ def check(tool):
             monitor.expect_exact("sort -pcpu   page 2")
             monitor.sendline("p")
             monitor.expect_exact("sort -pcpu   page 1")
+            monitor.sendline("l")
+            monitor.expect(r"sort -pcpu   page ([0-9]+)")
+            assert int(monitor.match.group(1)) >= 2
+            monitor.sendline("f")
+            monitor.expect_exact("sort -pcpu   page 1")
         monitor.sendline("m")
         monitor.expect_exact("sort -rss   page 1")
         monitor.sendline("q")
