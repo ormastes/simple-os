@@ -12,6 +12,7 @@ cd "$HOME/packages/simple-os"
 sh tools/consumer/torrent/build.sh
 /usr/bin/python3 tools/consumer/torrent/smoke.py ./torrent
 python3 tools/consumer/torrent/independent.py ./torrent
+python3 -B tools/consumer/torrent/magnet_smoke.py ./torrent
 ./torrent inspect "$META"
 ./torrent receive "$META" "$LOCAL_TCP_PORT" output.bin "$TRUSTED_SHA256"
 ```
@@ -63,13 +64,40 @@ before opening a session. Use lowercase hexadecimal btih for v1, btmh
 with the 1220 prefix for v2, and both topics in that order for hybrid.
 Display names, tracker parameters and alternate encodings are rejected.
 Checking an ID copied from the same file cannot establish publisher trust.
-A local metainfo file and authorized loopback peer are still required.
+The receive command still requires a local metainfo file and authorized loopback peer.
 
 The independent Python standard-library peer generates two 16 KiB pieces,
 metainfo and both swarm IDs, then serves binary data on loopback. It
 checks the v1 handshake for hybrid, truncated v2 for v2-only and exact
 output bytes for all three formats. It also tests wrong topics, a missing
 hybrid topic and a peer that leaves after serving a corrupted piece.
-The last case can take the full 30-second deadline. This fixture does
-not cover magnet metadata exchange, multiple files, public swarms,
-seeding policy, resume or durable queue integration.
+The last case can take the full 30-second deadline.
+
+## Fetch metadata from an authorized local peer
+
+Use an independently trusted exact magnet and file digest. This command
+does not require a local .torrent file.
+
+```sh
+./torrent magnet "$EXACT_MAGNET" "$LOCAL_TCP_PORT" output.bin "$TRUSTED_SHA256"
+```
+
+The peer must accept two connections. A disk-disabled libtorrent session
+requests BEP 9 metadata over the extension protocol with payload requests
+disabled. It restricts metadata to 2 MiB minus the eight-byte metainfo
+wrapper, 65,536 pieces and a 10-second polling deadline. The provider
+wraps the exact info bytes, repeats the bounded single-file checks and
+requires every swarm ID to match the canonical magnet. A separate session
+then fetches the payload from the same loopback endpoint. Both sessions
+disable discovery, trackers, web seeds and incoming connections. Only
+the first enables the metadata extension. The same independent SHA-256
+check and no-replace publication rules apply.
+
+The Linux x86-64 standard-library peer in magnet_smoke.py served private
+v1, v2 and hybrid metadata without using libtorrent. It checked a two-block
+v1 metadata response, the appropriate swarm handshake, no PEX advertisement
+and exact bytes for a single 16 KiB payload piece per format. Invalid
+magnet parameters, path traversal and swapped metadata failed before
+publication. A connect trace showed only loopback IP destinations.
+The fixture does not qualify multi-piece v2 hash-layer exchange, multiple
+files, public swarms, seeding policy, resume or durable queue integration.

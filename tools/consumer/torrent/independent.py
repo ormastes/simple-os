@@ -134,6 +134,7 @@ def exercise(kind, folder):
     print("PASS independent", kind, len(DATA), flush=True)
 
 
-with tempfile.TemporaryDirectory() as root:
-    for version in sys.argv[2:] or ["v1", "v2", "hybrid", "corrupt"]:
-        exercise(version, Path(root))
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as root:
+        for version in sys.argv[2:] or ["v1", "v2", "hybrid", "corrupt"]:
+            exercise(version, Path(root))
