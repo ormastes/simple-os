@@ -4,32 +4,9 @@ import subprocess
 import sys
 import tempfile
 
+from gui_controls import check_text, click, dismiss, window, xdo
+
 tool = Path(sys.argv[1]).resolve()
-
-
-def xdo(*args):
-    return subprocess.check_output(["xdotool", *args], timeout=6, text=True).strip()
-
-
-def window(title):
-    return xdo("search", "--onlyvisible", "--sync", "--name", f"^{title}$").splitlines()[0]
-
-
-def click(title, x):
-    win = window(title)
-    geometry = dict(row.split("=", 1) for row in xdo("getwindowgeometry", "--shell", win).splitlines())
-    y = int(geometry["HEIGHT"]) - 51
-    xdo("mousemove", "--window", win, str(x), str(y), "click", "1")
-
-
-def dismiss(title):
-    xdo("windowfocus", window(title), "key", "Escape")
-
-
-def check_text(title, text):
-    pid = xdo("getwindowpid", window(title))
-    if text.encode() not in Path(f"/proc/{pid}/cmdline").read_bytes():
-        raise RuntimeError((title, text))
 
 
 with tempfile.TemporaryDirectory() as folder:
@@ -48,14 +25,14 @@ with tempfile.TemporaryDirectory() as folder:
         xdo("type", "selected")
         xdo("key", "Return")
         click("Storage summary", 220)
-        click("Files", 325)
+        click("Files", 260)
         check_text("Review file", str(root))
         check_text("Review file", "Move to trash")
         xdo("windowfocus", window("Review file"), "key", "Return")
         window("Files")
         if not file.exists() or (root / ".simple-trash").exists():
             raise RuntimeError("default action did not cancel")
-        click("Files", 325)
+        click("Files", 260)
         window("Review file")
         file.rename(cwd / "kept")
         file.write_bytes(data)
@@ -64,12 +41,12 @@ with tempfile.TemporaryDirectory() as folder:
         dismiss("Files unavailable")
         window("Files")
         identity = file.stat().st_ino
-        click("Files", 325)
+        click("Files", 260)
         click("Review file", 540)
         check_text("Recovery", "Moved to Recovery")
         if file.exists():
             raise RuntimeError("file still present")
-        click("Recovery", 325)
+        click("Recovery", 260)
         check_text("Review file", "Restore file")
         file.write_bytes(b"collision")
         click("Review file", 540)
@@ -79,7 +56,7 @@ with tempfile.TemporaryDirectory() as folder:
         if file.read_bytes() != b"collision":
             raise RuntimeError("occupied name overwritten")
         file.rename(cwd / "collision")
-        click("Recovery", 325)
+        click("Recovery", 260)
         click("Review file", 540)
         check_text("Files", "Restored to the original directory")
         if file.stat().st_ino != identity or file.read_bytes() != data or outside.read_bytes() != b"outside":
