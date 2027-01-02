@@ -5605,6 +5605,8 @@ static int _simpleos_comp_eq_sfn(const uint8_t *e, const char *comp,
     return 1;
 }
 
+#include "../../common/boot/fat32_reserved_name.h"
+
 /* Scan a directory cluster chain for ONE path component (no '/'), matching
  * either its VFAT long name (case-insensitive) or its 8.3 short name
  * (exact). want_dir selects the entry type: 1 = directory (intermediate
@@ -5612,12 +5614,15 @@ static int _simpleos_comp_eq_sfn(const uint8_t *e, const char *comp,
  * stat/open legitimately target directories, e.g. cc1 -v stats each -I
  * dir). On a match sets *size_out (file size; 0 for directories) and
  * *is_dir_out (when non-null), and returns the first cluster (>=2).
- * Returns 0 if not found. */
+ * Returns 0 if not found. Without `walk` it looks for the folder that is called
+ * `comp`, ending in NUL, by its long or short name: see fat32_reserved_name.h. */
 static uint32_t _simpleos_find_entry(uint32_t dir_cluster,
                                      const char *comp, uint32_t comp_len,
                                      int want_dir, uint32_t *size_out,
-                                     int *is_dir_out)
+                                     int *is_dir_out, Fat32ReservedWalk *walk)
 {
+    uint8_t slot[32];
+    int has_slot = 0;   /* the entry before was a long-name slot, kept in `slot` */
     uint8_t sec[512];
     char lfn[256];
     int lfn_len = 0;
@@ -5627,15 +5632,19 @@ static uint32_t _simpleos_find_entry(uint32_t dir_cluster,
     while (cluster >= 2U && cluster < 0x0ffffff8U) {
         uint32_t first_lba = _simpleos_fat_cluster_lba(cluster);
         for (uint32_t s = 0; s < (uint32_t)g_arm_fat32_spc; s++) {
-            if (!_simpleos_blk_read_sector(first_lba + s, sec)) return 0;
+            if (!_simpleos_blk_read_sector(first_lba + s, sec)) return walk ? 0U : FAT32_NAMED_UNREAD;
             for (uint32_t off = 0; off < 512U; off += 32U) {
                 const uint8_t *e = sec + off;
                 if (e[0] == 0x00U) return 0;          /* end of directory */
+                int after_slot = has_slot;
+                has_slot = 0;
                 if (e[0] == 0xe5U) {                  /* deleted: breaks LFN chain */
                     lfn_len = 0; lfn_next = 0; lfn_ck = -1;
                     continue;
                 }
                 if (e[11] == 0x0fU) {                 /* LFN slot */
+                    __builtin_memcpy(slot, e, 32);
+                    has_slot = 1;
                     int seq = e[0] & 0x1fU;
                     char units[13];
                     int un = _simpleos_lfn_slot_units(e, units);
@@ -5668,8 +5677,10 @@ static uint32_t _simpleos_find_entry(uint32_t dir_cluster,
                 if (!matched && _simpleos_comp_eq_sfn(e, comp, comp_len))
                     matched = 1;
                 lfn_len = 0; lfn_next = 0; lfn_ck = -1;
+                if (!walk) matched = fat32_reserved_called(e, after_slot ? slot : (const uint8_t *)0, comp);
                 if (!matched) continue;
                 if (want_dir >= 0 && is_dir != want_dir) continue;
+                if (walk && !fat32_reserved_step(walk, dir_cluster, e, after_slot ? slot : (const uint8_t *)0, comp, comp_len)) return 0;
                 if (size_out) *size_out = _simpleos_rd32(e + 28U);
                 if (is_dir_out) *is_dir_out = is_dir;
                 return ((uint32_t)_simpleos_rd16(e + 20U) << 16) |
@@ -5679,6 +5690,11 @@ static uint32_t _simpleos_find_entry(uint32_t dir_cluster,
         cluster = _simpleos_fat_next(cluster);
     }
     return 0;
+}
+
+static uint32_t _simpleos_named_folder(uint32_t dir_cluster, const char *name)
+{
+    return _simpleos_find_entry(dir_cluster, name, (uint32_t)__builtin_strlen(name), 1, 0, 0, (Fat32ReservedWalk *)0);
 }
 
 /* Resolve an absolute path like /sys/apps/hello_world.smf to its first cluster
@@ -5699,6 +5715,7 @@ static uint32_t _simpleos_resolve_path(const char *path, int64_t path_len, uint3
     uint32_t found_size = 0;
     int found_is_dir = 0;
     int matched_any = 0;
+    Fat32ReservedWalk walk = { cluster, 0, 0, _simpleos_named_folder };
 
     while (i < path_len) {
         while (i < path_len && path[i] == '/') i++;
@@ -5717,7 +5734,7 @@ static uint32_t _simpleos_resolve_path(const char *path, int64_t path_len, uint3
         uint32_t sz = 0;
         int isd = 0;
         uint32_t next = _simpleos_find_entry(cluster, path + start, comp_len,
-                                             is_last ? -1 : 1, &sz, &isd);
+                                             is_last ? -1 : 1, &sz, &isd, &walk);
         if (next < 2U) return 0;
         cluster = next;
         found_size = sz;

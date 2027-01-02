@@ -92,6 +92,14 @@ that keeps a host key, account file or token store from other programs.
   number count as the tree, though FAT may have given them to another folder of
   `/SYS`. The check sees only the text, and refusing a rare short name does no harm.
   That folder opens by its long name.
+- A FAT32 entry has a long and a short name that need not look alike. The tree by its
+  other name, or through the other name of `/SYS`, is "missing", and so is a second entry
+  for it beside it, also when a folder cannot be read. `/SYS` cannot be changed by its
+  other name.
+  Every engine does this itself: `fat32_hidden_name` (VFS service, mount table, program
+  loading, boot disk), `resolve_path` of the kernel's FAT32, and
+  `common/boot/fat32_reserved_name.h` for the C walkers of x86_64 and arm64. New code that
+  walks a FAT32 path needs it too.
 - The VFS service sees only a client's port, so it serves the tree to nobody.
   It follows links itself (at most 40) and refuses a link it cannot read.
 
