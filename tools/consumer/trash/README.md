@@ -38,7 +38,7 @@ shows recoverable IDs. Restore verifies the stable part of the identity
 and moves the file back to the original name without replacement. Rename
 changes ctime, so restore excludes ctime from its check. If the original
 name is occupied, both files stay in place. There is no permanent delete
-action. This store is local to the selected directory and independent of
+action. This default store is local to the selected directory and independent of
 desktop trash. A backup is still needed for disk loss or content edits.
 
 ## Hosted graphical recovery
@@ -70,9 +70,55 @@ cancellation, stale inode rejection, a move, a conflicting restore and
 then recovery of the exact inode and bytes. A same-named file outside
 the selected root was preserved. This covers the hosted desktop only.
 
+## Opt in to desktop Trash with GIO
+
+The desktop commands use the desktop's own Trash. The private commands
+and GUI continue using the directory-local store. Desktop retention and
+emptying policies can remove your trashed file. Keep separate backups.
+
+Install GIO development files (pkg-config module gio-2.0) before building
+and run in a GVfs desktop session with the trash backend available.
+Without headers the same build provides private operations only and
+reports exit 9 for desktop requests. Use a trusted, quiescent 0700 root
+as above. Your owned, non-group-writable and non-world-writable XDG data
+directory must already exist on the same mount. Store directories must be
+private. No symlinked store, other-volume backend or permanent-delete
+fallback is supported.
+
+```sh
+"$tool" desktop-preview "a fixture"
+"$tool" desktop-move "a fixture" "$DESKTOP_PREVIEW_ID"
+"$tool" desktop-list
+"$tool" desktop-restore "$RECOVERY_ID"
+```
+
+Check the name and identity before moving. Save the **new recovery ID**
+printed by desktop-move. Rename changes ctime, so the preview and recovery
+IDs intentionally differ. The adapter binds ID checks to the selected
+directory and file identity. It reads GVfs original-path and device/inode
+attributes, then compares the actual same-mount payload before restore.
+Desktop-list scopes the desktop inventory to eligible files from this
+directory, including files trashed by other desktop clients. Enumeration
+is limited to 4096 desktop entries. A stale ID requires a new review.
+
+An occupied original location blocks recovery. The provider requests
+a GIO move with copying and replacement disabled and checks the resulting
+inode. Keep all other same-account writers stopped throughout each
+operation. The advisory lock cannot serialize a separate desktop client.
+If the provider moved a file but identity confirmation failed (exit 6),
+inspect both the desktop Trash and source directory before retrying.
+
+Run `python3 tools/consumer/trash/test_desktop.py ./consumer-trash`
+with dbus-run-session and GVfs installed. The test provisions a temporary
+HOME, XDG directories, a D-Bus session and generated file. GIO 2.88.0 on
+Linux x86-64 passed provider refusal, symlink denial, stale identity,
+desktop listing, root isolation, occupied destination, exact inode and byte
+recovery, and refusal to replay a completed restore. This is a local
+provider test. Other volumes and desktop implementations remain unverified.
+
 ## Safety boundary
 
-The Linux adapter uses pinned directory descriptors, no-follow opens,
+The private store adapter uses pinned directory descriptors, no-follow opens,
 statx birth times and mount IDs, an advisory lock, renameat2 with
 RENAME_NOREPLACE and directory fsync. It validates again after rename and
 attempts rollback without replacement if the object changed. Linux rename
@@ -90,6 +136,8 @@ Do not edit the store or its contents. Unsupported filesystems fail closed.
 | 5 | Conflict or unavailable move |
 | 6 | Move, rollback or durability uncertain. Inspect both locations before retry. |
 | 7 | Directory busy |
+| 8 | Enumeration limit reached |
+| 9 | Desktop provider or supported home store unavailable |
 
 The temporary Linux x86-64 fixture used rc.85 with runtime source
 69a8847290c0c4dccd97c0367067a2ec9939378a. It covered stale file identity,

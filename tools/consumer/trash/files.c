@@ -160,6 +160,8 @@ static int browse(void) {
     }
 }
 
+#include "desktop.h"
+
 int main(int argc, char **argv) {
     int selected = argc >= 4 && !strcmp(argv[1], "--root");
     if (selected) {
@@ -173,6 +175,13 @@ int main(int argc, char **argv) {
     }
     if (argc < 2 || !stat_fd(root, &base) || (base.stx_mode & 07777) != 0700) return 3;
     if (flock(root, LOCK_EX | LOCK_NB)) return 7;
+    if (!selected && !strncmp(argv[1], "desktop-", 8)) {
+#ifdef WITH_DESKTOP
+        return desktop(argc, argv);
+#else
+        return 9;
+#endif
+    }
     if (argc == 2 && !strcmp(argv[1], "browse")) return browse();
     int moving = !strcmp(argv[1], "move") && argc == 4 && id_ok(argv[3]);
     int listing = !strcmp(argv[1], "list") && argc == 2;
