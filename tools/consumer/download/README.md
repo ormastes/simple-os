@@ -1,4 +1,4 @@
-# Verified HTTPS downloads on hosted Linux
+# Verified download queue and HTTPS downloads on hosted Linux
 
 Install the source package with SPM. Use a self-hosted Simple compiler on
 PATH and set SIMPLE_PROJECT_ROOT to an absolute Simple release/1.0.0 source
@@ -153,3 +153,33 @@ WAN throughput, concurrent job capacity or performance on other systems.
 | Payload | `511eaa802e2c49e0ba5cfbc03317d7baaf05c38a79484870fd96bcfc6d0b9e85` |
 | Worker | `a30175fccde5f0308f367d9395fd909272f2d834a6451bed294205e407791185` |
 | HTTPS adapter | `890143c0d61c30185b4dd7d3b182858358acf0dec30b3948b7ba4caa051480d4` |
+
+## Remote files on Linux
+
+Queued jobs also support passive anonymous FTP and implicit FTPS, plus SFTP
+through a running SSH agent. Supply a trusted SHA-256 for every file.
+The same run, pause, cancel, resume and retry commands apply. These three
+transports restart at byte zero. Only HTTPS reuses a validated prefix.
+Use a direct connection. HTTP gateways and credentials in URLs are rejected
+or bypassed. Plain FTP exposes both file contents and paths on the network.
+
+```sh
+download submit-plaintext-ftp ftp://mirror.example/file legacy.bin "$SHA"
+download submit ftps://mirror.example/file secure.bin "$SHA"
+export SIMPLE_SFTP_USER=myaccount
+export SIMPLE_SFTP_KNOWN_HOSTS="$HOME/.ssh/known_hosts"
+download submit sftp://files.example/absolute/path local.bin "$SHA"
+download run "$JOB_ID"
+```
+
+Use the returned ID for JOB_ID. For SFTP, independently verify and enroll
+the host key and set both variables in the worker environment. Unknown or
+changed keys fail. No interactive trust prompt or password fallback is
+provided. Agent selection and the account are worker settings. Keep the
+same settings for retries. FTPS requires TLS on control and data channels.
+Use the platform CA bundle or a trusted SSL_CERT_FILE.
+
+Run `python3 protocol_smoke.py /absolute/download` as an unprivileged user
+with pyftpdlib, pyOpenSSL, OpenSSL, OpenSSH server and client installed.
+The isolated loopback test checks arbitrary binary bytes, wrong digests,
+untrusted certificates, SSH agent access and missing or changed host keys.
