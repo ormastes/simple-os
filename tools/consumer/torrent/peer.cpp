@@ -1,4 +1,5 @@
 // Restricted libtorrent provider. No tracker, web seed, LAN discovery or relay.
+#include <sstream>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/torrent_status.hpp>
@@ -113,10 +114,19 @@ static int receive(lt::add_torrent_params p, char const* dir, std::string const&
 }
 
 int main(int argc, char** argv) try {
-    if (argc != 2 && argc != 4) return 2;
+    if (argc != 2 && argc != 4 && argc != 5) return 2;
     auto p = read_meta(argv[1]);
-    if (argc == 4) return receive(std::move(p), argv[2], argv[3]);
     auto ids = p.ti->info_hashes();
+    // Bind every swarm identity to the same parsed object handed to receive.
+    // Never accept discovery hints or credentials from a magnet.
+    std::ostringstream exact;
+    exact << "magnet:?";
+    if (ids.has_v1()) exact << "xt=urn:btih:" << ids.v1;
+    if (ids.has_v1() && ids.has_v2()) exact << "&";
+    if (ids.has_v2()) exact << "xt=urn:btmh:1220" << ids.v2;
+    if (argc == 5 && exact.str() != argv[4]) return 3;
+    if (argc >= 4) return receive(std::move(p), argv[2], argv[3]);
+    std::cout << "magnet: " << exact.str() << '\n';
     if (ids.has_v1()) std::cout << "v1: " << ids.v1 << '\n';
     if (ids.has_v2()) std::cout << "v2: " << ids.v2 << '\n';
     std::cout << "bytes: " << p.ti->files().file_size(lt::file_index_t{0}) << "\nprivate: "
