@@ -41,6 +41,9 @@ class Peer(http.server.BaseHTTPRequestHandler):
             try:
                 if initial:
                     self.wfile.write(b"x" * 100 if full else payload[:100])
+                    if self.path == "/resume-control":
+                        self.server.started.set()
+                        self.server.release.wait(10)
                 else:
                     self.wfile.write(payload if full else payload[100:])
             except (ConnectionResetError, BrokenPipeError, ssl.SSLError):

@@ -5,16 +5,36 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 #include <sys/prctl.h>
 #include "resume.h"
 
 #define SET(opt, value) do { if (curl_easy_setopt(handle, opt, value) != CURLE_OK) goto done; } while (0)
 
+static int interrupted(void *path, curl_off_t total, curl_off_t received,
+                       curl_off_t upload, curl_off_t sent) {
+    (void)total; (void)received; (void)upload; (void)sent;
+    // One provider per job. Bound metadata reads on high-throughput transfers.
+    static long long next_check;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 1;
+    long long ms = now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+    if (ms < next_check) return 0;
+    next_check = ms + 100;
+    static const char active[] = "state: transferring\n";
+    char line[sizeof active - 1];
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 1;
+    ssize_t n = read(fd, line, sizeof line);
+    close(fd);
+    return n != sizeof line || memcmp(line, active, sizeof line);
+}
+
 int main(int argc, char **argv) {
     // A killed queue worker must not leave a provider writing into a future retry.
     pid_t owner = getppid();
     if (owner <= 1 || prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != owner) return 1;
-    if ((argc != 3 && argc != 4) || curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 1;
+    if ((argc < 3 || argc > 6 || argc == 5) || curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 1;
     CURL *handle = curl_easy_init();
     if (!handle) return 1;
     int fd = open(argv[2], O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0600);
@@ -34,10 +54,24 @@ int main(int argc, char **argv) {
     SET(CURLOPT_FAILONERROR, 1L);
     SET(CURLOPT_CONNECTTIMEOUT, 15L);
     SET(CURLOPT_TIMEOUT, 1800L);
+    if (argc == 6) {
+        if (*argv[5]) {
+            char *end;
+            long long rate = strtoll(argv[5], &end, 10);
+            if (*end || rate <= 0 || rate > 9999999999LL) goto done;
+            SET(CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)rate);
+            SET(CURLOPT_TIMEOUT, 0L);
+            SET(CURLOPT_LOW_SPEED_LIMIT, 1L);
+            SET(CURLOPT_LOW_SPEED_TIME, 60L);
+        }
+        SET(CURLOPT_NOPROGRESS, 0L);
+        SET(CURLOPT_XFERINFOFUNCTION, interrupted);
+        SET(CURLOPT_XFERINFODATA, argv[4]);
+    }
     SET(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)MAX_BYTES);
     SET(CURLOPT_WRITEFUNCTION, write_body);
     SET(CURLOPT_WRITEDATA, &r);
-    if (argc == 4 && !load_prefix(&r, argv[3], argv[1])) goto done;
+    if (argc >= 4 && !load_prefix(&r, argv[3], argv[1])) goto done;
     if (r.offset) {
         char condition[280], range[32];
         snprintf(condition, sizeof condition, "If-Range: %s", r.tag);
@@ -54,8 +88,8 @@ int main(int argc, char **argv) {
         !fsync(fd)) {
         failed = 0;
         if (r.offset) unlink(argv[3]);
-    } else if (argc == 4 && !r.offset && status == 200 &&
-               (result == CURLE_PARTIAL_FILE || result == CURLE_RECV_ERROR ||
+    } else if (argc >= 4 && !r.offset && status == 200 &&
+               (result == CURLE_ABORTED_BY_CALLBACK || result == CURLE_PARTIAL_FILE || result == CURLE_RECV_ERROR ||
                 result == CURLE_OPERATION_TIMEDOUT) &&
                checkpoint(&r, argv[1], argv[2], argv[3])) {
         failed = 6;

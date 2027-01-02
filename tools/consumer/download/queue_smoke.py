@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 
 
 def exercise(server, tool, root, cert, host, payload, digest):
@@ -81,6 +82,49 @@ def exercise(server, tool, root, cert, host, payload, digest):
     state(other, "failed")
     if dest.read_bytes() != payload:
         raise RuntimeError("destination changed")
+    for action, code in [("pause", 7), ("cancel", 8)]:
+        server.started.clear()
+        server.release.clear()
+        server.observed.clear()
+        token = submit("/resume-control", action)
+        invoke("pause", token)
+        state(token, "paused")
+        invoke("run", token, rc=2)
+        invoke("resume", token)
+        invoke("run", token, "0", rc=2)
+        with subprocess.Popen([tool, "run", token], cwd=root, env=settings["env"]) as worker:
+            try:
+                if not server.started.wait(5):
+                    raise RuntimeError("missing transfer")
+                time.sleep(.2)
+                invoke(action, token)
+                if worker.wait(timeout=5) != code:
+                    raise RuntimeError((action, worker.returncode))
+            finally:
+                server.release.set()
+                if worker.poll() is None:
+                    worker.kill()
+        if (root / action).exists():
+            raise RuntimeError("unexpected publication")
+        if action == "cancel":
+            state(token, "cancelled")
+            invoke("retry", token, rc=2)
+            if (store / token / "checkpoint").exists():
+                raise RuntimeError("cancel left a checkpoint")
+        else:
+            state(token, "paused")
+            invoke("resume", token)
+            start = time.monotonic()
+            invoke("run", token, "8388608")
+            elapsed = time.monotonic() - start
+            if elapsed < 1.5 or server.observed[-1] != ("bytes=100-", '"v1"'):
+                raise RuntimeError((elapsed, server.observed))
+            if (root / action).read_bytes() != payload:
+                raise RuntimeError("wrong resumed bytes")
+            invoke("cancel", token, rc=2)
+            state(token, "published")
+            print("PASS rate limit and 206 resume", round(elapsed, 2))
+    print("PASS pause and cancellation during blocked HTTPS")
     record.write_text('state: queued\nurl: "untrusted"\n')
     invoke("run", job, rc=5)
     print("PASS queue persistence, resume, replay, publication recovery, exclusion, kill, conflicts")
