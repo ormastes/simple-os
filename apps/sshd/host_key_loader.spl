@@ -7,7 +7,7 @@
 # - The daemon's own Ed25519 seed: 32 raw bytes, created on first use.
 # Returns raw wire-format bytes; structural validation is the caller's job.
 
-use os.apps.sshd.ssh_packet.{ssh_has_bytes}
+use os.apps.sshd.ssh_packet.{ssh_has_bytes, ssh_put_string, ssh_put_text}
 use std.io_runtime.{ file_exists }
 use std.common.text_advanced.{split_whitespace}
 
@@ -16,8 +16,14 @@ use os.apps.sshd.ssh_identification.{ssh_text_starts_with_bytes}
 use std.common.crypto.constant_time.{constant_time_compare_bytes}
 use std.common.crypto.secure_memory.{secure_zero_u8_slots}
 use os.crypto.entropy.{crypto_entropy_bytes}
+use os.crypto.sha256.{sha256}
+use std.common.account.account.{AccountStore, account_store_parse}
+use std.common.base_encoding.base64.{base64_encode_bytes}
 use os.apps.sshd.ssh_kex_random.{ssh_random_check}
-use os.services.vfs.vfs_positioned_ops.{g_vfs_positioned_open, g_vfs_positioned_close, g_vfs_positioned_read_at, g_vfs_positioned_write_at, g_vfs_fsync}
+use os.services.vfs.vfs_positioned_ops.{g_vfs_positioned_open, g_vfs_positioned_close, g_vfs_positioned_read_at, g_vfs_positioned_write_at, g_vfs_positioned_fstat, g_vfs_fsync}
+use os.services.vfs.vfs_boot_state.{vfs_state_is_fat32, vfs_state_secret_open, vfs_state_secret_remove, vfs_state_secret_rename}
+use os.services.vfs.vfs_name_ops.{VfsNameChange, g_vfs_name_change}
+use os.kernel.log.klog_api.{log_raw_println}
 use os.userlib.fs_mutation.{vfs_chmod_checked}
 use std.fs_driver.error.{FsError}
 use std.fs_driver.types.{OpenFlags}
@@ -30,6 +36,7 @@ extern fn rt_file_read_bytes(path: text) -> [u8]?
 val _MAX_KEY_FILE_BYTES: u64 = 65536u64
 val _MAX_PUBLIC_BLOB_BYTES: u64 = 16384u64
 val _MAX_BLOB_ALGO_BYTES: u64 = 128u64
+val _MAX_SECRET_BYTES: u64 = 1048576u64
 
 fn _file_bytes_or_error(path: text) -> Result<[u8], text>:
     if not file_exists(path):
@@ -274,18 +281,211 @@ pub fn load_ssh_host_certificate_from_file(path: text, expected_algorithm: text)
 # Daemon host identity
 # ============================================================================
 
-# In 8.3 form, because the FAT32 library cuts longer names (lane L26).
-pub val SSHD_HOST_SEED_PATH: text = "/etc/hostseed"
+# sshd's part of the reserved tree, which no path of a client, a program or the
+# VFS service opens. Only this file asks for it (secret_road_callers_spec).
+val _SERVICE: text = "SSHD"
+pub val SSHD_HOST_SEED_PATH: text = "/SYS/SECRET/SSHD/HOSTSEED"
 
 pub fn ssh_host_seed_owner_only(path: text) -> Result<bool, text>:
     vfs_chmod_checked(path, 0o600u16)
 
 pub fn ssh_host_seed_reserved(path: text) -> bool:
-    """True when the volume itself states that it has no modes and the file
-    service gives `path` to sshd alone. Neither can be asked yet, so sshd does
-    not start from a volume without modes (FAT32). An error of chmod is never
-    an answer to this: any fault would switch the protection off."""
-    false
+    """True when `path` is the place of the host key in the reserved tree, the root
+    volume is FAT32, and the file service does not open the path now. It is asked
+    before anything is written. An error of chmod is never an answer to this: any
+    fault would switch the protection off."""
+    if path != SSHD_HOST_SEED_PATH or not vfs_state_is_fat32("/"): return false
+    match g_vfs_positioned_open(path, OpenFlags.read_only()):
+        case Ok(file):
+            val _closed = g_vfs_positioned_close(file)
+            false
+        case Err(error):
+            match error:
+                case FsError.NotFound: true
+                case _: false
+
+# ============================================================================
+# Files in the reserved tree
+# ============================================================================
+
+enum _Found:
+    Bytes(value: [u8])
+    Missing
+    Failed
+
+fn _secret_open(name: text, flags: OpenFlags) -> Result<u64, FsError>:
+    val opened = match vfs_state_secret_open(_SERVICE, name, flags):
+        case Ok(file): Ok(file.id)
+        case Err(error):
+            match error:
+                # The first change after a power cut repairs the folder and says so.
+                case FsError.Transient(_):
+                    match vfs_state_secret_open(_SERVICE, name, flags):
+                        case Ok(file): Ok(file.id)
+                        case Err(again): Err(again)
+                case _: Err(error)
+    opened
+
+fn _read_up_to(opened: Result<u64, FsError>, limit: u64) -> _Found:
+    """The file, or one byte more than `limit` of it, so that a longer one is seen."""
+    match opened:
+        case Ok(file):
+            val read = g_vfs_positioned_read_at(file, 0u64, limit + 1u64)
+            val _closed = g_vfs_positioned_close(file)
+            match read:
+                case Ok(bytes): _Found.Bytes(bytes)
+                case Err(_): _Found.Failed
+        case Err(error):
+            match error:
+                case FsError.NotFound: _Found.Missing
+                case _: _Found.Failed
+
+fn _flush_secret(name: text) -> bool:
+    match _secret_open(name, OpenFlags.read_write()):
+        case Ok(file):
+            val synced = g_vfs_fsync(file)
+            val closed = g_vfs_positioned_close(file)
+            synced.is_ok() and closed.is_ok()
+        case Err(_): false
+
+fn _forget_unfinished(unfinished: text):
+    """Remove what a start that lost its power was writing. When that fails, making a
+    new file fails as well, and a complete file under its real name still serves."""
+    for _try in 0..2:
+        match vfs_state_secret_remove(_SERVICE, unfinished):
+            case Ok(_): return
+            case Err(error):
+                match error:
+                    case FsError.Transient(_): ()
+                    case _: return
+
+fn _keep_secret(name: text, unfinished: text, bytes: [u8]) -> Result<(), text>:
+    """Write `bytes` under another name, flush, read them back, rename. So the real
+    name never has a part of them, whenever the power goes."""
+    val failed = "cannot store /SYS/SECRET/{_SERVICE}/{name}"
+    val file = match _secret_open(unfinished, OpenFlags.write_only().with_create().with_excl()):
+        case Ok(created): created
+        case Err(_): return Err(failed)
+    val written = match g_vfs_positioned_write_at(file, 0u64, bytes):
+        case Ok(count): count == bytes.len().to_u64()
+        case Err(_): false
+    # Without a flush the rename could reach the disk before the bytes.
+    val flushed = written and g_vfs_fsync(file).is_ok()
+    if g_vfs_positioned_close(file).is_err() or not flushed: return Err(failed)
+    val same = match _read_up_to(_secret_open(unfinished, OpenFlags.read_only()), bytes.len().to_u64()):
+        case _Found.Bytes(stored):
+            val equal = constant_time_compare_bytes(stored, bytes)
+            secure_zero_u8_slots(stored)
+            equal
+        case _: false
+    if not same: return Err(failed + ": the volume did not keep it")
+    if vfs_state_secret_rename(_SERVICE, unfinished, name).is_err() or not _flush_secret(name): return Err(failed)
+    Ok(())
+
+# Where sshd kept its files before. Everybody who can write to /etc can put a file
+# there, so an old file counts only while the tree has none.
+val _OLD_SEED_PATH: text = "/etc/hostseed"
+
+fn _drop_old(path: text):
+    """Overwrite and remove an old file. When it cannot be done, the file stays and is
+    never read again: it must not stop the server."""
+    val file = match g_vfs_positioned_open(path, OpenFlags.write_only()):
+        case Ok(opened): opened
+        case Err(_): return
+    var left: i64 = match g_vfs_positioned_fstat(file):
+        case Ok(found): found.size
+        case Err(_): 0
+    if left > _MAX_SECRET_BYTES.to_i64(): left = _MAX_SECRET_BYTES.to_i64()
+    val zeros = [0u8; 512]
+    var at: i64 = 0
+    while at < left:
+        val part = if left - at < 512: zeros.slice(0, left - at) else: zeros
+        if g_vfs_positioned_write_at(file, at.to_u64(), part).is_err(): left = 0
+        at = at + 512
+    val _flushed = g_vfs_fsync(file)
+    val _closed = g_vfs_positioned_close(file)
+    if g_vfs_name_change(VfsNameChange.Remove, path).is_ok():
+        log_raw_println("[sshd] removed the old {path}: the file in /SYS/SECRET/{_SERVICE} counts")
+
+fn _old_seed() -> Result<[u8], text>:
+    """The key of /etc/hostseed, or a new one when there is none. An empty file is what
+    a refused start left: no client has seen a key from it."""
+    match _read_up_to(g_vfs_positioned_open(_OLD_SEED_PATH, OpenFlags.read_only()), 32u64):
+        case _Found.Failed: return Err("cannot read the old SSH host key {_OLD_SEED_PATH}")
+        case _Found.Missing: ()
+        case _Found.Bytes(seed):
+            if _seed_ok(seed): return Ok(seed)
+            val size = seed.len()
+            secure_zero_u8_slots(seed)
+            if size > 0: return Err("the old SSH host key {_OLD_SEED_PATH} is damaged; remove it to create a new identity")
+    ssh_random_check(crypto_entropy_bytes(32u64)?)
+
+fn _seed_ok(seed: [u8]) -> bool:
+    var bits = 0u8
+    for byte in seed:
+        bits = bits | byte
+    seed.len() == 32 and bits != 0u8
+
+fn _seed_in_tree() -> Result<[u8], text>:
+    _forget_unfinished("HOSTSEED.NEW")
+    match _read_up_to(_secret_open("HOSTSEED", OpenFlags.read_only()), 32u64):
+        case _Found.Bytes(seed):
+            if _seed_ok(seed):
+                _drop_old(_OLD_SEED_PATH)
+                return Ok(seed)
+            secure_zero_u8_slots(seed)
+            return Err("SSH host key {SSHD_HOST_SEED_PATH} is damaged; repair the disk on another system")
+        case _Found.Failed: return Err("cannot read SSH host key {SSHD_HOST_SEED_PATH}")
+        case _Found.Missing: ()
+    val seed = _old_seed()?
+    match _keep_secret("HOSTSEED", "HOSTSEED.NEW", seed):
+        case Ok(_):
+            _drop_old(_OLD_SEED_PATH)
+            Ok(seed)
+        case Err(reason):
+            secure_zero_u8_slots(seed)
+            Err(reason)
+
+pub fn ssh_host_key_fingerprint(public_key: [u8]) -> text:
+    """"SHA256:..." of an Ed25519 key, as ssh shows it at the first connection."""
+    val blob = ssh_put_string(ssh_put_text([], "ssh-ed25519"), public_key)
+    "SHA256:" + base64_encode_bytes(sha256(blob)).replace("=", "")
+
+# ============================================================================
+# Accounts
+# ============================================================================
+
+pub val SSHD_ACCOUNTS_PATH: text = "/SYS/SECRET/SSHD/ACCOUNTS.SDN"
+val _OLD_ACCOUNTS_PATH: text = "/etc/accounts.sdn"
+
+fn _accounts_of(raw: [u8], path: text) -> Result<AccountStore, text>:
+    if raw.len().to_u64() > _MAX_SECRET_BYTES: return Err("{path} is larger than 1 MB")
+    match bytes_to_text_checked(raw):
+        case Ok(words): account_store_parse(words)
+        case Err(_): Err("{path} is not UTF-8")
+
+pub fn sshd_accounts_load() -> Result<AccountStore, text>:
+    """The accounts of the reserved tree, in the format of std.common.account. While the
+    tree has none, /etc/accounts.sdn moves there; a file that cannot be used stays
+    where it is, and the server does not start."""
+    if not ssh_host_seed_reserved(SSHD_HOST_SEED_PATH):
+        return Err("no protected place for {SSHD_ACCOUNTS_PATH}: the root volume must be FAT32")
+    _forget_unfinished("ACCOUNTS.NEW")
+    match _read_up_to(_secret_open("ACCOUNTS.SDN", OpenFlags.read_only()), _MAX_SECRET_BYTES):
+        case _Found.Failed: return Err("cannot read {SSHD_ACCOUNTS_PATH}")
+        case _Found.Missing: ()
+        case _Found.Bytes(raw):
+            val store = _accounts_of(raw, SSHD_ACCOUNTS_PATH)?
+            _drop_old(_OLD_ACCOUNTS_PATH)
+            return Ok(store)
+    match _read_up_to(g_vfs_positioned_open(_OLD_ACCOUNTS_PATH, OpenFlags.read_only()), _MAX_SECRET_BYTES):
+        case _Found.Failed: Err("cannot read {_OLD_ACCOUNTS_PATH}")
+        case _Found.Missing: Err("no accounts: {SSHD_ACCOUNTS_PATH} is missing")
+        case _Found.Bytes(raw):
+            val store = _accounts_of(raw, _OLD_ACCOUNTS_PATH)?
+            _keep_secret("ACCOUNTS.SDN", "ACCOUNTS.NEW", raw)?
+            _drop_old(_OLD_ACCOUNTS_PATH)
+            Ok(store)
 
 fn _restrict_seed(path: text, restrict: fn(text) -> Result<bool, text>, reserved: fn(text) -> bool) -> Result<bool, text>:
     match restrict(path):
@@ -346,8 +546,13 @@ pub fn ssh_host_seed_load_or_create(path: text,
 
     Pass `ssh_host_seed_owner_only` and `ssh_host_seed_reserved`. A damaged file is an error
     and is never replaced: a silent new identity would look like an attack to
-    every client. A crash while creating leaves a damaged file for the operator.
+    every client. In the reserved tree a crash leaves no key or a complete one;
+    elsewhere a crash while creating leaves a damaged file for the operator.
     """
+    if path == SSHD_HOST_SEED_PATH:
+        if not reserved(path):
+            return Err("no protected place for SSH host key {path}: the root volume must be FAT32")
+        return _seed_in_tree()
     match g_vfs_positioned_open(path, OpenFlags.read_only()):
         Ok(file):
             val seed = _read_host_seed(path, file)?
@@ -383,4 +588,5 @@ pub fn ssh_host_seed_load_or_create(path: text,
     secure_zero_u8_slots(fresh)
     result
 
+export SSHD_ACCOUNTS_PATH, sshd_accounts_load, ssh_host_key_fingerprint
 export SSHD_HOST_SEED_PATH, ssh_host_seed_kept, ssh_host_seed_load_or_create, ssh_host_seed_owner_only, ssh_host_seed_reserved
