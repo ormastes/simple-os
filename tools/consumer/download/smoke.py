@@ -16,6 +16,9 @@ tool = Path(sys.argv[1]).resolve()
 
 class Peer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.startswith("/pool/"):
+            from parallel_smoke import serve
+            return serve(self, payload)
         if self.path == "/gate":
             self.send_response(200)
             self.send_header("Content-Length", str(len(payload)))
@@ -79,14 +82,21 @@ with tempfile.TemporaryDirectory() as folder:
                     "-days", "1", "-subj", "/CN=localhost", "-addext",
                     "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert],
                    check=True, stderr=subprocess.DEVNULL)
-    with http.server.HTTPServer(("127.0.0.1", 0), Peer) as server:
+    server_type = http.server.ThreadingHTTPServer if "--parallel" in sys.argv else http.server.HTTPServer
+    with server_type(("127.0.0.1", 0), Peer) as server:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         host = f"https://127.0.0.1:{server.server_port}"
 
-        if "--background" in sys.argv:
+        if "--batch-failure" in sys.argv:
+            from parallel_smoke import failures
+            failures(tool, root, cert, host, payload, digest)
+        elif "--parallel" in sys.argv:
+            from parallel_smoke import exercise
+            exercise(server, tool, root, cert, host, payload, digest)
+        elif "--background" in sys.argv:
             from background_smoke import exercise
             exercise(server, tool, root, cert, host, payload, digest)
         elif "--manager" in sys.argv or "--manager-gui" in sys.argv:

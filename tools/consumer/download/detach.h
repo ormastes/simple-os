@@ -4,11 +4,13 @@
 extern char **environ;
 
 static int launch_session(int argc, char **argv) {
-    if (argc != 4 && argc != 5) return 2;
-    if (argv[2][0] != '/') return 2;
-    if (argc == 4 && strcmp(argv[3], "drain")) return 2;
-    if (argc == 5 && (strcmp(argv[3], "run") || strlen(argv[4]) != 32 ||
-        strspn(argv[4], "0123456789abcdef") != 32)) return 2;
+    if ((argc != 5 && argc != 6) || argv[2][0] != '/') return 2;
+    if (!strcmp(argv[3], "drain")) {
+        if (strlen(argv[4]) != 1 || !strchr("1234", argv[4][0])) return 2;
+        if (argc == 6 && (!*argv[5] || strlen(argv[5]) > 10 ||
+            strspn(argv[5], "0123456789") != strlen(argv[5]))) return 2;
+    } else if (argc != 5 || strcmp(argv[3], "run") || strlen(argv[4]) != 32 ||
+               strspn(argv[4], "0123456789abcdef") != 32) return 2;
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
     pid_t child;
