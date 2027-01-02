@@ -116,3 +116,27 @@ automatic retry loop runs. The queue test covers separate CLI processes,
 a 200 interruption and 206 retry, exclusion during a live transfer, worker
 termination, a simulated crash after publication and a conflicting file.
 The 10 GiB resource benchmark and SimpleOS guest qualification remain open.
+
+## Large binary transfer check
+
+Run `TMPDIR=/absolute/scratch python3 tools/consumer/download/large_transfer.py ./download`
+on Linux with Python 3, OpenSSL and 12 GiB free. This generates a 10 GiB
+indexed binary stream on loopback HTTPS, submits and runs one job, checks
+publication, and independently compares every output byte. Only the worker
+phase is timed, including digest validation and publication. The harness
+samples aggregate worker and descendant RSS about every 20 ms. This is a
+sampled absolute value, including shared pages in each process. It excludes
+the fixture server and might miss short peaks.
+
+On 2027-01-02 KST, Linux x86-64, [queue da6a469](https://github.com/ormastes/simple-os/commit/da6a469f85cf26bec287121cc4f4dfd9638219da),
+rc.85 compiler and Simple runtime source 69a8847290c0c4dccd97c0367067a2ec9939378a,
+the worker completed in 11.55 s with 15,908 KiB peak sampled RSS. All
+10,737,418,240 bytes matched. This single loopback run was below the
+128 MiB budget even before subtracting idle memory. It does not establish
+WAN throughput, concurrent job capacity or performance on other systems.
+
+| SHA-256 | Local run |
+| --- | --- |
+| Payload | `511eaa802e2c49e0ba5cfbc03317d7baaf05c38a79484870fd96bcfc6d0b9e85` |
+| Worker | `a30175fccde5f0308f367d9395fd909272f2d834a6451bed294205e407791185` |
+| HTTPS adapter | `890143c0d61c30185b4dd7d3b182858358acf0dec30b3948b7ba4caa051480d4` |
