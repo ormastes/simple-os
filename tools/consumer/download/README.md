@@ -98,11 +98,24 @@ rejects userinfo, @, quotes, backslashes, line breaks and reserved names.
 | Command | Behavior |
 | --- | --- |
 | submit URL FILE SHA256 | Persist a queued request and print its ID. |
-| status ID | Print queued, transferring, verifying, published or failed. |
-| run ID | Process a queued request synchronously. Published jobs return success without another network request. |
+| status ID | Print queued, transferring, pausing, paused, cancelling, cancelled, verifying, published or failed. |
+| pause ID | Pause a queued job or request interruption of a running transfer. |
+| resume ID | Move a paused job to queued. Run it to continue. |
+| cancel ID | Cancel before verification. A cancelled job cannot be retried. |
+| run ID [BYTES_PER_SECOND] | Process a queued request synchronously. Published jobs return success without another network request. |
 | retry ID | Requeue a failed or interrupted job. If publication already linked the verified payload, recover the published state instead. |
 
-After failure or worker termination, run `"$tool" retry "$job"` and then
+A successful active control request means accepted. Poll status for completion.
+The worker exits 7 on pause and 8 on cancellation. A busy lock returns 6.
+Repeat the pending control after a worker crash. Verification closes the
+control window. Cancellation discards staging and checkpoint files on a
+best-effort basis. A pause retains a usable strong-validator checkpoint
+when possible. Otherwise the next run restarts from zero or the last
+valid prefix. The optional positive decimal receive limit (up to ten
+digits) applies to this run only. Rate-limited runs use a 60-second
+low-speed timeout instead of the ordinary total deadline.
+
+After ordinary failure or worker termination, run `"$tool" retry "$job"` and then
 `"$tool" run "$job"`. Resume is automatic when the provider retained a
 valid prefix. A worker holds an exclusive nonblocking job lock. Readers
 can observe status during the transfer. An interrupted job keeps its last
