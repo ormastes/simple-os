@@ -7,11 +7,11 @@ a C11 compiler, OpenSSL libcrypto development headers and Linux coreutils.
 ```sh
 spm install simple-os --source --install-dir="$HOME/packages"
 cd "$HOME/packages/simple-os"
-sh tools/consumer/trash/build.sh
-python3 tools/consumer/trash/smoke.py ./trash
+sh tools/consumer/trash/build.sh ./consumer-trash
+python3 tools/consumer/trash/smoke.py ./consumer-trash
 ```
 
-Keep trash and trash.files together. Use the absolute path from a trusted
+Keep consumer-trash and consumer-trash.files together. Use the absolute path from a trusted
 directory that you own with mode 0700. The current directory is the selected
 root. Only immediate, owned, single-link regular files on its mount qualify.
 Names must be printable ASCII without double quotes, slashes or backslashes.
@@ -19,7 +19,7 @@ Directories, symlinks, special files, special permission bits and the
 reserved name .simple-trash are rejected.
 
 ```sh
-tool="$HOME/packages/simple-os/trash"
+tool="$HOME/packages/simple-os/consumer-trash"
 cd "$PRIVATE_DIRECTORY"
 "$tool" preview "a fixture"
 "$tool" move "a fixture" "$PREVIEW_ID"
@@ -40,6 +40,35 @@ changes ctime, so restore excludes ctime from its check. If the original
 name is occupied, both files stay in place. There is no permanent delete
 action. This store is local to the selected directory and independent of
 desktop trash. A backup is still needed for disk loss or content edits.
+
+## Hosted graphical recovery
+
+Open `./consumer-trash --gui DIRECTORY` directly or use the adjacent
+monitor's Storage → Files action after scanning a directory. The graphical
+adapter uses Linux openat2 with symlink traversal disabled, then applies
+the CLI identity and ownership checks. The table lists only eligible
+immediate files. Each view supports at most 200 rows. The Files view
+checks at most 4096 immediate directory entries. Use the CLI for larger
+directories.
+
+Choose Review to see the directory, name, byte count, UID and identity
+before moving a file. Cancel is the default. A successful move opens
+Recovery, and a successful restore reopens Files. A changed identity or
+occupied name leaves the operation unconfirmed. Resolve the conflict and
+refresh before retrying. Moving to Recovery preserves storage usage.
+
+With Zenity 4, xdotool, Xvfb and dbus-run-session installed, test from
+the package directory at default scale without a window manager.
+
+```sh
+sh tools/consumer/build.sh
+xvfb-run -a -s '-screen 0 1024x768x24' dbus-run-session -- python3 tools/consumer/trash/test_gui.py ./consumer
+```
+
+The Linux Xvfb fixture with Zenity 4.2.1 checked a selected subdirectory,
+cancellation, stale inode rejection, a move, a conflicting restore and
+then recovery of the exact inode and bytes. A same-named file outside
+the selected root was preserved. This covers the hosted desktop only.
 
 ## Safety boundary
 
