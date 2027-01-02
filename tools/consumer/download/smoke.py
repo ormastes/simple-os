@@ -16,6 +16,10 @@ tool = Path(sys.argv[1]).resolve()
 
 class Peer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/blocked":
+            self.server.started.set()
+            self.server.release.wait(10)
+            return
         if self.path.startswith("/resume"):
             request = (self.headers.get("Range"), self.headers.get("If-Range"))
             self.server.observed.append(request)
@@ -66,7 +70,10 @@ with tempfile.TemporaryDirectory() as folder:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         host = f"https://127.0.0.1:{server.server_port}"
 
-        if "--resume-only" in sys.argv:
+        if "--queue-only" in sys.argv:
+            from queue_smoke import exercise
+            exercise(server, tool, root, cert, host, payload, digest)
+        elif "--resume-only" in sys.argv:
             def attempt(route, status, sha=digest):
                 result = subprocess.run([tool, host + route, "final", sha, "--resume"],
                                         cwd=root, timeout=15, env={"SSL_CERT_FILE": str(cert)})

@@ -4,11 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include "resume.h"
 
 #define SET(opt, value) do { if (curl_easy_setopt(handle, opt, value) != CURLE_OK) goto done; } while (0)
 
 int main(int argc, char **argv) {
+    // A killed queue worker must not leave a provider writing into a future retry.
+    pid_t owner = getppid();
+    if (owner <= 1 || prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != owner) return 1;
     if ((argc != 3 && argc != 4) || curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 1;
     CURL *handle = curl_easy_init();
     if (!handle) return 1;
