@@ -30,6 +30,14 @@ static int interrupted(void *path, curl_off_t total, curl_off_t received,
     return n != sizeof line || memcmp(line, active, sizeof line);
 }
 
+static int known_host(CURL *handle, const struct curl_khkey *known,
+                      const struct curl_khkey *found, enum curl_khmatch match,
+                      void *context) {
+    (void)handle; (void)context;
+    return known && found && match == CURLKHMATCH_OK
+        ? CURLKHSTAT_FINE : CURLKHSTAT_REJECT;
+}
+
 int main(int argc, char **argv) {
     // A killed queue worker must not leave a provider writing into a future retry.
     pid_t owner = getppid();
@@ -45,7 +53,26 @@ int main(int argc, char **argv) {
     int failed = 1;
     const char *ca = getenv("SSL_CERT_FILE");
     SET(CURLOPT_URL, argv[1]);
-    SET(CURLOPT_PROTOCOLS_STR, "https");
+    int ftp = argc == 6 && !strncmp(argv[1], "ftp://", 6);
+    int ftps = argc == 6 && !strncmp(argv[1], "ftps://", 7);
+    int sftp = argc == 6 && !strncmp(argv[1], "sftp://", 7);
+    int remote_file = ftp || ftps || sftp;
+    SET(CURLOPT_PROTOCOLS_STR, ftp ? "ftp" : ftps ? "ftps" : sftp ? "sftp" : "https");
+    if (remote_file) {
+        // No HTTP gateway translation or server-directed PASV host changes.
+        SET(CURLOPT_PROXY, "");
+        SET(CURLOPT_FTP_SKIP_PASV_IP, 1L);
+        if (ftps) SET(CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
+        if (sftp) {
+            const char *hosts = getenv("SIMPLE_SFTP_KNOWN_HOSTS");
+            const char *user = getenv("SIMPLE_SFTP_USER");
+            if (!hosts || hosts[0] != '/' || !user || !*user) goto done;
+            SET(CURLOPT_USERNAME, user);
+            SET(CURLOPT_SSH_AUTH_TYPES, CURLSSH_AUTH_AGENT);
+            SET(CURLOPT_SSH_KNOWNHOSTS, hosts);
+            SET(CURLOPT_SSH_KEYFUNCTION, known_host);
+        }
+    }
     SET(CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
     SET(CURLOPT_SSL_VERIFYPEER, 1L);
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
@@ -69,9 +96,11 @@ int main(int argc, char **argv) {
         SET(CURLOPT_XFERINFODATA, argv[4]);
     }
     SET(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)MAX_BYTES);
+    // Only HTTP responses have range and entity headers.
+    r.started = remote_file;
     SET(CURLOPT_WRITEFUNCTION, write_body);
     SET(CURLOPT_WRITEDATA, &r);
-    if (argc >= 4 && !load_prefix(&r, argv[3], argv[1])) goto done;
+    if (!remote_file && argc >= 4 && !load_prefix(&r, argv[3], argv[1])) goto done;
     if (r.offset) {
         char condition[280], range[32];
         snprintf(condition, sizeof condition, "If-Range: %s", r.tag);
@@ -83,12 +112,12 @@ int main(int argc, char **argv) {
     }
     CURLcode result = curl_easy_perform(handle);
     if (curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status)) goto done;
-    if (result == CURLE_OK && (status == 200 ||
+    if (result == CURLE_OK && (remote_file || status == 200 ||
         (status == 206 && r.offset && lseek(fd, 0, SEEK_CUR) == r.total)) &&
         !fsync(fd)) {
         failed = 0;
         if (r.offset) unlink(argv[3]);
-    } else if (argc >= 4 && !r.offset && status == 200 &&
+    } else if (!remote_file && argc >= 4 && !r.offset && status == 200 &&
                (result == CURLE_ABORTED_BY_CALLBACK || result == CURLE_PARTIAL_FILE || result == CURLE_RECV_ERROR ||
                 result == CURLE_OPERATION_TIMEDOUT) &&
                checkpoint(&r, argv[1], argv[2], argv[3])) {
