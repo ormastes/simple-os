@@ -11,6 +11,7 @@ spm install simple-os --source --install-dir="$HOME/packages"
 cd "$HOME/packages/simple-os"
 sh tools/consumer/torrent/build.sh
 /usr/bin/python3 tools/consumer/torrent/smoke.py ./torrent
+python3 tools/consumer/torrent/independent.py ./torrent
 ./torrent inspect "$META"
 ./torrent receive "$META" "$LOCAL_TCP_PORT" output.bin "$TRUSTED_SHA256"
 ```
@@ -44,7 +45,31 @@ source 69a8847290c0c4dccd97c0367067a2ec9939378a. A separate seed using
 the stock Python bindings served a generated 262,400-byte private file
 in all three formats. Tests checked exact bytes, incorrect digest, bad
 port, malformed or unsafe metadata, conflicting output and a local tracker
-and web-seed canary. The canary saw no connection. Both peers use the same
-protocol library. Independent implementation qualification, magnets,
-multiple files, public swarms, seeding policy, resume and durable queue
-integration remain open.
+and web-seed canary. The canary saw no connection. The original smoke test uses the same protocol
+library on both ends.
+
+## Exact magnet check
+
+Inspect also generates a minimal magnet from the metainfo. To bind a
+transfer to independently obtained swarm IDs, pass a trusted minimal
+magnet as the last argument. Quote it to preserve both hybrid topics.
+
+```sh
+./torrent receive "$META" "$LOCAL_TCP_PORT" output.bin "$TRUSTED_SHA256" "$EXACT_MAGNET"
+```
+
+The provider requires a byte-for-byte match against the parsed metainfo
+before opening a session. Use lowercase hexadecimal btih for v1, btmh
+with the 1220 prefix for v2, and both topics in that order for hybrid.
+Display names, tracker parameters and alternate encodings are rejected.
+Checking an ID copied from the same file cannot establish publisher trust.
+A local metainfo file and authorized loopback peer are still required.
+
+The independent Python standard-library peer generates two 16 KiB pieces,
+metainfo and both swarm IDs, then serves binary data on loopback. It
+checks the v1 handshake for hybrid, truncated v2 for v2-only and exact
+output bytes for all three formats. It also tests wrong topics, a missing
+hybrid topic and a peer that leaves after serving a corrupted piece.
+The last case can take the full 30-second deadline. This fixture does
+not cover magnet metadata exchange, multiple files, public swarms,
+seeding policy, resume or durable queue integration.
