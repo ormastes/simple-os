@@ -17,10 +17,16 @@ def exercise(tool, root, cert, host, payload, digest, gui):
         job = call("submit", url, "desktop.bin", digest).strip()
 
         def window(title):
-            win = subprocess.check_output(["xdotool", "search", "--onlyvisible", "--sync",
-                                           "--name", "^" + title + "$"], timeout=6, text=True).splitlines()[0]
-            time.sleep(.3)
-            return win
+            # GTK destroys the previous dialog while X11 tree enumeration runs.
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                time.sleep(.1)
+                search = subprocess.run(["xdotool", "search", "--onlyvisible", "--name",
+                                         "^" + title + "$"], timeout=2, capture_output=True, text=True)
+                if search.returncode == 0 and search.stdout.strip():
+                    time.sleep(.3)
+                    return search.stdout.splitlines()[0]
+            raise RuntimeError((title, search.stderr))
 
         def keys(win, *sequence):
             subprocess.run(["xdotool", "windowfocus", win, "key", *sequence], check=True)
@@ -36,12 +42,18 @@ def exercise(tool, root, cert, host, payload, digest, gui):
                 keys(actions, "Home", "Down", "Return")
                 win = window("Download Manager")
                 assert call("status", job).strip() == "paused"
+                call("resume", job)
+                keys(win, "Home", "Return")
+                keys(window("Download actions"), "Home", "Return")
+                win = window("Download Manager")
                 keys(win, "Escape")
                 assert app.wait(timeout=5) == 0
             finally:
                 if app.poll() is None:
                     app.terminate()
-        print("PASS GUI queue selection and pause")
+        assert call("watch", job).strip().endswith("published staged_bytes=-")
+        assert (root / "desktop.bin").read_bytes() == payload
+        print("PASS GUI selection, pause and detached start")
         return
     view = call("--tui", lines=f"Add\n{url}\nfirst.bin\n{digest}\nq\n")
     assert url not in view and "first.bin" in view, view

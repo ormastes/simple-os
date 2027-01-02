@@ -16,6 +16,19 @@ tool = Path(sys.argv[1]).resolve()
 
 class Peer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/gate":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("ETag", '"gate"')
+            self.end_headers()
+            self.wfile.write(payload[:65536])
+            self.server.partial.set()
+            if self.server.proceed.wait(12):
+                try:
+                    self.wfile.write(payload[65536:])
+                except (ConnectionError, ssl.SSLError):
+                    pass
+            return
         if self.path == "/blocked":
             self.server.started.set()
             self.server.release.wait(10)
@@ -73,7 +86,10 @@ with tempfile.TemporaryDirectory() as folder:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         host = f"https://127.0.0.1:{server.server_port}"
 
-        if "--manager" in sys.argv or "--manager-gui" in sys.argv:
+        if "--background" in sys.argv:
+            from background_smoke import exercise
+            exercise(server, tool, root, cert, host, payload, digest)
+        elif "--manager" in sys.argv or "--manager-gui" in sys.argv:
             from manager_smoke import exercise
             exercise(tool, root, cert, host, payload, digest, "--manager-gui" in sys.argv)
         elif "--queue-only" in sys.argv:

@@ -189,7 +189,7 @@ untrusted certificates, SSH agent access and missing or changed host keys.
 Run `download --gui` on a Zenity 4 desktop or `download --tui` in a
 terminal. Both open the private queue in the working directory. Choose
 Add for HTTPS, FTPS or SFTP. Select a row and Actions in the GUI or
-enter `run JOB_ID`, `pause JOB_ID`, `resume JOB_ID`, `retry JOB_ID` or
+enter `start JOB_ID`, `pause JOB_ID`, `resume JOB_ID`, `retry JOB_ID` or
 `cancel JOB_ID` in the terminal. Resume requeues a paused transfer.
 Cancellation is final. Views show 40 jobs per page, suppress URLs and
 replace names outside a small display alphabet with a generic label.
@@ -198,10 +198,29 @@ Use `download list` to inspect all jobs. Run `download drain` in a second
 terminal for a sequential pass, oldest directory modification time first.
 This checks each job when reached, skips nonqueued jobs and leaves new
 submissions for the next pass. Per-job locks still exclude concurrent
-writers. Run and drain wait for completion. Use another view to control
-a running job and Refresh to read the latest state. There is no daemon
-or live byte counter.
+writers. Run and drain wait for completion. Only one drain pass can run
+at a time. Use Refresh to read the latest state.
+
+Use `download start JOB_ID` for one queued job or `download background`
+for a detached sequential pass over an existing queue. On Linux with
+glibc 2.34 or newer these commands start an independent session with
+standard descriptors redirected to /dev/null. Start in the GUI or TUI
+also returns to the list. Success means the worker executable started.
+A competing worker may acquire the lock first. Confirm actual results
+by job ID. New submissions after the pass need another start.
+The worker inherits the current directory and environment. Closing the
+manager leaves it running. Logging out may terminate the user session.
+
+`download progress JOB_ID` prints the state and staged byte count.
+`download watch JOB_ID` samples every half second until pause, cancellation,
+publication or failure. Interrupting watch only stops the display. A queued
+job waits for a worker and an interrupted worker may require retry.
+The byte count measures the current staging file or saved checkpoint,
+not network traffic or verified bytes. A dash indicates no current reading.
+After publication the destination is independent of queue observations.
 
 Test the terminal and batch worker with `python3 smoke.py ./download --manager`.
 Run `python3 smoke.py ./download --manager-gui` under a private Xvfb display
-with Zenity 4 and xdotool to exercise selection and pause.
+with Zenity 4 and xdotool to exercise selection, pause and background start.
+Run `python3 smoke.py ./download --background` for detached CLI and terminal
+workers, live byte counts, batch exclusion and interrupted checkpoints.
