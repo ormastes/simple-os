@@ -4,6 +4,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
+#include <sys/syscall.h>
 #include <openssl/sha.h>
 #include <stdio.h>
 #include <string.h>
@@ -137,10 +139,41 @@ static int inspect_bucket(int store, const char *id, int restoring) {
     return 0;
 }
 
+static int browse(void) {
+    DIR *dir = fdopendir(root);
+    if (!dir) return 3;
+    int visited = 0, shown = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) return errno ? 3 : 0;
+        if (dot(entry->d_name)) continue;
+        if (++visited > 4096) return 8;
+        struct statx s;
+        int file = get_file(root, entry->d_name, &s);
+        if (file < 0) continue;
+        if (++shown > 200) return 8;
+        char id[65];
+        token(&s, entry->d_name, id);
+        show(id, &s, entry->d_name);
+        close(file);
+    }
+}
+
 int main(int argc, char **argv) {
-    root = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int selected = argc >= 4 && !strcmp(argv[1], "--root");
+    if (selected) {
+        struct open_how how = {.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+                               .resolve = RESOLVE_NO_SYMLINKS};
+        root = syscall(SYS_openat2, AT_FDCWD, argv[2], &how, sizeof how);
+        argc -= 2;
+        argv += 2;
+    } else {
+        root = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
     if (argc < 2 || !stat_fd(root, &base) || (base.stx_mode & 07777) != 0700) return 3;
     if (flock(root, LOCK_EX | LOCK_NB)) return 7;
+    if (argc == 2 && !strcmp(argv[1], "browse")) return browse();
     int moving = !strcmp(argv[1], "move") && argc == 4 && id_ok(argv[3]);
     int listing = !strcmp(argv[1], "list") && argc == 2;
     if (moving || (!strcmp(argv[1], "preview") && argc == 3)) {
@@ -181,8 +214,10 @@ int main(int argc, char **argv) {
     if (!dir) return 3;
     struct dirent *entry;
     errno = 0;
+    int count = 0;
     while ((entry = readdir(dir))) {
         if (dot(entry->d_name)) continue;
+        if (selected && ++count > 200) return 8;
         if (!id_ok(entry->d_name)) return 3;
         int rc = inspect_bucket(store, entry->d_name, 0);
         if (rc) return rc;

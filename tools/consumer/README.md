@@ -121,3 +121,18 @@ from the package root in a test account.
 ```sh
 xvfb-run -a -s '-screen 0 1024x768x24' dbus-run-session -- sh tools/consumer/test_gui.sh ./consumer
 ```
+
+### Files and recovery
+
+Build the [private recovery tool](trash/README.md) with
+`sh tools/consumer/trash/build.sh ./consumer-trash` alongside the monitor.
+Keep consumer, consumer.scan, consumer-trash and consumer-trash.files
+together. Select Storage, enter a private directory and choose Files on
+the summary. Review a file before moving it to Recovery. Review it again
+there to restore it. The dialog defaults to cancellation. Closing Files
+returns to the process table.
+
+The scan covers descendants. Files shows only eligible immediate regular
+files under a directory you own with mode 0700. Recovery moves files inside
+that directory, so it does not reclaim disk space. No permanent deletion
+action is available.
